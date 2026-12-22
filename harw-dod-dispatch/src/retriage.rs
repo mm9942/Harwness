@@ -22,6 +22,15 @@
 //! zusammengeführt (neue Werte gewinnen, fehlende bleiben, die Härte bleibt
 //! die direktere).
 //!
+//! # Boot
+//! Ein Schlüssel gilt nur in dem Boot, in dem der Sentinel ihn gemeldet hat
+//! ([`crate::DispatchFinding::scope_boot`]): der Kernel vergibt Cgroup-IDs
+//! nach einem Neustart neu, ein gleicher Befund danach ist also ein neuer.
+//! Jeder Boot hat deshalb seinen eigenen Stand. Ein Schlüssel ohne bekannten
+//! Boot (ältere Zustände und Befunde ohne diese Angabe) ist ein weiterer,
+//! eigener Fall und gleicht nie einem mit Boot. Ein geladener älterer Eintrag
+//! unterdrückt also keinen Befund mit Boot; dieser wird einmal triagiert.
+//!
 //! # Nebenläufigkeit und Fehler
 //! Reine Funktionen bzw. `&mut self`; keine Fehler außer beim Laden eines
 //! Zustands ([`crate::DispatchError::InvalidState`]).
@@ -48,10 +57,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::bounds::MAX_KNOWN_KEYS_LIMIT;
 use crate::error::DispatchError;
-use crate::finding::{Hardness, TriageFingerprint, is_dedup_key, is_record_digest};
+use crate::finding::{Hardness, TriageFingerprint, is_dedup_key, is_record_digest, is_uuid_v4};
 use crate::prune::retain_greatest;
 
-/// Der gespeicherte Stand eines bekannten `dedup_key`.
+/// Der gespeicherte Stand eines bekannten `dedup_key` in seinem Boot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnownFinding {
     /// Merkmale zum Zeitpunkt der letzten Triage.
@@ -166,6 +175,27 @@ impl ReTriagePolicy {
     }
 }
 
+// Identität eines bekannten Schlüssels (Moduldoku, „Boot"). Die Ordnung
+// vergleicht zuerst den `dedup_key`; ohne Boot kommt vor mit Boot.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct KnownKey {
+    // Throttle-Schlüssel (32 Hex).
+    dedup_key: String,
+    // Boot, in dem er gilt; `None`, wenn unbekannt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope_boot: Option<String>,
+}
+
+impl KnownKey {
+    // Der Schlüssel `dedup_key` im Boot `scope_boot`.
+    pub(crate) fn new(dedup_key: &str, scope_boot: Option<&str>) -> Self {
+        Self {
+            dedup_key: dedup_key.to_owned(),
+            scope_boot: scope_boot.map(str::to_owned),
+        }
+    }
+}
+
 // Bekannte Schlüssel mit Ablauf und Obergrenze.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KnownKeys {
@@ -175,17 +205,26 @@ pub(crate) struct KnownKeys {
     max_keys: usize,
     // Zeit des letzten Aufräumens; je Sekunde höchstens ein Durchlauf.
     last_prune_unix: Option<i64>,
-    // Stand je `dedup_key`.
-    keys: BTreeMap<String, KnownFinding>,
+    // Stand je `dedup_key` und Boot.
+    keys: BTreeMap<KnownKey, KnownFinding>,
 }
 
 // Persistierbarer Inhalt von `KnownKeys`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct KnownKeysState {
-    // Stand je `dedup_key` (als JSON-Objekt); gelesen mit höchstens
-    // `MAX_KNOWN_KEYS_LIMIT` Einträgen (`read_known_keys`).
+    // Stand je `dedup_key` ohne bekannten Boot (als JSON-Objekt); gelesen mit
+    // höchstens `MAX_KNOWN_KEYS_LIMIT` Einträgen (`read_known_keys`).
     #[serde(deserialize_with = "read_known_keys")]
     keys: BTreeMap<String, KnownFinding>,
+    // Stand je `dedup_key` und Boot (als Paarliste), mit derselben Grenze
+    // (`read_boot_keys`). Fehlt in älteren Zuständen; ein älterer Leser
+    // übergeht das Feld und triagiert diese Schlüssel erneut.
+    #[serde(
+        default,
+        serialize_with = "crate::serde_map::serialize",
+        deserialize_with = "read_boot_keys"
+    )]
+    boot_keys: BTreeMap<KnownKey, KnownFinding>,
 }
 
 // Liest die bekannten Schlüssel mit höchstens `MAX_KNOWN_KEYS_LIMIT`
@@ -199,11 +238,21 @@ where
     crate::serde_map::deserialize_object_at_most(deserializer, MAX_KNOWN_KEYS_LIMIT)
 }
 
+// Liest die bekannten Schlüssel mit Boot als Paarliste, mit derselben Grenze
+// wie `read_known_keys`. Die Summe beider Tabellen prüft
+// `Dispatcher::restore` (`key_count`).
+fn read_boot_keys<'de, D>(deserializer: D) -> Result<BTreeMap<KnownKey, KnownFinding>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    crate::serde_map::deserialize_pairs_at_most(deserializer, MAX_KNOWN_KEYS_LIMIT)
+}
+
 impl KnownKeysState {
-    // Zahl der Schlüssel in O(1), ohne einen anzusehen (Vorabprüfung in
-    // `Dispatcher::restore` gegen `MAX_KNOWN_KEYS_LIMIT`).
+    // Zahl der Schlüssel mit und ohne Boot in O(1), ohne einen anzusehen
+    // (Vorabprüfung in `Dispatcher::restore` gegen `MAX_KNOWN_KEYS_LIMIT`).
     pub(crate) fn key_count(&self) -> usize {
-        self.keys.len()
+        self.keys.len().saturating_add(self.boot_keys.len())
     }
 }
 
@@ -219,14 +268,14 @@ impl KnownKeys {
     }
 
     // Gespeicherter Stand eines Schlüssels.
-    pub(crate) fn get(&self, key: &str) -> Option<&KnownFinding> {
+    pub(crate) fn get(&self, key: &KnownKey) -> Option<&KnownFinding> {
         self.keys.get(key)
     }
 
     // Merkt einen triagierten Stand; ein vorhandener wird zusammengeführt.
     pub(crate) fn remember(
         &mut self,
-        key: &str,
+        key: &KnownKey,
         fingerprint: &TriageFingerprint,
         hardness: Hardness,
         now_unix: i64,
@@ -252,7 +301,7 @@ impl KnownKeys {
         }
         self.make_room();
         self.keys.insert(
-            key.to_owned(),
+            key.clone(),
             KnownFinding {
                 fingerprint: fingerprint.clone(),
                 hardness,
@@ -262,14 +311,14 @@ impl KnownKeys {
     }
 
     // Aktualisiert nur das letzte Auftreten.
-    pub(crate) fn touch(&mut self, key: &str, now_unix: i64) {
+    pub(crate) fn touch(&mut self, key: &KnownKey, now_unix: i64) {
         if let Some(stored) = self.keys.get_mut(key) {
             stored.last_seen_unix = now_unix;
         }
     }
 
     // Vergisst einen Schlüssel (verdrängt oder fehlgeschlagen).
-    pub(crate) fn forget(&mut self, key: &str) {
+    pub(crate) fn forget(&mut self, key: &KnownKey) {
         self.keys.remove(key);
     }
 
@@ -294,7 +343,7 @@ impl KnownKeys {
             .max_keys
             .saturating_sub(self.max_keys.checked_div(8).unwrap_or(0))
             .saturating_sub(1);
-        let mut by_age: Vec<(i64, String)> = self
+        let mut by_age: Vec<(i64, KnownKey)> = self
             .keys
             .iter()
             .map(|(key, stored)| (stored.last_seen_unix, key.clone()))
@@ -306,11 +355,21 @@ impl KnownKeys {
         }
     }
 
-    // Persistierbarer Inhalt.
+    // Persistierbarer Inhalt: Schlüssel ohne Boot in der bisherigen Form,
+    // die übrigen daneben.
     pub(crate) fn export(&self) -> KnownKeysState {
-        KnownKeysState {
-            keys: self.keys.clone(),
+        let mut state = KnownKeysState {
+            keys: BTreeMap::new(),
+            boot_keys: BTreeMap::new(),
+        };
+        for (key, stored) in &self.keys {
+            if key.scope_boot.is_some() {
+                state.boot_keys.insert(key.clone(), stored.clone());
+            } else {
+                state.keys.insert(key.dedup_key.clone(), stored.clone());
+            }
         }
+        state
     }
 
     // Baut die Menge aus einem Zustand: prüft jeden Schlüssel (auch die, die
@@ -328,16 +387,32 @@ impl KnownKeys {
         max_keys: usize,
         state: KnownKeysState,
     ) -> Result<Self, DispatchError> {
-        let KnownKeysState { mut keys } = state;
+        let KnownKeysState { keys, boot_keys } = state;
+        // Ein Eintrag mit Boot nennt ihn auch; sonst fiele er unten mit einem
+        // ohne Boot zusammen.
+        let boots_ok = boot_keys
+            .keys()
+            .all(|key| key.scope_boot.as_deref().is_some_and(is_uuid_v4));
+        let mut keys: BTreeMap<KnownKey, KnownFinding> = keys
+            .into_iter()
+            .map(|(dedup_key, stored)| {
+                let key = KnownKey {
+                    dedup_key,
+                    scope_boot: None,
+                };
+                (key, stored)
+            })
+            .chain(boot_keys)
+            .collect();
         let valid = keys.iter().all(|(key, stored)| {
-            is_dedup_key(key)
+            is_dedup_key(&key.dedup_key)
                 && stored
                     .fingerprint
                     .exe_digest
                     .as_deref()
                     .is_none_or(is_record_digest)
         });
-        if !valid {
+        if !boots_ok || !valid {
             return Err(DispatchError::InvalidState { what: "known keys" });
         }
         retain_greatest(&mut keys, max_keys, |stored| stored.last_seen_unix);
@@ -370,6 +445,16 @@ mod tests {
             hardness,
             last_seen_unix: 0,
         }
+    }
+
+    // Ein Schlüssel ohne bekannten Boot.
+    fn bare(key: &str) -> KnownKey {
+        KnownKey::new(key, None)
+    }
+
+    // Der Schlüssel mit der Nummer `n`, ohne bekannten Boot.
+    fn numbered(n: u32) -> KnownKey {
+        bare(&format!("{n:032x}"))
     }
 
     fn current(port: Option<u16>, exe: Option<&str>, rate: Option<u64>) -> TriageFingerprint {
@@ -481,7 +566,7 @@ mod tests {
     #[test]
     fn test_known_keys_merge_expire_and_bound() -> TestResult {
         let mut keys = KnownKeys::new(100, 8);
-        let key = "0".repeat(31) + "1";
+        let key = numbered(1);
         keys.remember(
             &key,
             &current(Some(80), None, Some(10)),
@@ -499,7 +584,7 @@ mod tests {
         assert!(keys.get(&key).is_none());
         for n in 0..20_u32 {
             keys.remember(
-                &format!("{n:032x}"),
+                &numbered(n),
                 &TriageFingerprint::default(),
                 Hardness::Observed,
                 i64::from(n),
@@ -507,7 +592,7 @@ mod tests {
         }
         assert!(keys.keys.len() <= 8);
         // Die jüngsten bleiben.
-        assert!(keys.get(&format!("{:032x}", 19)).is_some());
+        assert!(keys.get(&numbered(19)).is_some());
         Ok(())
     }
 
@@ -515,14 +600,14 @@ mod tests {
     fn test_import_rejects_malformed_keys() -> TestResult {
         let mut keys = KnownKeys::new(100, 8);
         keys.remember(
-            &"f".repeat(32),
+            &bare(&"f".repeat(32)),
             &TriageFingerprint::default(),
             Hardness::Observed,
             0,
         );
         assert!(KnownKeys::import(100, 8, keys.export()).is_ok());
         keys.keys.insert(
-            "not-a-key".to_owned(),
+            bare("not-a-key"),
             stored(None, None, None, Hardness::Observed),
         );
         assert!(KnownKeys::import(100, 8, keys.export()).is_err());
@@ -536,7 +621,7 @@ mod tests {
         let mut keys = KnownKeys::new(100_000, 1_000);
         for n in 1..=40_u32 {
             keys.remember(
-                &format!("{n:032x}"),
+                &numbered(n),
                 &TriageFingerprint::default(),
                 Hardness::Observed,
                 i64::from(n).saturating_add(100),
@@ -548,13 +633,13 @@ mod tests {
         assert_eq!(same.export(), keys.export());
         // Grenze 5: genau die fünf jüngsten.
         let five = KnownKeys::import(100_000, 5, keys.export())?;
-        let kept: Vec<&str> = five.keys.keys().map(String::as_str).collect();
+        let kept: Vec<&str> = five.keys.keys().map(|key| key.dedup_key.as_str()).collect();
         let expected: Vec<String> = (36..=40_u32).map(|n| format!("{n:032x}")).collect();
         assert_eq!(kept, expected);
         // Konfigurationswechsel 1000 → 1: nur der jüngste.
         let one = KnownKeys::import(100_000, 1, keys.export())?;
         assert_eq!(one.keys.len(), 1);
-        assert!(one.get(&format!("{:032x}", 40)).is_some());
+        assert!(one.get(&numbered(40)).is_some());
         // Ein manipulierter Schlüssel lehnt ab, auch wenn er fallen würde.
         let mut tampered = keys.export();
         tampered.keys.insert(
@@ -573,15 +658,102 @@ mod tests {
         let mut keys = KnownKeys::new(100_000, 1_000);
         for n in [7_u32, 3, 9, 1] {
             keys.remember(
-                &format!("{n:032x}"),
+                &numbered(n),
                 &TriageFingerprint::default(),
                 Hardness::Observed,
                 500,
             );
         }
         let two = KnownKeys::import(100_000, 2, keys.export())?;
-        let kept: Vec<&str> = two.keys.keys().map(String::as_str).collect();
+        let kept: Vec<&str> = two.keys.keys().map(|key| key.dedup_key.as_str()).collect();
         assert_eq!(kept, [format!("{:032x}", 7), format!("{:032x}", 9)]);
+        Ok(())
+    }
+
+    // Zwei Boots.
+    const BOOT_A: &str = "0a0a0a0a-1a2b-4c3d-8e4f-5a6b7c8d9e0f";
+    const BOOT_B: &str = "0b0b0b0b-1a2b-4c3d-8e4f-5a6b7c8d9e0f";
+
+    // Derselbe `dedup_key` ohne Boot und in zwei Boots, zuletzt gesehen bei
+    // 1, 2 und 3.
+    fn one_key_in_three_scopes() -> (KnownKeys, [KnownKey; 3]) {
+        let dedup_key = "f".repeat(32);
+        let scopes = [None, Some(BOOT_A), Some(BOOT_B)].map(|boot| KnownKey::new(&dedup_key, boot));
+        let mut keys = KnownKeys::new(100, 8);
+        for (at, key) in (1_i64..).zip(&scopes) {
+            assert!(keys.get(key).is_none());
+            keys.remember(key, &TriageFingerprint::default(), Hardness::Observed, at);
+        }
+        (keys, scopes)
+    }
+
+    #[test]
+    fn test_equal_keys_of_different_boots_are_kept_apart() -> TestResult {
+        let (mut keys, [unknown, boot_a, boot_b]) = one_key_in_three_scopes();
+        keys.touch(&boot_a, 9);
+        let seen = |keys: &KnownKeys, key: &KnownKey| keys.get(key).map(|k| k.last_seen_unix);
+        assert_eq!(seen(&keys, &unknown), Some(1));
+        assert_eq!(seen(&keys, &boot_a), Some(9));
+        assert_eq!(seen(&keys, &boot_b), Some(3));
+        keys.forget(&boot_b);
+        assert_eq!(seen(&keys, &boot_b), None);
+        assert_eq!(seen(&keys, &unknown), Some(1));
+        assert_eq!(seen(&keys, &boot_a), Some(9));
+        Ok(())
+    }
+
+    #[test]
+    fn test_boot_scoped_keys_round_trip_and_share_the_active_bound() -> TestResult {
+        let (keys, [unknown, boot_a, boot_b]) = one_key_in_three_scopes();
+        let state = keys.export();
+        assert_eq!(state.key_count(), 3);
+        let json = serde_json::to_value(&state)?;
+        // Ohne Boot in der bisherigen Form.
+        assert_eq!(
+            json.pointer("/keys")
+                .and_then(serde_json::Value::as_object)
+                .map(serde_json::Map::len),
+            Some(1)
+        );
+        let back: KnownKeysState = serde_json::from_value(json)?;
+        assert_eq!(back, state);
+        assert_eq!(KnownKeys::import(100, 8, back)?.export(), state);
+        // Eine Grenze für beide Tabellen: die zuletzt gesehenen bleiben.
+        let two = KnownKeys::import(100, 2, state)?;
+        assert!(two.get(&unknown).is_none());
+        assert!(two.get(&boot_a).is_some());
+        assert!(two.get(&boot_b).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn test_older_state_loads_as_unknown_boot() -> TestResult {
+        let (keys, [unknown, boot_a, _]) = one_key_in_three_scopes();
+        let mut json = serde_json::to_value(keys.export())?;
+        json.as_object_mut()
+            .and_then(|fields| fields.remove("boot_keys"))
+            .ok_or_else(missing("boot keys"))?;
+        let older = KnownKeys::import(100, 8, serde_json::from_value(json)?)?;
+        assert!(older.get(&unknown).is_some());
+        assert!(older.get(&boot_a).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_import_rejects_a_boot_entry_without_a_valid_boot() -> TestResult {
+        let dedup_key = "f".repeat(32);
+        for boot in [None, Some("not-a-boot")] {
+            let mut state = KnownKeys::new(100, 8).export();
+            state.boot_keys.insert(
+                KnownKey::new(&dedup_key, boot),
+                stored(None, None, None, Hardness::Observed),
+            );
+            assert_eq!(
+                KnownKeys::import(100, 8, state).err(),
+                Some(DispatchError::InvalidState { what: "known keys" }),
+                "{boot:?}"
+            );
+        }
         Ok(())
     }
 }

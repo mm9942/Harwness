@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="image_tool_separate_note">Herramienta independiente. Las imágenes del chat van siempre al modelo del chat.</string>
+    <string name="image_tool_gguf_mode_note">Directo en el prompt del modelo: por mensaje, tantas imágenes nuevas como quepan en el contexto del modelo local. Descripción: análisis local de cada imagen antes de la respuesta. Solo se aplica a chats GGUF locales.</string>
+    <string name="image_tool_api_refused">No se ha recibido ninguna descripción; no hay reenvío automático. Respuesta del proveedor: %1$s</string>
+</resources>

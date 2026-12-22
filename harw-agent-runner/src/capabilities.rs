@@ -21,7 +21,10 @@
 use serde::Serialize;
 
 use harw_agent_artifact::{FORMAT_VERSION, TRANSPORT_MANIFEST_VERSION};
-use harw_agent_dsl::{AGENT_IR_SCHEMA, ir_v2::PERSONA_IR_CAPABILITY};
+use harw_agent_dsl::AGENT_IR_SCHEMA;
+use harw_agent_dsl::ir_v2::{
+    PERSONA_FIELDS_IR_CAPABILITY, PERSONA_IR_CAPABILITY, SELECTION_IR_CAPABILITY,
+};
 use harw_job_runtime::{HostReport, SandboxReport};
 
 /// Schema label of the capabilities answer (mirrors
@@ -149,7 +152,11 @@ fn capabilities() -> Capabilities {
         interfaces: compiled_interfaces(),
         features: compiled_features()
             .into_iter()
-            .chain([PERSONA_IR_CAPABILITY])
+            .chain([
+                PERSONA_IR_CAPABILITY,
+                PERSONA_FIELDS_IR_CAPABILITY,
+                SELECTION_IR_CAPABILITY,
+            ])
             .collect(),
         child_protocol: Some(CHILD_PROTOCOL),
         transport_manifest_versions: [TRANSPORT_MANIFEST_VERSION],
@@ -228,6 +235,25 @@ mod tests {
         );
         assert!(parsed.artifact_formats.contains(&FORMAT_VERSION));
         assert_eq!(parsed.ir_schema, AGENT_IR_SCHEMA);
+        Ok(())
+    }
+
+    #[test]
+    fn test_announces_each_ir_capability_once() -> TestResult {
+        let parsed = harw_agent_compiler::backend::runner::RunnerCapabilities::parse(&render()?)
+            .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+        for capability in [
+            PERSONA_IR_CAPABILITY,
+            PERSONA_FIELDS_IR_CAPABILITY,
+            SELECTION_IR_CAPABILITY,
+        ] {
+            let announced = parsed
+                .features
+                .iter()
+                .filter(|feature| *feature == capability)
+                .count();
+            assert_eq!(announced, 1, "{capability}: {:?}", parsed.features);
+        }
         Ok(())
     }
 

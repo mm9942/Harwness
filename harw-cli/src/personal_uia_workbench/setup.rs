@@ -1,9 +1,12 @@
 //! Explicit, read-only projection of an intact setup handoff. This reader
 //! cannot invoke setup, refresh health, edit a note or request credentials.
 
+mod automation;
 mod notebook;
 mod planning;
 mod scheduling;
+#[cfg(test)]
+pub(crate) use automation::automation_fixture;
 #[cfg(test)]
 pub(crate) use notebook::workbench_fixture;
 #[cfg(test)]
@@ -371,14 +374,13 @@ impl AssistantSetupProvider for Fleet {
     }
 }
 
-pub(crate) fn install(
-    host: &SessionHost,
+fn fleet(
     home: &Path,
     remote: &Path,
     pinned: &File,
     profile: &str,
     instances: impl Iterator<Item = (AssistantInstanceRef, Arc<File>)>,
-) -> Result<(), HostError> {
+) -> Result<Fleet, HostError> {
     let mut sources = HashMap::new();
     let identity = identity(pinned)?;
     for (instance, directory) in instances {
@@ -394,11 +396,36 @@ pub(crate) fn install(
             return Err(HostError::Revoked);
         }
     }
-    let provider = Arc::new(Fleet(sources));
+    Ok(Fleet(sources))
+}
+
+pub(crate) fn install(
+    host: &SessionHost,
+    home: &Path,
+    remote: &Path,
+    pinned: &File,
+    profile: &str,
+    instances: impl Iterator<Item = (AssistantInstanceRef, Arc<File>)>,
+) -> Result<(), HostError> {
+    let provider = Arc::new(fleet(home, remote, pinned, profile, instances)?);
     host.install_persistent_uia_setup(provider.clone())?;
     host.install_persistent_uia_planning(provider.clone())?;
     host.install_persistent_uia_scheduling(provider.clone())?;
     host.install_persistent_uia_workbench(provider)
+}
+
+/// Mounted on its own, so that a failure only disables this kind.
+pub(crate) fn install_automation(
+    host: &SessionHost,
+    home: &Path,
+    remote: &Path,
+    pinned: &File,
+    profile: &str,
+    instances: impl Iterator<Item = (AssistantInstanceRef, Arc<File>)>,
+) -> Result<(), HostError> {
+    host.install_persistent_uia_automation(Arc::new(fleet(
+        home, remote, pinned, profile, instances,
+    )?))
 }
 
 #[cfg(test)]

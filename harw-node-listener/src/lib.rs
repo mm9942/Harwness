@@ -64,12 +64,14 @@ pub mod rollover;
 #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
 mod terminal;
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll};
+use std::time::SystemTime;
 
 use bytes::Bytes;
 use harw_node_transport::{
@@ -91,6 +93,7 @@ use harw_session_ws::conn::{
     ConnectionAdmission, serve_admitted_scoped_connection_until, serve_scoped_connection_until,
 };
 use harw_session_ws::dispatch::Ports;
+use harw_session_ws::limits::RenewalLimits;
 use harw_session_ws::{WsLimits, upgrade};
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Empty, Full, Limited};
@@ -140,6 +143,200 @@ pub enum ListenerError {
     Io(String),
 }
 
+/// Refused requests of one client channel by class, since the listener was
+/// created.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChannelRefusals {
+    /// Identity, grant or policy: `401` or `403`.
+    pub admission: u64,
+    /// A connection limit was reached: `429`.
+    pub capacity: u64,
+    /// Listener, host or publication could not serve: any `5xx`.
+    pub unavailable: u64,
+    /// Not offered on this ingress: `404`.
+    pub unsupported: u64,
+    /// Any other answer, such as a malformed handshake.
+    pub invalid: u64,
+}
+
+/// Current connections and refusals of one client channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelActivity {
+    pub channel: ClientChannel,
+    /// Registered connections.
+    pub open: u64,
+    /// Requests that have no answer yet.
+    pub pending: u64,
+    pub refusals: ChannelRefusals,
+}
+
+/// One observed outcome and its time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Observation {
+    pub succeeded: bool,
+    pub at: SystemTime,
+}
+
+/// What this listener observed itself. It names no peer, device or address.
+/// `None` means not observed, which is neither a success nor a failure.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListenerActivity {
+    /// Last request that arrived through the client Onion service and passed
+    /// the node handshake. Nothing else proves that the service is reachable.
+    pub onion_reached: Option<SystemTime>,
+    /// Last admission decision on an Onion session.
+    pub onion_admission: Option<Observation>,
+    /// Last answer of the session host behind the Onion service.
+    pub onion_application: Option<Observation>,
+    /// One row for every channel that has a route here, including unused ones.
+    pub channels: Vec<ChannelActivity>,
+}
+
+/// Every client channel with a listener path. `Control` has none.
+const OBSERVED_CHANNELS: [ClientChannel; 13] = [
+    ClientChannel::Session,
+    ClientChannel::SessionQuery,
+    ClientChannel::Files,
+    ClientChannel::Attachments,
+    ClientChannel::Terminal,
+    ClientChannel::OperatorCommand,
+    ClientChannel::JobControl,
+    ClientChannel::JobEvents,
+    ClientChannel::Dod,
+    ClientChannel::DodAction,
+    ClientChannel::Assistant,
+    ClientChannel::Endpoint,
+    ClientChannel::Library,
+];
+
+fn observed_channel(path: &str) -> Option<ClientChannel> {
+    match path {
+        harw_protocol::terminal::TERMINAL_WS_PATH => Some(ClientChannel::Terminal),
+        harw_protocol::operator_command::PATH => Some(ClientChannel::OperatorCommand),
+        path => ClientChannel::from_session_path(path),
+    }
+}
+
+#[derive(Default)]
+struct ActivityState {
+    onion_reached: Option<SystemTime>,
+    onion_admission: Option<Observation>,
+    onion_application: Option<Observation>,
+    channels: HashMap<ClientChannel, (u64, ChannelRefusals)>,
+}
+
+/// Counters shared by every ingress of one listener. They never take part in
+/// a decision.
+#[derive(Clone, Default)]
+struct ActivityLog(Arc<Mutex<ActivityState>>);
+
+impl ActivityLog {
+    fn state(&self) -> MutexGuard<'_, ActivityState> {
+        // Counters stay meaningful after a panic elsewhere.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn begin(&self, channel: Option<ClientChannel>, onion: bool) -> Visit {
+        let mut state = self.state();
+        if onion {
+            state.onion_reached = Some(SystemTime::now());
+        }
+        if let Some(channel) = channel {
+            state.channels.entry(channel).or_default().0 += 1;
+        }
+        drop(state);
+        Visit {
+            log: self.clone(),
+            channel,
+            onion,
+        }
+    }
+
+    /// `open` is read before this lock is taken, never under it.
+    fn snapshot(&self, open: &HashMap<ClientChannel, u64>) -> ListenerActivity {
+        let state = self.state();
+        ListenerActivity {
+            onion_reached: state.onion_reached,
+            onion_admission: state.onion_admission,
+            onion_application: state.onion_application,
+            channels: OBSERVED_CHANNELS
+                .into_iter()
+                .map(|channel| {
+                    let (pending, refusals) =
+                        state.channels.get(&channel).copied().unwrap_or_default();
+                    ChannelActivity {
+                        channel,
+                        open: open.get(&channel).copied().unwrap_or(0),
+                        pending,
+                        refusals,
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+/// One request without an answer. Dropping it unanswered is neither a refusal
+/// nor a success.
+struct Visit {
+    log: ActivityLog,
+    channel: Option<ClientChannel>,
+    onion: bool,
+}
+
+impl Visit {
+    fn finish(self, status: StatusCode) {
+        let Some(channel) = self.channel else {
+            return;
+        };
+        let succeeded = status == StatusCode::SWITCHING_PROTOCOLS || status.is_success();
+        let denied = matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
+        let mut state = self.log.state();
+        if !succeeded {
+            let refusals = &mut state.channels.entry(channel).or_default().1;
+            let class = match status {
+                _ if denied => &mut refusals.admission,
+                StatusCode::TOO_MANY_REQUESTS => &mut refusals.capacity,
+                StatusCode::NOT_FOUND => &mut refusals.unsupported,
+                _ if status.is_server_error() => &mut refusals.unavailable,
+                _ => &mut refusals.invalid,
+            };
+            *class = class.saturating_add(1);
+        }
+        if !self.onion {
+            return;
+        }
+        let observed = Some(Observation {
+            succeeded,
+            at: SystemTime::now(),
+        });
+        if succeeded {
+            state.onion_admission = observed;
+            state.onion_application = observed;
+        } else if channel == ClientChannel::Session {
+            // Other channels have optional grants, so their refusal says
+            // nothing about the service itself.
+            if denied {
+                state.onion_admission = observed;
+            } else if status.is_server_error() {
+                state.onion_application = observed;
+            }
+        }
+    }
+}
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        if let Some(channel) = self.channel
+            && let Some((pending, _)) = self.log.state().channels.get_mut(&channel)
+        {
+            *pending = pending.saturating_sub(1);
+        }
+    }
+}
+
 /// Per-request upgrade logic: identity first, then the HTTP/1 upgrade, then
 /// the session protocol (W00 D4). Independent of the transport so it can be
 /// driven with any already-authenticated peer.
@@ -148,6 +345,7 @@ pub struct UpgradeHandler {
     mapper: Arc<dyn IdentityMapper>,
     limits: WsLimits,
     live: LiveConnections,
+    activity: ActivityLog,
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
     personal_uia_submit: OnceLock<Arc<dyn PersonalUiaSubmitPort>>,
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
@@ -462,6 +660,18 @@ fn exact_client_upgrade<B>(request: &Request<B>, subprotocol: &str) -> bool {
 #[cfg(test)]
 mod client_upgrade_tests;
 
+/// Requests a visit may run at once. The second one exists only for the stop
+/// of a running submission or live reply; the dispatcher refuses every other
+/// pair.
+#[cfg(all(target_os = "linux", feature = "onion-files"))]
+fn assistant_in_flight(channel: ClientChannel, stoppable: bool) -> usize {
+    if channel == ClientChannel::Assistant && stoppable {
+        2
+    } else {
+        1
+    }
+}
+
 fn status(code: StatusCode, reason: &'static str) -> Response<Full<Bytes>> {
     let mut response = Response::new(Full::new(Bytes::from_static(reason.as_bytes())));
     *response.status_mut() = code;
@@ -490,6 +700,7 @@ impl UpgradeHandler {
             mapper,
             limits,
             live: LiveConnections::new(),
+            activity: ActivityLog::default(),
             #[cfg(all(target_os = "linux", feature = "onion-files"))]
             personal_uia_submit: OnceLock::new(),
             #[cfg(all(target_os = "linux", feature = "onion-files"))]
@@ -780,6 +991,20 @@ impl UpgradeHandler {
                     if let Some(logical) = rollover.logical_locator() {
                         port.bind_managed_fleet_turn_onion(&ingress, logical);
                     }
+                    // What a client announces is only shown in the rotation
+                    // status. It never affects admission.
+                    if let (Some(node), Some(fingerprint)) = (
+                        port.identity().authenticated_node.clone(),
+                        port.identity().authenticated_key_fingerprint,
+                    ) {
+                        let route = rollover.clone();
+                        port.bind_hello_observer(Arc::new(move |offered| {
+                            let announced = offered.iter().any(|name| {
+                                name == harw_protocol::onion_rollover::ROTATION_FEATURE
+                            });
+                            route.observe_session(node.as_str(), fingerprint, Some(announced));
+                        }));
+                    }
                 } else {
                     port.bind_fleet_turn_onion(&ingress);
                 }
@@ -877,24 +1102,61 @@ impl UpgradeHandler {
                 && port.identity().caps.steer
                 && port.identity().principal.tier() == harw_types::PermissionTier::Owner
                 && (self.host.persistent_uia_workbench_available()
-                    || self.host.persistent_uia_learning_available()
-                    || self.host.persistent_uia_memory_available()
-                    || self.host.persistent_uia_planning_available()
-                    || self.host.persistent_uia_outreach_available()
-                    || self.host.persistent_uia_scheduling_available())
+                    || self.host.persistent_uia_review_available())
             {
                 harw_protocol::channel::MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES
             } else {
                 ceiling
             };
+            // The live view, the second submit version and attachments carry
+            // larger frames; the codec keeps the smaller limit per method.
+            #[cfg(all(target_os = "linux", feature = "onion-files"))]
+            let live = assistant_delivery.is_some()
+                && port.identity().caps.steer
+                && self.host.persistent_uia_turn_live_available();
+            #[cfg(all(target_os = "linux", feature = "onion-files"))]
+            let ceiling = if channel == ClientChannel::Assistant && assistant_delivery.is_some() {
+                let mut ceiling = ceiling;
+                if self.host.persistent_uia_turn_live_available()
+                    || (assistant_submit.is_some()
+                        && self.host.persistent_uia_submit_v2_available())
+                {
+                    ceiling = ceiling
+                        .max(harw_protocol::uia::MAX_ASSISTANT_LIVE_MESSAGE_BYTES)
+                        .max(harw_protocol::uia::MAX_ASSISTANT_SUBMIT_V2_MESSAGE_BYTES);
+                }
+                if port.identity().caps.steer && self.host.persistent_uia_attachment_put_available()
+                {
+                    ceiling =
+                        ceiling.max(harw_protocol::uia::MAX_ASSISTANT_ATTACHMENT_MESSAGE_BYTES);
+                }
+                ceiling
+            } else {
+                ceiling
+            };
+            #[cfg(not(all(target_os = "linux", feature = "onion-files")))]
+            let in_flight = 1;
+            #[cfg(all(target_os = "linux", feature = "onion-files"))]
+            let in_flight = assistant_in_flight(channel, assistant_submit.is_some() || live);
             WsLimits {
                 max_message_bytes: self.limits.max_message_bytes.min(ceiling),
                 max_frame_bytes: self.limits.max_frame_bytes.min(ceiling),
-                max_in_flight: self.limits.max_in_flight.min(1),
+                max_in_flight: self.limits.max_in_flight.min(in_flight),
                 ..self.limits
             }
         } else {
             self.limits
+        };
+        // The hard limit applies to every node peer, including a client that
+        // never renews. An explicitly configured policy is kept.
+        let renewal = if channel == ClientChannel::Files {
+            RenewalLimits::FILE_TRANSFERS
+        } else {
+            RenewalLimits::DEFAULT
+        };
+        let limits = WsLimits {
+            renewal: limits.renewal.or(Some(renewal)),
+            ..limits
         };
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
         let assistant_host = matches!(channel, ClientChannel::Assistant | ClientChannel::Endpoint)
@@ -1091,6 +1353,10 @@ pub struct ListenerService {
     managed_owner_status: Option<Arc<managed_status::Mount>>,
     #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
     managed_status_carrier: Option<managed_status::Carrier>,
+    #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+    genesis_owner_status: Option<Arc<rollover::managed_status::Mount>>,
+    #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+    genesis_status_carrier: Option<rollover::managed_status::Carrier>,
     proof_configured: bool,
     admission: Arc<OnceLock<ListenerAdmission>>,
     handler: Arc<UpgradeHandler>,
@@ -1128,6 +1394,25 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
     }
 
     fn call(&mut self, request: Request<Incoming>) -> Self::Future {
+        // Only counts. The answer and every decision come from `dispatch`.
+        let visit = self
+            .handler
+            .activity
+            .begin(observed_channel(request.uri().path()), self.onion.is_some());
+        let answer = self.dispatch(request);
+        Box::pin(async move {
+            let response = answer.await?;
+            visit.finish(response.status());
+            Ok(response)
+        })
+    }
+}
+
+impl ListenerService {
+    fn dispatch(
+        &mut self,
+        request: Request<Incoming>,
+    ) -> <Self as tower_service::Service<Request<Incoming>>>::Future {
         let Some(admission) = self
             .admission
             .get()
@@ -1141,6 +1426,39 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
                 )))
             });
         };
+        #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+        if let Some(selected) =
+            rollover::managed_status::RequestKind::for_path(request.uri().path())
+        {
+            // One accepted stream serves one signed lane. Release the managed
+            // carrier first, so a stream claimed by it answers nothing here.
+            if self
+                .managed_status_carrier
+                .as_ref()
+                .is_some_and(|carrier| !carrier.select_other())
+            {
+                return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
+            }
+            let mount = self.genesis_owner_status.clone();
+            let carrier = self.genesis_status_carrier.clone();
+            let route = self.rollover.clone();
+            let onion = self.onion.clone();
+            let handler = Arc::clone(&self.handler);
+            return Box::pin(async move {
+                Ok(rollover::managed_status::serve(
+                    request, selected, mount, carrier, route, onion, admission, handler,
+                )
+                .await)
+            });
+        }
+        #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+        if self
+            .genesis_status_carrier
+            .as_ref()
+            .is_some_and(|carrier| !carrier.select_other())
+        {
+            return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
+        }
         #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
         if let Some(selected) = managed_status::RequestKind::for_path(request.uri().path()) {
             let mount = self.managed_owner_status.clone();
@@ -1397,6 +1715,8 @@ pub struct NodeListener {
     hub_successor_proof: Option<Arc<dyn HubSuccessorProofHandler>>,
     #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
     managed_owner_status: Option<Arc<managed_status::Mount>>,
+    #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+    genesis_owner_status: Option<Arc<rollover::managed_status::Mount>>,
     admission: Arc<OnceLock<ListenerAdmission>>,
     server: NodeTransportServer,
     handler: Arc<UpgradeHandler>,
@@ -1412,6 +1732,9 @@ impl NodeListener {
         mapper: Arc<dyn IdentityMapper>,
         limits: WsLimits,
     ) -> Self {
+        let handler = UpgradeHandler::new(host, mapper, limits);
+        #[cfg(all(target_os = "linux", feature = "onion-files"))]
+        let _ = handler.endpoints.issuer.set(server.node_id().clone());
         Self {
             server,
             #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
@@ -1425,8 +1748,10 @@ impl NodeListener {
             hub_successor_proof: None,
             #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
             managed_owner_status: None,
+            #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+            genesis_owner_status: None,
             admission: Arc::new(OnceLock::new()),
-            handler: Arc::new(UpgradeHandler::new(host, mapper, limits)),
+            handler: Arc::new(handler),
         }
     }
 
@@ -1533,9 +1858,26 @@ impl NodeListener {
         self
     }
 
+    /// Opt in to the separate status lane of the enrolled first Client route.
+    /// It also needs the anchor named on the route admission, and the first
+    /// signed Commit closes it for good. Like the managed mode it disables
+    /// static direct Owner Status and static proofs on this listener.
+    #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+    #[must_use]
+    pub fn with_genesis_owner_status(
+        mut self,
+        pin: Arc<OwnerProcessPin>,
+        handler: Arc<dyn rollover::GenesisOwnerStatusHandler>,
+    ) -> Self {
+        self.genesis_owner_status =
+            Some(Arc::new(rollover::managed_status::Mount::new(pin, handler)));
+        self
+    }
+
     fn owner_lane(&self, established: bool) -> ListenerService {
         #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
-        let managed_status = self.managed_owner_status.is_some();
+        let managed_status =
+            self.managed_owner_status.is_some() || self.genesis_owner_status.is_some();
         #[cfg(not(all(target_os = "linux", feature = "onion-rollover")))]
         let managed_status = false;
         let signed = self
@@ -1566,6 +1908,10 @@ impl NodeListener {
             managed_owner_status: self.managed_owner_status.clone().filter(|_| established),
             #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
             managed_status_carrier: None,
+            #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+            genesis_owner_status: self.genesis_owner_status.clone().filter(|_| established),
+            #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+            genesis_status_carrier: None,
             proof_configured: self.owner_observe_proof.is_some(),
             admission: self.admission.clone(),
             handler: self.handler.clone(),
@@ -1741,6 +2087,15 @@ pub struct StreamIntake {
 }
 
 impl StreamIntake {
+    /// Connections and refusals of the listener behind this intake. All
+    /// clones and every ingress of that listener share the same counters.
+    #[must_use]
+    pub fn activity(&self) -> ListenerActivity {
+        let handler = &self.service.handler;
+        let open = handler.live.open_by_channel();
+        handler.activity.snapshot(&open)
+    }
+
     /// Attach explicit fleet coordination to an already mounted C1 service.
     #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
     pub fn install_fleet_processes(
@@ -1806,6 +2161,157 @@ impl StreamIntake {
                 result.map_err(map_upgrade_error)
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "onion-files"))]
+mod assistant_limit_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_mounted_assistant_submit_admits_a_second_request() {
+        assert_eq!(assistant_in_flight(ClientChannel::Assistant, true), 2);
+        assert_eq!(assistant_in_flight(ClientChannel::Assistant, false), 1);
+        assert_eq!(assistant_in_flight(ClientChannel::Endpoint, true), 1);
+        assert_eq!(assistant_in_flight(ClientChannel::Endpoint, false), 1);
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    fn row(log: &ActivityLog, channel: ClientChannel) -> Option<ChannelActivity> {
+        log.snapshot(&HashMap::new())
+            .channels
+            .into_iter()
+            .find(|row| row.channel == channel)
+    }
+
+    fn visit(log: &ActivityLog, channel: ClientChannel, onion: bool, status: StatusCode) {
+        log.begin(Some(channel), onion).finish(status);
+    }
+
+    #[test]
+    fn a_cancelled_request_is_neither_a_refusal_nor_a_success() {
+        let log = ActivityLog::default();
+        let open = log.begin(Some(ClientChannel::Files), true);
+        let files = row(&log, ClientChannel::Files);
+        assert_eq!(files.map(|row| row.pending), Some(1));
+        drop(open);
+        let files = row(&log, ClientChannel::Files);
+        assert_eq!(files.map(|row| row.pending), Some(0));
+        assert_eq!(
+            files.map(|row| row.refusals),
+            Some(ChannelRefusals::default())
+        );
+        let activity = log.snapshot(&HashMap::new());
+        assert!(activity.onion_reached.is_some());
+        assert_eq!(activity.onion_admission, None);
+        assert_eq!(activity.onion_application, None);
+    }
+
+    #[test]
+    fn every_status_counts_in_exactly_one_class() {
+        let log = ActivityLog::default();
+        for status in [
+            StatusCode::SWITCHING_PROTOCOLS,
+            StatusCode::OK,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::NOT_FOUND,
+            StatusCode::BAD_REQUEST,
+        ] {
+            visit(&log, ClientChannel::Session, false, status);
+        }
+        assert_eq!(
+            row(&log, ClientChannel::Session),
+            Some(ChannelActivity {
+                channel: ClientChannel::Session,
+                open: 0,
+                pending: 0,
+                refusals: ChannelRefusals {
+                    admission: 2,
+                    capacity: 1,
+                    unavailable: 1,
+                    unsupported: 1,
+                    invalid: 1,
+                },
+            })
+        );
+        // None of these requests arrived through the Onion service.
+        let activity = log.snapshot(&HashMap::new());
+        assert_eq!(activity.onion_reached, None);
+        assert_eq!(activity.onion_admission, None);
+        assert_eq!(activity.onion_application, None);
+        assert_eq!(activity.channels.len(), OBSERVED_CHANNELS.len());
+    }
+
+    #[test]
+    fn only_a_session_refusal_speaks_for_the_onion_service() {
+        let log = ActivityLog::default();
+        let admission = |log: &ActivityLog| {
+            log.snapshot(&HashMap::new())
+                .onion_admission
+                .map(|seen| seen.succeeded)
+        };
+        let application = |log: &ActivityLog| {
+            log.snapshot(&HashMap::new())
+                .onion_application
+                .map(|seen| seen.succeeded)
+        };
+        visit(&log, ClientChannel::Files, true, StatusCode::FORBIDDEN);
+        assert_eq!((admission(&log), application(&log)), (None, None));
+        visit(&log, ClientChannel::Session, true, StatusCode::FORBIDDEN);
+        assert_eq!((admission(&log), application(&log)), (Some(false), None));
+        visit(
+            &log,
+            ClientChannel::Session,
+            true,
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+        assert_eq!(
+            (admission(&log), application(&log)),
+            (Some(false), Some(false))
+        );
+        visit(
+            &log,
+            ClientChannel::Session,
+            true,
+            StatusCode::SWITCHING_PROTOCOLS,
+        );
+        assert_eq!(
+            (admission(&log), application(&log)),
+            (Some(true), Some(true))
+        );
+        assert!(log.snapshot(&HashMap::new()).onion_reached.is_some());
+    }
+
+    #[test]
+    fn open_connections_come_from_the_live_table() {
+        let log = ActivityLog::default();
+        let open = HashMap::from([(ClientChannel::Dod, 3)]);
+        for row in log.snapshot(&open).channels {
+            let expected = 3 * u64::from(row.channel == ClientChannel::Dod);
+            assert_eq!(row.open, expected);
+        }
+    }
+
+    #[test]
+    fn every_route_maps_to_its_own_channel() {
+        for channel in OBSERVED_CHANNELS {
+            let path = match channel {
+                ClientChannel::Terminal => harw_protocol::terminal::TERMINAL_WS_PATH,
+                ClientChannel::OperatorCommand => harw_protocol::operator_command::PATH,
+                _ => channel.session_wire_route().map_or("", |(path, _)| path),
+            };
+            assert_eq!(observed_channel(path), Some(channel));
+        }
+        assert_eq!(ClientChannel::Control.session_wire_route(), None);
+        assert_eq!(observed_channel("/v1/provider-link/chatgpt"), None);
+        assert_eq!(observed_channel(""), None);
     }
 }
 

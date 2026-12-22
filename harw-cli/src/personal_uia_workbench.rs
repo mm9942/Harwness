@@ -8,12 +8,16 @@ mod calendar;
 mod commands;
 mod diagnosis;
 mod jobs;
+mod links;
 mod planning;
 mod research;
 mod scheduler;
 mod scheduling;
 pub(crate) mod setup;
 mod store;
+mod topics;
+mod wake;
+mod watches;
 
 use std::{fs::File, num::NonZeroU64, path::Path};
 

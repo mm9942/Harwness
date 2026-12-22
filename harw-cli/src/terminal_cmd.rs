@@ -606,7 +606,7 @@ pub(crate) fn run(args: &TerminalArgs, home_override: Option<PathBuf>) -> Result
         .map_err(|error| error.to_string())?;
     runtime.block_on(async {
         let sources = WorkspaceSources::new(home);
-        let target = sources.target(&args.host).await?;
+        let target = Arc::new(sources.target(&args.host).await?);
         if let TerminalAction::List {
             request_id: Some(id),
         } = &args.action
@@ -709,7 +709,7 @@ async fn list(
 }
 
 async fn open(
-    target: &TerminalTarget,
+    target: &Arc<TerminalTarget>,
     mut connection: TerminalConnection,
     profile: &str,
 ) -> Result<(), String> {
@@ -826,9 +826,9 @@ fn publish_open_intent(
 }
 
 async fn interactive(
-    target: &TerminalTarget,
+    target: &Arc<TerminalTarget>,
     connection: &mut TerminalConnection,
-    session: TerminalSnapshot,
+    mut session: TerminalSnapshot,
     mut offset: u64,
 ) -> Result<(), String> {
     let account = connection
@@ -844,7 +844,13 @@ async fn interactive(
         account,
         session.profile
     );
-    match remote_terminal::run(connection, &session, &caption, &mut offset).await {
+    // Every successor repeats the identity, route and pin checks of `connect`.
+    let source = Arc::clone(target);
+    let dial = move || {
+        let source = Arc::clone(&source);
+        async move { TerminalSource::connect(source.as_ref()).await }
+    };
+    match remote_terminal::run(connection, &mut session, &caption, &mut offset, dial).await {
         Ok(outcome) => {
             print_session(target, &outcome.snapshot);
             println!("applied_output_offset={offset}");

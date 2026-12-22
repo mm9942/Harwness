@@ -25,6 +25,7 @@ use crate::identity::{LocalNode, NodeVerifier};
 use crate::owner_process_channel::{LiveOwnerProcessChannel, OwnerProcessChannelBinding};
 use crate::server::random_nonce;
 use crate::tls;
+use crate::transport_class::ObservedTransport;
 use crate::wire::{read_frame, write_frame};
 
 /// Boxed error of request bodies.
@@ -82,7 +83,8 @@ impl NodeTransportClient {
     /// `verifier` pins for it.
     ///
     /// # Errors
-    /// Connect, TLS, handshake or timeout failures.
+    /// Connect, TLS, handshake or timeout failures, or a connection below the
+    /// transport class `local` requires.
     pub async fn connect(
         addr: SocketAddr,
         local: &LocalNode,
@@ -102,7 +104,8 @@ impl NodeTransportClient {
     /// [`Self::connect`] with explicit options.
     ///
     /// # Errors
-    /// Connect, TLS, handshake or timeout failures.
+    /// Connect, TLS, handshake or timeout failures, or a connection below the
+    /// transport class `local` requires.
     pub async fn connect_with(
         addr: SocketAddr,
         local: &LocalNode,
@@ -113,7 +116,15 @@ impl NodeTransportClient {
         let work = async {
             let tcp = TcpStream::connect(addr).await?;
             let _ = tcp.set_nodelay(true);
-            Self::secure(tcp, local, expected_peer, verifier, &options.policy).await
+            Self::secure(
+                tcp,
+                local,
+                expected_peer,
+                verifier,
+                &options.policy,
+                ObservedTransport::REMOTE_TLS,
+            )
+            .await
         };
         let connected = tokio::time::timeout(options.handshake_timeout, work)
             .await
@@ -131,7 +142,8 @@ impl NodeTransportClient {
     /// handshake phase is bounded by `options.handshake_timeout`.
     ///
     /// # Errors
-    /// TLS, handshake or timeout failures.
+    /// TLS, handshake or timeout failures, or a connection below the
+    /// transport class `local` requires.
     pub async fn connect_over<I>(
         io: I,
         local: &LocalNode,
@@ -144,7 +156,14 @@ impl NodeTransportClient {
     {
         let connected = tokio::time::timeout(
             options.handshake_timeout,
-            Self::secure(io, local, expected_peer, verifier, &options.policy),
+            Self::secure(
+                io,
+                local,
+                expected_peer,
+                verifier,
+                &options.policy,
+                ObservedTransport::REMOTE_TLS,
+            ),
         )
         .await
         .map_err(|_| TransportError::HandshakeTimeout)??;
@@ -173,6 +192,7 @@ impl NodeTransportClient {
                 expected_peer,
                 verifier,
                 &HandshakePolicy::DEFAULT,
+                ObservedTransport::ENCRYPTED_IPC,
             ),
         )
         .await
@@ -186,6 +206,7 @@ impl NodeTransportClient {
         expected_peer: &harw_types::NodeId,
         verifier: &dyn NodeVerifier,
         policy: &HandshakePolicy,
+        observed: ObservedTransport,
     ) -> Result<ConnectedNode<I>, TransportError>
     where
         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -195,6 +216,8 @@ impl NodeTransportClient {
         let binding = tls::client_channel_binding(stream.get_ref().1)?;
         let (peer, peer_key_fingerprint) =
             client_handshake(&mut stream, binding, local, expected_peer, verifier, policy).await?;
+        // Every dial passes here before its first application byte.
+        local.admit_transport(observed)?;
         Ok(ConnectedNode {
             peer,
             peer_key_fingerprint,
@@ -241,6 +264,14 @@ impl NodeTransportClient {
     #[must_use]
     pub fn peer(&self) -> &AuthenticatedPeer {
         &self.peer
+    }
+
+    /// The transport class of this connection. Only [`Self::connect_with`]
+    /// and [`Self::connect_over`] build a client, both over TLS plus the node
+    /// handshake.
+    #[must_use]
+    pub fn observed_transport(&self) -> ObservedTransport {
+        ObservedTransport::REMOTE_TLS
     }
 
     /// A process-proof witness scoped to this exact authenticated HTTP

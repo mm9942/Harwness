@@ -29,16 +29,7 @@ fn source(site: &Site, args: &PlanArgs) -> Result<Review, String> {
 
 fn selected(config: &ResolvedConfig, goal: Goal) -> Result<Option<PlanArgs>, String> {
     let settings = &config.harness;
-    let mut args = PlanArgs {
-        goal,
-        provider: None,
-        model: None,
-        definition: None,
-        device: None,
-        instance: None,
-        source_receipt: None,
-        expect_proposal: None,
-    };
+    let mut args = PlanArgs::new(goal);
     match goal {
         Goal::SelectModel => {
             if settings.default_provider.is_none() && settings.default_model.is_none() {

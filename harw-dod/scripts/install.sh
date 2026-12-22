@@ -189,6 +189,7 @@ install_package() {
 	render_unit "$deploy_dir/tmpfiles.d/harw.conf" "$(root_path "$tmpfilesdir/harw.conf")"
 	install_file 0640 "$packaging_dir/config.example.toml" "$sysconfdir/config.toml.example"
 	install_file 0640 "$packaging_dir/escalator.example.toml" "$sysconfdir/escalator.toml.example"
+	install_file 0640 "$packaging_dir/warden-isolation.example.conf" "$sysconfdir/warden-isolation.conf.example"
 	install_file 0644 "$deploy_dir/polkit/org.harw.dod.policy" "$polkitdir/org.harw.dod.policy"
 
 	if [ -z "$destdir" ]; then
@@ -262,7 +263,7 @@ LoadState=not-found') continue ;;
 			sysusers/*) destination=$sysusersdir/${entry#sysusers/} ;;
 			tmpfiles/*) destination=$tmpfilesdir/${entry#tmpfiles/} ;;
 			polkit/*) destination=$polkitdir/${entry#polkit/} ;;
-			config/config.toml.example|config/escalator.toml.example) destination=$sysconfdir/${entry#config/} ;;
+			config/config.toml.example|config/escalator.toml.example|config/warden-isolation.conf.example) destination=$sysconfdir/${entry#config/} ;;
 			*) fail "unknown manifest entry: $entry" ;;
 		esac
 		rm -f "$(root_path "$destination")"

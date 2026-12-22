@@ -43,6 +43,10 @@ pub use contributors::{
 pub use error::{ExtensionError, ExtensionResult};
 pub use harw_context::TrustClass;
 pub use registry::{ExtensionRegistry, ExtensionRegistryBuilder, empty_extension_registry};
+pub use target_offer::{
+    MIXED_TASK_KIND, SelectionReason, SelectionRecord, SelectionRefusal, SelectionRequest,
+    TargetGroup, TargetOrigin, UnsuitableTarget, select_target, specialist_instead_of_generic,
+};
 pub use types::{
     ContextFragment, LoadedInstructions, TurnInputContext, TurnStartInput, TurnStopInput,
 };

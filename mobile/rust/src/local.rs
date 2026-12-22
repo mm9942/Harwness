@@ -193,8 +193,9 @@ fn matches_uia_home(home: &crate::home::AppHome, files: &std::path::Path) -> boo
 /// later (another route, or the on-device GGUF) would not reach the running
 /// host. Before every turn the wrapper compares the active route and model of
 /// the app home with the one it was built for and rebuilds on a change.
-/// Ordinary chat bindings are resolved from the profile's session assignments;
-/// the request's model IDs are cleared only after choosing the concrete route.
+/// A chat's own model wins, then the model of its UIA, both from the profile's
+/// assignments; the request's model IDs are cleared only after choosing the
+/// concrete route.
 #[cfg(feature = "local-host")]
 pub(crate) struct SwitchingModel {
     home: crate::home::AppHome,
@@ -248,6 +249,13 @@ impl CachedProvider {
 struct VisionFiles {
     model: VisionFileFingerprint,
     projector: VisionFileFingerprint,
+}
+
+/// Exactly one admitted model of a private text turn.
+#[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
+pub(crate) enum PinnedRoomModel {
+    Local(Arc<dyn harw_core::ModelProvider>),
+    Api(Box<crate::uia_room::RoomApiModel>),
 }
 
 /// A concrete non-lean private GGUF/projector pair, prepared while its
@@ -592,6 +600,37 @@ impl SwitchingModel {
             return Err(missing());
         }
         Ok(current.3.for_chat())
+    }
+
+    /// The model of one private turn of a phone UIA. An API model gets its own
+    /// provider that sends once; the shared chat provider would retry, wait on
+    /// rate limits and unload the on-device model.
+    #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
+    pub(crate) async fn pin_uia_room_model(
+        &self,
+        choice: &crate::uia::RoomChoice,
+    ) -> Result<PinnedRoomModel, crate::uia_room::RoomModelError> {
+        use crate::uia::RoomChoice;
+        use crate::uia_room::{RoomApiModel, RoomModelError::Unavailable};
+
+        let selected = match choice {
+            RoomChoice::ActiveLocal => None,
+            RoomChoice::Local(id) => Some(id.as_str()),
+            RoomChoice::Api(choice) => {
+                let (home, resolver) = (self.home.clone(), self.resolver.clone());
+                let choice = choice.clone();
+                let built = tokio::task::spawn_blocking(move || {
+                    RoomApiModel::build(&home, &resolver, choice)
+                })
+                .await
+                .map_err(|_| Unavailable)??;
+                return Ok(PinnedRoomModel::Api(Box::new(built)));
+            }
+        };
+        self.pin_local_assistant_model(selected)
+            .await
+            .map(PinnedRoomModel::Local)
+            .map_err(|_| Unavailable)
     }
 
     /// Resolve and load only the exact local model/projector. The caller's
@@ -1059,26 +1098,31 @@ impl harw_core::ModelProvider for SwitchingModel {
     fn respond<'a>(&'a self, mut request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
         Box::pin(async move {
             let session = harw_core::current_session_id();
-            let persona = match session.as_ref() {
-                Some(id) => crate::uia::effective_session_persona(&self.home, Some(id.as_str()))
-                    .map_err(|e| harw_core::ModelError::RequestFailed(e.to_string()))?,
-                None => None,
-            };
-            if let Some(chosen) = persona.as_deref() {
+            // One read: a switch during the turn cannot combine the identity
+            // of one UIA with the provider of another.
+            let setup = session
+                .as_ref()
+                .map(|id| crate::uia::chat_turn_setup(&self.home, id.as_str()))
+                .transpose()
+                .map_err(|e| harw_core::ModelError::RequestFailed(e.to_string()))?
+                .unwrap_or_default();
+            if let Some(chosen) = setup.persona.as_deref() {
                 request.system_prompt = with_session_persona(
                     &request.system_prompt,
                     chosen,
                     self.baseline_persona.as_deref(),
                 );
             }
-            let selection = resolve_chat_route(&self.home, session.as_ref().map(|id| id.as_str()))
+            let selection = resolve_chat_route(&self.home, setup.model.as_deref())
                 .map_err(|e| harw_core::ModelError::RequestFailed(e.to_string()))?;
             let current = self.cached_provider_for(selection).await?;
             request.model_id = None;
             request.provider_id = None;
+            request.reasoning_effort = request.reasoning_effort.or(setup.effort);
             match &current.3 {
                 CachedProvider::Local { model, .. } => {
-                    let compact = persona
+                    let compact = setup
+                        .persona
                         .as_deref()
                         .and_then(crate::uia::compact_chat_persona);
                     // Keep the cache locked until the local inference worker
@@ -1181,18 +1225,18 @@ const LEAN_TOOLS: &[&str] = &[
     "termux_run",
 ];
 
-/// Explicit, validated chat binding, otherwise the current profile default.
+/// Validated model of the chat or its UIA, otherwise the current profile
+/// default. An invalid choice is an error: falling back would send the text to
+/// a provider the user did not choose.
 #[cfg(feature = "local-host")]
 fn resolve_chat_route(
     home: &crate::home::AppHome,
-    session_id: Option<&str>,
+    model: Option<&str>,
 ) -> Result<Option<(String, String)>, MobileError> {
-    if let Some(id) = session_id
-        && let Some(selection) = crate::uia::chat_model(home, id)?
-    {
-        return crate::providers::validated_chat_route(home, &selection).map(Some);
+    match model {
+        Some(selection) => crate::providers::validated_chat_route(home, selection).map(Some),
+        None => home.active_route(),
     }
-    home.active_route()
 }
 
 /// Build the captured selection without modifying the profile's route.
@@ -1506,9 +1550,11 @@ mod tests {
             personality: String::new(),
             user_name: String::new(),
             user_context: String::new(),
+            persona: None,
         };
         let chosen = uias.create_uia(setup("Selected phone identity"))?;
         let active = uias.create_uia(setup("Other phone identity"))?;
+        uias.activate_uia(active.id.clone())?;
         let backend = open_local_home(home, keystore, Vec::new(), (None, None)).await?;
 
         // Settings changed after host startup. Catalog order is independent
@@ -1544,6 +1590,96 @@ mod tests {
         assert_eq!(settings.active_provider.as_deref(), Some("xai"));
         assert_eq!(settings.active_model.as_deref(), Some("grok-4.6"));
         Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_turn_uses_the_uias_model_and_effort_unless_the_chat_has_its_own() -> TestResult {
+        use crate::uia::{UiaSetup, UiaStore};
+
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let keystore = MemoryKeystore::new();
+        let store = ProviderStore::from_parts(home.clone(), keystore.clone());
+        // Loopback routes omit the effort unless the route opts in.
+        configure_fixture_xai(&home, &store, &listener, "send_reasoning_effort = true\n")?;
+        store.set_route_models(
+            "xai".into(),
+            vec!["grok-previous".into(), "grok-4.6".into()],
+        )?;
+        store.activate_route("xai".into(), "grok-previous".into())?;
+        let backend = open_local_home(home, keystore, Vec::new(), (None, None)).await?;
+        let port = backend.port();
+
+        // Chosen after host startup; it applies from the next reply.
+        let uias = UiaStore::new(dir.path().to_string_lossy().into_owned())?;
+        let uia = uias.create_uia(UiaSetup {
+            name: "Ari".into(),
+            identity: "Selected phone identity".into(),
+            personality: String::new(),
+            user_name: String::new(),
+            user_context: String::new(),
+            persona: None,
+        })?;
+        uias.set_uia_model(
+            uia.id.clone(),
+            Some("xai/grok-4.6".into()),
+            Some("high".into()),
+            None,
+        )?;
+        uias.activate_uia(uia.id)?;
+
+        let inherited = port.create(CreateParams::default()).await?.session_id;
+        let request = capture_fixture_turn(port, &listener, &inherited, "UIA model").await?;
+        assert_eq!(request["model"], "grok-4.6");
+        assert_eq!(request["reasoning_effort"], "high");
+        assert!(
+            request["messages"]
+                .to_string()
+                .contains("Selected phone identity")
+        );
+
+        let own = port.create(CreateParams::default()).await?.session_id;
+        store.set_chat_model(own.as_str().into(), Some("xai/grok-previous".into()))?;
+        let request = capture_fixture_turn(port, &listener, &own, "Chat model").await?;
+        assert_eq!(request["model"], "grok-previous");
+        assert!(request.get("reasoning_effort").is_none());
+
+        // The device default is still usable, but the user did not choose it.
+        store.set_route_models("xai".into(), vec!["grok-previous".into()])?;
+        let removed = port.create(CreateParams::default()).await?.session_id;
+        let mut frames = send_fixture_turn(port, removed, "Removed model").await?;
+        let (failure, _) =
+            tokio::time::timeout(Duration::from_secs(10), read_fixture_turn(&mut *frames))
+                .await??;
+        assert!(failure.is_err(), "a removed UIA model must fail the turn");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// Runs one answered turn and returns the request body the provider saw.
+    async fn capture_fixture_turn(
+        port: &dyn SessionPort,
+        listener: &tokio::net::TcpListener,
+        session_id: &harw_types::SessionId,
+        prompt: &str,
+    ) -> TestResult<serde_json::Value> {
+        let (request, (reply, _)) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(
+                serve_fixture_reply(listener, "fixture-key", FixtureReply::Answer),
+                async {
+                    let mut frames = send_fixture_turn(port, session_id.clone(), prompt).await?;
+                    Ok(read_fixture_turn(&mut *frames).await?)
+                }
+            )
+        })
+        .await??;
+        assert_eq!(reply?, "Local fixture reply");
+        Ok(request)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2124,19 +2260,33 @@ mod tests {
         frames: &mut dyn FrameSource,
     ) -> Result<(Result<String, String>, Cursor), PortError> {
         let mut text = String::new();
+        let mut settled = None;
         while let Some(frame) = frames.next().await? {
             if let Some(message) = fixture_assistant_text(&frame.frame) {
                 text.push_str(&message);
             }
             match frame.frame {
+                // The first terminal frame counts: a session error can precede
+                // the failed turn.
                 SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => {
-                    return Ok((Ok(text), frame.cursor));
+                    if settled.is_none() {
+                        settled = Some((Ok(text.clone()), frame.cursor));
+                    }
                 }
                 SessionFrame::Turn(TurnEvent::TurnFailed { reason, .. })
                 | SessionFrame::Session(SessionEvent::SessionError {
                     message: reason, ..
                 }) => {
-                    return Ok((Err(reason), frame.cursor));
+                    if settled.is_none() {
+                        settled = Some((Err(reason), frame.cursor));
+                    }
+                }
+                // An attach replays a settled end; the heartbeat after it
+                // closes that replay.
+                SessionFrame::Heartbeat => {
+                    if let Some(result) = settled.take() {
+                        return Ok(result);
+                    }
                 }
                 _ => {}
             }

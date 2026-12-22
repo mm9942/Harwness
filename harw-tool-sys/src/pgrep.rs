@@ -251,6 +251,7 @@ fn build(
 #[harw_macros::tool(
     name = "sys.pgrep",
     description = "Finds process IDs by regular expression like pgrep: against the name or, with full=true (-f), the redacted command line (process name plus argument count; argument values are never matched or shown); -x exact, -i ignore_case, -u user, -P ppids, -n newest, -o oldest. By default (scope='own') only this session's processes are searched; scope='all' searches every process but only in Full Access approval mode. Use when you need the PIDs of a program instead of running pgrep. Returns JSON {pids:[...], matches:[{pid,name,ppid}], count, truncated, scope}; the calling process is excluded, patterns are length- and size-limited. Read-only, Linux only.",
+    model_description = "Finds PIDs by regex on process name, or with full on name plus argument count (argument values never matched or shown). scope 'own' (default) covers only this session; 'all' needs Full Access approval mode. Excludes the caller. Read-only, Linux only.",
     permission = "execute_process",
     parallel_safe,
     skill = "sys-tools",

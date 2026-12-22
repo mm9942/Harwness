@@ -32,7 +32,9 @@ internal fun dodAlertFrame(snapshot: MobileDodSnapshot, elapsedMillis: Long): Do
             snapshot.source, snapshot.health, snapshot.healthStale, snapshot.sensorsTruncated,
             snapshot.expectedSensors, snapshot.sensors,
         )?.missing?.isEmpty() == true &&
-        !snapshot.sensorsTruncated && snapshot.sensors.all { it.state == "bound" && it.readings != null && it.errors != null },
+        !snapshot.sensorsTruncated && snapshot.sensors.all {
+            it.state == "not_present" || (it.state == "bound" && it.readings != null && it.errors != null)
+        },
     head = snapshot.feedHead,
     hasUnpositionedHistory = snapshot.findings.any { it.instance == null || it.sequence == null },
     dropped = snapshot.probes?.dropped,

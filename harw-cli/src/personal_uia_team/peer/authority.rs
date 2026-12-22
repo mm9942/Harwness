@@ -3,6 +3,7 @@
 use std::{num::NonZeroU64, path::Path};
 
 use harw_plan_bridge::team_contribution::{TeamError, TeamResult};
+use harw_protocol::internal_probe::peer_work::{Action, State};
 use harw_session_host::{HostError, SessionHost};
 use jiff::Timestamp;
 
@@ -81,6 +82,18 @@ impl<'a> Owner<'a> {
             || !self.permits(&row.grant, row.side, fresh)
         {
             return Err(TeamError::Denied);
+        }
+        Ok(())
+    }
+
+    /// Refuse an admission that could place work while the owner pauses new
+    /// work. A placed or settled occurrence is only reported again. The caller
+    /// runs inside `with_owner`, which holds the catalog lock.
+    pub fn check_new_work(&self, row: &Entry, action: Action) -> TeamResult<()> {
+        if action == Action::Admit && matches!(row.status(), State::Unseen | State::Reserved) {
+            self.target
+                .require_new_work()
+                .map_err(|_| TeamError::Denied)?;
         }
         Ok(())
     }

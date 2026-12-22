@@ -20,7 +20,7 @@ pub(super) struct Roster {
     required: Vec<Digest>,
 }
 
-pub(super) struct Authorization {
+pub(in crate::onion_rollover) struct Authorization {
     roster: Roster,
     scopes: Vec<RouteScope>,
     controller: PrivateDirectory,

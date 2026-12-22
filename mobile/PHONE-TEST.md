@@ -427,7 +427,8 @@ you can restore it from the phone.
 For an already provisioned test UIA, the Owner can preview the following
 commands in the corresponding server profile. Replace the placeholders.
 Review each preview before repeating that command with its own `--confirm TOKEN`.
-Use a future RFC 3339 expiry within 24 hours. Review all intended capabilities
+Leave out `--expires-at` for an Owner device to keep the grant until it is
+revoked. Other devices need a future RFC 3339 expiry. Review all intended capabilities
 together when replacing a device grant.
 
 ```sh
@@ -443,11 +444,12 @@ preview and confirmation after reviewing the additional provider. Load
 the initial binding at gateway startup. A UIA configured with `--from-profile`
 keeps a one-time selection. Use such an instance as a comparison.
 
-1. Open **Menu → Personal UIA** (the shortcut can show its name). **On this
-   device** lists definitions from **Settings → Agent profiles on this device**.
-   Select one to open a local draft. With an existing draft for a different
-   UIA, cancel the proposed switch and check the original text and model.
-   Under **On the server** select the authorized UIA,
+1. Choose the phone UIA under **Settings → Personal UIA → Local**. Open
+   **Menu → Personal UIA** (the shortcut can show its name) for its private
+   chat, and use **New work session** for a local draft. With an existing
+   draft for a different UIA, cancel the proposed switch and check the
+   original text and model. Choose the authorized server UIA under
+   **Settings → Personal UIA → Cloud**, open Personal UIA on the Cloud tab,
    tap **Open conversation for writing**, send a synthetic message and use
    **Read latest messages**. Check the initial provider and model on the test
    server. Repeat with the one-time selection.
@@ -461,7 +463,7 @@ keeps a one-time selection. Use such an instance as a comparison.
    Check **UIA-Modell gespeichert** and reopen the catalog. If the connection
    breaks during confirmation, check the saved value before any retry.
    The effort setting and unrelated roles must stay unchanged.
-4. Use **Switch UIA**, reselect the server UIA and open a fresh conversation
+4. Use **Settings for the server UIA**, then open Personal UIA again and a fresh conversation
    for writing. After the gateway refreshes its binding, verify the next
    request reaches the selected model. The one-time selection must keep its
    previous model. A running ordinary chat keeps its existing selection.
@@ -531,8 +533,8 @@ over **Onion only** and use a test UIA with conversation read access. Have
 the staging provider return a synthetic reply longer than 32 KiB of UTF-8
 text with a distinctive ending. Keep message text out of the report.
 
-1. Open **Menu → Personal UIA → On the server**, select the UIA and tap
-   **Read latest messages**. The first section contains up to 16 KiB.
+1. Choose the UIA under **Settings → Personal UIA → Cloud**, open Personal UIA
+   on the Cloud tab and tap **Read latest messages**. The first section contains up to 16 KiB.
    Scroll to **Read more** below the reply. Tap it once and check
    **Assistant · Continued** and **Section 2** in the protected dialog.
 2. Tap **Back to conversation**. The first section stays in the history.

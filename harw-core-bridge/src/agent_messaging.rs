@@ -3,7 +3,7 @@
 //!
 //! # Verantwortungsbereich
 //! ```text
-//! agent.message  { child_id, text }              // Eltern → eigenes Kind
+//! agent.message  { child_id, text, message_id? } // Eltern → eigenes Kind
 //! parent.message { text, kind?: info|question }  // Kind → direkter Elternteil
 //! ```
 //!
@@ -12,6 +12,9 @@
 //!   „[Nachricht von <rolle>] …". Wartet das Kind auf eine Antwort
 //!   (`parent.message {kind: "question"}`), beantwortet der Text sie sofort.
 //!   So gibt die Nutzerin über die UIA Kurskorrekturen.
+//!   Ein entferntes Kind holt die Nachricht dagegen selbst ab: die Antwort
+//!   und `agent.status` nennen ihren Stand, und sie kann abgelehnt werden
+//!   (dann ist nichts eingereiht).
 //! - `parent.message {kind: "info"}` meldet einen Zwischenstand
 //!   (höchstens einmal je 30 s); `{kind: "question"}` wartet bis zu 10 min
 //!   auf die Antwort und liefert sonst „keine Antwort – arbeite mit einer
@@ -28,7 +31,9 @@
 //! unbekannte und nicht fortsetzbare Kinder bekommen dieselbe Ablehnung.
 //! Runde 9, E3: ein eigenes, beendetes Kind erreicht diese Operation gar
 //! nicht — der Turn-Loop setzt es über `continue_from` mit der Nachricht als
-//! Auftrag fort (`harw_core::turn_loop`, `message_resume_handoff`). Nachrichten
+//! Auftrag fort (`harw_core::turn_loop`, `message_resume_handoff`). Eine
+//! Nachricht mit `message_id` darf nie zur Fortsetzung werden: sie wäre die
+//! Wiederholung eines ungewissen Sendens. Nachrichten
 //! sind auf 4 KiB gedeckelt, Postfächer begrenzt. Keine Freigabepflicht
 //! (`AUTO_APPROVED_TOOLS`), nie in `ALWAYS_ASK_TOOLS`.
 //!
@@ -39,8 +44,8 @@
 use std::sync::OnceLock;
 
 use harw_core::child_comms::{
-    AGENT_MESSAGE_TOOL, ChildJournal, PARENT_MESSAGE_TOOL, PARENT_QUESTION_TIMEOUT,
-    ParentMessageKind,
+    AGENT_MESSAGE_TOOL, ChildJournal, MessageReceipt, PARENT_MESSAGE_TOOL,
+    PARENT_QUESTION_TIMEOUT, ParentMessageKind,
 };
 use harw_operations::context::OpContext;
 use harw_operations::error::OpError;
@@ -97,6 +102,10 @@ pub struct AgentMessageRequest {
     pub child_id: String,
     /// Der Text (Deckel prüft der Spawner).
     pub text: String,
+    /// Optionale, vom Elternteil gewählte ID, nur für ein laufendes
+    /// entferntes Kind; solange es läuft, wirkt dieselbe ID mit demselben
+    /// Text nur einmal.
+    pub message_id: Option<String>,
 }
 
 impl AgentMessageRequest {
@@ -106,10 +115,24 @@ impl AgentMessageRequest {
     /// [`OpError::InvalidArguments`] bei fehlenden Feldern oder unbekannten
     /// Feldern.
     pub fn parse(args: &Value) -> Result<Self, OpError> {
-        let object = closed_object(AGENT_MESSAGE_TOOL, args, &["child_id", "text"])?;
+        let object = closed_object(
+            AGENT_MESSAGE_TOOL,
+            args,
+            &["child_id", "text", "message_id"],
+        )?;
+        let message_id = match object.get("message_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) => Some(id.clone()),
+            Some(_) => {
+                return Err(OpError::InvalidArguments(format!(
+                    "{AGENT_MESSAGE_TOOL}: `message_id` must be a string"
+                )));
+            }
+        };
         Ok(Self {
             child_id: required_str(AGENT_MESSAGE_TOOL, object, "child_id")?.to_owned(),
             text: required_str(AGENT_MESSAGE_TOOL, object, "text")?.to_owned(),
+            message_id,
         })
     }
 }
@@ -165,27 +188,84 @@ pub fn agent_message(ctx: &OpContext, request: &AgentMessageRequest) -> Result<O
     let question = harw_types::SessionId::try_from_str(request.child_id.clone())
         .ok()
         .and_then(|child| spawner.child_comms().pending_question_excerpt(&child));
-    let delivery = spawner
-        .send_message_to_child(ctx.session_id(), &request.child_id, &request.text)
-        .map_err(|error| {
-            OpError::NotAvailable(format!("{AGENT_MESSAGE_TOOL}: {}", error.message))
-        })?;
-    let text = match delivery {
-        harw_core::MessageDelivery::AnsweredQuestion => format!(
-            "Als Antwort auf die offene Frage „{}“ an {} zugestellt; das Kind arbeitet damit \
-             sofort weiter.",
-            question.as_deref().unwrap_or("…"),
-            request.child_id
-        ),
-        harw_core::MessageDelivery::Queued => format!(
-            "Nachricht an {} eingereiht; das Kind liest sie an seiner nächsten Runden-Grenze.",
-            request.child_id
-        ),
+    let unavailable = |error: harw_extension_api::AgentSpawnError| {
+        OpError::NotAvailable(format!("{AGENT_MESSAGE_TOOL}: {}", error.message))
     };
-    Ok(OpOutput {
+    let (delivery, receipt) = match request.message_id.as_deref() {
+        // Kein Rückfall auf das Senden ohne ID: ein ungewisses Senden darf
+        // sich nicht wiederholen.
+        Some(message_id) => {
+            let receipt = spawner
+                .send_identified_message_to_child(
+                    ctx.session_id(),
+                    &request.child_id,
+                    message_id,
+                    &request.text,
+                )
+                .map_err(unavailable)?;
+            (receipt.delivery, Some(receipt))
+        }
+        None => {
+            let delivery = spawner
+                .send_message_to_child(ctx.session_id(), &request.child_id, &request.text)
+                .map_err(unavailable)?;
+            // Belege gibt es nur für ein entferntes Kind.
+            let receipt = if delivery == harw_core::MessageDelivery::Queued {
+                spawner
+                    .remote_message_receipts(ctx.session_id(), &request.child_id)
+                    .into_iter()
+                    .rev()
+                    .find(|receipt| receipt.delivery == harw_core::MessageDelivery::Queued)
+            } else {
+                None
+            };
+            (delivery, receipt)
+        }
+    };
+    Ok(message_reply(
+        &request.child_id,
+        delivery,
+        question.as_deref(),
+        receipt.as_ref(),
+    ))
+}
+
+/// Baut die Antwort von `agent.message`. Mit Beleg (entferntes Kind) nennt sie
+/// den Stand der Nachricht; eine wiederholte ID kann jeden Stand tragen.
+fn message_reply(
+    child_id: &str,
+    delivery: harw_core::MessageDelivery,
+    question: Option<&str>,
+    receipt: Option<&MessageReceipt>,
+) -> OpOutput {
+    let mut data = json!({ "child_id": child_id, "delivery": delivery.as_str() });
+    let text = if let Some(receipt) = receipt {
+        data["message_id"] = json!(receipt.id);
+        data["state"] = json!(receipt.state.as_str());
+        format!(
+            "Nachricht {} an {}: {}. Den Stand zeigt agent.status.",
+            receipt.id,
+            child_id,
+            receipt.state.label_de()
+        )
+    } else {
+        match delivery {
+            harw_core::MessageDelivery::AnsweredQuestion => format!(
+                "Als Antwort auf die offene Frage „{}“ an {} zugestellt; das Kind arbeitet damit \
+                 sofort weiter.",
+                question.unwrap_or("…"),
+                child_id
+            ),
+            harw_core::MessageDelivery::Queued => format!(
+                "Nachricht an {child_id} eingereiht; das Kind liest sie an seiner nächsten \
+                 Runden-Grenze."
+            ),
+        }
+    };
+    OpOutput {
         text,
-        data: Some(json!({ "child_id": request.child_id, "delivery": delivery.as_str() })),
-    })
+        data: Some(data),
+    }
 }
 
 /// Führt `parent.message` aus.
@@ -359,6 +439,14 @@ const AGENT_MESSAGE_ARGS_SCHEMA: ArgsSchemaFn = || {
                      Antwort auf eine Frage des Kindes.",
                 ),
             ),
+            (
+                "message_id",
+                string_schema(
+                    "Optional, 1 bis 128 Bytes, nur für ein laufendes entferntes Kind: selbst \
+                     gewählte ID. Nach einem ungewissen Senden nur wiederholen, solange das \
+                     Kind laut agent.status noch läuft, mit derselben ID und demselben Text.",
+                ),
+            ),
         ],
         &["child_id", "text"],
     )
@@ -389,8 +477,9 @@ impl Operation for AgentMessageOperation {
         META.get_or_init(|| OperationMeta {
             name: AGENT_MESSAGE_TOOL,
             summary: "Schickt einem eigenen, laufenden Kind-Agenten eine Nachricht \
-                      (Kurskorrektur oder Antwort auf seine Frage); es liest sie an seiner \
-                      nächsten Runden-Grenze.",
+                      (Kurskorrektur oder Antwort auf seine Frage); ein lokales Kind liest sie \
+                      an seiner nächsten Runden-Grenze, bei einem entfernten nennt die Antwort \
+                      den Stand.",
             domain: OperationDomain::Agents,
             permission: PermissionTier::Observer,
             surfaces: vec![Surface::ModelTool {
@@ -458,8 +547,11 @@ mod tests {
     use harw_authority::{
         Permission, PermissionSet, SandboxSpec, WorkspaceRegistration, WorkspaceRegistry,
     };
+    use harw_core::child_comms::{MessageReceipt, MessageState};
     use harw_core::child_controller::ManagedAgentSpawner;
-    use harw_core::{ChildLimits, InMemoryStateStore, SessionManager, StateStore};
+    use harw_core::{
+        ChildLimits, InMemoryStateStore, MessageDelivery, SessionManager, StateStore,
+    };
     use harw_operations::context::{OpContext, ServiceMap};
     use harw_operations::error::OpError;
     use harw_operations::operation::{ApprovalPolicy, OpInput, Operation, Surface};
@@ -468,6 +560,7 @@ mod tests {
 
     use super::{
         AgentMessageOperation, AgentMessageRequest, ParentMessageOperation, ParentMessageRequest,
+        message_reply,
     };
     use crate::context_ext::OpContextCoreExt;
     use crate::test_support::{TestError, TestResult, ctx};
@@ -527,6 +620,23 @@ mod tests {
         let request = AgentMessageRequest::parse(&json!({ "child_id": "c", "text": "stopp" }))
             .map_err(ctx("gültige Nachricht"))?;
         assert_eq!(request.text, "stopp");
+        assert_eq!(request.message_id, None);
+        let identified = AgentMessageRequest::parse(
+            &json!({ "child_id": "c", "text": "x", "message_id": "m-1" }),
+        )
+        .map_err(ctx("Nachricht mit ID"))?;
+        assert_eq!(identified.message_id.as_deref(), Some("m-1"));
+        let null = AgentMessageRequest::parse(
+            &json!({ "child_id": "c", "text": "x", "message_id": null }),
+        )
+        .map_err(ctx("null gilt als keine ID"))?;
+        assert_eq!(null.message_id, None);
+        assert!(
+            AgentMessageRequest::parse(
+                &json!({ "child_id": "c", "text": "x", "message_id": 1 })
+            )
+            .is_err()
+        );
         assert!(AgentMessageRequest::parse(&json!({ "child_id": "c" })).is_err());
         assert!(
             AgentMessageRequest::parse(&json!({ "child_id": "c", "text": "x", "role": "y" }))
@@ -575,8 +685,60 @@ mod tests {
             message.contains("kein eigenes, laufendes Kind"),
             "{message}"
         );
+        let identified = AgentMessageOperation
+            .run(
+                &runtime,
+                OpInput::model_tool(json!({
+                    "child_id": SessionId::new().as_str(),
+                    "text": "x",
+                    "message_id": "m-1",
+                })),
+            )
+            .await;
+        assert!(
+            matches!(
+                &identified,
+                Err(OpError::NotAvailable(message))
+                    if message.contains("kein eigenes, laufendes Kind")
+            ),
+            "{identified:?}"
+        );
         let _ = std::fs::remove_dir_all(tmp);
         Ok(())
+    }
+
+    /// Die Antwort verspricht die nächste Runden-Grenze nur ohne Beleg, also
+    /// für ein lokales Kind.
+    #[test]
+    fn test_reply_names_the_state_of_a_remote_message() {
+        let local = message_reply("c", MessageDelivery::Queued, None, None);
+        assert!(local.text.contains("Runden-Grenze"), "{}", local.text);
+        assert!(
+            local
+                .data
+                .as_ref()
+                .is_some_and(|data| data.get("message_id").is_none())
+        );
+        for state in [MessageState::Queued, MessageState::NotConsumed] {
+            let receipt = MessageReceipt {
+                id: "m-1".to_owned(),
+                delivery: MessageDelivery::Queued,
+                state,
+            };
+            let remote = message_reply("c", receipt.delivery, None, Some(&receipt));
+            assert!(remote.text.contains(state.label_de()), "{}", remote.text);
+            assert!(!remote.text.contains("Runden-Grenze"), "{}", remote.text);
+            assert_eq!(
+                remote.data,
+                Some(json!({
+                    "child_id": "c",
+                    "delivery": "queued",
+                    "message_id": "m-1",
+                    "state": state.as_str(),
+                }))
+            );
+        }
+        assert_eq!(MessageState::NotConsumed.as_str(), "not_consumed");
     }
 
     /// Eine Wurzel ohne Elternteil kann `parent.message` nicht nutzen —

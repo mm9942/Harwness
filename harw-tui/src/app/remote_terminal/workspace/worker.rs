@@ -4,17 +4,19 @@ use std::future::Future;
 use std::sync::Arc;
 
 use harw_session_remote::terminal::{
-    OpenIntent, TerminalError, TerminalEvent, TerminalProfileInfo, TerminalSize, TerminalSnapshot,
+    OpenIntent, TerminalError, TerminalEvent, TerminalHandle, TerminalProfileInfo, TerminalSize,
+    TerminalSnapshot,
 };
 use tokio::sync::{mpsc, oneshot};
 
 use crate::frame_requester::FrameRequester;
 
+use super::super::{STILL_OPEN, describe};
 use super::capture::{Capture, QueuedAction};
 use super::opening::Opening;
 use super::{
     Operation, SavedTerminalOpen, Start, TerminalConnectionFactory, TerminalOpenLookup,
-    TerminalOpenRequest,
+    TerminalOpenRequest, TerminalSource,
 };
 
 pub(super) enum Update {
@@ -29,6 +31,8 @@ pub(super) enum Update {
         account: String,
         max_input: usize,
     },
+    /// The attachment moved to a fresh connection in this new generation.
+    Renewed(TerminalHandle),
     Report {
         text: String,
         status: String,
@@ -100,7 +104,7 @@ impl Worker {
             }
             operation => operation,
         };
-        let source = factory.select(&start.alias).await?;
+        let source: Arc<dyn TerminalSource> = Arc::from(factory.select(&start.alias).await?);
         let mut connection = source.connect().await?;
         let mut receipt_warning = None;
         let snapshot = match operation {
@@ -243,9 +247,29 @@ impl Worker {
             )))
             .await?;
         }
+        // Every successor passes the source's identity, route and pin checks.
+        let mut renewal = connection
+            .renew_with(move || {
+                let source = Arc::clone(&source);
+                async move { source.connect().await }
+            })
+            .map_err(describe)?;
         loop {
+            if renewal.is_prepared() && !connection.has_pending() {
+                match connection.hand_over(&mut renewal).await {
+                    Ok(Some(snapshot)) => self.emit(Update::Renewed(snapshot.handle)).await?,
+                    Ok(None) => {}
+                    Err(error) => return Err(format!("{error}. {STILL_OPEN}")),
+                }
+            }
+            // A queued action stays unsent in its channel during a handover.
+            // Without an attachment only the final events are left to read.
+            let accepts_action = connection.output_offset().is_some()
+                && !connection.has_pending()
+                && !renewal.is_prepared();
             tokio::select! {
-                action = self.actions.recv(), if !connection.has_pending() => {
+                () = renewal.prepare() => {}
+                action = self.actions.recv(), if accepts_action => {
                     let Some(action) = action else { return Ok(()) };
                     if let Some(action) = action.take_current(&self.capture) {
                         action.send(&mut connection).await?;
@@ -254,7 +278,7 @@ impl Worker {
                     }
                 }
                 event = connection.next_event() => {
-                    let event = event.map_err(|error| error.to_string())?;
+                    let event = event.map_err(describe)?;
                     let finished = matches!(&event, TerminalEvent::Detached(_) | TerminalEvent::State(_));
                     self.emit(Update::Event(event)).await?;
                     if finished { return Ok(()); }

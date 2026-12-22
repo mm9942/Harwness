@@ -11,6 +11,8 @@
 //! - `max_unused_days` — Verfall (`FactStore::decay`) in der Konsolidierung.
 //! - `*_deadline_secs` — Fristen der `memory_maintenance`-Jobs (Konsolidieren,
 //!   Vergessen, Promotion nach Global, Startup-Sweep).
+//! - `isolated_project` — Schutz-Eintrag für ein isoliertes Projekt; hier nur
+//!   Formatprüfung beim Parsen, keine Durchsetzung.
 //!
 //! Alle Vorgaben entsprechen dem Verhalten vor Einführung dieses Abschnitts:
 //! eine `config.toml` ohne `[memory]` ändert nichts. Obergrenzen, die es
@@ -88,6 +90,16 @@ pub struct MemorySection {
     /// Kandidaten (Gate + Konsolidierung). Standard: aus.
     #[serde(default)]
     pub llm_extraction: bool,
+    /// ProjectId (32 Hex-Zeichen, klein) eines isolierten Projekts. Nur
+    /// Layer des Eigentümers dürfen ihn setzen (`merge_memory`). Schutz-
+    /// Eintrag: ältere Binaries lehnen ihn als unbekanntes Feld ab. Fehlt er,
+    /// ändert sich nichts.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_isolated_project"
+    )]
+    pub isolated_project: Option<String>,
 }
 
 impl Default for MemorySection {
@@ -106,6 +118,7 @@ impl Default for MemorySection {
             context_ledger: false,
             security_signals: false,
             llm_extraction: false,
+            isolated_project: None,
         }
     }
 }
@@ -144,6 +157,22 @@ impl MemorySection {
     }
 }
 
+// Schon beim Parsen abgelehnt, weil die Discovery `validate()` nicht aufruft.
+// Die Meldung nennt den Wert bewusst nicht.
+fn deserialize_isolated_project<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let id = String::deserialize(deserializer)?;
+    if id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(Some(id))
+    } else {
+        Err(serde::de::Error::custom(
+            "memory.isolated_project must be 32 lower-case hex characters",
+        ))
+    }
+}
+
 fn default_max_unused_days() -> u32 {
     DEFAULT_MEMORY_MAX_UNUSED_DAYS
 }
@@ -172,6 +201,7 @@ mod tests {
         assert_eq!(section.forget_deadline_secs, 30);
         assert_eq!(section.promote_deadline_secs, 30);
         assert_eq!(section.sweep_deadline_secs, 120);
+        assert_eq!(section.isolated_project, None);
         assert_eq!(section, MemorySection::default());
         assert!(section.validate().is_ok());
         Ok(())
@@ -203,6 +233,38 @@ mod tests {
         assert_eq!(section.promote_deadline_secs, 12);
         assert_eq!(section.sweep_deadline_secs, 13);
         assert!(section.validate().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn test_memory_section_parses_isolated_project() -> TestResult {
+        let section: MemorySection =
+            toml::from_str("isolated_project = \"0123456789abcdef0123456789abcdef\"")
+                .map_err(ctx("TOML parsen"))?;
+        assert_eq!(
+            section.isolated_project.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_memory_section_rejects_malformed_isolated_project() -> TestResult {
+        for src in [
+            r#"isolated_project = """#,
+            r#"isolated_project = "0123456789abcdef0123456789abcde""#,
+            r#"isolated_project = "0123456789abcdef0123456789abcdef0""#,
+            r#"isolated_project = "0123456789ABCDEF0123456789ABCDEF""#,
+            r#"isolated_project = "0123456789abcdef0123456789abcdeg""#,
+            r#"isolated_project = "0123456789abcdef-123456789abcdef""#,
+            "isolated_project = 1",
+        ] {
+            if toml::from_str::<MemorySection>(src).is_ok() {
+                return Err(TestError::Unexpected(format!(
+                    "{src} hätte scheitern müssen"
+                )));
+            }
+        }
         Ok(())
     }
 

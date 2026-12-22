@@ -14,14 +14,16 @@
 //!   registriert (z. B. via `inventory::submit!` durch Extension-Crate).
 //!
 //! # Op-Set
-//! **Grundausstattung** ([`register_all`], 58 Ops): `help`, `status`, `settings`, `proactive`, `quit`,
+//! **Grundausstattung** ([`register_all`], 64 Ops): `help`, `status`, `settings`, `proactive`, `quit`,
 //! `new`, `work`, `work.result`, `ps`, `attach`, `stop`, `diff`, `agent`, `skills`, `plugins`,
-//! `model`, `provider`, `uia-model`, `uia-provider`, `permissions`, `compact`,
+//! `model`, `provider`, `uia-model`, `uia-provider`, `permissions`, `compact`, `budget`,
 //! `memory`, `effort`, `mode`, `context-proposal`, `approval.pending`,
 //! `approval.resolve`, `add-workdir`, `export`, `usage`, `bug-report`,
 //! `approve`, `deny`, `review`, `cancel`, `retry`, `provider-concurrency`,
 //! `uia-worker-model`, `uia-effort`, `sandbox-lease`, `models`, `workbench`,
 //! `kanban`, `diary`, `palace`, `dream`, `learn`, `matrix`, `jobs`, `dod`,
+//! `security.events.list`, `security.findings.list`, `security.freeze.list`,
+//! `security.samples.list`, `security.verdicts.list` (lesende Web-Ansichten),
 //! `dod.status`, `dod.findings`, `dod.sensors`, `tool.index`, `tool.describe`, `tool.discover`, `image.inspect`.
 //! `dod` (PL-97 D3, siehe `crate::dod`-Moduldoku) ist die Operator-Fläche
 //! `/dod` über die Harw-DoD-Suite; `dod.status`/`dod.findings`/`dod.sensors`
@@ -205,6 +207,7 @@ pub mod approval;
 pub mod approve;
 mod assistant;
 pub mod attach;
+pub mod budget;
 pub mod bug_report;
 pub mod cancel;
 pub mod command_meta;
@@ -268,6 +271,7 @@ pub mod plan;
 // Runde 5, Teil P: Plan-Katalog, Bestätigung, Schritt-Verfolgung.
 pub(crate) mod plan_catalog;
 pub mod plugins;
+pub(crate) mod project_memory;
 pub mod provider;
 pub mod ps;
 pub mod quit;
@@ -276,6 +280,7 @@ pub mod retention_job;
 pub mod retry;
 pub mod review;
 pub mod sandbox_lease;
+pub mod security;
 pub mod settings;
 pub mod skills;
 pub mod status;
@@ -297,52 +302,11 @@ pub mod proactive;
 pub mod work_driver;
 pub mod workbench;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use harw_operations::operation::BusyAvailability;
+use harw_operations::Operation;
 use harw_operations::registry::OperationRegistry;
-use harw_operations::{
-    CommandVisibility, OpContext, OpFuture, OpInput, OpOutput, Operation, OperationCategory,
-    OperationDomain, OperationMeta, PermissionTier, Surface,
-};
 use harw_plan::config::PlanToolConfig;
-
-/// Registry-facing replacement for the unwired `/compact` implementation.
-///
-/// The underlying placeholder correctly returns `NotAvailable`, but its generated
-/// metadata advertises a completed session-compaction action. The command
-/// registry must instead describe its actual availability and return a direct,
-/// renderable response on every adapter surface.
-struct UnavailableCompactOperation;
-
-impl Operation for UnavailableCompactOperation {
-    fn meta(&self) -> &OperationMeta {
-        static META: OnceLock<OperationMeta> = OnceLock::new();
-        META.get_or_init(|| OperationMeta {
-            name: "compact",
-            summary: "Session-Komprimierung ist in dieser Laufzeit nicht verfügbar.",
-            domain: OperationDomain::Session,
-            permission: PermissionTier::Operator,
-            surfaces: vec![Surface::Command {
-                path: "/compact",
-                visibility: CommandVisibility::ChannelParity,
-            }],
-            aliases: &[],
-            category: OperationCategory::Session,
-            args_schema: None,
-            output_schema: None,
-            busy: BusyAvailability::DeferredUntilTurnEnd,
-        })
-    }
-
-    fn run<'a>(&'a self, _ctx: &'a OpContext, _input: OpInput) -> OpFuture<'a> {
-        Box::pin(async { Ok(compact_unavailable_output()) })
-    }
-}
-
-fn compact_unavailable_output() -> OpOutput {
-    OpOutput::from(crate::compact::COMPACT_HINT.to_owned())
-}
 
 /// Declares one operation list: a private constructor `fn $ops()` returning
 /// the operations as an array whose length is derived from the list itself,
@@ -373,8 +337,10 @@ macro_rules! register_ops {
 /// jeder konkreten Op-Struct hinzu — jeweils genau einmal, in fester Reihenfolge:
 /// `help, status, settings, proactive, quit, new, work, work.result, ps, attach, stop, diff,
 /// agent, skills,
-/// plugins, model, image.inspect, provider, uia-model, uia-provider, permissions, compact,
+/// plugins, model, image.inspect, provider, uia-model, uia-provider, permissions, compact, budget,
 /// memory, effort, mode, context-proposal, approval.pending, approval.resolve,
+/// security.events.list, security.findings.list, security.freeze.list,
+/// security.samples.list, security.verdicts.list,
 /// add-workdir, export, usage, bug-report, approve, deny, review, cancel, retry,
 /// provider-concurrency, uia-worker-model, uia-effort, sandbox-lease, models,
 /// workbench, kanban, diary, palace, dream, learn, matrix, jobs, dod, dod.status,
@@ -398,7 +364,7 @@ macro_rules! register_ops {
 ///
 /// let mut registry = OperationRegistry::new();
 /// harw_ops::register_all(&mut registry);
-/// assert_eq!(registry.len(), 58);
+/// assert_eq!(registry.len(), 64);
 /// assert!(registry.find_by_name("settings").is_some());
 /// assert!(registry.find_by_name("proactive").is_some());
 /// assert!(registry.find_by_name("tool.describe").is_some());
@@ -472,7 +438,8 @@ register_ops! {
         Arc::new(model::UiaModelOperation),
         Arc::new(provider::UiaProviderOperation),
         Arc::new(permissions::PermissionsOperation),
-        Arc::new(UnavailableCompactOperation),
+        Arc::new(compact::CompactOperation),
+        Arc::new(budget::BudgetOperation),
         Arc::new(memory::MemoryOperation),
         Arc::new(effort::EffortOperation),
         // `/mode` steuert die Session, nicht die Planungsfläche: es gehört zur
@@ -490,6 +457,11 @@ register_ops! {
         // demselben Grund wie `mode`/`context-proposal` oben.
         Arc::new(approval::ApprovalPendingOperation),
         Arc::new(approval::ApprovalResolveOperation),
+        Arc::new(security::SecurityEventsListOperation),
+        Arc::new(security::SecurityFindingsListOperation),
+        Arc::new(security::SecurityFreezeListOperation),
+        Arc::new(security::SecuritySamplesListOperation),
+        Arc::new(security::SecurityVerdictsListOperation),
         Arc::new(assistant::AssistantClientOperation),
         // Slice B4 (Contract §2 A8): Sitzungs-/Oberflächen-Steuerung wie
         // `mode`/`context-proposal` oben — Grundausstattung, nicht hinter
@@ -772,7 +744,7 @@ register_ops! {
 
 #[cfg(test)]
 mod tests {
-    use super::{compact_unavailable_output, register_all};
+    use super::register_all;
     use crate::test_support::{TestError, TestResult};
     use harw_operations::operation::WebMethod;
     use harw_operations::registry::OperationRegistry;
@@ -872,6 +844,36 @@ mod tests {
             "approval.resolve",
             "/api/approval-resolve",
             WebMethod::Post,
+            ApprovalPolicy::None,
+        ),
+        (
+            "security.events.list",
+            "/api/security/events",
+            WebMethod::Get,
+            ApprovalPolicy::None,
+        ),
+        (
+            "security.findings.list",
+            "/api/security/findings",
+            WebMethod::Get,
+            ApprovalPolicy::None,
+        ),
+        (
+            "security.freeze.list",
+            "/api/security/freeze",
+            WebMethod::Get,
+            ApprovalPolicy::None,
+        ),
+        (
+            "security.samples.list",
+            "/api/security/samples",
+            WebMethod::Get,
+            ApprovalPolicy::None,
+        ),
+        (
+            "security.verdicts.list",
+            "/api/security/verdicts",
+            WebMethod::Get,
             ApprovalPolicy::None,
         ),
         (
@@ -1015,6 +1017,11 @@ mod tests {
             ("goal", PermissionTier::Operator),
             ("approval.pending", PermissionTier::Observer),
             ("approval.resolve", PermissionTier::Operator),
+            ("security.events.list", PermissionTier::Operator),
+            ("security.findings.list", PermissionTier::Operator),
+            ("security.freeze.list", PermissionTier::Operator),
+            ("security.samples.list", PermissionTier::Operator),
+            ("security.verdicts.list", PermissionTier::Operator),
             ("assistant.client", PermissionTier::Operator),
             ("work_driver.enqueue", PermissionTier::Operator),
             ("work_driver.status", PermissionTier::Observer),
@@ -1092,7 +1099,7 @@ mod tests {
         let mut reg = OperationRegistry::new();
         register_all(&mut reg);
         assert_eq!(reg.len(), super::BASE_OP_COUNT);
-        assert_eq!(reg.len(), 58);
+        assert_eq!(reg.len(), 64);
         for name in [
             "settings",
             "proactive",
@@ -1270,6 +1277,7 @@ mod tests {
             "/provider",
             "/permissions",
             "/compact",
+            "/budget",
             "/effort",
             "/uia-worker-model",
             "/uia-effort",
@@ -1335,11 +1343,6 @@ mod tests {
         // Test wie dieser existierte vorher nicht, weil `register_all` bislang
         // nur seine eigene feste Liste gegen sich selbst prüfte (`len() == N`),
         // nie gegen die Menge aller im Crate deklarierten Operationen.
-        //
-        // `compact::CompactOperation` ist die eine dokumentierte Ausnahme: sie
-        // wird bewusst durch `UnavailableCompactOperation` ersetzt (siehe
-        // `compact`-Moduldoku — Session-Mutation ist noch nicht angebunden),
-        // nicht vergessen.
         let mut reg = OperationRegistry::new();
         register_all(&mut reg);
         super::register_plan_tools(&mut reg, &PlanToolConfig::enabled_defaults());
@@ -1377,12 +1380,18 @@ mod tests {
             "uia-provider",
             "permissions",
             "compact",
+            "budget",
             "memory",
             "effort",
             "mode",
             "context-proposal",
             "approval.pending",
             "approval.resolve",
+            "security.events.list",
+            "security.findings.list",
+            "security.freeze.list",
+            "security.samples.list",
+            "security.verdicts.list",
             "add-workdir",
             "export",
             "usage",
@@ -1501,7 +1510,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_is_registered_as_unavailable_not_as_a_functional_action() -> TestResult {
+    fn compact_describes_what_it_does() -> TestResult {
         let mut reg = OperationRegistry::new();
         register_all(&mut reg);
 
@@ -1511,17 +1520,9 @@ mod tests {
         assert_eq!(compact.meta().name, "compact");
         assert_eq!(
             compact.meta().summary,
-            "Session-Komprimierung ist in dieser Laufzeit nicht verfügbar."
+            "Verdichtet den Verlauf der laufenden Sitzung: ältere Nachrichten werden zusammengefasst, die neuesten bleiben wörtlich."
         );
         Ok(())
-    }
-
-    #[test]
-    fn compact_unavailable_output_is_explicit_and_renderable() {
-        assert_eq!(
-            compact_unavailable_output().text,
-            crate::compact::COMPACT_HINT
-        );
     }
 
     #[test]

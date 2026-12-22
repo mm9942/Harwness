@@ -68,7 +68,7 @@ Open decisions include actor mapping at admission, reservation accounting, provi
 
 ## Local team walkthrough
 
-The [Linux CLI](../../../harw-cli/src/personal_uia_team.rs) and [contribution ledger](../../../harw-plan-bridge/src/team_contribution.rs) at `2829e87c` implement part of C-B. An owner names two instances, publishes a specific file and asks the local coordinator to verify the shared copy. A `verified` receipt proves that its bytes matched the approved digest and limit. Neither assistant gets a message or runs a model. The recipient makes no decision, produces no review and gains no access to private files, memories or conversations. The command creates no `WorkId` and leaves the plan step unchanged. Recipient admission, delegated work and result delivery in C2–C6 remain proposals. This walkthrough describes source behavior and makes no runtime acceptance claim.
+The [Linux CLI](../../../harw-cli/src/personal_uia_team.rs) and [contribution ledger](../../../harw-plan-bridge/src/team_contribution.rs) at `2829e87c` implement part of C-B. An owner names two instances, publishes a specific file and asks the local coordinator to verify the shared copy. A `verified` receipt proves that its bytes matched the approved digest and limit. Neither assistant gets a message or runs a model. The recipient makes no decision, produces no review and gains no access to private files, memories or conversations. `contribute` admits one durable background job, returns `status.state=admitted` with `work_id` and `worker`, and leaves the plan step unchanged. Recipient admission, delegated work and result delivery in C2–C6 remain proposals. This walkthrough describes source behavior and makes no runtime acceptance claim.
 
 ### Select the pair and an existing step
 
@@ -173,6 +173,8 @@ harw --json uia team --device "$device" contribute --spec "$d/request.json"
 harw --json uia team --device "$device" receipt --spec "$d/request.json"
 ```
 
+`contribute` returns `status.state=admitted`, a `work_id` and `worker=started` or `worker=not_started`. The check runs in the background. Repeat `receipt` until `status.state` is `verified` or `failed`; before that it shows `admitted` or `pending`. If the worker was not started, repeat the exact `contribute`: it resumes a job that has not started and never repeats a started read.
+
 On success, compare the receipt's `request` with the submitted request. `intent` commits to that request. `status.state` is `verified` and `status.evidence` contains the published digest and byte count. The ledger charges 12 bytes while `reserved_bytes` retains the original 64. A missing or mismatched copy can consume the attempt as `failed`. Inspect `status.state` even when the CLI exits successfully.
 
 ### Cancel before reservation
@@ -182,13 +184,16 @@ harw --json uia team --device "$device" cancel --grant "$d/grant.json" --spec "$
 harw --json uia team --device "$device" receipt --spec "$d/request.json"
 ```
 
-Cancellation needs the exact current grant and request. It can succeed before publication. It competes with reservation under one lock. Success records `status.state=cancelled_before_dispatch` with `reserved_bytes=0`. An exact authorized replay returns that receipt without reading evidence. For an existing `pending`, `failed` or `verified` contribution, cancellation reports `contribution already admitted, check the exact receipt` and preserves the charge.
+Cancellation needs the exact current grant and request. It can succeed before publication. It competes with reservation under one lock. Success records `status.state=cancelled_before_dispatch` with `reserved_bytes=0`. An exact authorized replay returns that receipt without reading evidence.
+
+Cancellation also stops an admitted job. `status.state=cancelled` with `started=false` releases the reservation, while `started=true` keeps the full charge. For a `verified` or `failed` contribution, or an older `pending` entry without a job, cancellation reports `contribution already admitted, check the exact receipt` and preserves the charge.
 
 ### Recover from a timeout or revoke
 
-- After contention or a lost `contribute` or `cancel` reply, restore `device` and `d` if needed and run only the `receipt` command above with the original request. It observes one authorized snapshot without starting work. A `null` snapshot can race with admission. Only `cancelled_before_dispatch` confirms cancellation. Never change the occurrence to retry an uncertain effect. An exact authorized replay returns the recorded state. Changed inputs for an occupied occurrence conflict or lose authorization.
+- After contention or a lost `contribute` or `cancel` reply, restore `device` and `d` if needed and run only the `receipt` command above with the original request. It observes one authorized snapshot without starting work. A `null` snapshot can race with admission. `cancelled_before_dispatch`, or `cancelled` with `started=false`, confirms that nothing was read. Never change the occurrence to retry an uncertain effect. An exact authorized replay returns the recorded state. Changed inputs for an occupied occurrence conflict or lose authorization.
 - Active grants must be unexpired both at admission and just before commit. If the deadline check before committing the reservation fails, there is no new entry. A failed check after reservation blocks dispatch and leaves `pending`. Expiry during the read or before the result commits can also leave `pending` even if the bytes were read. Both `pending` and `failed` charge all 64 bytes here. A new grant cannot resume or refund that attempt.
-- A result or cancellation can commit before its reply is withheld at expiry. Expired, revoked or replaced grants block lookup with the old request. After a coordinator restart, only `receipt` accepts the original earlier epoch, still subject to current identity, catalog, plan and grant checks. Keep unresolved outcomes explicit.
+- A result or cancellation can commit before its reply is withheld at expiry. Expired, revoked or replaced grants block lookup with the old request. After a coordinator restart, `receipt` and the cancellation of an already admitted contribution accept the original earlier epoch, while starting work does not. Both stay subject to current identity, catalog, plan and grant checks. Keep unresolved outcomes explicit.
+- An older `harw` binary cannot read a ledger that contains `admitted` or `cancelled` entries. Do not return to an older version with such a ledger.
 - To revoke revision 1, review the prepared replacement first. The current owner can revoke even after expiry if the other checks still hold. Revocation prevents further use of that grant. It preserves prior charges and published evidence.
 
 ```bash

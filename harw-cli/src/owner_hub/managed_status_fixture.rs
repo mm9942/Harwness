@@ -53,7 +53,8 @@ impl FixtureSelection<'_> {
         };
         let selected = config
             .select(&context, self.node, self.process_pin, &mut BTreeSet::new())
-            .await?;
+            .await
+            .map_err(|refusal| refusal.message)?;
         Ok((selected.link, selected.status))
     }
 }

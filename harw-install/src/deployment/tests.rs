@@ -242,8 +242,17 @@ fn test_every_deploy_file_is_embedded_byte_identically() -> TestResult {
     walk(&root, &root.join("deploy"), &mut on_disk)?;
     // deploy/site/ holds website-gateway reference files (nginx, service unit,
     // policy), not installer assets: AssetKind and the systemd/ placement
-    // rules would reject them, so they are intentionally not embedded.
-    on_disk.retain(|p| !p.starts_with("deploy/site/"));
+    // rules would reject them, so they are intentionally not embedded. The
+    // owner-profile and isolated-launchers templates are rendered and installed
+    // only by their own scripts/provision-*.py, and deploy/embedded/ holds the
+    // install files harw-agent-compiler generates per transport profile.
+    let separate = [
+        "deploy/site/",
+        "deploy/owner-profile/",
+        "deploy/isolated-launchers/",
+        "deploy/embedded/",
+    ];
+    on_disk.retain(|p| !separate.iter().any(|dir| p.starts_with(dir)));
 
     let embedded: BTreeSet<String> = DEPLOYMENT_ASSETS
         .iter()
@@ -1268,6 +1277,8 @@ fn test_every_dod_and_infra_service_sets_the_common_hardening() -> TestResult {
             ("ProtectSystem", "strict"),
             ("PrivateTmp", "yes"),
             ("ProtectHome", "yes"),
+            ("LogRateLimitIntervalSec", "600"),
+            ("LogRateLimitBurst", "300"),
         ] {
             assert_eq!(
                 unit.last_value("Service", key),
@@ -1288,6 +1299,41 @@ fn test_every_dod_and_infra_service_sets_the_common_hardening() -> TestResult {
             "{}: must state its bounding set explicitly",
             asset.path
         );
+    }
+    Ok(())
+}
+
+/// The units outside `deploy/systemd/` are not embedded here, so the hardening
+/// test above does not see them.
+#[test]
+fn test_every_separate_service_limits_its_journal_lines() -> TestResult {
+    let root = repo_root();
+    let mut files = BTreeSet::new();
+    for dir in [
+        "deploy/site",
+        "deploy/owner-profile",
+        "deploy/isolated-launchers",
+        "deploy/embedded",
+        ".dev/systemd",
+        "mobile/dod-relay",
+    ] {
+        walk(&root, &root.join(dir), &mut files)?;
+    }
+    files.retain(|path| path.ends_with(".service"));
+    assert!(!files.is_empty(), "no separate service units found");
+    for path in files {
+        let text = fs::read_to_string(root.join(&path)).map_err(ctx("read service unit"))?;
+        let unit = parse_unit(&text);
+        for (key, value) in [
+            ("LogRateLimitIntervalSec", "30s"),
+            ("LogRateLimitBurst", "500"),
+        ] {
+            assert_eq!(
+                unit.last_value("Service", key),
+                Some(value),
+                "{path}: {key}"
+            );
+        }
     }
     Ok(())
 }

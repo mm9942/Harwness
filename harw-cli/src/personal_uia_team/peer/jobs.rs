@@ -84,6 +84,10 @@ impl JobAdmissionPolicy for Policy {
 
 fn admit(journal: &Journal, index: usize, jobs: Arc<JobStore>) -> TeamResult<StoredJob> {
     let row = journal.entry(index)?;
+    // Model work belongs to the local ledger. A remote peer only compares.
+    if row.grant.request.work.is_some() {
+        return Err(TeamError::Denied);
+    }
     let tenant = row
         .grant
         .request
@@ -393,6 +397,8 @@ pub(super) fn handle(
     if row.side != Side::Recipient
         || !current()
         || (row.revoked && local_stop.is_none())
+        // Refused ahead of the reservation as well, see `admit`.
+        || (action == Action::Admit && row.grant.request.work.is_some())
         || (local_stop.is_some() && action != Action::Cancel)
         || (action == Action::Cancel && local_stop.is_none() && !row.grant.allow_origin_cancel)
         || (row.cancel_requested

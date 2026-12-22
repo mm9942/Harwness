@@ -9,7 +9,7 @@ use harw_protocol::session_wire::{
 };
 use harw_session_client::hosted_state_word;
 
-use super::{RemoteHarwness, RemoteSession, session_error};
+use super::{RemoteHarwness, RemoteSession, renewal, session_error};
 use crate::remote_error::call_error;
 use crate::{
     Mode, ReasoningEffort, RemoteCallErrorKind, RemoteSessionRef, Result, SdkError, SessionRowV1,
@@ -85,7 +85,7 @@ impl RemoteHarwness {
         }
         let session_id = session.id().to_core()?;
         let row = self
-            .port
+            .port()
             .rename(RenameParams {
                 session_id: session_id.clone(),
                 title: title.to_owned(),
@@ -129,7 +129,7 @@ impl RemoteHarwness {
                 "must be non-empty and at most 128 bytes",
             ));
         }
-        self.port
+        self.port()
             .set_existing_project(SetProjectParams {
                 session_id: session.id().to_core()?,
                 project_key: workspace_key.to_owned(),
@@ -169,7 +169,7 @@ impl RemoteSession {
             session_id: self.wire_id.clone(),
             mode: mode.to_core().as_str().to_owned(),
         });
-        let port = self.port.clone();
+        let port = renewal::current(&self.link);
         let origin = self.origin.clone();
         async move {
             port.set_mode(params?)
@@ -191,7 +191,7 @@ impl RemoteSession {
     /// after a transport failure the outcome is unknown.
     pub fn set_model(&self, model: &str) -> impl Future<Output = Result<()>> + Send + use<> {
         let params = self.model_params(model);
-        let port = self.port.clone();
+        let port = renewal::current(&self.link);
         let origin = self.origin.clone();
         async move {
             port.set_model(params?)
@@ -203,9 +203,7 @@ impl RemoteSession {
     fn model_params(&self, model: &str) -> Result<SetModelParams> {
         self.require_control()?;
         let model = model.trim();
-        if model.is_empty()
-            || model.len() > MAX_MODEL_BYTES
-            || model.chars().any(char::is_control)
+        if model.is_empty() || model.len() > MAX_MODEL_BYTES || model.chars().any(char::is_control)
         {
             return Err(SdkError::invalid(
                 "model",
@@ -236,7 +234,7 @@ impl RemoteSession {
             session_id: self.wire_id.clone(),
             effort: effort.to_core().to_string(),
         });
-        let port = self.port.clone();
+        let port = renewal::current(&self.link);
         let origin = self.origin.clone();
         async move {
             port.set_effort(params?)

@@ -433,7 +433,7 @@ fn run_spec() -> ToolSpec {
     })
 }
 
-harw_tools::tool_provider! {
+harw_tools::tool_provider_core! {
     impl for ContainerToolProvider as provider, parallel_safe: [CONTAINER_IMAGES_TOOL] {
         CONTAINER_IMAGES_TOOL => {
             spec: images_spec(),
@@ -445,6 +445,38 @@ harw_tools::tool_provider! {
             permission: Permission::ManageContainers,
             executor: ContainerToolExecutor { kind: Kind::Run, shared: Arc::clone(&provider.shared) },
         },
+    }
+}
+
+// Hand-written because the generated impl cannot carry authored model help.
+impl harw_extension_api::contributors::ToolProvider for ContainerToolProvider {
+    fn tools(&self) -> Vec<ToolSpec> {
+        self.tool_specs()
+    }
+
+    fn model_tool_spec(&self, name: &ToolName) -> Option<ToolSpec> {
+        // Authored help only; the callable contract stays that of the full spec.
+        let help = match name.as_str() {
+            CONTAINER_RUN_TOOL => {
+                "Runs argv (no shell) in a hardened rootless Podman container from a container.images alias: no network, read-only rootfs, no capabilities, profile resource limits, workspace at /workspace (read-only in 'hermetic', writable in 'build'). Isolation is verified while running; a violation kills it. Returns exit_code, stdout, stderr, truncated, timed_out, readback. Requires user approval."
+            }
+            _ => return None,
+        };
+        let mut spec = self
+            .tool_specs()
+            .into_iter()
+            .find(|spec| spec.name() == name.as_str())?;
+        let ToolSpec::Function(function) = &mut spec;
+        function.description = help.to_owned();
+        Some(spec)
+    }
+
+    fn executor(&self, name: &ToolName) -> Option<std::sync::Arc<dyn harw_tools::ToolExecutor>> {
+        self.tool_executor(name.as_str())
+    }
+
+    fn parallel_safe(&self, name: &ToolName) -> bool {
+        ContainerToolProvider::tool_parallel_safe(name.as_str())
     }
 }
 
@@ -553,6 +585,30 @@ mod tests {
         assert!(!ContainerToolProvider::tool_parallel_safe(
             CONTAINER_RUN_TOOL
         ));
+    }
+
+    #[test]
+    fn authored_run_help_is_concise_and_keeps_the_callable_contract() -> TestResult {
+        let provider = provider(Arc::new(FakeEngine::default()))?;
+        let full = provider
+            .tools()
+            .into_iter()
+            .find(|spec| spec.name() == CONTAINER_RUN_TOOL)
+            .ok_or("run spec")?;
+        let projected = provider
+            .model_tool_spec(&ToolName::new(CONTAINER_RUN_TOOL))
+            .ok_or("authored projection")?;
+        harw_tools::model_schema::authored_model_spec(&full, projected.clone())?;
+        let (ToolSpec::Function(full), ToolSpec::Function(concise)) = (full, projected);
+        assert!(concise.description.len() < full.description.len());
+        assert!(concise.description.contains("no network"));
+        assert!(concise.description.contains("Requires user approval"));
+        assert!(
+            provider
+                .model_tool_spec(&ToolName::new(CONTAINER_IMAGES_TOOL))
+                .is_none()
+        );
+        Ok(())
     }
 
     #[test]

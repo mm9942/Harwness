@@ -410,18 +410,19 @@ fn quote_word(word: &str) -> String {
 
 /// Zeichen bzw. Zeichenfolgen, die einen Shell-Befehl als potenziell
 /// zusammengesetzt (mehrere Kommandos) markieren.
-const DANGEROUS_SHELL_MARKERS: [&str; 9] = [";", "&&", "||", "|", "`", "$(", ">", "<", "\n"];
+const DANGEROUS_SHELL_MARKERS: [&str; 7] = [";", "&", "|", "`", "$(", ">", "<"];
 
-/// Prüft, ob ein Befehl eines der gefährlichen Shell-Metazeichen enthält,
-/// oder ein Token token-endständig mit `&` abschließt (Hintergrundjob).
+/// Prüft, ob ein Befehl eines der gefährlichen Shell-Metazeichen oder einen
+/// Zeilenumbruch enthält.
+///
+/// `&` trennt Befehle auch ohne Leerzeichen (`git status x&rm y`) und zählt
+/// deshalb an jeder Stelle, ebenso in Anführungszeichen: im Zweifel wird
+/// gefragt.
 fn has_dangerous_shell_chars(command: &str) -> bool {
-    if DANGEROUS_SHELL_MARKERS
-        .iter()
-        .any(|marker| command.contains(marker))
-    {
-        return true;
-    }
-    command.split_whitespace().any(|token| token.ends_with('&'))
+    command.contains(['\n', '\r'])
+        || DANGEROUS_SHELL_MARKERS
+            .iter()
+            .any(|marker| command.contains(marker))
 }
 
 /// Liefert das erste, ungefährliche Teilstück eines Befehls (vor dem ersten
@@ -672,6 +673,32 @@ mod tests {
             result, None,
             "a dangerous compound command must never be allowed by a prefix rule"
         );
+    }
+
+    #[test]
+    fn test_evaluate_shell_ampersand_inside_a_token_is_never_allowed() {
+        let rules = AllowRuleSet::new();
+        rules.add(rule(
+            "shell.exec",
+            Some("git status"),
+            RuleDecision::Allow,
+            RuleScope::Session,
+        ));
+
+        for command in [
+            "git status x&rm y",
+            "git status&rm y",
+            "git status &rm y",
+            "git status &",
+            "git status\rrm y",
+        ] {
+            assert_eq!(
+                rules.evaluate("shell.exec", &json!({"command": command})),
+                None,
+                "{command:?}"
+            );
+            assert_eq!(derive_shell_rule(command), None, "{command:?}");
+        }
     }
 
     #[test]

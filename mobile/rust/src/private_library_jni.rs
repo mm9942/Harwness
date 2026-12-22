@@ -250,11 +250,13 @@ fn room_photo_preview(
     revision: u64,
     index: usize,
 ) -> Result<Zeroizing<Vec<u8>>, i64> {
+    // One call for both checks: id and lease must be of the same room.
+    let (room_id, lease) = chat.owner.room();
     let exact_room = || {
         if !chat.ops.active() || !owner.active() {
             return Err(LOCKED);
         }
-        let room = open_room(chat.owner.lease().as_ref(), chat.owner.room_id()).map_err(|_| {
+        let room = open_room(lease.as_ref(), &room_id).map_err(|_| {
             if chat.ops.active() {
                 UNAVAILABLE
             } else {

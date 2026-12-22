@@ -1,4 +1,6 @@
 //! One coordinator-local Persona history for the installed definition.
+pub(super) mod history;
+
 use std::{
     ffi::OsStr,
     fs::File,
@@ -7,6 +9,7 @@ use std::{
     path::Path,
 };
 
+use harw_agent_dsl::persona::AnniversaryPreference;
 use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, EntryType, OpenMode, ensure_private_regular,
     entry_type_at, open_beneath, same_file_at, write_atomic_at_with_outcome,
@@ -14,10 +17,14 @@ use harw_fsutil::{
 use harw_runtime::personal_persona::PersonalPersonaOverrides;
 use harw_session_host::{HostError, uia_catalog::PersonalUiaRecord};
 use harw_types::ContentDigest;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::learning::State;
 use crate::personal_uia_provision::open_private;
+
+pub(crate) use history::Page as HistoryPage;
+pub(super) use history::page as history_page;
 
 const MAX_HISTORY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HEAD_BYTES: usize = 1024;
@@ -30,6 +37,24 @@ pub(crate) struct Snapshot {
     pub(crate) fields: PersonalPersonaOverrides,
 }
 
+/// Who caused a revision. A restoration names its source revision instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Recorded {
+    OwnerEdit,
+    Import,
+    Learned,
+    LearnedRemoved,
+}
+
+/// One remote request without its content, so a repeated one finds its result.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RequestMark {
+    pub(super) id: ContentDigest,
+    pub(super) content: ContentDigest,
+}
+
 /// The exact reviewed transition stays with each immutable history entry.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,11 +62,40 @@ struct Revision {
     fields: PersonalPersonaOverrides,
     receipt: ContentDigest,
     restored_revision: Option<u64>,
+    /// Absent in revisions written before commit times were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recorded_at: Option<Timestamp>,
+    /// Absent in a restoration and in older entries, see [`history`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<Recorded>,
+    /// The complete wish at this revision, not a change. None means that the
+    /// owner never set one or withdrew it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anniversary: Option<AnniversaryPreference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<RequestMark>,
+}
+
+/// One reviewed owner change on its way into the history.
+pub(super) struct Transition {
+    pub(super) fields: PersonalPersonaOverrides,
+    pub(super) anniversary: Option<AnniversaryPreference>,
+    pub(super) receipt: ContentDigest,
+    pub(super) restored_revision: Option<u64>,
+    pub(super) source: Option<Recorded>,
+    pub(super) request: Option<RequestMark>,
+}
+
+/// The stored result of one remote request.
+pub(super) struct Committed {
+    pub(super) revision: u64,
+    pub(super) receipt: ContentDigest,
+    pub(super) content: ContentDigest,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Ledger {
+pub(super) struct Ledger {
     version: u8,
     scope: ContentDigest,
     entries: Vec<Revision>,
@@ -59,11 +113,11 @@ impl Ledger {
         }
     }
 
-    fn revision(&self) -> u64 {
+    pub(super) fn revision(&self) -> u64 {
         self.entries.len() as u64
     }
 
-    fn current(&self) -> Snapshot {
+    pub(super) fn current(&self) -> Snapshot {
         self.entries
             .last()
             .map_or_else(Snapshot::default, |entry| Snapshot {
@@ -75,11 +129,40 @@ impl Ledger {
             })
     }
 
-    fn valid_restore(&self, before: u64, source: u64, fields: &PersonalPersonaOverrides) -> bool {
-        source < before && self.fields_at(source).as_ref() == Some(fields)
+    fn valid_restore(
+        &self,
+        before: u64,
+        source: u64,
+        fields: &PersonalPersonaOverrides,
+        anniversary: Option<AnniversaryPreference>,
+    ) -> bool {
+        source < before
+            && self.fields_at(source).as_ref() == Some(fields)
+            && self.anniversary_at(source) == anniversary
     }
 
-    fn fields_at(&self, revision: u64) -> Option<PersonalPersonaOverrides> {
+    /// The wish is separate from the Persona fields, because no projection and
+    /// no model may receive it.
+    pub(super) fn anniversary_at(&self, revision: u64) -> Option<AnniversaryPreference> {
+        let index = usize::try_from(revision.checked_sub(1)?).ok()?;
+        self.entries.get(index)?.anniversary
+    }
+
+    pub(super) fn committed(&self, request: ContentDigest) -> Option<Committed> {
+        self.entries
+            .iter()
+            .zip(1_u64..)
+            .find_map(|(entry, revision)| {
+                let mark = entry.request.filter(|mark| mark.id == request)?;
+                Some(Committed {
+                    revision,
+                    receipt: entry.receipt,
+                    content: mark.content,
+                })
+            })
+    }
+
+    pub(super) fn fields_at(&self, revision: u64) -> Option<PersonalPersonaOverrides> {
         match revision {
             0 => Some(PersonalPersonaOverrides::default()),
             previous => self
@@ -146,7 +229,12 @@ impl Head {
 }
 
 pub(super) fn current(instance: &File, record: &PersonalUiaRecord) -> Result<Snapshot, HostError> {
-    Ok(read(instance, scope(record)?)?.current())
+    Ok(load(instance, record)?.current())
+}
+
+/// Read for the local owner. This can anchor or migrate an older journal.
+pub(super) fn load(instance: &File, record: &PersonalUiaRecord) -> Result<Ledger, HostError> {
+    read(instance, scope(record)?)
 }
 
 pub(super) fn load_learning(
@@ -163,15 +251,25 @@ pub(super) fn peek_learning(
     instance: &File,
     record: &PersonalUiaRecord,
 ) -> Result<(Snapshot, State), HostError> {
-    let scope = scope(record)?;
+    let ledger = peek(instance, record)?;
+    Ok((ledger.current(), ledger.learning))
+}
+
+/// The whole committed history under the same rule as [`peek_learning`].
+pub(super) fn peek(instance: &File, record: &PersonalUiaRecord) -> Result<Ledger, HostError> {
+    committed(instance, scope(record)?)?.ok_or_else(unavailable)
+}
+
+/// None means that only an explicit local read may adopt the stored data.
+fn committed(instance: &File, scope: ContentDigest) -> Result<Option<Ledger>, HostError> {
     let head = read_head(instance, scope)?;
     let ledger = match &head {
         Some(head) if head.journal != Some(Journal::Legacy) => read_committed(instance, head)?,
-        Some(_) => return Err(unavailable()),
+        Some(_) => return Ok(None),
         None => {
             require_no_alternates(instance, scope)?;
             if entry_type_at(instance.as_fd(), Path::new(&Journal::Legacy.name(scope)))?.is_some() {
-                return Err(unavailable());
+                return Ok(None);
             }
             Ledger::empty(scope)
         }
@@ -179,7 +277,7 @@ pub(super) fn peek_learning(
     if read_head(instance, scope)? != head {
         return Err(conflict());
     }
-    Ok((ledger.current(), ledger.learning))
+    Ok(Some(ledger))
 }
 
 /// Keep the reviewed Persona record stable through one bounded local check
@@ -192,35 +290,26 @@ pub(super) fn with_current_snapshot<T>(
 ) -> Result<T, HostError> {
     let scope = scope(record)?;
     let _lock = persona_lock(instance, false)?;
-    let ledger = match read_head(instance, scope)? {
-        Some(head) if head.journal != Some(Journal::Legacy) => read_committed(instance, &head)?,
-        Some(_) => return Err(conflict()),
-        None => {
-            require_no_alternates(instance, scope)?;
-            if entry_type_at(instance.as_fd(), Path::new(&Journal::Legacy.name(scope)))?.is_some() {
-                return Err(conflict());
-            }
-            Ledger::empty(scope)
-        }
-    };
+    let ledger = committed(instance, scope)?.ok_or_else(conflict)?;
     if ledger.current() != *expected {
         return Err(HostError::Revoked);
     }
     action()
 }
 
+#[cfg(test)]
 pub(super) fn fields_at(
     instance: &File,
     record: &PersonalUiaRecord,
     revision: u64,
 ) -> Result<PersonalPersonaOverrides, HostError> {
-    read(instance, scope(record)?)?
+    load(instance, record)?
         .fields_at(revision)
         .ok_or(HostError::NotFound)
 }
 
-/// Persist the complete candidate to the inactive slot before advancing
-/// the private head. The existing journal remains intact until publication.
+/// An owner edit or a restoration that leaves the anniversary wish alone.
+#[cfg(test)]
 pub(super) fn append(
     instance: &File,
     instance_path: &Path,
@@ -230,14 +319,53 @@ pub(super) fn append(
     receipt: ContentDigest,
     restored_revision: Option<u64>,
 ) -> Result<Snapshot, HostError> {
-    publish(instance, instance_path, record, |ledger| {
+    let anniversary = load(instance, record)?.anniversary_at(expected.revision);
+    append_transition(
+        instance,
+        instance_path,
+        record,
+        (expected, anniversary),
+        Transition {
+            fields,
+            anniversary,
+            receipt,
+            restored_revision,
+            source: restored_revision.is_none().then_some(Recorded::OwnerEdit),
+            request: None,
+        },
+        &|| true,
+    )
+}
+
+/// Persist the complete candidate to the inactive slot before advancing
+/// the private head. The existing journal remains intact until publication.
+/// `expected` is the reviewed revision with its anniversary wish.
+pub(super) fn append_transition(
+    instance: &File,
+    instance_path: &Path,
+    record: &PersonalUiaRecord,
+    (expected, expected_anniversary): (&Snapshot, Option<AnniversaryPreference>),
+    transition: Transition,
+    live: &dyn Fn() -> bool,
+) -> Result<Snapshot, HostError> {
+    publish_checked(instance, instance_path, record, live, |ledger| {
+        let Transition {
+            fields,
+            anniversary,
+            receipt,
+            restored_revision,
+            source,
+            request,
+        } = transition;
         if ledger.current() != *expected
-            || (restored_revision.is_none() && fields == expected.fields)
-        {
-            return Err(conflict());
-        }
-        if restored_revision
-            .is_some_and(|source| !ledger.valid_restore(expected.revision, source, &fields))
+            || ledger.anniversary_at(expected.revision) != expected_anniversary
+            || request.is_some_and(|mark| ledger.committed(mark.id).is_some())
+            || match restored_revision {
+                None => fields == expected.fields && anniversary == expected_anniversary,
+                Some(source) => {
+                    !ledger.valid_restore(expected.revision, source, &fields, anniversary)
+                }
+            }
         {
             return Err(conflict());
         }
@@ -250,6 +378,10 @@ pub(super) fn append(
             fields,
             receipt,
             restored_revision,
+            recorded_at: Some(Timestamp::now()),
+            source,
+            anniversary,
+            request,
         });
         Ok(())
     })
@@ -299,25 +431,29 @@ pub(super) fn commit_learning_guarded(
         }
         state.generation = state.generation.checked_add(1).ok_or_else(conflict)?;
         if fields != expected.fields {
+            let learned = fields
+                .preferences()
+                .iter()
+                .any(|row| !expected.fields.preferences().contains(row));
+            let anniversary = ledger.anniversary_at(expected.revision);
             state.record_version(ledger.revision() + 1, fields.preferences())?;
             ledger.entries.push(Revision {
                 fields,
                 receipt,
                 restored_revision: None,
+                recorded_at: Some(Timestamp::now()),
+                source: Some(if learned {
+                    Recorded::Learned
+                } else {
+                    Recorded::LearnedRemoved
+                }),
+                anniversary,
+                request: None,
             });
         }
         ledger.learning = state;
         Ok(())
     })
-}
-
-fn publish(
-    instance: &File,
-    instance_path: &Path,
-    record: &PersonalUiaRecord,
-    change: impl FnOnce(&mut Ledger) -> Result<(), HostError>,
-) -> Result<Snapshot, HostError> {
-    publish_checked(instance, instance_path, record, &|| true, change)
 }
 
 fn publish_checked(
@@ -476,7 +612,7 @@ fn decode_ledger(scope: ContentDigest, bytes: &[u8]) -> Result<Ledger, HostError
                 .fields
                 .clone()
                 .with_preferences(ledger.learning.at(before as u64 + 1));
-            !ledger.valid_restore(before as u64, source, &restored)
+            !ledger.valid_restore(before as u64, source, &restored, entry.anniversary)
         }) {
             return Err(unavailable());
         }

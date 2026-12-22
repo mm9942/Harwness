@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { appendPart, directory, readPage, readReply } from "../assistant";
+import { appendPart, directory, readLifecycle, readPage, readReply } from "../assistant";
 import { callAssistant, findRoute } from "../webClient";
 
 const token = "a".repeat(64);
@@ -40,6 +40,33 @@ describe("authenticated personal browser client", () => {
     expect(await callAssistant({ action: "history" }, token, token, signal)).toEqual({ state: "withdrawn" });
     expect(await callAssistant({ action: "history" }, token, token, signal)).toEqual({ state: "unsupported" });
     expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns a summary as its three navigation fields, never as a session", () => {
+    for (const unread of [null, 0, 3]) {
+      const summary = { name: "Ada", unread, valid_ms: 900_000 };
+      expect(readReply({ state: "summary", ...summary, csrf: token, selection: token }))
+        .toEqual({ state: "unsupported", summary });
+    }
+    const unselected = { name: null, unread: null, valid_ms: 0 };
+    expect(readReply({ state: "summary", ...unselected })).toEqual({ state: "unsupported", summary: unselected });
+  });
+
+  it("drops an invalid or misplaced summary", () => {
+    const summary = { name: "Ada", unread: 1, valid_ms: 1_000 };
+    for (const wrong of [
+      { name: "" }, { name: undefined }, { name: null }, { unread: -1 }, { unread: 1.5 }, { unread: undefined },
+      { valid_ms: -1 }, { valid_ms: 900_001 }, { valid_ms: undefined },
+    ]) {
+      expect(readReply({ state: "summary", ...summary, ...wrong })).toEqual({ state: "unsupported" });
+    }
+    expect(readReply({ state: "busy", summary })).toEqual({ state: "unsupported" });
+  });
+
+  it("reports the unknown summary command of an older gateway as a plain failure", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 400 })));
+    expect(await callAssistant({ action: "summary" }, "bootstrap", null, new AbortController().signal))
+      .toEqual({ state: "offline" });
   });
 
   it("requires a coherent selection and distinguishes two identically named entries", () => {
@@ -88,6 +115,32 @@ describe("authenticated personal browser client", () => {
     expect(() => directory({ items: [{ choice: token, view: {
       ...approved, unread: null, capabilities: ["discover"],
     } }] })).toThrow();
+  });
+
+  it("keeps a grant until revoked and a timed grant beyond one day", () => {
+    const approved = { ...view, grant_ms: 251_000_000_000_000,
+      grant_expires_at: "9999-12-30T22:00:00.999999999Z", grant_until_revoked: true };
+    const grant = { ...session, view: approved, permissions_supported: true };
+    expect(readReply(grant)).toEqual(grant);
+    const timed = { ...grant, view: { ...view, grant_ms: 172_800_000, grant_expires_at: "2030-01-03T10:00:00Z" } };
+    expect(readReply(timed)).toEqual(timed);
+    expect(readReply({ ...grant, view: { ...approved, grant_until_revoked: false } }).state).toBe("unsupported");
+    expect(readReply({ ...grant, view: { ...approved, grant_ms: 2 ** 53 } }).state).toBe("unsupported");
+    expect(readReply({ ...session, view: { ...view, grant_until_revoked: true } }).state).toBe("unsupported");
+  });
+
+  it("reads the work state separately and never guesses an unreported one", () => {
+    const state = { paused: true, review: token };
+    const work = { paused: false, review: "b".repeat(64) };
+    expect(readLifecycle({ ...state, work })).toEqual({ ...state, work });
+    expect(readLifecycle({ ...state, work: null })).toEqual({ ...state, work: null });
+    expect(readLifecycle(state)).toEqual({ ...state, work: null });
+    for (const wrong of [
+      { paused: "yes" }, { review: "x" }, { work: true }, { work: { paused: false } },
+      { work: { ...work, paused: null } }, { work: { ...work, review: token } },
+    ]) {
+      expect(() => readLifecycle({ ...state, work, ...wrong })).toThrow();
+    }
   });
 
   it("appends only a correlated continuation and never guesses through a gap", () => {

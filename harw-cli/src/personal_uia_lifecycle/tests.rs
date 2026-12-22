@@ -119,3 +119,99 @@ fn transfer_excludes_even_a_same_process_writer_and_rechecks_file_identity() -> 
     assert_eq!(fs::read(&transcript)?, b"firstsecond");
     Ok(())
 }
+
+#[test]
+fn new_work_has_its_own_commands_beside_the_whole_instance_switch() -> TestResult {
+    use clap::Parser as _;
+    for (name, expected) in [
+        ("pause-work", Some(true)),
+        ("resume-work", Some(false)),
+        ("pause", None),
+        ("resume", None),
+    ] {
+        let invocation = [
+            "harw",
+            "uia",
+            "lifecycle",
+            name,
+            "--device",
+            "original-device",
+            "--instance",
+            "assistant-1",
+        ];
+        assert!(crate::cli::Cli::try_parse_from(&invocation[..6]).is_err());
+        let cli = crate::cli::Cli::try_parse_from(
+            invocation.into_iter().chain(["--confirm", "reviewed"]),
+        )?;
+        let Some(crate::cli::Command::Uia {
+            action: crate::cli::UiaAction::Lifecycle(args),
+        }) = cli.command
+        else {
+            return Err("wrong command".into());
+        };
+        assert_eq!(args.operation.work_paused(), expected);
+        let (selected, confirm) = args.operation.selection().ok_or("missing selection")?;
+        assert_eq!(selected.device, "original-device");
+        assert_eq!(selected.instance, "assistant-1");
+        assert_eq!(confirm, Some("reviewed"));
+    }
+    Ok(())
+}
+
+fn retire_args(extra: &[&str]) -> Result<RetireArgs, Box<dyn std::error::Error>> {
+    use clap::Parser as _;
+    let base = [
+        "harw",
+        "uia",
+        "lifecycle",
+        "retire",
+        "--device",
+        "original-device",
+        "--instance",
+        "assistant-1",
+    ];
+    let cli = crate::cli::Cli::try_parse_from([&base[..], extra].concat())?;
+    let Some(crate::cli::Command::Uia {
+        action: crate::cli::UiaAction::Lifecycle(args),
+    }) = cli.command
+    else {
+        return Err("wrong command".into());
+    };
+    assert_eq!(args.operation.work_paused(), None);
+    let (selected, _) = args.operation.selection().ok_or("missing selection")?;
+    assert_eq!(selected.device, "original-device");
+    assert_eq!(selected.instance, "assistant-1");
+    match args.operation {
+        Operation::Retire(args) => Ok(args),
+        _ => Err("wrong operation".into()),
+    }
+}
+
+#[test]
+fn retire_takes_a_default_and_decisions_for_single_work_items() -> TestResult {
+    let plain = retire_args(&["--confirm", "reviewed"])?;
+    assert_eq!(plain.change.confirm.as_deref(), Some("reviewed"));
+    assert_eq!(plain.choices()?, RetirementChoices::default());
+
+    let choices = retire_args(&[
+        "--open-work",
+        "keep",
+        "--settle-work",
+        "one",
+        "--settle-work",
+        "two",
+        "--keep-work",
+        "three",
+    ])?
+    .choices()?;
+    assert_eq!(choices.open_work, Some(OpenWork::Keep));
+    assert_eq!(choices.decisions.len(), 3);
+    assert_eq!(choices.decisions["one"], OpenWork::Settle);
+    assert_eq!(choices.decisions["two"], OpenWork::Settle);
+    assert_eq!(choices.decisions["three"], OpenWork::Keep);
+
+    let both = retire_args(&["--settle-work", "one", "--keep-work", "one"])?;
+    assert!(both.choices().is_err());
+    assert!(retire_args(&["--open-work", "delete"]).is_err());
+    Ok(())
+}

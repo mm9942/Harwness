@@ -34,6 +34,11 @@ fn example() -> Snapshot {
         sensor: Some("exec".into()),
         record_digest: Some(ticket.record_digest.clone()),
         containment: None,
+        attribution: Some(FindingAttribution {
+            uid: Some(1001),
+            process: None,
+            cgroup: None,
+        }),
     });
     snapshot.inbox = Some(InboxPage {
         owner_epoch: ticket.owner_epoch.clone(),
@@ -141,6 +146,7 @@ fn assignment_only_queries_are_closed_and_never_expose_unrelated_state()
     assert_eq!(only.assignments, source.assignments);
     assert_eq!(only.findings.len(), 1);
     assert!(only.findings[0].summary.is_empty());
+    assert_eq!(only.findings[0].attribution, None);
     assert_eq!(only.warden, WardenState::Unknown);
     let inbox = only.inbox.as_ref().unwrap();
     assert!(inbox.answer_scope.is_none());

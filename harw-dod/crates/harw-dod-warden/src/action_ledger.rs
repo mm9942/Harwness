@@ -70,7 +70,9 @@ pub const ACTION_LEDGER_FILE: &str = "actions.v2.log";
 const FREEZE_RECEIPT_LIMIT: usize = 1024;
 
 // Keep the query path bounded independently of unrelated ledger traffic.
-const MAX_RECEIPT_EVIDENCE: usize = 1024;
+// 256 retained approvals x 5 actions x 2 rows (attempt and terminal) of the
+// Escalator journal. An evicted row reads as unknown.
+const MAX_RECEIPT_EVIDENCE: usize = 2560;
 const ESCALATOR_PROOF_KEY: &str = "escalator";
 
 /// Domain-Separator der Hash-Kette.
@@ -679,7 +681,11 @@ fn is_receipt_evidence(entry: &LedgerEntry) -> bool {
         if key_id.as_str() == ESCALATOR_PROOF_KEY)
         && matches!(
             entry.action,
-            WardenAction::FreezeCgroup { .. } | WardenAction::ThawCgroup { .. }
+            WardenAction::FreezeCgroup { .. }
+                | WardenAction::ThawCgroup { .. }
+                | WardenAction::IsolateNetwork { .. }
+                | WardenAction::LiftIsolation { .. }
+                | WardenAction::KillProcessTree { .. }
         )
         && matches!(
             entry.event,
@@ -817,13 +823,16 @@ fn parse_line(line: &[u8], prev: &[u8; 32]) -> Option<([u8; 32], LedgerRecord)> 
 #[cfg(test)]
 mod tests {
     use super::{
-        ACTION_LEDGER_FILE, ActionLedger, LedgerEntry, LedgerEvent, LedgerOrigin, genesis_hash,
-        read_verified,
+        ACTION_LEDGER_FILE, ActionLedger, LedgerEntry, LedgerEvent, LedgerOrigin,
+        containment_terminal, genesis_hash, is_receipt_evidence, read_verified,
     };
     use crate::error::WardenError;
     use crate::test_support::{TestResult, ctx};
-    use harw_dod_warden_proto::{CgroupKernelId, CgroupTarget, WardenAction};
-    use harw_types::{CgroupId, FindingId};
+    use harw_dod_warden_proto::{
+        AuthorizationBody, CgroupKernelId, CgroupTarget, EscalationStage, FreezeReceipt, KeyId,
+        WardenAction,
+    };
+    use harw_types::{ApprovalActor, CgroupId, FindingId};
     use jiff::Timestamp;
 
     fn entry(event: LedgerEvent) -> TestResult<LedgerEntry> {
@@ -914,6 +923,181 @@ mod tests {
             .map_err(ctx("different exact expiry"))?;
         assert_eq!(different, FreezeReceipt::Unknown);
         assert_eq!(reopened.next_seq().map_err(ctx("read-only sequence"))?, 2);
+        Ok(())
+    }
+
+    // Isolate, lift and kill of the same cgroup.
+    fn untimed_actions() -> TestResult<[WardenAction; 3]> {
+        let cgroup = CgroupId::try_from_str("harw.slice/job-1").map_err(ctx("cgroup"))?;
+        Ok([
+            WardenAction::IsolateNetwork {
+                cgroup: cgroup.clone(),
+            },
+            WardenAction::LiftIsolation {
+                cgroup: cgroup.clone(),
+            },
+            WardenAction::KillProcessTree { cgroup },
+        ])
+    }
+
+    fn untimed_body(action: &WardenAction) -> TestResult<AuthorizationBody> {
+        Ok(AuthorizationBody {
+            finding_id: FindingId::try_from_str("finding-1").map_err(ctx("finding"))?,
+            approver: ApprovalActor::Operator {
+                id: "operator-1".to_owned(),
+            },
+            action: action.clone(),
+            stage: EscalationStage::Escalated,
+            target: CgroupTarget::new(
+                action.cgroup().clone(),
+                CgroupKernelId::new(42).map_err(ctx("kid"))?,
+                at(1)?,
+            ),
+            hold_secs: None,
+            irreversible_ack: action.requires_irreversible_ack(),
+            nonce: [4; 16],
+            issued_at: at(2)?,
+            expires_at: at(17)?,
+        })
+    }
+
+    fn signed_row(
+        event: LedgerEvent,
+        body: &AuthorizationBody,
+        key_id: &str,
+    ) -> TestResult<LedgerEntry> {
+        Ok(LedgerEntry {
+            event,
+            action: body.action.clone(),
+            target: body.target.clone(),
+            origin: LedgerOrigin::Authorization {
+                finding_id: body.finding_id.clone(),
+                approver: body.approver.clone(),
+                key_id: KeyId::new(key_id).map_err(ctx("key id"))?,
+                nonce: crate::hex::encode(&body.nonce),
+                stage: body.stage,
+                issued_at: body.issued_at,
+                expires_at: body.expires_at,
+                hold_secs: body.hold_secs,
+                irreversible_ack: body.irreversible_ack,
+            },
+            displaced_hold: None,
+        })
+    }
+
+    fn append_rows(
+        ledger: &ActionLedger,
+        body: &AuthorizationBody,
+        key_id: &str,
+        events: &[LedgerEvent],
+    ) -> TestResult {
+        for event in events {
+            ledger
+                .append(at(3)?, &signed_row(*event, body, key_id)?)
+                .map_err(ctx("append row"))?;
+        }
+        Ok(())
+    }
+
+    fn receipt(ledger: &ActionLedger, body: &AuthorizationBody) -> TestResult<FreezeReceipt> {
+        ledger.freeze_receipt(body).map_err(ctx("receipt"))
+    }
+
+    #[test]
+    fn test_isolate_lift_and_kill_receipts_survive_a_restart_and_write_nothing() -> TestResult {
+        for action in untimed_actions()? {
+            let body = untimed_body(&action)?;
+            for (terminal, recorded) in [
+                (LedgerEvent::Executed, FreezeReceipt::Executed),
+                (LedgerEvent::Failed, FreezeReceipt::Failed),
+            ] {
+                let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+                let initial = ActionLedger::open(dir.path()).map_err(ctx("open"))?;
+                append_rows(&initial, &body, "escalator", &[LedgerEvent::Attempt])?;
+                assert_eq!(receipt(&initial, &body)?, FreezeReceipt::Unknown);
+                append_rows(&initial, &body, "escalator", &[terminal])?;
+                assert_eq!(receipt(&initial, &body)?, recorded);
+                drop(initial);
+
+                let reopened = ActionLedger::open(dir.path()).map_err(ctx("reopen"))?;
+                assert_eq!(receipt(&reopened, &body)?, recorded);
+                assert_eq!(receipt(&reopened, &body)?, recorded);
+                assert_eq!(reopened.next_seq().map_err(ctx("read-only sequence"))?, 2);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_mismatched_isolate_lift_and_kill_receipts_stay_unknown() -> TestResult {
+        for action in untimed_actions()? {
+            let body = untimed_body(&action)?;
+            let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+            let ledger = ActionLedger::open(dir.path()).map_err(ctx("open"))?;
+            append_rows(
+                &ledger,
+                &body,
+                "escalator",
+                &[LedgerEvent::Attempt, LedgerEvent::Executed],
+            )?;
+            assert_eq!(receipt(&ledger, &body)?, FreezeReceipt::Executed);
+
+            let mut nonce = body.clone();
+            nonce.nonce = [5; 16];
+            let mut expiry = body.clone();
+            expiry.expires_at = at(16)?;
+            let mut approver = body.clone();
+            approver.approver = ApprovalActor::Operator {
+                id: "operator-2".to_owned(),
+            };
+            let mut finding = body.clone();
+            finding.finding_id = FindingId::try_from_str("finding-2").map_err(ctx("finding"))?;
+            let mut kernel = body.clone();
+            kernel.target.kernel_id = CgroupKernelId::new(43).map_err(ctx("kid"))?;
+            let mut ack = body.clone();
+            ack.irreversible_ack = !ack.irreversible_ack;
+            let mut different = vec![nonce, expiry, approver, finding, kernel, ack];
+            for other in untimed_actions()? {
+                if other != action {
+                    let mut changed = body.clone();
+                    changed.action = other;
+                    different.push(changed);
+                }
+            }
+            for changed in &different {
+                assert_eq!(receipt(&ledger, changed)?, FreezeReceipt::Unknown);
+            }
+
+            // Two terminal rows of one request contradict each other.
+            append_rows(&ledger, &body, "escalator", &[LedgerEvent::Failed])?;
+            assert_eq!(receipt(&ledger, &body)?, FreezeReceipt::Unknown);
+
+            let foreign_dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+            let foreign = ActionLedger::open(foreign_dir.path()).map_err(ctx("open"))?;
+            append_rows(
+                &foreign,
+                &body,
+                "k-new",
+                &[LedgerEvent::Attempt, LedgerEvent::Executed],
+            )?;
+            assert_eq!(receipt(&foreign, &body)?, FreezeReceipt::Unknown);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_untimed_receipts_never_become_containment_evidence() -> TestResult {
+        for action in untimed_actions()? {
+            let row = signed_row(LedgerEvent::Executed, &untimed_body(&action)?, "escalator")?;
+            assert!(is_receipt_evidence(&row));
+            assert!(!containment_terminal(&row));
+        }
+        let release = WardenAction::ReleaseCgroup {
+            cgroup: CgroupId::try_from_str("harw.slice/job-1").map_err(ctx("cgroup"))?,
+        };
+        let retired = signed_row(LedgerEvent::Executed, &untimed_body(&release)?, "escalator")?;
+        assert!(!is_receipt_evidence(&retired));
         Ok(())
     }
 

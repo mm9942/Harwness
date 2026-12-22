@@ -13,6 +13,9 @@ Type=simple
 User=harw-probe-fs
 Group=harw-probe-fs
 ExecStart=@LIBEXECDIR@/harw-probe-fs --log info --config @SYSCONFDIR@/config.toml --sentinel-socket /run/harw/sentinel.sock
+# At most 300 journal lines per 10 minutes: five full starts stay readable.
+LogRateLimitIntervalSec=600
+LogRateLimitBurst=300
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

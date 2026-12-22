@@ -444,6 +444,56 @@ impl Dialer {
         .await
     }
 
+    /// Open the live view on its own visit. A refusal for which
+    /// `AssistantLiveConnection::is_unavailable` is true keeps the ordinary
+    /// submit path.
+    #[cfg(feature = "onion")]
+    // The live client slot calls this from its own module.
+    #[allow(dead_code)]
+    pub(super) async fn connect_assistant_live(
+        &self,
+        route: &OptionalOnionRoute,
+        profile: &ValidatedProfile,
+        local: &LocalNode,
+        managed_rollover: bool,
+        deadline: tokio::time::Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<harw_session_remote::AssistantLiveConnection, ConnectFailure> {
+        // Use the active visit's transport. Never bind a new network or fall
+        // back to the original locator on a managed enrollment.
+        #[cfg(all(unix, feature = "android-vpn"))]
+        if let Some(managed) = self.managed_for(profile, local) {
+            if !managed_rollover {
+                return Err(route_retired());
+            }
+            return managed::on_bound_route(
+                &route.lifetime,
+                cancellation,
+                deadline,
+                managed.owner.connect_assistant_live(deadline, cancellation),
+            )
+            .await;
+        }
+        if managed_rollover {
+            return Err(route_retired());
+        }
+        let _ = deadline;
+        let target = assistant_target(profile)?;
+        let stream = self
+            .dial_assistant(route, target.locator, cancellation)
+            .await?;
+        harw_session_remote::connect_assistant_live_over(
+            stream,
+            target,
+            local,
+            &profile.verifier,
+            &onion_transport_options(),
+            cancellation,
+            route.lifetime.clone(),
+        )
+        .await
+    }
+
     #[cfg(feature = "onion")]
     pub(super) async fn connect_endpoint(
         &self,
@@ -838,14 +888,16 @@ impl Dialer {
         route_plan(preference, profile)
     }
 
-    /// Dials the node and completes `session.hello` over `route`.
+    /// Dials the node and completes `session.hello` over `route`. An unmanaged
+    /// connection is also returned on its own: a direct one has a renewal
+    /// policy too, but its backend has no isolated anchor to reach it by.
     pub(crate) async fn connect_session(
         &self,
         route: ConnectionRoute,
         profile: &ValidatedProfile,
         local: &LocalNode,
         mut options: ConnectOptions,
-    ) -> Result<Backend, RemoteError> {
+    ) -> Result<(Backend, Option<Arc<RemoteConnection>>), RemoteError> {
         #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
         if let Some(managed) = self.managed_for(profile, local) {
             if route != ConnectionRoute::Onion {
@@ -856,7 +908,8 @@ impl Dialer {
             options.limits.hello_timeout = options.limits.hello_timeout.max(ONION_HELLO_TIMEOUT);
             return self
                 .connect_managed_session(profile, &managed, options)
-                .await;
+                .await
+                .map(|backend| (backend, None));
         }
         #[cfg(all(feature = "android-vpn", unix))]
         if route == ConnectionRoute::Direct && crate::android_vpn_jni::hub_is_held() {
@@ -870,9 +923,7 @@ impl Dialer {
                     .direct_endpoint
                     .clone()
                     .ok_or_else(|| RemoteError::Connect("no configured direct endpoint".into()))?;
-                connect_node(direct, local, &profile.verifier, options)
-                    .await
-                    .map(RemotePort::new)
+                connect_node(direct, local, &profile.verifier, options).await
             }
             ConnectionRoute::Onion => {
                 // Capture the VPN owner independently of changes to Android's
@@ -942,10 +993,14 @@ impl Dialer {
                         },
                     )
                 };
-                Ok(RemotePort::new(connection))
+                Ok(connection)
             }
         }
-        .map(Backend::remote)
+        .map(|connection| {
+            let connection = Arc::new(connection);
+            let port = RemotePort::from_shared(Arc::clone(&connection));
+            (Backend::remote(port), Some(connection))
+        })
     }
 
     /// Optional DoD uses the running network context and a separate channel.
@@ -1550,6 +1605,22 @@ mod tests {
                     tokio::time::Instant::now() + budget,
                     &cancel,
                 )),
+                Box::pin(dialer.connect_assistant_live(
+                    &assistant_route,
+                    &profile,
+                    &device,
+                    false,
+                    tokio::time::Instant::now() + budget,
+                    &cancel,
+                )),
+                Box::pin(dialer.connect_assistant_live(
+                    &assistant_route,
+                    &profile,
+                    &device,
+                    true,
+                    tokio::time::Instant::now() + budget,
+                    &cancel,
+                )),
                 dialer.connect_file_source(&profile, &profile, &device, files_options, 1, &cancel,),
                 async {
                     let client = dialer.owner_status_client(&status_route)?;
@@ -1564,6 +1635,8 @@ mod tests {
             missing_mount,
             settings,
             missing_settings_mount,
+            live,
+            missing_live_mount,
             files,
             status,
         ) = tokio::select! {
@@ -1582,6 +1655,10 @@ mod tests {
         assert!(matches!(settings, Err(error) if error.kind() == ConnectFailureKind::Unavailable));
         assert!(
             matches!(missing_settings_mount, Err(error) if error.kind() == ConnectFailureKind::Cancelled)
+        );
+        assert!(matches!(live, Err(error) if error.kind() == ConnectFailureKind::Unavailable));
+        assert!(
+            matches!(missing_live_mount, Err(error) if error.kind() == ConnectFailureKind::Cancelled)
         );
         assert!(matches!(files, Err(CloudBrowseError::Offline)));
         assert!(matches!(status, Err(MobileError::Connect { .. })));

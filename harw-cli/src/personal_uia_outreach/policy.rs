@@ -16,7 +16,6 @@ use super::{
 };
 use crate::personal_uia_memory::valid_fact_name;
 
-pub(super) const MAX_AGE: SignedDuration = SignedDuration::from_hours(24);
 pub(super) const CONVERSATION_GAP: SignedDuration = SignedDuration::from_secs(300);
 const WEEK: SignedDuration = SignedDuration::from_hours(168);
 const MAX_EVENTS: usize = 512;
@@ -78,13 +77,9 @@ impl Timing {
     }
 
     pub fn validate_new(&self, now: Timestamp, grant_expiry: Timestamp) -> Result<(), HostError> {
-        if !self.valid()
-            || self.expires_at <= now
-            || self.expires_at > grant_expiry
-            || self.expires_at.duration_since(now) > MAX_AGE
-        {
+        if !self.valid() || self.expires_at <= now || self.expires_at > grant_expiry {
             return Err(HostError::Denied(
-                "Prüfe Ruhezeit, Intervall und Ablauf. Die Freigabe endet nach höchstens 24 Stunden und spätestens mit der ersten Quellfreigabe.".into()
+                "Prüfe Ruhezeit, Intervall und Ablauf. Die Freigabe endet spätestens mit der Gerätefreigabe oder der ersten Quellfreigabe.".into()
             ));
         }
         self.zone().map(|_| ())
@@ -215,7 +210,7 @@ impl Opening {
     }
 
     pub fn expired(&self, now: Timestamp) -> bool {
-        now >= self.timing.expires_at || now.duration_since(self.created_at) >= MAX_AGE
+        now >= self.timing.expires_at
     }
 
     pub fn in_flight(&self) -> bool {
@@ -298,7 +293,6 @@ impl Journal for Outbox {
                     && event.timing.expires_at <= event.authorization.expires_at
                     && event.timing.expires_at <= event.authorization.send_expires_at
                     && event.timing.expires_at > event.created_at
-                    && event.timing.expires_at.duration_since(event.created_at) <= MAX_AGE
                     && event.policy_revision > 0
                     && event.policy_revision <= self.revision
                     && ids.insert(event.occurrence)

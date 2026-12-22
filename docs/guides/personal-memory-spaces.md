@@ -20,9 +20,9 @@ from the gateway. They cannot detect a revocation that has not reached those
 records. There is no automatic cloud sync, offline cache or queued write.
 
 The following shell functions shorten the commands. Set `DEVICE` and
-`INSTANCE` to the installed identifiers. Set `EXPIRY` to a fixed future RFC
-3339 timestamp within 24 hours. An inference grant must end no later than its
-read and send grants. Use the same timestamp for preview and confirmation.
+`INSTANCE` to the installed identifiers. Some commands need an end. For those,
+set `EXPIRY` to a fixed future RFC 3339 timestamp within 24 hours and use the
+same timestamp for preview and confirmation.
 
 ```sh
 memory_spaces() {
@@ -32,6 +32,32 @@ local_memory() {
   memory_spaces --memory-mode local "$@"
 }
 ```
+
+## How long an approval lasts
+
+| Approval | Without `--expires-at` | With `--expires-at` |
+| --- | --- | --- |
+| Named fact or single-purpose Persona, Owner device | Ends with the current device grant | Any future time up to the end of the device grant |
+| Named fact or single-purpose Persona, other device | Refused | Within 24 hours and no later than the device grant |
+| `spaces grant`, hosted | Ends with the current device grant and is bound to it | Within 24 hours without that binding. A later time up to the end of the device grant is bound to it |
+| `spaces grant`, hosted, no live device grant for reading and sending | Refused | Within 24 hours. `inference` and `outreach` are always refused |
+| `spaces grant`, local or private | Refused | Within 24 hours |
+| `clients share` | Ends with the current device grant | Any future time up to the end of the device grant |
+| `shared grant` | Lasts until you revoke it, independent of any device grant | Any future time |
+| `ask`, `remote share`, `remote attach`, `remote ask` | Refused | Within 24 hours, because the recipient is another host, a processor chosen for one question, or a local copy of such a release |
+
+If the device grant [lasts until you revoke it](personal-device-access.md),
+so does an undated approval. The preview then shows `until_revoked: true` and
+an empty `expires_at`. An undated approval belongs to that exact device grant.
+It ends when the grant is revoked or replaced. An approval that lasts until
+revoked does not work while the device is not an Owner device. It works again
+if the device regains that role under the same grant. Revoke it to end it for
+good. After you renew a device grant, approve again what should continue.
+Dated approvals stay as approved and are never extended.
+
+A read grant must last at least as long as the grants built on it. An undated
+`inference`, `outreach` or `derive` grant is refused while its read grant ends
+earlier. Renew the read grant without an end, or give the new grant an end.
 
 ## Review every change
 
@@ -48,9 +74,9 @@ or placing it in shell arguments.
 memory_spaces status
 memory_spaces create --space ideas --mutation-id create-ideas
 memory_spaces select --read ideas --write ideas --expected-revision 0 --mutation-id select-ideas
-memory_spaces grant --space ideas --right write --expires-at "$EXPIRY" --mutation-id ideas-write
+memory_spaces grant --space ideas --right write --mutation-id ideas-write
 memory_spaces write --space ideas --fact sketch --expected-revision 0 --mutation-id first-sketch
-memory_spaces grant --space ideas --fact sketch --right read --expires-at "$EXPIRY" --mutation-id sketch-read
+memory_spaces grant --space ideas --fact sketch --right read --mutation-id sketch-read
 memory_spaces read --space ideas --fact sketch
 memory_spaces inspect --space ideas --fact sketch
 memory_spaces search --limit 4
@@ -80,13 +106,13 @@ disallows transfers.
 On the current host, choose the exact device and hosted spaces. The device
 needs Owner membership, the approval opt-in, steering and a live grant for
 discovery, reading and sending. Share only the intended operations. As with other
-operator changes, review the preview and repeat it with `--confirm`. Use a
-fixed `EXPIRY` no later than the device grant expiry and within 24 hours.
+operator changes, review the preview and repeat it with `--confirm`. A share
+ends with the device grant. Add `--expires-at` for an earlier end.
 
 ```sh
-memory_spaces clients share --spaces ideas --view --expires-at "$EXPIRY" --mutation-id view-ideas
+memory_spaces clients share --spaces ideas --view --mutation-id view-ideas
 memory_spaces clients status
-memory_spaces clients share --spaces ideas,drafts --view --save --forget --select --revoke --expires-at "$EXPIRY" --mutation-id edit-ideas
+memory_spaces clients share --spaces ideas,drafts --view --save --forget --select --revoke --mutation-id edit-ideas
 memory_spaces clients revoke --mutation-id close-memory
 ```
 
@@ -107,6 +133,7 @@ or contact availability.
 | `--forget` | Forget the exact readable revision and retire dependent copies. Existing transcripts and exports may remain. |
 | `--select` | Replace a fully visible profile by revision. Select up to eight read spaces and at most one online write destination with a write grant. |
 | `--revoke` | Withdraw this device's read, inference or outreach approval by exact grant revision. |
+| `--manage-shared` | Manage the spaces that your assistants share, as described [below](#share-memory-between-your-assistants). Reading a text there also needs `--view`. |
 
 Use the SDK's `AssistantPresentationClient::memory` or `memory_if_current`.
 Start with `Overview` or the first page of `Search` and retain its sharing
@@ -122,11 +149,103 @@ exist. Unavailable project entries disclose no names. If a project-only
 policy has no usable entries, the visit fails closed.
 
 The host binds a share to this profile, directory, catalog, coordinator
-epoch, device membership and grant. After a change, review a new share
-locally. An interrupted mutation may have committed. Repeating the exact
+epoch, device membership and grant. A share also ends when the coordinator
+restarts with a new epoch. After a change, review a new share locally. An interrupted mutation may have committed. Repeating the exact
 request under the same live policy returns only the previous receipt.
 `clients revoke` closes this channel for the device and leaves underlying
 source grants intact. Revoke those separately as needed.
+
+## Share memory between your assistants
+
+Several of your own assistants on the same host can use one shared space. It
+is stored apart from the spaces of each assistant. This works in hosted mode
+only. The review rule above applies here too: check the preview, then repeat
+the same command with `--confirm`.
+
+This differs from `create --shared`, which marks one assistant's own space
+for release to other hosts.
+
+Set `OTHER` to the instance ID of the assistant that should get access.
+
+```sh
+memory_spaces shared create --space team --mutation-id create-team
+memory_spaces shared list
+memory_spaces shared grant --space team --assistant "$OTHER" --right read --mutation-id team-read
+memory_spaces shared grant --space team --assistant "$INSTANCE" --right write --mutation-id team-write
+memory_spaces shared write --space team --fact plan --expected-revision 0 --mutation-id first-plan
+memory_spaces shared show --space team
+memory_spaces shared read --space team --fact plan
+```
+
+A new space gives no assistant access. `list` shows the shared spaces and the
+possible recipients. `show` lists the entries and grants of one space without
+any text.
+
+Reading and writing are separate rights:
+
+- A read grant lets the assistant use every entry of the space in a
+  conversation, including entries you add later. Its preview lists the
+  current entries and the provider and model that will receive them. If the
+  assistant's model route changes, the grant stops working until you grant
+  it again.
+- A write grant lets you add entries in the name of that assistant. Add
+  `--purpose lessons` for the separate right to store reviewed lessons. That
+  right does not cover the `shared write` command.
+
+`shared write` reads the text from stdin. The author is the assistant named
+by `--instance`, and it needs its own write grant. Every entry names its
+author. Only the author can correct an entry. You can forget any entry.
+
+Without `--expires-at`, a grant lasts until you revoke it. A paused assistant
+has no access until it is resumed.
+
+To use an entry, name it in a message to an assistant with read access, for
+example `/recall-spaces team:plan What is next?`. The message still needs a
+live send grant for the device. If the assistant has an own space called
+`team`, that space always wins, even while it is offline or not approved. Give
+shared spaces names that your assistants do not use themselves.
+
+Take the revision of a grant or an entry from `show`:
+
+```sh
+memory_spaces shared revoke --space team --assistant "$OTHER" --right read --expected-revision 2 --mutation-id stop-team-read
+memory_spaces shared forget --space team --fact plan --expected-revision 1 --mutation-id forget-plan
+```
+
+Both also work while the assistant is paused. Earlier transcripts and exports
+can still contain the text.
+
+### Manage shared memory from an Owner client
+
+The device needs `--manage-shared` in its share. The switch is separate from
+`--view` and `--save`. Because each share replaces the previous policy, repeat
+the other flags you want to keep.
+
+```sh
+memory_spaces clients share --spaces ideas --view --manage-shared --mutation-id manage-shared
+```
+
+On the client, start with the overview. It prints a review value for the
+shared view. Every answer prints a new one, so always use the latest.
+
+```sh
+harw uia chat --host "$HOST" --instance "$INSTANCE" memory overview
+harw uia chat --host "$HOST" --instance "$INSTANCE" memory shared spaces --review "$REVIEW"
+harw uia chat --host "$HOST" --instance "$INSTANCE" memory shared preview --space team --assistant "$OTHER" --right read --review "$REVIEW"
+harw uia chat --host "$HOST" --instance "$INSTANCE" memory shared grant --space team --assistant "$OTHER" --right read --proof "$PROOF" --review "$REVIEW"
+```
+
+`preview` changes nothing and prints the proof for `grant`. The proof is valid
+only for exactly these values. If the space, the recipient or its model
+changes, preview again. `grant` first shows the change. Repeat it with
+`--confirm` and the printed value. The other commands are `space`, `get`,
+`create`, `revoke`, `save` and `forget`.
+
+Client and host must both support `assistant.memory.spaces.v2`. With an older
+host, the overview has no entry for shared memory, and the client sends
+nothing about it. In the SDK, `memory_if_current` returns this support
+together with the reply. It describes only that one connection and grants
+no right.
 
 ## Read existing project or profile facts
 
@@ -153,15 +272,15 @@ does not offer these mounts.
 
 After mounting, selecting and granting read access to a project fact, the
 host owner may choose up to eight exact project entries for this device.
-Use an expiry within every underlying read grant. The first example shares
-only one project fact. The second replaces that policy and adds a direct
-space. Review the project key, selected alias, name, revisions, digest and
+The share must end no later than every underlying read grant. The first
+example shares only one project fact. The second replaces that policy and
+adds a direct space. Review the project key, selected alias, name, revisions, digest and
 expiry before confirming each command. A project-only policy requires
 `--view` and accepts no editing permissions.
 
 ```sh
-memory_spaces clients share --project-records project:deadline --view --expires-at "$EXPIRY" --mutation-id view-deadline
-memory_spaces clients share --spaces ideas --project-records project:deadline --view --expires-at "$EXPIRY" --mutation-id view-ideas-deadline
+memory_spaces clients share --project-records project:deadline --view --mutation-id view-deadline
+memory_spaces clients share --spaces ideas --project-records project:deadline --view --mutation-id view-ideas-deadline
 memory_spaces clients unproject --space project --fact deadline --mutation-id hide-deadline
 ```
 
@@ -185,8 +304,8 @@ delivered text may remain on the device.
 ## Hosted release and withdrawal
 
 ```sh
-memory_spaces grant --space ideas --fact sketch --right inference --allow-canonical-readership --expires-at "$EXPIRY" --mutation-id allow-sketch
-memory_spaces grant --space project --fact deadline --right inference --allow-canonical-readership --expires-at "$EXPIRY" --mutation-id allow-deadline
+memory_spaces grant --space ideas --fact sketch --right inference --allow-canonical-readership --mutation-id allow-sketch
+memory_spaces grant --space project --fact deadline --right inference --allow-canonical-readership --mutation-id allow-deadline
 ```
 
 With a live conversation send grant and both exact read grants in place,
@@ -215,8 +334,8 @@ can still reveal old information.
 ## Separate local conversations
 
 Use `local_memory` for each step of the initial setup, including the read
-grant. A hosted grant never imports an existing fact into this store. The
-following command reads the question from stdin. Review the API provider,
+grant. Every grant here needs `--expires-at "$EXPIRY"`. A hosted grant never
+imports an existing fact into this store. The following command reads the question from stdin. Review the API provider,
 model, endpoint origin, precise routing commitment, source revisions, optional
 previous turn and expiry. Confirm with the same question and mutation ID.
 
@@ -228,9 +347,14 @@ local_memory show-turn --turn question-one
 local_memory forget-turn --turn question-one --mutation-id remove-one
 ```
 
-Supported API routes are installed, enabled `openai-chat`, `ollama` and
-`anthropic-messages` backends with an exact one-shot route over HTTPS or
-loopback. The regular credential resolver handles configured secret
+Supported API routes are installed, enabled `openai-chat`,
+`openai-responses`, `ollama` and `anthropic-messages` backends with an exact
+one-shot route over HTTPS or loopback. Responses requests set the
+API field `store: false`, so OpenAI does not keep the response for later
+retrieval. Its abuse monitoring logs may still hold content for up to 30 days
+unless the organization has approved [data controls](https://developers.openai.com/api/docs/guides/your-data).
+The storage region follows the OpenAI project and its regional address, not
+the location of the caller. The regular credential resolver handles configured secret
 references. An API server, including one on loopback, may log or retain
 submitted data. By default the local path sends only the question, selected
 evidence, one explicitly selected previous exchange if any, and fixed

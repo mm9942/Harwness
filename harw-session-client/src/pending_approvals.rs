@@ -1,6 +1,6 @@
 //! Pending control requests and terminal observations for one session source.
 
-use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::sync::Arc;
 
 use harw_protocol::ApprovalRequest;
@@ -55,12 +55,25 @@ pub struct PendingApprovalsV1 {
     pending: VecDeque<ApprovalRequest>,
     deciding: HashMap<ApprovalId, ApprovalResponseAttempt>,
     resolved: VecDeque<Resolution>,
+    /// IDs that arrived again with different content. They stay visible but
+    /// cannot be answered until they are resolved, expired, discarded or
+    /// replaced by a new attachment.
+    conflicting: HashSet<ApprovalId>,
 }
 
 impl PendingApprovalsV1 {
+    /// Returns whether the request was newly added. A known ID keeps its first
+    /// content; different content under it only marks the conflict.
     pub fn observe(&mut self, request: ApprovalRequest, now: Timestamp) -> bool {
-        if request.is_expired(now) || self.get(&request.id).is_some() || self.is_resolved(&request)
-        {
+        if let Some(known) = self.get(&request.id) {
+            let same = ApprovalRequestIdentity::from_request(known)
+                .is_some_and(|identity| identity.matches(&request));
+            if !same {
+                self.conflicting.insert(request.id);
+            }
+            return false;
+        }
+        if request.is_expired(now) || self.is_resolved(&request) {
             return false;
         }
         self.pending.push_back(request);
@@ -81,9 +94,38 @@ impl PendingApprovalsV1 {
         })
     }
 
+    /// The oldest request without a conflict, else the oldest one. A blocked
+    /// request must not hold back those that can be answered.
     #[must_use]
     pub fn front(&self) -> Option<&ApprovalRequest> {
-        self.pending.front()
+        self.pending
+            .iter()
+            .find(|request| !self.is_conflicting(&request.id))
+            .or_else(|| self.pending.front())
+    }
+
+    /// Number of visible requests, including conflicting ones.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Whether no request is visible.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Whether this visible ID also arrived with different content.
+    #[must_use]
+    pub fn is_conflicting(&self, id: &ApprovalId) -> bool {
+        self.conflicting.contains(id)
+    }
+
+    /// Whether any visible request is blocked by a conflict.
+    #[must_use]
+    pub fn has_conflicts(&self) -> bool {
+        !self.conflicting.is_empty()
     }
 
     #[must_use]
@@ -100,6 +142,7 @@ impl PendingApprovalsV1 {
     pub fn clear_visible(&mut self) {
         self.pending.clear();
         self.deciding.clear();
+        self.conflicting.clear();
     }
 
     pub fn clear_in_flight(&mut self) {
@@ -112,6 +155,7 @@ impl PendingApprovalsV1 {
             let expired = request.is_expired(now);
             if expired {
                 self.deciding.remove(&request.id);
+                self.conflicting.remove(&request.id);
             }
             !expired
         });
@@ -122,6 +166,7 @@ impl PendingApprovalsV1 {
     /// resolution.
     pub fn discard(&mut self, id: &ApprovalId) -> bool {
         self.release(id);
+        self.conflicting.remove(id);
         let Some(index) = self.pending.iter().position(|request| &request.id == id) else {
             return false;
         };
@@ -170,6 +215,9 @@ impl PendingApprovalsV1 {
         now: Timestamp,
     ) -> Option<ApprovalResponseAttempt> {
         let request = self.get(id)?;
+        if self.is_conflicting(id) {
+            return None;
+        }
         if !allows_response(request, decision, has_payload, now) {
             return None;
         }
@@ -315,6 +363,91 @@ mod tests {
         );
         assert!(pending.resolve(&request.id));
         assert!(!pending.observe(request, now));
+    }
+
+    #[test]
+    fn a_conflict_blocks_only_its_own_request() {
+        let mut pending = PendingApprovalsV1::default();
+        let first = request("first", false);
+        let second = request("second", false);
+        let now = first.requested_at;
+        let mut changed = first.clone();
+        changed.summary = "changed".into();
+        assert!(pending.observe(first.clone(), now));
+        assert!(!pending.has_conflicts());
+        assert!(!pending.observe(changed, now));
+        assert!(pending.is_conflicting(&first.id));
+        assert_eq!(
+            pending
+                .get(&first.id)
+                .map(|request| request.summary.as_str()),
+            Some("review")
+        );
+        assert!(
+            pending
+                .begin_response(&first.id, ReviewDecision::Approved, false, now)
+                .is_none()
+        );
+        assert!(!pending.observe(first.clone(), now));
+        assert!(pending.is_conflicting(&first.id));
+
+        assert!(pending.observe(second.clone(), now));
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending.live(now).count(), 2);
+        assert_eq!(pending.front().map(|request| &request.id), Some(&second.id));
+        assert!(pending.resolve(&second.id));
+        assert_eq!(pending.front().map(|request| &request.id), Some(&first.id));
+    }
+
+    #[test]
+    fn a_conflict_ends_with_its_request_or_its_attachment() {
+        let mut pending = PendingApprovalsV1::default();
+        let first = request("first", false);
+        let now = first.requested_at;
+        let mut changed = first.clone();
+        changed.summary = "changed".into();
+
+        assert!(pending.observe(first.clone(), now));
+        assert!(!pending.observe(changed.clone(), now));
+        pending.clear_visible();
+        assert!(!pending.has_conflicts());
+        assert!(pending.observe(first.clone(), now));
+        let attempt = pending
+            .begin_response(&first.id, ReviewDecision::Approved, false, now)
+            .expect("answerable after a new attachment");
+        pending.release_attempt(&first.id, &attempt);
+
+        assert!(!pending.observe(changed.clone(), now));
+        assert!(pending.has_conflicts());
+        assert!(pending.prune_expired(first.timeout_at));
+        assert!(!pending.has_conflicts() && pending.is_empty());
+
+        assert!(pending.observe(first.clone(), now));
+        assert!(!pending.observe(changed, now));
+        assert!(pending.resolve(&first.id));
+        assert!(!pending.has_conflicts());
+    }
+
+    #[test]
+    fn a_conflict_during_a_response_keeps_the_attempt_and_blocks_the_next() {
+        let mut pending = PendingApprovalsV1::default();
+        let first = request("first", false);
+        let now = first.requested_at;
+        assert!(pending.observe(first.clone(), now));
+        let attempt = pending
+            .begin_response(&first.id, ReviewDecision::Approved, false, now)
+            .expect("first response");
+        let mut changed = first.clone();
+        changed.summary = "changed".into();
+        assert!(!pending.observe(changed, now));
+        assert!(pending.is_deciding(&first.id));
+        pending.release_attempt(&first.id, &attempt);
+        assert!(!pending.is_deciding(&first.id));
+        assert!(
+            pending
+                .begin_response(&first.id, ReviewDecision::Approved, false, now)
+                .is_none()
+        );
     }
 
     #[test]

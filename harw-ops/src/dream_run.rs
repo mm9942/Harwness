@@ -26,12 +26,16 @@
 //!    eine Überschreitung bricht den Lauf ab, bevor ein Bericht entsteht.
 //! 7. **Wissenspflege** ([`run_maintenance`]): Diary-`maintain` (Rollup/gc),
 //!    Workbench-`prune_expired` und Palace-Veraltungskandidaten — letztere
-//!    nur als `maintenance`-Vorschläge, nie als Löschung.
+//!    nur als `maintenance`-Vorschläge, nie als Löschung. Davor und vor
+//!    Schritt 8 wird [`DreamReasoner::may_write`] gefragt.
 //! 8. **Bericht**: Markdown über `KnowledgeStore::write_dream_report` plus
 //!    strukturierte Seitendatei (`write_report_data`) mit allen Vorschlägen
 //!    im Status `pending`. Danach Job `Succeeded` bzw. `Failed` und
 //!    Zustand aktualisiert (auch ein Fehlschlag setzt `last_run_at`, damit
-//!    der Cooldown greift).
+//!    der Cooldown greift). Darf der Lauf nicht mehr schreiben, etwa weil
+//!    sein Projekt gelöscht wurde, scheitert er stattdessen ohne jede weitere
+//!    Spur: Laufmarkierung und Lease bleiben stehen und verfallen über
+//!    [`DreamSettings::running_stale_after`] bzw. den Lease-Ablauf.
 //!
 //! Der Kern kennt weder Provider noch Transkript-Speicher: das Modell kommt
 //! über [`DreamReasoner`], der Transkript-Kontext als fertiger Text. Die
@@ -129,6 +133,15 @@ pub trait DreamReasoner: Send + Sync {
         label: &'a str,
         prompt: &'a str,
     ) -> DreamFuture<'a, Result<String, String>>;
+
+    /// Ob der Lauf noch in seinen Speicher schreiben darf; [`run_dream`] fragt
+    /// vor jedem Schreibabschnitt.
+    ///
+    /// # Fehler
+    /// Der Grund der Ablehnung, ohne Pfade und Kennungen.
+    fn may_write(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Startet Traumläufe für Operationen (`/dream run`).
@@ -146,6 +159,40 @@ pub trait DreamLauncher: Send + Sync {
         &self,
         trigger: DreamTrigger,
     ) -> DreamFuture<'_, Result<DreamRunOutcome, DreamRunError>>;
+
+    /// Wurzel des Wissensspeichers, in den dieser Starter schreibt; `None`,
+    /// wenn unbekannt.
+    ///
+    /// `/dream run` eines isolierten Projekts startet nur, wenn sie genau dem
+    /// Speicher seines Anteils entspricht.
+    fn knowledge_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+}
+
+/// Prüft, ob für das aufgelöste Projektgedächtnis geträumt werden darf.
+///
+/// # Beschreibung
+/// Ein gewöhnliches Projekt darf mit jedem Auslöser träumen. Ein isoliertes
+/// träumt nur von Hand: Leerlauf und Zeitplan gehören dem Profil und lesen
+/// dessen Bestand.
+///
+/// # Fehler
+/// [`DreamRunError::Failed`], auch wenn das Projektgedächtnis gesperrt oder
+/// nicht verfügbar ist.
+pub fn dream_allowed(
+    memory: &harw_home::ProjectMemoryContext,
+    trigger: DreamTrigger,
+) -> Result<(), DreamRunError> {
+    crate::project_memory::require_usable(memory)
+        .map_err(|reason| DreamRunError::Failed(crate::project_memory::unavailable_text(reason)))?;
+    let isolated = memory.state() == harw_home::ProjectMemoryState::Isolated;
+    if isolated && trigger != DreamTrigger::Manual {
+        return Err(DreamRunError::Failed(
+            "ein isoliertes Projekt träumt nur von Hand (/dream run)".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Auslöser eines Laufs.
@@ -424,11 +471,14 @@ impl fmt::Debug for DreamRunRequest<'_> {
 /// - [`DreamRunError::Busy`], wenn ein anderer Lauf die Sperre hält.
 /// - [`DreamRunError::Failed`] bei Zustands-/Ledger-/Modell-/Budget- oder
 ///   Schreibfehlern; der Job steht dann `Failed`, der Zustand trägt den
-///   Fehler.
+///   Fehler. Ebenso, wenn [`DreamReasoner::may_write`] ablehnt; dann werden
+///   weder Job noch Zustand fortgeschrieben, vor dem ersten Schritt entsteht
+///   gar nichts.
 pub async fn run_dream(
     reasoner: &dyn DreamReasoner,
     request: DreamRunRequest<'_>,
 ) -> Result<DreamRunOutcome, DreamRunError> {
+    reasoner.may_write().map_err(DreamRunError::Failed)?;
     let lock_path = request.knowledge.root().join("dreams").join(".run.lock");
     let _run_lock = KnowledgeLock::acquire_with_timeout(&lock_path, RUN_LOCK_WAIT).map_err(
         |error| match &error {
@@ -455,7 +505,9 @@ pub async fn run_dream(
             Ok(ledger) => Some(ledger),
             Err(error) => {
                 let message = format!("Traum-Job nicht im Ledger zulassbar: {error}");
-                finish_state(&request, &work_id, Err(&message), None);
+                if reasoner.may_write().is_ok() {
+                    finish_state(&request, &work_id, Err(&message), None);
+                }
                 return Err(DreamRunError::Failed(message));
             }
         },
@@ -464,6 +516,12 @@ pub async fn run_dream(
 
     let started = Instant::now();
     let result = execute(reasoner, &request, &work_id, ledger.is_some()).await;
+    // Ein inzwischen gelöschtes Projekt bekommt weder Zustand noch
+    // Ledger-Eintrag, und auch ein fertiger Bericht zählt nicht als Erfolg.
+    if let Err(refusal) = reasoner.may_write() {
+        tracing::warn!(work_id = %work_id, "dream.write_refused");
+        return Err(DreamRunError::Failed(result.err().unwrap_or(refusal)));
+    }
     // Abschlusszeit relativ zu `request.now` (monotone Laufdauer), damit die
     // Lease-Prüfung des Ledgers dieselbe Zeitbasis sieht wie die Zulassung.
     let completed_at = request
@@ -588,6 +646,9 @@ async fn execute(
         .and_then(|()| budget.charge_wall(&mut usage, signed(started.elapsed())))
         .map_err(|error| format!("Traum-Budget überschritten: {error}"))?;
 
+    // Ein gescheiterter Reparatur-Turn endet oben ohne Fehler; hat er das Ende
+    // des Projekts gemeldet, hält erst diese Prüfung den Lauf an.
+    reasoner.may_write()?;
     let (maintenance, stale) = run_maintenance(request.knowledge, request.now, request.settings);
 
     let mut suggestions: Vec<(DreamSuggestionKind, Option<String>, String)> = model_suggestions
@@ -629,6 +690,7 @@ async fn execute(
             .collect(),
     };
     let report = markdown_report(&data);
+    reasoner.may_write()?;
     let report_path = request
         .knowledge
         .write_dream_report(&report)
@@ -1281,6 +1343,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_isolated_project_dreams_only_by_hand() -> TestResult {
+        use crate::project_memory::fixture::{IsolatedProject, Reads};
+
+        let project = IsolatedProject::new(Reads::default())?;
+        let memory = &project.context.memory;
+        assert_eq!(dream_allowed(memory, DreamTrigger::Manual), Ok(()));
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ordinary = crate::config_util::test_home_context(dir.path())?;
+        for trigger in [
+            DreamTrigger::Idle { idle_minutes: 5 },
+            DreamTrigger::Schedule,
+        ] {
+            assert!(matches!(
+                dream_allowed(memory, trigger),
+                Err(DreamRunError::Failed(_))
+            ));
+            assert_eq!(dream_allowed(&ordinary.memory, trigger), Ok(()));
+        }
+        Ok(())
+    }
+
     impl DreamReasoner for Scripted {
         fn reflect<'a>(
             &'a self,
@@ -1647,5 +1731,113 @@ mod tests {
         assert_eq!(settings.schedule, None);
         assert_eq!(settings.diary_retention_days, 7);
         assert!(settings.enabled);
+    }
+
+    /// Verliert das Schreibrecht, sobald `prompts` Turns liefen oder `checks`
+    /// Prüfungen beantwortet sind.
+    struct Revoked {
+        model: Scripted,
+        prompts: usize,
+        checks: usize,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Revoked {
+        fn new(replies: Vec<Result<&str, &str>>, prompts: usize, checks: usize) -> Self {
+            Self {
+                model: Scripted::new(replies),
+                prompts,
+                checks,
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl DreamReasoner for Revoked {
+        fn reflect<'a>(
+            &'a self,
+            label: &'a str,
+            prompt: &'a str,
+        ) -> DreamFuture<'a, Result<String, String>> {
+            self.model.reflect(label, prompt)
+        }
+
+        fn may_write(&self) -> Result<(), String> {
+            let asked = self
+                .asked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.model.prompts().len() >= self.prompts || asked >= self.checks {
+                return Err("Projekt gelöscht".to_owned());
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_without_the_right_to_write_creates_nothing() -> TestResult {
+        let store = temporary_store("dream-refused")?;
+        let jobs_root = tempfile::tempdir().map_err(ctx("jobs tempdir"))?;
+        let jobs = JobStore::new(jobs_root.path());
+        let settings = DreamSettings::default();
+        let reasoner = Revoked::new(vec![Ok(VALID)], 0, usize::MAX);
+        let result = run_dream(&reasoner, request(&store, Some(&jobs), &settings, at(0)?)).await;
+        assert_eq!(
+            result,
+            Err(DreamRunError::Failed("Projekt gelöscht".to_owned()))
+        );
+        assert!(reasoner.model.prompts().is_empty());
+        for root in [store.root(), jobs_root.path()] {
+            let mut entries = std::fs::read_dir(root).map_err(ctx("read root"))?;
+            assert!(entries.next().is_none(), "{}", root.display());
+        }
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_run_that_loses_the_right_to_write_leaves_no_further_trace() -> TestResult {
+        let prose = vec![Ok("nur Prosa"), Err("Projekt gelöscht")];
+        // Nach dem gültigen Turn, nach dem gescheiterten Reparatur-Turn, vor dem
+        // Bericht und erst nach dem fertigen Bericht.
+        let cases = [
+            (Revoked::new(vec![Ok(VALID)], 1, usize::MAX), false),
+            (Revoked::new(prose, 2, usize::MAX), false),
+            (Revoked::new(vec![Ok(VALID)], usize::MAX, 2), false),
+            (Revoked::new(vec![Ok(VALID)], usize::MAX, 3), true),
+        ];
+        for (index, (reasoner, reported)) in cases.into_iter().enumerate() {
+            let store = temporary_store("dream-revoked")?;
+            let jobs_root = tempfile::tempdir().map_err(ctx("jobs tempdir"))?;
+            let jobs = JobStore::new(jobs_root.path());
+            let settings = DreamSettings::default();
+            let now = at(1_000)?;
+            let work_id = "dream-19700101T001640";
+            let result = run_dream(&reasoner, request(&store, Some(&jobs), &settings, now)).await;
+            assert!(
+                matches!(&result, Err(DreamRunError::Failed(m)) if m == "Projekt gelöscht"),
+                "{index}: {result:?}"
+            );
+            let reports = store.root().join("dreams/1970-01-01");
+            assert_eq!(reports.exists(), reported, "{index}");
+
+            let state = read_scheduler_state(&store).map_err(ctx("read state"))?;
+            assert_eq!(state.last_status, None, "{index}");
+            assert_eq!(state.last_run_at, None, "{index}");
+            assert_eq!(
+                state.running,
+                Some(DreamRunningMarker {
+                    work_id: work_id.to_owned(),
+                    started_at: now,
+                    trigger: "manual".to_owned(),
+                }),
+                "{index}"
+            );
+            let job = jobs
+                .get(&WorkId::from_str(work_id))
+                .map_err(ctx("ledger job"))?;
+            assert_eq!(job.job.state, JobState::Running, "{index}");
+            std::fs::remove_dir_all(store.root()).ok();
+        }
+        Ok(())
     }
 }

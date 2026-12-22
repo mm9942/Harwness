@@ -22,7 +22,7 @@
 //! [`crate::zero_registry`], Abschnitt „Je Prozess nur die eigenen Serien").
 //! Ein Handle trägt seine Rolle als Typparameter und bietet **nur** die
 //! Meldemethoden der Serien dieser Rolle an: [`DispatchMetrics`] kennt
-//! `verdict_recorded`, `human_override`, `unbound_verdict`, `breaker_trip`
+//! `verdict_recorded`, `human_override[s]`, `unbound_verdict`, `breaker_trip`
 //! und `set_untriaged_backlog`; [`SensorMetrics`] nur
 //! `sensor_parse_error[s]`; [`WardenMetrics`] nur `warden_unaudited_action`.
 //! Ein fehlgeleiteter Produzentenaufruf — etwa eine Warden-Meldung über das
@@ -677,7 +677,26 @@ impl DodMetrics<DispatchRole> {
     /// # Concurrency
     /// Siehe Moduldoku; aus beliebigen Threads aufrufbar.
     pub fn human_override(&self) {
-        self.bump(Counter::HumanOverrides);
+        self.human_overrides(1);
+    }
+
+    /// Meldet `count` Übersteuerungen mit **einer** Zustellung
+    /// (`human_overrides_total`).
+    ///
+    /// # Description
+    /// Aufrufort: `DodWatch` in `harw-runtime`, nachdem die Entscheidung
+    /// dauerhaft gespeichert und ihr Zählvermerk gelöscht ist. Eine
+    /// bestätigende Entscheidung und eine wiederholte Anfrage zählen nicht.
+    /// `count == 0` meldet nichts.
+    ///
+    /// # Arguments
+    /// - `count` (`u64`): Anzahl der noch nicht gezählten Entscheidungen; der
+    ///   Gesamtstand sättigt bei `u64::MAX`.
+    ///
+    /// # Concurrency
+    /// Siehe Moduldoku; aus beliebigen Threads aufrufbar.
+    pub fn human_overrides(&self, count: u64) {
+        self.bump_by(Counter::HumanOverrides, count);
     }
 
     /// Ein Verdict ließ sich keinem Befund (id + `record_digest`) zuordnen
@@ -881,6 +900,20 @@ mod tests {
                 vec![MetricValue::Count(1), MetricValue::Count(2)]
             );
             assert!(target.values_of("dod_triage_verdicts_total").is_empty());
+        }
+    }
+
+    #[test]
+    fn test_human_overrides_reports_one_total_and_ignores_zero() {
+        let (file, app, dod) = fixture::<DispatchRole>();
+        dod.human_overrides(0);
+        dod.human_overrides(2);
+        dod.human_override();
+        for target in [&file, &app] {
+            assert_eq!(
+                target.values_of("human_overrides_total"),
+                vec![MetricValue::Count(2), MetricValue::Count(3)]
+            );
         }
     }
 

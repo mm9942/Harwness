@@ -217,6 +217,18 @@ fn assert_view_equals(name: &str, ir: &AgentIr, legacy: &ExecutableAgentIr) {
         "{name}"
     );
     assert_eq!(
+        spawn.child_orchestrators_stated(),
+        old_spawn.child_orchestrators_stated(),
+        "{name}"
+    );
+    assert_eq!(
+        spawn.delegation_targets(),
+        old_spawn.delegation_targets(),
+        "{name}"
+    );
+    assert_eq!(spawn.pass_on_tools(), old_spawn.pass_on_tools(), "{name}");
+    assert_eq!(view.selection(), legacy.selection(), "{name}");
+    assert_eq!(
         spawn.budget().map(|b| (
             b.max_tokens(),
             b.max_tool_calls(),

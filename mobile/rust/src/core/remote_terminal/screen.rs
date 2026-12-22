@@ -7,6 +7,8 @@ const SCROLLBACK: usize = 200;
 pub(super) struct VtBuffer {
     parser: vt100::Parser,
     cached_rows: Vec<CachedRow>,
+    // First output byte this parser has seen. Anything older is missing.
+    origin: u64,
     pub(super) offset: u64,
 }
 
@@ -14,6 +16,20 @@ pub(super) struct Projection {
     pub(super) rows: Vec<Arc<RowProjection>>,
     pub(super) application_cursor: bool,
     pub(super) scrollback: u16,
+}
+
+pub(super) struct TextRow {
+    pub(super) output: Arc<RowProjection>,
+    pub(super) wrapped: bool,
+}
+
+/// All rows the parser retains, oldest first and independent of later output.
+pub(super) struct ScreenText {
+    pub(super) rows: Vec<TextRow>,
+    pub(super) first_row: u32,
+    pub(super) visible_rows: u32,
+    pub(super) alternate_screen: bool,
+    pub(super) complete: bool,
 }
 
 struct CachedRow {
@@ -81,6 +97,7 @@ impl VtBuffer {
         Self {
             parser: vt100::Parser::new(rows, cols, SCROLLBACK),
             cached_rows: Vec::new(),
+            origin: offset,
             offset,
         }
     }
@@ -222,6 +239,53 @@ impl VtBuffer {
             scrollback: screen.scrollback() as u16,
         }
     }
+
+    /// Copies every retained row once. The viewport and the row cache of the
+    /// live projection stay as they are.
+    pub(super) fn freeze(&mut self) -> ScreenText {
+        let (visible_rows, _) = self.parser.screen().size();
+        let alternate_screen = self.parser.screen().alternate_screen();
+        let view = self.parser.screen().scrollback();
+        // vt100 only exposes rows through its viewport and clamps the offset to
+        // the rows it holds. An alternate screen holds none.
+        self.parser.set_scrollback(SCROLLBACK);
+        let history = self.parser.screen().scrollback();
+        let mut rows = Vec::with_capacity(history + usize::from(visible_rows));
+        let mut offset = history;
+        loop {
+            self.parser.set_scrollback(offset);
+            let take = if offset == 0 {
+                visible_rows
+            } else {
+                offset.min(usize::from(visible_rows)) as u16
+            };
+            let screen = self.parser.screen();
+            rows.extend((0..take).map(|row| TextRow {
+                output: project_row(screen, row, row_width(screen, row), None, None).output,
+                wrapped: screen.row_wrapped(row),
+            }));
+            if offset == 0 {
+                break;
+            }
+            offset -= usize::from(take);
+        }
+        self.parser.set_scrollback(view);
+        ScreenText {
+            rows,
+            first_row: (history - view) as u32,
+            visible_rows: u32::from(visible_rows),
+            alternate_screen,
+            // A full history may already have dropped rows.
+            complete: !alternate_screen && self.origin == 0 && history < SCROLLBACK,
+        }
+    }
+}
+
+// History keeps the width it was printed with, whatever the grid is now.
+fn row_width(screen: &vt100::Screen, row: u16) -> u16 {
+    (0..u16::MAX)
+        .take_while(|&col| screen.cell(row, col).is_some())
+        .count() as u16
 }
 
 fn project_row(

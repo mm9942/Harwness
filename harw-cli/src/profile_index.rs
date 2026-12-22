@@ -711,6 +711,7 @@ impl ProfileIndex for FsProfileIndex {
                     session_count: group.count,
                     last_activity: group.last,
                     active_count: 0,
+                    memory: None,
                 }
             })
             .collect();

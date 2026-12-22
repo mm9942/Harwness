@@ -240,7 +240,7 @@ private fun DodSourceOverview(source: DodOverviewSource, row: DodOverviewRow, as
                     if (sensors == null) Text(stringResource(R.string.dod_multi_sensors_unknown))
                     else Text(stringResource(
                         if (sensors.truncated) R.string.dod_health_bound_partial else R.string.dod_health_bound,
-                        sensors.bound, sensors.reported,
+                        sensors.bound, sensors.reported - sensors.notPresent,
                     ))
                     val inventory = row.inventory
                     if (inventory != null) {

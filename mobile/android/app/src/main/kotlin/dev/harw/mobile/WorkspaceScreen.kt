@@ -65,7 +65,6 @@ import uniffi.harw_mobile_ffi.MobileSessionRow
 import uniffi.harw_mobile_ffi.MobileShareInfo
 import uniffi.harw_mobile_ffi.MobileShareMode
 import uniffi.harw_mobile_ffi.MobileTier
-import uniffi.harw_mobile_ffi.MobileSessionState
 
 @Composable
 internal fun WorkspaceScreen(
@@ -104,7 +103,7 @@ internal fun WorkspaceScreen(
         val roomy = maxWidth >= 985.dp
         Column(Modifier.fillMaxSize()) {
             HarwHeader(
-                title = session?.displayName() ?: sessionId?.let { "Session ${it.take(8)}" } ?: stringResource(R.string.workspace_title),
+                title = session?.displayName() ?: sessionId?.let { stringResource(R.string.small_screen_session_fallback, it.take(8)) } ?: stringResource(R.string.workspace_title),
                 onBack = if (sessionId != null && !split) ({ window.select(null) }) else null,
             ) {
                 if (sessionId == null) {
@@ -112,7 +111,7 @@ internal fun WorkspaceScreen(
                 } else {
                     ChatRouteBadge(state)
                     SessionChatSettings(state, window, sessionId, session, connection, agentVersion, archiveMenu) { agentVersion++ }
-                    IconButton(onClick = onOpenSettings) { Icon(Icons.Outlined.Settings, "Einstellungen") }
+                    IconButton(onClick = onOpenSettings) { Icon(Icons.Outlined.Settings, stringResource(R.string.directory_settings)) }
                 }
             }
             Row(Modifier.fillMaxSize()) {
@@ -174,7 +173,7 @@ internal fun WorkspaceScreen(
                     }
                 } else if (split) {
                     Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                        DirectoryEmpty("Wähle eine Session, um den Chat zu öffnen.")
+                        DirectoryEmpty(stringResource(R.string.small_screen_select_session))
                     }
                 }
             }
@@ -366,18 +365,9 @@ private fun offlineMessage(state: WorkspaceState, hasSessions: Boolean): String 
     return listOfNotNull(stringResource(base), detail, stringResource(tail)).joinToString(" ")
 }
 
-internal fun MobileSession.displayName(): String = title?.takeUnless { it.isBlank() } ?: "Session ${sessionId.take(8)}"
-
-internal fun MobileSessionState.displayName(): String = when (this) {
-    MobileSessionState.IDLE -> "Bereit"
-    MobileSessionState.RUNNING -> "Läuft"
-    MobileSessionState.WAITING_FOR_APPROVAL -> "Wartet auf Freigabe"
-    MobileSessionState.WAITING_FOR_CHILD -> "Wartet auf Unter-Session"
-    MobileSessionState.QUEUED -> "In der Warteschlange"
-    MobileSessionState.INTERRUPTED -> "Unterbrochen"
-    MobileSessionState.FAILED -> "Fehlgeschlagen"
-    MobileSessionState.CLOSED -> "Geschlossen"
-}
+@Composable
+internal fun MobileSession.displayName(): String =
+    title?.takeUnless { it.isBlank() } ?: stringResource(R.string.small_screen_session_fallback, sessionId.take(8))
 
 // ---- Projektansicht (Paket A4) ----
 
@@ -437,31 +427,6 @@ internal fun MobileSessionRow.ownerMark(): OwnerMark? {
     }
 }
 
-internal fun OwnerMark.label(): String = when (this) {
-    OwnerMark.RUNNING_ON_GATEWAY -> "Läuft auf Gateway"
-    OwnerMark.HELD_BY_TERMINAL -> "Belegt im Terminal"
-    OwnerMark.HELD_BY_JOB -> "Belegt durch Job"
-    OwnerMark.HELD -> "Belegt"
-    OwnerMark.LAST_PHONE -> "Zuletzt: Handy"
-    OwnerMark.LAST_TERMINAL -> "Zuletzt: Terminal"
-}
-
-internal fun MobileTier.label(): String = when (this) {
-    MobileTier.OBSERVER -> "Nur beobachten"
-    MobileTier.OPERATOR -> "Bedienen"
-    MobileTier.MAINTAINER -> "Verwalten"
-    MobileTier.OWNER -> "Besitzer"
-}
-
-internal fun MobileReadOnlyReason.label(): String = when (this) {
-    MobileReadOnlyReason.SHARE_READ_ONLY -> "Dieses Gateway teilt nur lesend"
-    MobileReadOnlyReason.FOREIGN_ORIGIN -> "Stammt aus einem anderen Kanal"
-    MobileReadOnlyReason.NO_WORKDIR -> "Arbeitsordner fehlt"
-    MobileReadOnlyReason.NO_STEER -> "Keine Berechtigung zum Schreiben"
-    MobileReadOnlyReason.CLOSED -> "Beendet"
-    MobileReadOnlyReason.UNKNOWN -> "Nur lesen"
-}
-
 private fun OwnerMark.workspaceLabel(): Int = when (this) {
     OwnerMark.RUNNING_ON_GATEWAY -> R.string.workspace_gateway_running
     OwnerMark.HELD_BY_TERMINAL -> R.string.workspace_terminal_held
@@ -471,7 +436,7 @@ private fun OwnerMark.workspaceLabel(): Int = when (this) {
     OwnerMark.LAST_TERMINAL -> R.string.workspace_last_terminal
 }
 
-private fun MobileTier.workspaceLabel(): Int = when (this) {
+internal fun MobileTier.workspaceLabel(): Int = when (this) {
     MobileTier.OBSERVER -> R.string.workspace_observer
     MobileTier.OPERATOR -> R.string.workspace_operator
     MobileTier.MAINTAINER -> R.string.workspace_maintainer
@@ -487,32 +452,21 @@ private fun MobileReadOnlyReason.workspaceLabel(): Int = when (this) {
     MobileReadOnlyReason.UNKNOWN -> R.string.workspace_read_only
 }
 
-internal fun MobileSessionRow.displayTitle(): String =
-    title?.takeUnless { it.isBlank() } ?: "Session ${sessionId.take(8)}"
+internal fun MobileSessionRow.displayTitle(fallback: String = "Session ${sessionId.take(8)}"): String =
+    title?.takeUnless { it.isBlank() } ?: fallback
+
+/** Text-Ressource samt optionalem Platzhalterwert. */
+internal data class ProjectEmptyText(val text: Int, val substitute: String? = null)
 
 /** Leer-Text der Projektansicht; null, wenn Zeilen vorhanden sind. */
-internal fun projectEmptyText(
-    view: ProjectSessionsState,
-    canCreate: Boolean,
-    localized: (resource: Int, substitute: String?, fallback: String) -> String = { _, _, fallback -> fallback },
-): String? {
+internal fun projectEmptyText(view: ProjectSessionsState, canCreate: Boolean): ProjectEmptyText? {
     if (view.rows.isNotEmpty()) return null
     return when {
-        view.query.isNotBlank() -> localized(
-            R.string.workspace_project_search_empty, view.query.trim(), "Keine Treffer für „${view.query.trim()}“.",
-        )
-        view.share?.mode == MobileShareMode.OFF && !view.legacy -> localized(
-            R.string.workspace_project_share_off, null, "Dieses Gateway teilt keine TUI-Sessions.",
-        )
-        view.legacy -> localized(
-            R.string.workspace_project_legacy, null, "Dieser Server kennt keine Projekte. Es werden nur Handy-Sessions angezeigt.",
-        )
-        canCreate -> localized(
-            R.string.workspace_project_sessions_empty, null, "In diesem Projekt gibt es noch keine Sessions. Mit + startest du eine.",
-        )
-        else -> localized(
-            R.string.workspace_project_none_visible, null, "In diesem Projekt sind für dieses Gerät keine Sessions sichtbar.",
-        )
+        view.query.isNotBlank() -> ProjectEmptyText(R.string.workspace_project_search_empty, view.query.trim())
+        view.share?.mode == MobileShareMode.OFF && !view.legacy -> ProjectEmptyText(R.string.workspace_project_share_off)
+        view.legacy -> ProjectEmptyText(R.string.workspace_project_legacy)
+        canCreate -> ProjectEmptyText(R.string.workspace_project_sessions_empty)
+        else -> ProjectEmptyText(R.string.workspace_project_none_visible)
     }
 }
 
@@ -564,8 +518,8 @@ private fun ProjectSessionList(
             if (showNew) FilledIconButton(onClick = actions.onNew, enabled = canWrite) { Icon(Icons.Outlined.Add, stringResource(R.string.directory_new_session), Modifier.size(18.dp)) }
         }
         val context = LocalContext.current
-        val empty = projectEmptyText(view, canWrite) { resource, substitute, _ ->
-            if (substitute == null) context.getString(resource) else context.getString(resource, substitute)
+        val empty = projectEmptyText(view, canWrite)?.let {
+            if (it.substitute == null) stringResource(it.text) else stringResource(it.text, it.substitute)
         }
         when {
             view.loading && view.rows.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -640,7 +594,7 @@ private fun ProjectSessionRow(row: MobileSessionRow, selected: Boolean, onClick:
             Modifier.fillMaxWidth().combinedClickable(onClick = onClick, onLongClick = onLongClick).padding(13.dp, 10.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            Text(row.displayTitle(), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(row.displayTitle(stringResource(R.string.small_screen_session_fallback, row.sessionId.take(8))), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             val detail = listOfNotNull(
                 stringResource(homeStateLabel(row.state)),
                 row.model?.takeUnless { it.isBlank() },

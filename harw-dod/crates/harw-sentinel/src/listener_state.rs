@@ -47,7 +47,7 @@
 //!
 //! # Fehler
 //! Keine nach außen. Lade- und Schreibfehler werden gezählt bzw. gemeldet
-//! (die erste Schreibstörung auf `warn`, Wiederholungen auf `debug`) und
+//! (die erste Schreibstörung auf `warn`, danach höchstens stündlich) und
 //! beim nächsten fälligen Zyklus erneut versucht.
 //!
 //! # Examples
@@ -64,6 +64,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use harw_dod_rules::{ListenerHistory, ListenerHistoryError, ListenerKey, RuleConfig};
 use harw_dod_signals::{EventKind, SecurityEvent};
@@ -71,6 +72,7 @@ use harw_types::SensorId;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::health_export;
+use crate::log_gate::{LogGate, LogStep};
 
 /// Dateiname der Listener-Historie unter `--home`.
 pub const DEFAULT_STATE_FILE_NAME: &str = "listener-history.json";
@@ -193,8 +195,10 @@ pub struct ListenerState {
     urgent: bool,
     // Zeitpunkt des letzten Schreibversuchs.
     last_persist: Option<Timestamp>,
-    // Der letzte Schreibversuch scheiterte (begrenzt die Warnungen).
+    // Der letzte Schreibversuch scheiterte (`write_failing`).
     failing: bool,
+    // Begrenzt die Zeilen über gescheiterte Schreibversuche.
+    log: LogGate,
 }
 
 impl ListenerState {
@@ -252,6 +256,7 @@ impl ListenerState {
             urgent: migrate,
             last_persist: None,
             failing: false,
+            log: LogGate::new(),
         }
     }
 
@@ -381,18 +386,20 @@ impl ListenerState {
                 // Nur ein gelungener Schreibvorgang erledigt die Dringlichkeit.
                 self.urgent = false;
                 self.dirty = false;
-                if self.failing {
-                    tracing::info!("listener history writable again");
+                if let Some(unlogged) = self.log.recovered() {
+                    tracing::info!(unlogged, "listener history writable again");
                 }
                 self.failing = false;
                 true
             }
             Err(error) => {
-                if self.failing {
+                let step = self.log.hit(Instant::now());
+                if step == LogStep::Quiet {
                     tracing::debug!(error = %error, "listener history still not writable");
                 } else {
                     tracing::warn!(
                         error = %error,
+                        occurrences = step.occurrences(),
                         "listener history not writable; restart may require baseline recovery"
                     );
                 }

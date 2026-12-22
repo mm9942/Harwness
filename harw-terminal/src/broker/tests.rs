@@ -227,6 +227,13 @@ fn record(owner: TerminalIdentity) -> Record {
 fn fixture(
     dir: &Path,
 ) -> Result<(TerminalAccess, Arc<TerminalGrantTable>), Box<dyn std::error::Error>> {
+    fixture_with_limits(dir, DEFAULT_LIMITS)
+}
+
+fn fixture_with_limits(
+    dir: &Path,
+    limits: TerminalLimits,
+) -> Result<(TerminalAccess, Arc<TerminalGrantTable>), Box<dyn std::error::Error>> {
     let owner = owner()?;
     let grants = Arc::new(TerminalGrantTable::new(1, vec![grant(&owner)])?);
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
@@ -239,6 +246,7 @@ fn fixture(
     };
     let broker = Arc::new(TerminalService {
         execution_scope: ExecutionScope::Isolated,
+        limits,
         node: owner.node.clone(),
         boot: String::new(),
         profiles: BTreeMap::from([(PROFILE.into(), profile)]),
@@ -247,7 +255,7 @@ fn fixture(
         route_sockets: Mutex::new(RouteSockets::default()),
         sessions: Mutex::new(BTreeMap::from([(
             ID.into(),
-            Session::new(record(owner.clone()), None, None),
+            Session::new(record(owner.clone()), None, None, limits),
         )])),
     });
     let access = broker.access(owner, Arc::new(|| true))?;
@@ -775,7 +783,10 @@ fn ring_eviction_reports_the_first_retained_application_byte() -> Test {
         for byte in 0..=16 {
             session.push_output(&vec![byte; MAX_TERMINAL_BLOCK_BYTES])?;
         }
-        assert_eq!(session.output.len(), LIMITS.output_buffer_bytes as usize);
+        assert_eq!(
+            session.output.len(),
+            DEFAULT_LIMITS.output_buffer_bytes as usize
+        );
     }
     let (writer, snapshot) = access.attach(
         &TerminalHandle {
@@ -1121,7 +1132,7 @@ fn grant_leaf_exchange_and_restore_cannot_authorize_commit() -> Test {
 
 #[test]
 fn detached_terminal_expires_only_after_a_full_idle_hour() -> Test {
-    let mut session = Session::new(record(owner()?), None, None);
+    let mut session = Session::new(record(owner()?), None, None, DEFAULT_LIMITS);
     let detached = session.timers.started;
     let hour = Duration::from_secs(60 * 60);
     session.timers.detached = Some(detached);
@@ -1144,8 +1155,154 @@ fn detached_terminal_expires_only_after_a_full_idle_hour() -> Test {
     session.sample_detached_activity(detached + hour + hour);
     assert!(session.cpu_usage.is_none());
     assert!(!session.deadline_expired(detached + hour + hour));
-    let absolute = detached + Duration::from_secs(u64::from(LIMITS.lifetime_secs));
+    let absolute = detached + Duration::from_secs(u64::from(DEFAULT_LIMITS.lifetime_secs));
     assert!(!session.deadline_expired(absolute - Duration::from_secs(1)));
     assert!(session.deadline_expired(absolute));
+    Ok(())
+}
+
+#[test]
+fn configured_limits_default_when_missing_and_refuse_values_outside_bounds() -> Test {
+    let resolve = |limits: serde_json::Value| {
+        serde_json::from_value::<ConfiguredLimits>(limits)
+            .map_err(io::Error::from)
+            .and_then(ConfiguredLimits::resolve)
+    };
+    assert_eq!(resolve(serde_json::json!({}))?, DEFAULT_LIMITS);
+    assert_eq!(
+        resolve(serde_json::json!({"idle_secs": 120}))?,
+        TerminalLimits {
+            idle_secs: 120,
+            ..DEFAULT_LIMITS
+        }
+    );
+    for (name, min, max) in [
+        ("lifetime_secs", 60, 8 * 60 * 60),
+        ("idle_secs", 60, 8 * 60 * 60),
+        ("detached_grace_secs", 60, 8 * 60 * 60),
+        ("sessions_per_device", 1, 8),
+        ("sessions_per_node", 1, 8),
+        ("output_buffer_bytes", 16 * 1024, 1024 * 1024),
+    ] {
+        for value in [min, max] {
+            let limits = serde_json::to_value(resolve(serde_json::json!({ name: value }))?)?;
+            assert_eq!(limits[name], value);
+        }
+        for value in [0, min - 1, max + 1] {
+            let error = resolve(serde_json::json!({ name: value }))
+                .expect_err("limit outside its bounds")
+                .to_string();
+            assert!(error.contains(name), "{error}");
+            assert!(
+                error.contains(&format!("between {min} and {max}")),
+                "{error}"
+            );
+        }
+        assert!(resolve(serde_json::json!({ name: -1 })).is_err());
+    }
+    // The block size is part of the wire contract, not an operator choice.
+    assert!(resolve(serde_json::json!({"max_block_bytes": 1024})).is_err());
+    Ok(())
+}
+
+#[test]
+fn startup_file_limits_reach_the_service_and_invalid_ones_refuse_startup() -> Test {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir_in("/root")?;
+    let (config, _) = owner_host_files(dir.path())?;
+    let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&config)?)?;
+    file["limits"] = serde_json::json!({"lifetime_secs": 28_801});
+    std::fs::write(&config, serde_json::to_vec(&file)?)?;
+    for refused in [
+        TerminalService::from_file(&config).err(),
+        TerminalService::inspect(&config).err(),
+    ] {
+        let error = refused.expect("refused startup file").to_string();
+        assert!(error.contains("lifetime_secs"), "{error}");
+    }
+
+    file["limits"] = serde_json::json!({"lifetime_secs": 600, "sessions_per_node": 1});
+    std::fs::write(&config, serde_json::to_vec(&file)?)?;
+    let service = TerminalService::from_file(&config)?;
+    assert_eq!(
+        service.limits,
+        TerminalLimits {
+            lifetime_secs: 600,
+            sessions_per_node: 1,
+            ..DEFAULT_LIMITS
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn configured_session_quotas_bound_new_opens() -> Test {
+    for (limits, expected) in [
+        (DEFAULT_LIMITS, Refusal::Unavailable),
+        (
+            TerminalLimits {
+                sessions_per_device: 1,
+                ..DEFAULT_LIMITS
+            },
+            Refusal::Busy,
+        ),
+        (
+            TerminalLimits {
+                sessions_per_node: 1,
+                ..DEFAULT_LIMITS
+            },
+            Refusal::Busy,
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let (access, _) = fixture_with_limits(dir.path(), limits)?;
+        access
+            .broker
+            .sessions
+            .lock()
+            .map_err(|_| io::Error::other("poisoned"))?
+            .get_mut(ID)
+            .ok_or(Refusal::NotFound)?
+            .recovery_pending = true;
+        // An admitted open gets as far as the fixture's absent launcher.
+        let refused = access
+            .open("2123456789abcdef0123456789abcdef", PROFILE, SIZE)
+            .err();
+        assert_eq!(refused, Some(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn configured_timers_and_output_buffer_replace_the_defaults() -> Test {
+    let limits = TerminalLimits {
+        output_buffer_bytes: MAX_TERMINAL_BLOCK_BYTES as u32,
+        detached_grace_secs: 90,
+        idle_secs: 60,
+        lifetime_secs: 120,
+        ..DEFAULT_LIMITS
+    };
+    let mut session = Session::new(record(owner()?), None, None, limits);
+    let started = session.timers.started;
+    let after = |secs| started + Duration::from_secs(secs);
+    assert!(!session.deadline_expired(after(59)));
+    assert!(session.deadline_expired(after(60)));
+
+    session.timers.detached = Some(started);
+    session.cpu_usage = Some(40);
+    assert!(!session.deadline_expired(after(89)));
+    assert!(session.deadline_expired(after(90)));
+
+    session.timers.activity = after(100);
+    assert!(!session.deadline_expired(after(119)));
+    assert!(session.deadline_expired(after(120)));
+
+    // The smallest permitted ring still takes a full block in one piece.
+    session.push_output(&[1])?;
+    session.push_output(&[2; MAX_TERMINAL_BLOCK_BYTES])?;
+    assert_eq!(session.output.len(), MAX_TERMINAL_BLOCK_BYTES);
+    assert_eq!(session.snapshot().output_start, 1);
     Ok(())
 }

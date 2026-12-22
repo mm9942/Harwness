@@ -73,7 +73,10 @@ internal fun PersonalUiaSetup(value: MobilePersonalUiaSetup, requestedAt: Long) 
     }
     Text(stringResource(R.string.uia_setup_checked, personalUiaTimestamp(checked)))
     Text(stringResource(R.string.uia_permission_revision, value.grantRevision.toString()))
-    Text(stringResource(R.string.uia_grant_until, personalUiaTimestamp(expires)))
+    Text(
+        if (personalUiaGrantPermanent(expires)) stringResource(R.string.uia_grant_permanent)
+        else stringResource(R.string.uia_grant_until, personalUiaTimestamp(expires)),
+    )
     val handedOff = value.handedOffAt
     if (handedOff == null) {
         Text(stringResource(R.string.uia_setup_empty))

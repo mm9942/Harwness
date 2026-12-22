@@ -392,8 +392,9 @@ pub mod role_names {
     pub const ANALYSIS_ORCHESTRATOR: &str = "analysis-orchestrator";
 
     /// Die eingebauten Child-Orchestratoren (`AgentRoleId::ChildOrchestrator`)
-    /// — genau die Namen, die `agents/root-orchestrator.toml` in
-    /// `[spawn].child_orchestrators` exakt freigibt.
+    /// — nur die mitgelieferten. Der Root-Orchestrator gibt in
+    /// `[spawn].child_orchestrators` mit `"*"` jeden Child-Orchestrator frei,
+    /// den der Roster zulässt, also auch eigene.
     pub const CHILD_ORCHESTRATORS: &[&str] = &[
         CODING_ORCHESTRATOR,
         RESEARCH_ORCHESTRATOR,
@@ -1291,6 +1292,8 @@ pub fn root_tool_specs() -> &'static [ToolSpec] {
             max_depth: 0,
             budget_tokens: 0,
             effort_cap: None,
+            pass_on_tools: std::collections::BTreeSet::new(),
+            child_orchestrators: std::collections::BTreeSet::new(),
         };
         let skill_ceiling = SkillAuthorCeiling {
             role,
@@ -2291,9 +2294,9 @@ pub enum RegistryProfile {
     /// Rolle: [`role_names::UIA_LATEX_WRITER`],
     /// Reducer [`crate::authority::AuthorityReducer::ReadOnly`] — ohne Netz;
     /// `fs.write` (`WriteWorkspace`) und `latex.build` (`ExecuteProcess`)
-    /// sind wie bei `uia-writer`/`uia-shell-worker` die dokumentierte
-    /// Ausnahme nach Muster `executor` (kein Reducer trägt Schreib- oder
-    /// Ausführungsrecht weiter).
+    /// sind wie bei `uia-writer`/`uia-shell-worker` eine eigene dokumentierte
+    /// Ausnahme (ihr Reducer trägt weder Schreib- noch Ausführungsrecht
+    /// weiter).
     UiaLatexWriter,
 }
 
@@ -4859,6 +4862,8 @@ mod tests {
                 max_depth: 0,
                 budget_tokens: 0,
                 effort_cap: None,
+                pass_on_tools: std::collections::BTreeSet::new(),
+                child_orchestrators: std::collections::BTreeSet::new(),
             }),
         };
         let assembled = assemble_registry_for_project_with_definition_access(

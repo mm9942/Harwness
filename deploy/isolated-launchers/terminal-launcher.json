@@ -1,0 +1,20 @@
+{
+  "execution_scope": "isolated",
+  "uid": null,
+  "gateway_uid": null,
+  "account": "harw-isolated-terminal",
+  "program": null,
+  "args": [
+    "-i"
+  ],
+  "probe_args": [
+    "-c",
+    "exit 0"
+  ],
+  "workspace": "/srv/harw-isolated/terminal",
+  "cgroup_root": "/sys/fs/cgroup/harw.slice/harw-isolated.slice/harw-isolated-terminal.slice/harw-isolated-terminal-cgroup.service",
+  "state_dir": "/var/lib/harw-isolated-launchers/terminal-launcher",
+  "state_dir_identity": null,
+  "socket": "/run/harw-isolated-terminal/launcher.sock",
+  "trampoline": null
+}

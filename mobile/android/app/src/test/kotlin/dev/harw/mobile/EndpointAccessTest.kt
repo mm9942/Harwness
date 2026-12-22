@@ -78,6 +78,11 @@ class EndpointAccessTest {
         assertEquals(R.string.uia_management_unconfirmed, managementNotice(Settings.APPLIED, null))
         assertEquals(R.string.uia_management_unconfirmed, managementNotice(Settings.UNCONFIRMED, true))
         assertEquals(R.string.uia_management_denied, managementNotice(Settings.DENIED, false))
+        assertEquals(R.string.uia_work_paused_confirmed, managementNotice(Settings.APPLIED, true, work = true))
+        assertEquals(R.string.uia_work_resumed_confirmed, managementNotice(Settings.APPLIED, false, work = true))
+        assertEquals(R.string.uia_management_unconfirmed, managementNotice(Settings.APPLIED, null, work = true))
+        assertEquals(R.string.uia_management_unconfirmed, managementNotice(Settings.UNCONFIRMED, true, work = true))
+        assertEquals(R.string.uia_management_denied, managementNotice(Settings.DENIED, false, work = true))
         val capabilities = MobilePersonalUiaCapability.entries
         assertEquals(capabilities.size, capabilities.map(::permissionLabel).toSet().size)
     }

@@ -503,6 +503,18 @@
     "vi": "↑↓ chọn · Enter mở · Esc hủy · Ctrl+A mọi dự án",
     "hi": "↑↓ चुनें · Enter खोलें · Esc रद्द · Ctrl+A सभी प्रोजेक्ट"
   },
+  "pickers.session_meta_unreadable": {
+    "en": "metadata unreadable",
+    "de": "Metadaten unlesbar",
+    "es": "metadatos ilegibles",
+    "fr": "métadonnées illisibles",
+    "pt": "metadados ilegíveis",
+    "ja": "メタデータを読み取れません",
+    "zh-CN": "元数据无法读取",
+    "ko": "메타데이터를 읽을 수 없음",
+    "vi": "không đọc được siêu dữ liệu",
+    "hi": "मेटाडेटा पढ़ा नहीं जा सका"
+  },
   "pickers.filter": {
     "en": "Type to filter",
     "de": "Tippen zum Filtern",

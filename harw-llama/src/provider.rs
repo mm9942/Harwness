@@ -481,15 +481,43 @@ fn images_to_describe(request: &ModelRequest) -> Vec<(usize, String, Arc<[u8]>)>
     found.split_off(skip)
 }
 
-/// Most images shown to the model at once (each costs up to `image_max_tokens`).
+/// Older images shown when nothing is referenced (each costs up to
+/// `image_max_tokens`).
 const MAX_SHOWN_IMAGES: usize = 3;
 
-/// Most images a message may name for a re-view.
+/// Most older images re-shown because the text or the view tool named them.
 const MAX_REFERENCED_IMAGES: usize = 4;
 
-/// The ordinary direct-vision chat admits at most this many images per prompt,
-/// including newly attached images. Captions remain a separate explicit mode.
-const MAX_DIRECT_IMAGES: usize = MAX_REFERENCED_IMAGES;
+/// New images one direct-vision message may carry: what fits into three
+/// quarters of the loaded context, at least one.
+fn direct_image_limit(n_ctx: u32, image_max_tokens: i32) -> usize {
+    // An unusable per-image cost never widens the limit.
+    let Ok(per_image @ 1..) = u64::try_from(image_max_tokens) else {
+        return 1;
+    };
+    usize::try_from(u64::from(n_ctx) * 3 / 4 / per_image)
+        .unwrap_or(usize::MAX)
+        .max(1)
+}
+
+/// The direct-vision limit together with the values it was derived from, so a
+/// refusal can explain it.
+#[derive(Debug, Clone, Copy)]
+struct DirectImageBudget {
+    limit: usize,
+    n_ctx: u32,
+    image_max_tokens: i32,
+}
+
+impl DirectImageBudget {
+    fn new(n_ctx: u32, image_max_tokens: i32) -> Self {
+        Self {
+            limit: direct_image_limit(n_ctx, image_max_tokens),
+            n_ctx,
+            image_max_tokens,
+        }
+    }
+}
 
 /// Image numbers a user text refers to: "Bild 2", "image 3", "das erste Bild".
 fn referenced_images(text: &str) -> Vec<usize> {
@@ -581,7 +609,7 @@ fn apply_lean_chat_persona(
         return Ok(());
     }
     // A profile is bounded before rendering, including UTF-8 and media markers.
-    if persona.chars().count() > 5600 || persona.contains(MEDIA_MARKER) {
+    if persona.chars().count() > 12_000 || persona.contains(MEDIA_MARKER) {
         return Err(ModelError::RequestFailed(
             "invalid lean chat persona".into(),
         ));
@@ -619,6 +647,7 @@ fn visible_images(
     items: &[ModelMessage],
     numbered: &[(usize, usize, bool)],
     extra_refs: &[usize],
+    limit: usize,
 ) -> HashSet<(usize, usize)> {
     let newest_text = items.iter().rev().find_map(|item| match item {
         ModelMessage::User { text, .. } => Some(text.as_str()),
@@ -631,33 +660,38 @@ fn visible_images(
     let latest_user = items
         .iter()
         .rposition(|item| matches!(item, ModelMessage::User { .. }));
-    select_visible_images(numbered, latest_user, &referenced)
+    select_visible_images(numbered, latest_user, &referenced, limit)
 }
 
 fn select_visible_images(
     numbered: &[(usize, usize, bool)],
     latest_user: Option<usize>,
     referenced: &[usize],
+    limit: usize,
 ) -> HashSet<(usize, usize)> {
     let mut visible = HashSet::new();
     // New attachments take precedence over historical references. Never let
     // "compare with image 1" silently replace the image just attached.
     for &(index, n, has_data) in numbered {
-        if Some(index) == latest_user && has_data && visible.len() < MAX_DIRECT_IMAGES {
+        if Some(index) == latest_user && has_data && visible.len() < limit {
             visible.insert((index, n));
         }
     }
+    let mut older = 0;
     for &number in referenced {
-        if visible.len() >= MAX_DIRECT_IMAGES {
+        if visible.len() >= limit || older >= MAX_REFERENCED_IMAGES {
             break;
         }
         if let Some(&(index, n, true)) = numbered.get(number.wrapping_sub(1)) {
-            visible.insert((index, n));
+            // A reference to a new image does not use up an older slot.
+            if visible.insert((index, n)) {
+                older += 1;
+            }
         }
     }
     if referenced.is_empty() {
         for &(index, n, has_data) in numbered.iter().rev() {
-            if visible.len() >= MAX_SHOWN_IMAGES {
+            if visible.len() >= MAX_SHOWN_IMAGES.min(limit) {
                 break;
             }
             if has_data {
@@ -672,6 +706,7 @@ fn validate_latest_chat_images(
     items: &[ModelMessage],
     supports_vision: bool,
     direct: bool,
+    budget: DirectImageBudget,
 ) -> Result<(), ModelError> {
     let Some(images) = items.iter().rev().find_map(|item| match item {
         ModelMessage::User { images, .. } => Some(images),
@@ -683,6 +718,7 @@ fn validate_latest_chat_images(
         images.iter().map(|image| image.data.is_some()),
         supports_vision,
         direct,
+        budget,
     )
 }
 
@@ -690,6 +726,7 @@ fn validate_latest_image_slots(
     available: impl IntoIterator<Item = bool>,
     supports_vision: bool,
     direct: bool,
+    budget: DirectImageBudget,
 ) -> Result<(), ModelError> {
     let mut count = 0;
     for present in available {
@@ -703,9 +740,17 @@ fn validate_latest_image_slots(
     if count > 0 && !supports_vision {
         return Err(ModelError::RequestFailed("Dieses GGUF-Modell hat keinen geladenen Vision-Projektor. Bitte den passenden Projektor installieren oder ein anderes Modell wählen.".into()));
     }
-    if direct && count > MAX_DIRECT_IMAGES {
+    if direct && count > budget.limit {
+        let DirectImageBudget {
+            limit,
+            n_ctx,
+            image_max_tokens,
+        } = budget;
         return Err(ModelError::RequestFailed(format!(
-            "Direktes Bildverständnis unterstützt höchstens {MAX_DIRECT_IMAGES} neue Bilder pro Nachricht. Wähle Bildbeschreibung oder sende weniger Bilder."
+            "Das lokale Modell kann in dieser Einstellung höchstens {limit} neue Bilder pro \
+             Nachricht direkt ansehen (Kontext {n_ctx} Tokens, bis zu {image_max_tokens} Tokens \
+             je Bild). Sende weniger Bilder, wähle ein Modell mit größerem Kontext oder stelle \
+             den Bildmodus dieses Chats auf Bildbeschreibung."
         )));
     }
     Ok(())
@@ -788,6 +833,7 @@ fn chat_messages(
     projector_failure: Option<&str>,
     extra_refs: &[usize],
     described: &HashMap<usize, String>,
+    image_limit: usize,
 ) -> Chat {
     let system = chat_system_prompt(request, lean, vision, !described.is_empty());
     let mut messages = Vec::new();
@@ -798,7 +844,7 @@ fn chat_messages(
     let numbered = numbered_images(&items);
     let rendering = ChatImageRendering {
         numbered: &numbered,
-        visible: visible_images(&items, &numbered, extra_refs),
+        visible: visible_images(&items, &numbered, extra_refs, image_limit),
         described,
         vision,
         projector_failure,
@@ -1015,6 +1061,7 @@ impl LocalGgufProvider {
             self.engine.vision_error(),
             forced,
             described,
+            direct_image_limit(self.engine.n_ctx(), self.config.image_max_tokens),
         );
         apply_lean_chat_persona(&mut messages, self.config.lean, chat_persona)?;
         if private_image.is_some() {
@@ -1344,10 +1391,18 @@ impl LocalGgufProvider {
                     "private text input required".into(),
                 ));
             }
-            if let Some(direct) = direct_vision {
-                validate_latest_chat_images(&request.history.to_model_messages(), vision, direct)?;
-            }
             let describe_mode = vision && direct_vision.map_or(self.config.lean, |direct| !direct);
+            // Without an explicit policy a non-lean vision chat also sends raw
+            // images: it must refuse too rather than drop some silently.
+            let direct = direct_vision.or((vision && !describe_mode).then_some(true));
+            if let Some(direct) = direct {
+                validate_latest_chat_images(
+                    &request.history.to_model_messages(),
+                    vision,
+                    direct,
+                    DirectImageBudget::new(self.engine.n_ctx(), self.config.image_max_tokens),
+                )?;
+            }
             let turn = self
                 .config
                 .inference
@@ -1641,7 +1696,7 @@ mod tests {
         assert!(!private_text_input(&request));
         request.data_block = Some("retrieved content /no_think".into());
 
-        let chat = chat_messages(&request, false, false, None, &[], &HashMap::new());
+        let chat = chat_messages(&request, false, false, None, &[], &HashMap::new(), 48);
         assert_eq!(chat.switch, Some(true));
         assert!(
             chat.messages
@@ -1713,7 +1768,7 @@ mod tests {
         let tools = tools_json(&request.tools);
         assert_eq!(tools[0]["function"]["parameters"], json!(schema));
         let render = |request: &ModelRequest| {
-            let chat = chat_messages(request, false, false, None, &[], &HashMap::new());
+            let chat = chat_messages(request, false, false, None, &[], &HashMap::new(), 48);
             render_prompt(
                 Some(concat!(
                     "TOOLS:{{ tools|tojson }}\n",
@@ -1781,7 +1836,7 @@ mod tests {
     #[test]
     fn lean_chat_persona_rejects_oversize_and_media_markers() {
         let mut messages = vec![ChatMessage::new("system", LEAN_SYSTEM_PROMPT)];
-        assert!(apply_lean_chat_persona(&mut messages, true, Some(&"x".repeat(5601))).is_err());
+        assert!(apply_lean_chat_persona(&mut messages, true, Some(&"x".repeat(12_001))).is_err());
         assert!(apply_lean_chat_persona(&mut messages, true, Some(MEDIA_MARKER)).is_err());
         assert_eq!(messages[0].content, LEAN_SYSTEM_PROMPT);
     }
@@ -1789,21 +1844,112 @@ mod tests {
     #[test]
     fn new_raw_images_take_priority_over_old_references() {
         let numbered = [(0, 0, true), (2, 0, true), (4, 0, true), (4, 1, true)];
-        let visible = select_visible_images(&numbered, Some(4), &[1]);
+        let visible = select_visible_images(&numbered, Some(4), &[1], 48);
         assert_eq!(visible, HashSet::from([(0, 0), (4, 0), (4, 1)]));
-        let visible = select_visible_images(&numbered, Some(4), &[]);
+        let visible = select_visible_images(&numbered, Some(4), &[], 48);
         assert!(visible.contains(&(4, 0)) && visible.contains(&(4, 1)));
         assert_eq!(visible.len(), 3);
     }
 
     #[test]
     fn direct_chat_rejects_missing_projector_missing_bytes_and_excess_images() {
-        assert!(validate_latest_image_slots([true], false, true).is_err());
-        assert!(validate_latest_image_slots([false], true, true).is_err());
-        assert!(validate_latest_image_slots([true; MAX_DIRECT_IMAGES + 1], true, true).is_err());
-        assert!(validate_latest_image_slots([true; MAX_DIRECT_IMAGES], true, true).is_ok());
-        assert!(validate_latest_image_slots([true; MAX_DIRECT_IMAGES + 1], true, false).is_ok());
-        assert!(validate_latest_image_slots([], false, true).is_ok());
+        let budget = DirectImageBudget::new(16_384, 256);
+        assert!(validate_latest_image_slots([true], false, true, budget).is_err());
+        assert!(validate_latest_image_slots([false], true, true, budget).is_err());
+        assert!(validate_latest_image_slots(vec![true; budget.limit], true, true, budget).is_ok());
+        assert!(matches!(
+            validate_latest_image_slots(vec![true; budget.limit + 1], true, true, budget),
+            Err(ModelError::RequestFailed(message))
+                if message.contains("höchstens 48")
+                    && message.contains("Kontext 16384")
+                    && message.contains("256 Tokens")
+        ));
+        // Description mode stays unlimited.
+        assert!(
+            validate_latest_image_slots(vec![true; budget.limit + 1], true, false, budget).is_ok()
+        );
+        assert!(validate_latest_image_slots([], false, true, budget).is_ok());
+    }
+
+    #[test]
+    fn direct_image_limit_follows_the_loaded_context() {
+        for (n_ctx, per_image, limit) in [
+            (16_384, 256, 48),
+            (4_096, 256, 12),
+            (8_192, 256, 24),
+            (32_768, 256, 96),
+            (16_384, 512, 24),
+            (512, 256, 1),
+            (256, 256, 1),
+            (0, 256, 1),
+            (16_384, 0, 1),
+            (16_384, -1, 1),
+            (u32::MAX, 1, 3_221_225_471),
+        ] {
+            assert_eq!(
+                direct_image_limit(n_ctx, per_image),
+                limit,
+                "context {n_ctx}, {per_image} tokens per image"
+            );
+        }
+    }
+
+    #[test]
+    fn older_images_stay_capped_below_a_larger_limit() {
+        // Six older images and one new one, every older one referenced.
+        let numbered = [
+            (0, 0, true),
+            (0, 1, true),
+            (0, 2, true),
+            (0, 3, true),
+            (0, 4, true),
+            (0, 5, true),
+            (2, 0, true),
+        ];
+        let visible = select_visible_images(&numbered, Some(2), &[1, 2, 3, 4, 5, 6], 48);
+        assert_eq!(
+            visible,
+            HashSet::from([(2, 0), (0, 0), (0, 1), (0, 2), (0, 3)])
+        );
+        // A reference to the new image does not use up one of the older slots.
+        let visible = select_visible_images(&numbered, Some(2), &[7, 1, 2, 3, 4], 48);
+        assert_eq!(visible.len(), 5);
+        // A small limit also bounds the unreferenced fallback.
+        let older = [(0, 0, true), (0, 1, true), (0, 2, true)];
+        assert_eq!(select_visible_images(&older, Some(2), &[], 2).len(), 2);
+    }
+
+    #[test]
+    fn twelve_new_images_are_all_shown_in_attachment_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let media = harw_protocol::MediaRef::new(
+            harw_types::ContentDigest::of(b"x"),
+            harw_protocol::ImageFormat::Png,
+            10,
+            4,
+            4,
+        )?;
+        let images: Vec<ModelImage> = (0..12_u8)
+            .map(|i| ModelImage {
+                media: media.clone(),
+                detail: None,
+                data: Some(Arc::from([i])),
+            })
+            .collect();
+        let numbered: Vec<(usize, usize, bool)> = (0..images.len()).map(|n| (0, n, true)).collect();
+        let visible = select_visible_images(&numbered, Some(0), &[], 48);
+        let mut shown = Vec::new();
+        ChatImageRendering {
+            numbered: &numbered,
+            visible,
+            described: &HashMap::new(),
+            vision: true,
+            projector_failure: None,
+        }
+        .user_message(0, String::new(), &images, &mut shown);
+        let bytes: Vec<u8> = shown.iter().flat_map(|data| data.iter().copied()).collect();
+        assert_eq!(bytes, (0..12_u8).collect::<Vec<_>>());
+        Ok(())
     }
 
     #[test]

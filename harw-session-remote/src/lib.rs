@@ -30,6 +30,8 @@ mod assistant_history;
 #[cfg(feature = "onion-files")]
 mod assistant_inbox;
 #[cfg(feature = "onion-files")]
+mod assistant_live;
+#[cfg(feature = "onion-files")]
 mod assistant_persona_revision;
 #[cfg(feature = "onion-files")]
 pub use assistant_inbox::AssistantInboxConnection;
@@ -49,8 +51,16 @@ pub use assistant_workbench::AssistantWorkbenchConnection;
 mod assistant_review;
 #[cfg(feature = "onion-files")]
 pub use assistant_review::{
-    AssistantLearningConnection, AssistantMemoryConnection, AssistantOutreachConnection,
-    AssistantPlanningConnection, AssistantSchedulingConnection,
+    AssistantApprovalsConnection, AssistantAutomationConnection, AssistantCapabilitiesConnection,
+    AssistantChatSettingsConnection, AssistantContactConnection, AssistantCooperationConnection,
+    AssistantDefenseConnection, AssistantDevicesConnection, AssistantIntentsConnection,
+    AssistantLearningConnection, AssistantLearningControlConnection, AssistantMemoryConnection,
+    AssistantNotebook2Connection, AssistantNoticesConnection, AssistantOutreachConnection,
+    AssistantPersonaEditorConnection, AssistantPlanningConnection, AssistantPolicyConnection,
+    AssistantProvisioningConnection, AssistantResultDecisionConnection,
+    AssistantSchedulingConnection, AssistantSessionControlConnection, AssistantThreadsConnection,
+    AssistantTopicsConnection, AssistantWatchesConnection, AssistantWorkControlConnection,
+    AssistantWorkListConnection,
 };
 #[cfg(feature = "onion-files")]
 mod assistant_lifecycle;
@@ -90,8 +100,11 @@ pub use assistant_activity::{AssistantActivityConnection, AssistantWorkDriverCon
 #[cfg(feature = "onion-files")]
 pub use assistant_conversation::{
     AssistantConversationConnection, AssistantConversationObservation, AssistantConversationPage,
-    AssistantConversationPageWithParts, AssistantSubmissionError, AssistantSubmitIntent,
-    AssistantSubmitOutcome, MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
+    AssistantConversationPageWithParts, AssistantConversationV2Connection,
+    AssistantConversationV2Page, AssistantHistoryV2Cursor, AssistantHistoryV2Part,
+    AssistantHistoryV2PartCursor, AssistantSubmissionError, AssistantSubmitIntent,
+    AssistantSubmitOutcome, AssistantSubmitStop, AssistantSubmitV2Intent, AssistantTurnOptions,
+    MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
 #[cfg(feature = "onion-files")]
 pub use assistant_cycle_start::AssistantCycleStartConnection;
@@ -103,6 +116,10 @@ pub use assistant_history::{
 };
 #[cfg(feature = "onion-files")]
 pub use assistant_lifecycle::AssistantLifecycleConnection;
+#[cfg(feature = "onion-files")]
+pub use assistant_live::{
+    AssistantLiveConnection, AssistantLiveCursor, AssistantLiveProgress, AssistantLiveQueue,
+};
 #[cfg(feature = "onion-files")]
 pub use assistant_persona_revision::AssistantPersonaRevisionConnection;
 #[cfg(feature = "onion-files")]
@@ -141,15 +158,27 @@ pub use connector::{
 #[cfg(feature = "onion-files")]
 pub use connector::{
     IsolatedOnionChannel, PinnedOnionPublication, connect_assistant_activity_over,
-    connect_assistant_conversation_over, connect_assistant_cycle_start_over,
-    connect_assistant_history_over, connect_assistant_inbox_over, connect_assistant_learning_over,
-    connect_assistant_lifecycle_over, connect_assistant_memory_over,
-    connect_assistant_outreach_over, connect_assistant_permissions_over,
+    connect_assistant_approvals_over, connect_assistant_automation_over,
+    connect_assistant_capabilities_over, connect_assistant_chat_settings_over,
+    connect_assistant_contact_over, connect_assistant_conversation_over,
+    connect_assistant_conversation_v2_over, connect_assistant_cooperation_over,
+    connect_assistant_cycle_start_over, connect_assistant_defense_over,
+    connect_assistant_devices_over, connect_assistant_history_over, connect_assistant_inbox_over,
+    connect_assistant_intents_over, connect_assistant_learning_control_over,
+    connect_assistant_learning_over, connect_assistant_lifecycle_over, connect_assistant_live_over,
+    connect_assistant_memory_over, connect_assistant_notebook2_over,
+    connect_assistant_notices_over, connect_assistant_outreach_over,
+    connect_assistant_permissions_over, connect_assistant_persona_editor_over,
     connect_assistant_persona_revision_over, connect_assistant_planning_over,
-    connect_assistant_presentation_over, connect_assistant_scheduling_over,
+    connect_assistant_policy_over, connect_assistant_presentation_over,
+    connect_assistant_provisioning_over, connect_assistant_result_decision_over,
+    connect_assistant_scheduling_over, connect_assistant_session_control_over,
     connect_assistant_settings_over, connect_assistant_setup_over,
-    connect_assistant_submit_status_over, connect_assistant_work_driver_over,
-    connect_assistant_workbench_over, connect_endpoint_over, connect_onion_channel_over,
+    connect_assistant_submit_status_over, connect_assistant_threads_over,
+    connect_assistant_topics_over, connect_assistant_watches_over,
+    connect_assistant_work_control_over, connect_assistant_work_driver_over,
+    connect_assistant_work_list_over, connect_assistant_workbench_over, connect_endpoint_over,
+    connect_onion_channel_over,
 };
 #[cfg(feature = "onion")]
 pub use connector::{

@@ -6,7 +6,7 @@
     <string name="cloud_shared_assistant_status_tab">Raumstatus</string>
     <string name="cloud_shared_assistant_conversation_tab">Unterhaltung</string>
     <string name="cloud_shared_assistant_host">Server: %1$s</string>
-    <string name="cloud_shared_assistant_disclosure">Dieser Raum auf dem gewählten Server ist freiwillig und nur für freigegebene Geräte deines verifizierten Kontos. Weder lokale noch gerätegebundene Verläufe werden übernommen.</string>
+    <string name="cloud_shared_assistant_disclosure">Dieser Raum auf dem gewählten Server ist freiwillig und nur für freigegebene Geräte deines verifizierten Kontos. Weder lokale noch gerätegebundene Verläufe werden übernommen. Der Server entschlüsselt, verarbeitet und speichert Nachrichten und Antworten, und der gewählte Modellanbieter erhält, was an das Modell gesendet wird. Onion/TLS schützt nur den Transportweg.</string>
     <string name="cloud_shared_assistant_unprovisioned">Für dieses Konto gibt es auf diesem Server noch keinen geteilten Raum.</string>
     <string name="cloud_shared_assistant_not_granted">Dieses Gerät hat keinen Zugriff. Lass den Antrag auf dem Besitzergerät bestätigen.</string>
     <string name="cloud_shared_assistant_fingerprint_missing">Der Schlüssel dieses Geräts konnte nicht geprüft werden. Verbinde dich neu, bevor du Zugriff beantragst.</string>
@@ -21,7 +21,7 @@
     <string name="cloud_shared_assistant_message">Nachricht</string>
     <string name="cloud_shared_assistant_answer">Geteilter Assistent</string>
     <string name="cloud_shared_assistant_prompt">Nachricht an den geteilten Assistenten</string>
-    <string name="cloud_shared_assistant_recipient_disclosure">Freigegebene Geräte können hier Nachrichten und Antworten lesen.</string>
+    <string name="cloud_shared_assistant_recipient_disclosure">Freigegebene Geräte und der Server können hier Nachrichten und Antworten lesen. Der gewählte Modellanbieter erhält, was an das Modell gesendet wird.</string>
     <string name="cloud_shared_assistant_send">An geteilten Raum senden</string>
     <string name="cloud_shared_assistant_retry">Dieselbe Nachricht erneut senden</string>
     <string name="cloud_shared_assistant_retry_checked">Die Nachrichten-ID war im geladenen geteilten Verlauf nicht enthalten. Du kannst dieselbe Nachricht mit derselben ID erneut senden.</string>

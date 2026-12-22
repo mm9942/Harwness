@@ -2,7 +2,11 @@
 //! diagnostic counters or invitations the human operator can access.
 
 use super::*;
-use harw_tui::hosted::HostedConnector as _;
+use harw_protocol::endpoint::EndpointPresence;
+use harw_tui::{
+    endpoint::{observed_time, presence_label},
+    hosted::HostedConnector as _,
+};
 use harwness_sdk::{
     DiagnosticOperation, DiagnosticResult, DiagnosticViewer, EndpointDescriptor as Endpoint,
 };
@@ -44,27 +48,56 @@ impl Chat {
             .map_err(|_| UNAVAILABLE)?;
         self.verify().await?;
         let start = Instant::now();
-        let endpoints = visit.directory().await.map_err(|_| UNAVAILABLE)?;
+        let listing = visit.listing().await.map_err(|_| UNAVAILABLE)?;
         self.verify().await?;
         let viewer = visit.viewer().filter(|v| v.valid()).ok_or(CHANGED)?;
         let mut report = self.report(self.label("personal.nodes", "Endpoint status"), json!({}))?;
         let mut until = start + Duration::from_secs(60);
         let mut selected = None;
         let mut rows = Vec::new();
-        for endpoint in &endpoints {
-            if !endpoint.allows(&DiagnosticOperation::Status) {
-                continue;
-            }
-            let key = identifier(&context, viewer, endpoint)?;
+        for (endpoint, detail) in &listing.rows {
             let Ok(expiry) = deadline(start, endpoint) else {
                 continue;
             };
-            let label = format!(
+            let mut label = format!(
                 "{} · {} · {}",
                 slug(&endpoint.kind)?,
                 endpoint.target.node.as_str(),
                 slug(&endpoint.domain)?
             );
+            if let Some(detail) = detail {
+                if let Some(device) = &detail.device {
+                    label.push_str(" · ");
+                    label.push_str(device.as_str());
+                }
+                // A status only. It is neither reviewed nor offered.
+                let reachable = detail.presence == EndpointPresence::Reachable;
+                if !reachable {
+                    label.push_str(" · ");
+                    label.push_str(presence_label(self.language, detail.presence));
+                }
+                label.push_str(&format!(
+                    " · {} {}",
+                    self.label("personal.endpoint_verified", "Last verified"),
+                    observed_time(detail.observed_at)
+                ));
+                if !reachable {
+                    if review.is_none() {
+                        until = until.min(expiry);
+                        rows.push(json!({
+                            "node":endpoint.target.node, "kind":endpoint.kind,
+                            "domain":endpoint.domain, "review":null, "device":detail.device,
+                            "presence":detail.presence, "observed_at":detail.observed_at,
+                        }));
+                        report.view.rows.push(label);
+                    }
+                    continue;
+                }
+            }
+            if !endpoint.allows(&DiagnosticOperation::Status) {
+                continue;
+            }
+            let key = identifier(&context, viewer, endpoint)?;
             if let Some(expected) = review {
                 if expected == key {
                     if selected.replace((endpoint, label)).is_some() {
@@ -74,7 +107,13 @@ impl Chat {
                 }
             } else {
                 until = until.min(expiry);
-                rows.push(json!({"node":endpoint.target.node,"kind":endpoint.kind,"domain":endpoint.domain,"review":key}));
+                rows.push(json!({
+                    "node":endpoint.target.node, "kind":endpoint.kind,
+                    "domain":endpoint.domain, "review":key,
+                    "device":detail.as_ref().and_then(|d| d.device.as_ref()),
+                    "presence":detail.as_ref().map(|d| d.presence),
+                    "observed_at":detail.as_ref().map(|d| d.observed_at),
+                }));
                 report.cli_notes.push(format!("{label} · --review {key}"));
                 offer(
                     &mut report,
@@ -143,7 +182,16 @@ impl Chat {
                         .into(),
                 );
             }
-            report.json["data"] = json!({"endpoints":rows});
+            if listing.truncated {
+                report.view.rows.push(
+                    self.label(
+                        "personal.endpoint_truncated",
+                        "There are more entries than can be shown.",
+                    )
+                    .into(),
+                );
+            }
+            report.json["data"] = json!({"endpoints":rows,"truncated":listing.truncated});
         }
         let source = Arc::clone(&self.source);
         report.view.valid_until = Some(report.view.valid_until.map_or(until, |end| end.min(until)));

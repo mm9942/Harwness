@@ -221,6 +221,11 @@ impl InternalConnector {
 
 /// One authenticated internal connection after the selected service passed
 /// its versioned probe. The transport owns its original Arti path.
+///
+/// It is short-lived by design and needs no renewal: the peer ends this HTTP
+/// phase after 30 seconds, and [`Self::upgrade_remote_tools`] consumes the
+/// value. [`crate::agent_tools::AgentToolConnection`] limits the lifetime of
+/// the upgraded channel.
 pub struct InternalConnection {
     transport: NodeTransportClient,
     profile: InternalProfile,

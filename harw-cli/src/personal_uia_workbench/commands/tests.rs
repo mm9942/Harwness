@@ -75,6 +75,8 @@ fn first(due_at: &str, expires_at: &str) -> Result<Plan, HostError> {
         due_at: instant(due_at)?,
         timezone: "Europe/Berlin".into(),
         expires_at: instant(expires_at)?,
+        recurrence: None,
+        quiet_hours: None,
     })
 }
 
@@ -170,4 +172,120 @@ fn a_series_is_bounded_and_ends_after_its_last_occurrence() -> Result<(), HostEr
     };
     assert!(occurrences(long, 1, 2).is_err());
     Ok(())
+}
+
+#[test]
+fn a_calendar_rule_is_complete_and_never_mixed_with_another_repetition() {
+    let prefix = ["notebook", "--device", "owner", "--instance", "named"];
+    let schedule = [
+        "--id",
+        "check",
+        "--note",
+        "note",
+        "--revision",
+        "1",
+        "--due-at",
+        "2026-10-23T00:00:00+02:00",
+        "--expires-at",
+        "2026-12-01T12:00:00+01:00",
+    ];
+    let source = ["--url", "https://docs.rs/example/", "--term", "version"];
+    let parses = |command: &[&str], tail: &[&str]| {
+        Parse::try_parse_from([&prefix[..], command, &schedule, tail].concat()).is_ok()
+    };
+    let remind = |tail: &[&str]| parses(&["remind"], tail);
+    let weekly = ["--every", "fri", "--at", "09:00", "--count", "4"];
+    assert!(remind(&[]));
+    assert!(remind(&weekly));
+    assert!(remind(
+        &[&weekly[..], &["--timezone", "Europe/Berlin"]].concat()
+    ));
+    assert!(remind(&["--time-zone", "Europe/Berlin"]));
+    assert!(remind(&[
+        "--every",
+        "daily",
+        "--at",
+        "09:00",
+        "--until",
+        "2026-11-30"
+    ]));
+    for refused in [
+        &["--at", "09:00"][..],
+        &["--every", "fri", "--count", "4"],
+        &["--count", "4"],
+        &["--until", "2026-11-30"],
+        &["--jitter-seconds", "60"],
+        &["--quiet-from", "22:00", "--quiet-until", "08:00"],
+    ] {
+        assert!(!remind(refused), "{refused:?}");
+    }
+    assert!(!remind(&[&weekly[..], &["--until", "2026-11-30"]].concat()));
+
+    let research = |tail: &[&str]| parses(&["research"], &[&source[..], tail].concat());
+    let notify = [&weekly[..], &["--notify-changes"]].concat();
+    let quiet = ["--quiet-from", "21:00", "--quiet-until", "07:00"];
+    let interval = ["--every-seconds", "300", "--max-runs", "2"];
+    assert!(research(&["--source", "turn.json"]));
+    assert!(research(&interval));
+    assert!(research(
+        &[&interval[..], &["--notify-changes"], &quiet].concat()
+    ));
+    assert!(research(&weekly));
+    assert!(research(
+        &[&weekly[..], &["--jitter-seconds", "0"]].concat()
+    ));
+    assert!(research(&[&notify[..], &quiet].concat()));
+    assert!(research(&[&notify[..], &["--no-quiet-hours"]].concat()));
+    assert!(!research(&[]));
+    assert!(!research(&["--every-seconds", "300"]));
+    // An option of the calendar form is refused, never dropped silently.
+    for calendar in [
+        &["--jitter-seconds", "60"][..],
+        &["--at", "09:00"],
+        &["--count", "4"],
+        &["--until", "2026-11-30"],
+        &["--notify-changes", "--no-quiet-hours"],
+    ] {
+        assert!(
+            !research(&[&interval[..], calendar].concat()),
+            "{calendar:?}"
+        );
+    }
+    assert!(!research(&["--max-runs", "2", "--at", "09:00"]));
+    for other in [
+        &["--at", "09:00"][..],
+        &["--count", "4"],
+        &["--until", "2026-11-30"],
+        &["--jitter-seconds", "60"],
+        &["--no-quiet-hours"],
+        &quiet,
+    ] {
+        assert!(
+            !research(&[&["--source", "turn.json"][..], other].concat()),
+            "{other:?}"
+        );
+    }
+    for mixed in [
+        &["--every-seconds", "300"][..],
+        &["--max-runs", "4"],
+        &["--source", "turn.json"],
+        // Without notices there is nothing to hold.
+        &quiet,
+        &["--no-quiet-hours"],
+    ] {
+        assert!(!research(&[&weekly[..], mixed].concat()), "{mixed:?}");
+    }
+    assert!(!research(&[&notify[..], &quiet[..2]].concat()));
+    assert!(!research(
+        &[&notify[..], &quiet, &["--no-quiet-hours"]].concat()
+    ));
+
+    let health = |tail: &[&str]| {
+        let base = ["--source-receipt", "receipt"];
+        parses(&["setup-health"], &[&base[..], &interval, tail].concat())
+    };
+    assert!(health(&[]));
+    assert!(health(&[&quiet[..], &["--notify-changes"]].concat()));
+    assert!(!health(&quiet));
+    assert!(!health(&weekly));
 }

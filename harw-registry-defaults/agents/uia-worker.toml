@@ -124,6 +124,14 @@ forbidden = [
   "browser.close",
 ]
 
+[selection]
+generic = true
+task_kinds = ["quick-help"]
+keywords = [
+  "frage", "question", "kurz", "quick", "schnell", "nachsehen", "lookup", "klein",
+  "small", "helfer", "helper",
+]
+
 [spawn]
 max_depth = 0
 

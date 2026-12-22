@@ -38,6 +38,8 @@ Use an absolute, privately owned settings file. The following shape is illustrat
 }
 ```
 
+An [additional required peer](../guides/supervised-onion-rollover.md#additional-internal-peers) has its own exchange directory on the controller. It receives `agent-role-<scope commitment>.json` with the public role of this peer. Check every value independently before using it. Copy its `genesis_high_water` into the profile next to `genesis`. An absent value means the genesis generation.
+
 Keep settings, journal, checkpoint, outbound state and cache in separate directories. Use private directories with mode 0700 and private regular files with mode 0600. Create the journal's parent and all the other directories beforehand. Provisioning exclusively creates the journal itself. Keep the independent checkpoint outside journal backups and their restore procedure. Separation on disk cannot protect against rolling back both stores together.
 
 ```sh

@@ -1,4 +1,5 @@
-//! Update-/Versionsprüfung mit persistenten Metadaten (`~/.harw/version.json`).
+//! Update-/Versionsprüfung mit persistenten Metadaten (`~/.harw/version.json`)
+//! und dem gewählten Update-Kanal (`~/.harw/update-channel`).
 //!
 //! # Zweck
 //! Implementiert die Update-Statusverwaltung gemäß Contract-Master
@@ -10,6 +11,11 @@
 //! - Besitzt [`VersionInfo`] (serialisierbarer Zustand der letzten Prüfung).
 //! - Besitzt [`UpdateChecker`], der `version.json` unter der Home-Wurzel liest,
 //!   schreibt, verwirft (`dismiss`) und die 20-Stunden-Drosselung berechnet.
+//! - Besitzt [`UpdateChannel`]. Die gemerkte Wahl liegt in einer eigenen Datei
+//!   ([`UpdateChecker::read_channel`]) und nicht in `version.json`: eine
+//!   Hintergrundprüfung oder ein älteres `harw` schreibt `version.json` neu und
+//!   würde sie sonst verlieren. [`VersionInfo::channel`] sagt nur, aus welchem
+//!   Kanal die dort genannte Version stammt.
 //! - Delegiert Fehler an [`crate::error::UpdateError`].
 //!
 //! # Serde-Hinweis
@@ -47,10 +53,44 @@ use crate::error::UpdateError;
 /// Dateiname der Versions-/Update-Metadaten relativ zur Home-Wurzel.
 const VERSION_FILE: &str = "version.json";
 
+/// Dateiname der gemerkten Kanalwahl relativ zur Home-Wurzel.
+const CHANNEL_FILE: &str = "update-channel";
+
 /// Default-Drosselung zwischen zwei Update-Prüfungen: 20 Stunden in Sekunden.
 ///
 /// Dient Aufrufern als kanonischer TTL-Wert für [`UpdateChecker::is_stale`].
 pub const DEFAULT_TTL_SECS: i64 = 20 * 60 * 60;
+
+/// Der Kanal, aus dem `harw update` neue Versionen bezieht.
+///
+/// # Concurrency
+/// Reiner Werttyp, `Send + Sync`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    /// Veröffentlichte Versionen; die Vorgabe.
+    #[default]
+    Stable,
+    /// Vorabversionen.
+    Beta,
+}
+
+impl UpdateChannel {
+    /// Der Name in Dateien, im Manifest und auf der Kommandozeile.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+        }
+    }
+}
+
+impl std::fmt::Display for UpdateChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Persistenter Zustand der zuletzt durchgeführten Update-Prüfung.
 ///
@@ -71,6 +111,11 @@ pub struct VersionInfo {
     /// Vom Nutzer verworfene Version, für die keine Meldung mehr erfolgt.
     #[serde(default)]
     pub dismissed_version: Option<String>,
+    /// Kanal, aus dem `latest_version` stammt. Dateien von
+    /// `scripts/install.sh` und älteren Versionen kennen das Feld nicht; sie
+    /// meinen `stable`.
+    #[serde(default)]
+    pub channel: UpdateChannel,
 }
 
 /// Liest/schreibt die lokalen Update-Metadaten unter einer Home-Wurzel.
@@ -190,6 +235,7 @@ impl UpdateChecker {
     ///     latest_version: "1.0.0".to_owned(),
     ///     last_checked_at: jiff::Timestamp::now(),
     ///     dismissed_version: None,
+    ///     channel: harw_install::update::UpdateChannel::Stable,
     /// };
     /// checker.write(&info)?;
     /// # Ok::<(), harw_install::error::UpdateError>(())
@@ -248,6 +294,7 @@ impl UpdateChecker {
                 latest_version: version.to_owned(),
                 last_checked_at: jiff::Timestamp::now(),
                 dismissed_version: Some(version.to_owned()),
+                channel: UpdateChannel::default(),
             },
         };
         self.write(&info)
@@ -288,6 +335,77 @@ impl UpdateChecker {
             // Kein Zustand oder unlesbar → fail-open: Prüfung ist fällig.
             Ok(None) | Err(_) => true,
         }
+    }
+
+    /// Voller Pfad zur gemerkten Kanalwahl (`<home>/update-channel`).
+    fn channel_path(&self) -> PathBuf {
+        self.home.join(CHANNEL_FILE)
+    }
+
+    /// Liest den gemerkten Update-Kanal.
+    ///
+    /// # Description
+    /// Ohne Datei gilt [`UpdateChannel::Stable`]. Ein anderer Inhalt als
+    /// `stable` oder `beta` ist ein Fehler und wird nie still zu `stable`.
+    ///
+    /// # Errors
+    /// [`UpdateError::Io`][]: Datei nicht lesbar oder Kanal unbekannt
+    /// (`InvalidData`).
+    ///
+    /// # Concurrency
+    /// Nur lesend; keine Sperre.
+    pub fn read_channel(&self) -> Result<UpdateChannel, UpdateError> {
+        let path = self.channel_path();
+        let failed = |source| UpdateError::Io {
+            path: path.display().to_string(),
+            source,
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(UpdateChannel::Stable);
+            }
+            Err(source) => return Err(failed(source)),
+        };
+        match text.trim() {
+            "stable" => Ok(UpdateChannel::Stable),
+            "beta" => Ok(UpdateChannel::Beta),
+            _ => Err(failed(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unbekannter Update-Kanal",
+            ))),
+        }
+    }
+
+    /// Merkt sich den Update-Kanal.
+    ///
+    /// # Description
+    /// Schreibt eine temporäre Datei im Home und benennt sie um; ein Fehler
+    /// lässt die bisherige Wahl stehen.
+    ///
+    /// # Errors
+    /// [`UpdateError::Io`][]: Verzeichnis-/Datei-Schreibfehler.
+    ///
+    /// # Concurrency
+    /// Die Ersetzung ist atomar; der letzte Schreiber gewinnt.
+    pub fn write_channel(&self, channel: UpdateChannel) -> Result<(), UpdateError> {
+        std::fs::create_dir_all(&self.home).map_err(|source| UpdateError::Io {
+            path: self.home.display().to_string(),
+            source,
+        })?;
+        let path = self.channel_path();
+        let staged = self
+            .home
+            .join(format!(".{CHANNEL_FILE}.{}.tmp", std::process::id()));
+        std::fs::write(&staged, format!("{channel}\n"))
+            .and_then(|()| std::fs::rename(&staged, &path))
+            .map_err(|source| {
+                let _ = std::fs::remove_file(&staged);
+                UpdateError::Io {
+                    path: path.display().to_string(),
+                    source,
+                }
+            })
     }
 }
 
@@ -359,10 +477,77 @@ mod tests {
             latest_version: "1.2.3".to_owned(),
             last_checked_at: fixed_ts()?,
             dismissed_version: Some("1.2.2".to_owned()),
+            channel: UpdateChannel::Beta,
         };
         checker.write(&info).map_err(ctx("write erfolgreich"))?;
         let read_back = checker.read().map_err(ctx("read erfolgreich"))?;
         assert_eq!(read_back, Some(info));
+        let _ = std::fs::remove_dir_all(&home);
+        Ok(())
+    }
+
+    #[test]
+    fn test_version_without_channel_means_stable() -> TestResult {
+        let home = temp_home();
+        std::fs::create_dir_all(&home).map_err(ctx("Home anlegbar"))?;
+        // Genau die Form, die scripts/install.sh schreibt.
+        std::fs::write(
+            home.join(VERSION_FILE),
+            r#"{"latest_version":"0.10.0","last_checked_at":"2024-01-01T00:00:00Z","dismissed_version":null}"#,
+        )
+        .map_err(ctx("version.json schreibbar"))?;
+        let info = UpdateChecker::new(&home)
+            .read()
+            .map_err(ctx("read erfolgreich"))?
+            .ok_or(TestError::Missing("Info vorhanden"))?;
+        assert_eq!(info.latest_version, "0.10.0");
+        assert_eq!(info.channel, UpdateChannel::Stable);
+        let _ = std::fs::remove_dir_all(&home);
+        Ok(())
+    }
+
+    #[test]
+    fn test_channel_defaults_to_stable_and_roundtrips() -> TestResult {
+        let home = temp_home();
+        let checker = UpdateChecker::new(&home);
+        assert_eq!(
+            checker.read_channel().map_err(ctx("ohne Datei"))?,
+            UpdateChannel::Stable
+        );
+        for channel in [UpdateChannel::Beta, UpdateChannel::Stable] {
+            checker
+                .write_channel(channel)
+                .map_err(ctx("Kanal schreibbar"))?;
+            assert_eq!(
+                checker.read_channel().map_err(ctx("Kanal lesbar"))?,
+                channel
+            );
+        }
+        let files = std::fs::read_dir(&home)
+            .map_err(ctx("Home lesbar"))?
+            .count();
+        assert_eq!(files, 1, "keine temporäre Datei bleibt liegen");
+        let _ = std::fs::remove_dir_all(&home);
+        Ok(())
+    }
+
+    #[test]
+    fn test_unknown_channel_is_an_error() -> TestResult {
+        let home = temp_home();
+        std::fs::create_dir_all(&home).map_err(ctx("Home anlegbar"))?;
+        let checker = UpdateChecker::new(&home);
+        for content in ["", "nightly\n", "stable beta\n", "Beta\n"] {
+            std::fs::write(home.join(CHANNEL_FILE), content)
+                .map_err(ctx("Kanaldatei schreibbar"))?;
+            assert!(
+                matches!(
+                    checker.read_channel(),
+                    Err(UpdateError::Io { ref source, .. })
+                        if source.kind() == std::io::ErrorKind::InvalidData
+                ),
+                "{content:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&home);
         Ok(())
     }
@@ -401,6 +586,7 @@ mod tests {
             latest_version: "2.0.0".to_owned(),
             last_checked_at: fixed_ts()?,
             dismissed_version: None,
+            channel: UpdateChannel::Stable,
         };
         checker.write(&info).map_err(ctx("write erfolgreich"))?;
         checker
@@ -425,6 +611,7 @@ mod tests {
             latest_version: "1.0.0".to_owned(),
             last_checked_at: fixed_ts()?,
             dismissed_version: None,
+            channel: UpdateChannel::Stable,
         };
         checker.write(&info).map_err(ctx("write erfolgreich"))?;
         // 25 Stunden später bei TTL 20h → fällig.
@@ -442,6 +629,7 @@ mod tests {
             latest_version: "1.0.0".to_owned(),
             last_checked_at: fixed_ts()?,
             dismissed_version: None,
+            channel: UpdateChannel::Stable,
         };
         checker.write(&info).map_err(ctx("write erfolgreich"))?;
         // 10 Stunden später bei TTL 20h → nicht fällig.
@@ -468,6 +656,7 @@ mod tests {
             latest_version: "1.0.0".to_owned(),
             last_checked_at: fixed_ts()?,
             dismissed_version: None,
+            channel: UpdateChannel::Stable,
         };
         checker.write(&info).map_err(ctx("write erfolgreich"))?;
         // now liegt VOR last_checked_at → negative Differenz → nicht fällig.

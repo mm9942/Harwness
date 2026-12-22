@@ -54,6 +54,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -151,6 +153,8 @@ internal class LocalUiaDevSession(
     private val app: HarwApplication,
     val profile: LocalUiaProfile,
     private val access: VaultAccess = VaultAccess.Vault,
+    /** The phone UIA whose private room opens after the unlock; null is the anonymous room. */
+    val uia: LocalPersonalUiaChoice? = null,
 ) {
     private val worker = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val lifetime: Job get() = checkNotNull(worker.coroutineContext[Job])
@@ -163,6 +167,8 @@ internal class LocalUiaDevSession(
             Os.fsync(fd)
         } finally { Os.close(fd) }
     }
+    private fun text(id: Int, vararg args: Any): String = app.harwDisplayContext().getString(id, *args)
+
     private var binding: DevUiaBinding? = null
     private var registered: VaultPinScope? = null
     private var nativePromptVisible = false
@@ -211,7 +217,7 @@ internal class LocalUiaDevSession(
                     pinLength = length
                     projection.value = when (registration) {
                         null, VaultPinRegistration.Fresh -> if (access == VaultAccess.Vault) DevUiaView.Gate(new = true, prompt = true)
-                            else DevUiaView.Stop(app.getString(R.string.pin_settings_requires_vault))
+                            else DevUiaView.Stop(text(R.string.pin_settings_requires_vault))
                         is VaultPinRegistration.Ready -> DevUiaView.Opening
                         VaultPinRegistration.Provisioning, is VaultPinRegistration.Recovering ->
                             if (access == VaultAccess.Vault) resumeGate ?: enrollmentStop(VaultPinEnrollmentStage.Claim)
@@ -278,7 +284,7 @@ internal class LocalUiaDevSession(
                 requireCurrent()
                 // Do not create any journal or hardware key for mismatched PINs.
                 if (gate.needsConfirmation && !java.security.MessageDigest.isEqual(entered, confirmed)) {
-                    showGate(enroll, "Die PINs stimmen nicht überein.", change = gate.changePin)
+                    showGate(enroll, text(R.string.local_uia_room_pin_mismatch), change = gate.changePin)
                     return@launch
                 }
                 val current = getBinding(enroll) ?: return@launch
@@ -305,10 +311,10 @@ internal class LocalUiaDevSession(
                         val check = current.pin.unlock(entered.copyOf())
                         if (check != VaultPinAction.Unlocked) {
                             when (check) {
-                                VaultPinAction.Rejected -> showGate(false, "PIN nicht akzeptiert.", optIn = true)
+                                VaultPinAction.Rejected -> showGate(false, text(R.string.local_uia_room_pin_rejected), optIn = true)
                                 is VaultPinAction.Delayed -> showGate(false, delayInfo(check), optIn = true)
-                                is VaultPinAction.RecoveryRequired -> stop(RECOVERY)
-                                else -> showGate(false, "Biometrie nicht aktiviert. Nutze deine Harw-PIN.", optIn = true)
+                                is VaultPinAction.RecoveryRequired -> stop(text(R.string.local_uia_room_recovery_required))
+                                else -> showGate(false, text(R.string.local_uia_room_biometric_not_enabled), optIn = true)
                             }
                             return@launch
                         }
@@ -360,11 +366,11 @@ internal class LocalUiaDevSession(
                     }
                     val notice = when (bioShutdown) {
                         VaultBiometricAvailability.Revoked, VaultBiometricAvailability.Eligible ->
-                            "Biometrie deaktiviert. Deine Harw-PIN bleibt unverändert."
+                            text(R.string.local_uia_room_biometric_disabled)
                         VaultBiometricAvailability.RevocationPending ->
-                            "Biometrie ist gesperrt. Das Löschen des Geräteschlüssels konnte nicht bestätigt werden."
+                            text(R.string.local_uia_room_biometric_key_pending)
                         null -> null
-                        else -> "Die Deaktivierung konnte nicht bestätigt werden. Deine Harw-PIN bleibt unverändert."
+                        else -> text(R.string.local_uia_room_biometric_disable_unconfirmed)
                     }
                     if (gate.disableBiometric && bioShutdown != VaultBiometricAvailability.Eligible) {
                         current.pin.relock()
@@ -373,19 +379,19 @@ internal class LocalUiaDevSession(
                         publishAuthenticated(current, notice)
                     }
                 } else when (action) {
-                    VaultPinAction.Rejected -> showGate(false, "PIN nicht akzeptiert.", recovering = resume, optIn = gate.optIn, disable = gate.disableBiometric)
+                    VaultPinAction.Rejected -> showGate(false, text(R.string.local_uia_room_pin_rejected), recovering = resume, optIn = gate.optIn, disable = gate.disableBiometric)
                     is VaultPinAction.Delayed -> showGate(false, delayInfo(action), recovering = resume, optIn = gate.optIn, disable = gate.disableBiometric)
-                    VaultPinAction.ConfirmationMismatch -> showGate(true, "Die PINs stimmen nicht überein.")
-                    VaultPinAction.InvalidPin -> showGate(enroll, "Die PIN muss 8 bis 16 Ziffern haben.", recovering = resume)
+                    VaultPinAction.ConfirmationMismatch -> showGate(true, text(R.string.local_uia_room_pin_mismatch))
+                    VaultPinAction.InvalidPin -> showGate(enroll, text(R.string.local_uia_room_pin_invalid), recovering = resume)
                     is VaultPinAction.EnrollmentFailed -> stopEnrollment(action.stage)
-                    is VaultPinAction.RecoveryRequired -> if (enroll) stopEnrollment(VaultPinEnrollmentStage.Claim) else stop(RECOVERY)
+                    is VaultPinAction.RecoveryRequired -> if (enroll) stopEnrollment(VaultPinEnrollmentStage.Claim) else stop(text(R.string.local_uia_room_recovery_required))
                     else -> if (enroll || resume) stopEnrollment(VaultPinEnrollmentStage.NativeBridge)
-                        else stop("Der private Assistent ist gerade nicht verfügbar. Öffne ihn erneut.")
+                        else stop(text(R.string.local_uia_room_assistant_unavailable))
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                if (enroll || resume) stopEnrollment(VaultPinEnrollmentStage.Profile) else stop(RECOVERY)
+                if (enroll || resume) stopEnrollment(VaultPinEnrollmentStage.Profile) else stop(text(R.string.local_uia_room_recovery_required))
             } finally {
                 entered.fill(0)
                 confirmed.fill(0)
@@ -413,7 +419,7 @@ internal class LocalUiaDevSession(
                     if (access == VaultAccess.ChangePin) synchronized(guard) {
                         if (fence.active()) projection.value = DevUiaView.Authorized
                     } else {
-                        showGate(false, app.getString(R.string.workspace_pin_changed))
+                        showGate(false, text(R.string.workspace_pin_changed))
                     }
                     return
                 }
@@ -424,7 +430,7 @@ internal class LocalUiaDevSession(
             // Return to the scoped keypad without claiming that the write completed.
         }
         pinLength = null
-        showGate(false, app.getString(R.string.workspace_pin_change_failed), change = true)
+        showGate(false, text(R.string.workspace_pin_change_failed), change = true)
     }
 
     /** Never preserve an unlocked route across pause; only its own locked system prompt may overlap. */
@@ -435,17 +441,27 @@ internal class LocalUiaDevSession(
     fun chooseBiometric(enable: Boolean) {
         val owner = synchronized(guard) {
             if (!fence.active() || projection.value != DevUiaView.OfferBiometric) return
-            if (enable) projection.value = DevUiaView.Opening
-            binding
-        } ?: return
+            val current = binding ?: return
+            projection.value = DevUiaView.Opening
+            current
+        }
         if (enable) {
             owner.pin.relock()
             synchronized(guard) {
                 if (fence.active()) projection.value = pinGate(
-                    prompt = true, info = "Bestätige deine Harw-PIN für die optionale Biometrie.", optIn = true,
+                    prompt = true, info = text(R.string.local_uia_room_biometric_confirm_pin), optIn = true,
                 )
             }
-        } else if (allowsLocalAction()) publishAuthenticated(owner)
+        } else worker.launch {
+            // Off the main thread: selecting the room of a UIA writes files.
+            try {
+                if (allowsLocalAction()) publishAuthenticated(owner)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                stop(enrollmentStop(VaultPinEnrollmentStage.AssistantHandoff))
+            }
+        }
     }
 
     fun changeBiometric(enable: Boolean) = synchronized(guard) {
@@ -460,8 +476,8 @@ internal class LocalUiaDevSession(
         clearDigits()
         projection.value = pinGate(
             prompt = true, optIn = enable, disable = !enable,
-            info = if (enable) "Bestätige deine Harw-PIN für die optionale Biometrie."
-                else "Mit deiner Harw-PIN deaktivierst du Biometrie endgültig für dieses lokale Profil.",
+            info = if (enable) text(R.string.local_uia_room_biometric_confirm_pin)
+                else text(R.string.local_uia_room_biometric_disable_confirm),
         )
     }
 
@@ -496,15 +512,16 @@ internal class LocalUiaDevSession(
                         }
                     } finally { grant.close() }
                 }
-                showGate(false, "Biometrie nicht verfügbar. Nutze deine Harw-PIN.")
+                showGate(false, text(R.string.local_uia_room_biometric_unavailable))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                showGate(false, "Biometrie nicht verfügbar. Nutze deine Harw-PIN.")
+                showGate(false, text(R.string.local_uia_room_biometric_unavailable))
             }
         }
     }
 
+    /** Worker-only. The one place that selects a UIA room, before its connection starts reading. */
     private fun publishAuthenticated(owner: DevUiaBinding, biometricNotice: String? = null) {
         if (access != VaultAccess.Vault) {
             val authenticated = owner.pin.session() != null
@@ -515,14 +532,16 @@ internal class LocalUiaDevSession(
             }
             return
         }
-        val room = (owner.pin.session() as? UiaRoomChatSession)?.chat()
-        synchronized(guard) {
+        val entry = enterUiaRoom(owner.pin.session(), access, uia?.id)
+        if (entry is UiaRoomEntry.Refused) {
+            stop(text(if (entry.code == -14L) R.string.local_uia_room_uia_missing else R.string.local_uia_room_uia_open_failed))
+        } else synchronized(guard) {
             if (fence.admit { runCatching { owner.close() } }) {
-                projection.value = if (room != null) DevUiaView.Ready(room, biometricNotice)
+                projection.value = if (entry is UiaRoomEntry.Opened) DevUiaView.Ready(entry.chat, biometricNotice)
                 else enrollmentStop(VaultPinEnrollmentStage.AssistantHandoff)
             }
         }
-        if (room == null) runCatching { owner.close() }
+        if (entry !is UiaRoomEntry.Opened) runCatching { owner.close() }
     }
 
     private suspend fun <T : AutoCloseable> requestBioGrant(
@@ -631,9 +650,22 @@ internal class LocalUiaDevSession(
         (binding?.pin?.session() as? UiaRoomChatSession)?.memory()
     }
 
+    /** Memory and notes of the selected UIA; null in the anonymous room. */
+    fun roomBook(): LocalUiaBookPort? = synchronized(guard) {
+        (binding?.pin?.session() as? UiaRoomChatSession)?.book()
+    }
+
+    /** Worker-only: the photo still belongs to the open Library of this unlock. */
+    fun stillHoldsPhoto(image: PrivateLibraryAssistantImage): Boolean {
+        val port = synchronized(guard) {
+            (binding?.pin?.session() as? PrivateLibraryAuthenticatedSession)?.library()
+        } ?: return false
+        return port.lease === image.lease && port.active.value && port.boundVault == image.vault
+    }
+
     fun allowsLocalAction(): Boolean {
         val current = fence.active() && LocalUiaDevCapability.current(app) == profile
-        if (!current) stop("Das lokale Profil hat sich geändert. Der Assistent wurde gesperrt.")
+        if (!current) stop(text(R.string.local_uia_room_profile_changed))
         return current
     }
 
@@ -679,7 +711,7 @@ internal class LocalUiaDevSession(
         if (fence.active()) {
             clearDigits()
             if (access == VaultAccess.ChangePin && !biometricEnabled) {
-                projection.value = DevUiaView.Stop(app.getString(R.string.workspace_pin_change_failed))
+                projection.value = DevUiaView.Stop(text(R.string.workspace_pin_change_failed))
                 return@synchronized
             }
             projection.value = pinGate(
@@ -828,7 +860,7 @@ internal class LocalUiaDevSession(
             synchronized(guard) {
                 if (!fence.active() || registered != scope || projection.value != DevUiaView.Opening) return@synchronized
                 if (newScope == null) {
-                    projection.value = DevUiaView.Stop(app.getString(R.string.local_pin_restart_not_confirmed))
+                    projection.value = DevUiaView.Stop(text(R.string.local_pin_restart_not_confirmed))
                 } else {
                     registered = newScope
                     biometricAvailability = VaultBiometricAvailability.Unavailable
@@ -860,19 +892,19 @@ internal class LocalUiaDevSession(
     }
 
     private fun biometricSetupResult(): String = when (biometricAvailability) {
-        VaultBiometricAvailability.Eligible -> "Biometrie nicht aktiviert. Du kannst sie später erneut einrichten."
+        VaultBiometricAvailability.Eligible -> text(R.string.local_uia_room_biometric_try_later)
         VaultBiometricAvailability.Interrupted ->
-            "Diese Biometrie-Einrichtung kann nicht sicher erneut gestartet werden. Nutze weiterhin deine Harw-PIN."
-        else -> "Die Biometrie-Einrichtung konnte nicht bestätigt werden. Nutze weiterhin deine Harw-PIN."
+            text(R.string.local_uia_room_biometric_interrupted)
+        else -> text(R.string.local_uia_room_biometric_unconfirmed)
     }
 
     private fun delayInfo(action: VaultPinAction.Delayed): String =
-        "Versuche es in ${(action.remainingMillis + 999) / 1000} Sekunden erneut."
+        text(R.string.local_uia_room_pin_delay, (action.remainingMillis + 999) / 1000)
 
     private fun enrollmentStop(stage: VaultPinEnrollmentStage, restartableScope: VaultPinScope? = null): DevUiaView.Stop {
         val message = if (stage == VaultPinEnrollmentStage.AssistantHandoff) R.string.local_pin_assistant_handoff_failed
             else R.string.local_pin_setup_failed
-        return DevUiaView.Stop(app.getString(message, stage.code), restartableScope, stage)
+        return DevUiaView.Stop(text(message, stage.code), restartableScope, stage)
     }
 
     private fun stop(text: String) = stop(DevUiaView.Stop(text))
@@ -897,7 +929,7 @@ internal class LocalUiaDevSession(
             nativePromptVisible = false
             clearDigits()
             val chat = (projection.value as? DevUiaView.Ready)?.chat
-            projection.value = DevUiaView.Stop("Assistent gesperrt.")
+            projection.value = DevUiaView.Stop(text(R.string.local_uia_room_locked))
             binding.also { binding = null } to chat
         }
         try {
@@ -910,10 +942,6 @@ internal class LocalUiaDevSession(
     }
 
     private fun clearDigits() { pin.clear(); confirmation.clear() }
-
-    companion object {
-        const val RECOVERY = "Die lokale Registrierung benötigt Wiederherstellung. Es wird kein neuer Tresor angelegt."
-    }
 }
 
 @Composable
@@ -928,12 +956,20 @@ internal fun LocalUiaDevScreen(
     ownerStillCurrent: () -> Boolean = { false },
     authorizingWorkApproval: Boolean = false,
     onRespondWork: (LocalUiaWorkLink, String, Long, ChatApprovalResponse, () -> Boolean) -> Unit,
+    /** Memory and notes, shown only in the open room of a UIA. */
+    roomExtras: @Composable (LocalUiaRoomExtras) -> Unit = {},
 ) {
+    val context = LocalContext.current
+    val uia = session.uia
     val view by session.view.collectAsState()
     val room = (view as? DevUiaView.Ready)?.chat
     val roomState = room?.let { it.states.collectAsState().value }
-    val lease = (roomState as? UiaRoomState.Open)?.snapshot?.lease
-    val work = remember(session, lease) { LocalUiaWorkNavigation() }
+    val openRoom = roomState as? UiaRoomState.Open
+    val lease = openRoom?.snapshot?.lease
+    // The next conversation part has a new lease under the same unlock. The
+    // draft belongs to the unlock, all authority checks below to the lease.
+    val unlock = lease?.unlock
+    val work = remember(session, unlock) { LocalUiaWorkNavigation() }
     val imageDraft = remember(work) { mutableStateOf<UiaRoomImageDraft?>(null) }
     val submittedDraft = remember(work) { mutableStateOf<SubmittedRoomDraft?>(null) }
     DisposableEffect(work) {
@@ -943,6 +979,43 @@ internal fun LocalUiaDevScreen(
             submittedDraft.value = null
         }
     }
+    var photoAgain by remember(work) { mutableStateOf(false) }
+    val stalePhoto = imageDraft.value?.takeIf { uia != null && lease != null && it.lease !== lease }
+    if (stalePhoto != null) LaunchedEffect(stalePhoto, lease) {
+        val held = withContext(Dispatchers.IO) { session.stillHoldsPhoto(stalePhoto.selection) }
+        val current = (room?.states?.value as? UiaRoomState.Open)?.snapshot
+        if (current != null && current.lease === lease && imageDraft.value === stalePhoto) {
+            val bound = rebindRoomImage(stalePhoto, current, held)
+            imageDraft.value = bound
+            photoAgain = bound == null
+        }
+    }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var setupVersion by remember(work) { mutableIntStateOf(0) }
+    var choosingUiaModel by remember(work) { mutableStateOf(false) }
+    val refused = (openRoom?.work as? UiaRoomWork.Failed)?.issue?.takeIf {
+        it == UiaRoomRetryable.ModelChoice || it == UiaRoomRetryable.UiaMissing
+    }
+    val setup by produceState<LocalUiaRoomSetup?>(
+        null, uia, unlock, setupVersion, openRoom?.snapshot?.revision, refused, lifecycle,
+    ) {
+        if (uia == null || unlock == null) return@produceState
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { value = readLocalUiaRoomSetup(context, uia) }
+    }
+    if (refused == UiaRoomRetryable.ModelChoice) LaunchedEffect(roomState) { choosingUiaModel = true }
+    val unnamed = stringResource(R.string.personal_uia_unnamed_local_definition)
+    val answerer = uia?.let { chosen ->
+        UiaRoomAnswerer(
+            name = setup?.persona?.name?.takeIf { it.isNotBlank() } ?: chosen.name.ifBlank { unnamed },
+            destination = setup?.model?.destination ?: UiaRoomDestination.Unknown,
+            persona = setup?.notice ?: UiaRoomPersonaNotice.None,
+        )
+    }
+    // One photo confirmed for exactly one destination. The digest is compared, never shown.
+    var photoConsent by remember(work) { mutableStateOf<RoomPhotoConsent?>(null) }
+    var photoQuestion by remember(work) { mutableStateOf<RoomPhotoConsent?>(null) }
+    var workAreaOpen by remember(work) { mutableStateOf(false) }
+    val book = remember(session, unlock) { if (uia != null && unlock != null) session.roomBook() else null }
     val scope = rememberCoroutineScope()
     val cloudPort = remember(lease) { lease?.let { session.manualCloudWork() } }
     val cloudTarget by produceState<ManualCloudWorkTarget?>(null, lease, cloudWorkConnection,
@@ -1022,9 +1095,9 @@ internal fun LocalUiaDevScreen(
                 manageable = search.canRename && localAssistantSummariesCurrent(host, search),
                 allowArchive = false,
                 projectChoices = assistantProjectChoices(host, search.generation),
-                projectHostLabel = "Lokaler Host auf diesem Gerät",
-                heading = "Lokale Sessions",
-                scopeNotice = "Nur geladene Sessiontitel auf diesem Gerät. Keine Suche in Nachrichten, im privaten Verlauf oder in der Library.",
+                projectHostLabel = stringResource(R.string.local_uia_room_sessions_host),
+                heading = stringResource(R.string.local_uia_room_sessions_title),
+                scopeNotice = stringResource(R.string.local_uia_room_sessions_scope),
                 onOpen = { id ->
                     if (!connection.localAssistantSearchTargetCurrent(search, ::allowed)) false
                     else localAssistantSummary(connection.state.value, search, id)?.let(search::select) == true
@@ -1053,17 +1126,19 @@ internal fun LocalUiaDevScreen(
         return
     }
     BackHandler { onBack() }
-    val context = LocalContext.current
     val activity = context.findVaultActivity()
     AutoVaultBiometric(session, view, activity)
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-            TextButton(onClick = onBack) { Text("Zurück") }
-            Text("Nur lokal", Modifier.padding(vertical = 14.dp), style = MaterialTheme.typography.labelLarge)
+            TextButton(onClick = onBack) { Text(stringResource(R.string.common_back)) }
+            Text(
+                stringResource(if (uia == null) R.string.local_uia_room_local_only else R.string.local_uia_room_private),
+                Modifier.padding(vertical = 14.dp), style = MaterialTheme.typography.labelLarge,
+            )
         }
         when (val showing = view) {
             DevUiaView.Authorized -> Unit
-            DevUiaView.Opening -> Text("Privaten Raum prüfen …", Modifier.padding(16.dp))
+            DevUiaView.Opening -> Text(stringResource(R.string.local_uia_room_checking), Modifier.padding(16.dp))
             is DevUiaView.Parked -> {
                 Text(stringResource(R.string.private_assistant_parked_pending), Modifier.padding(16.dp))
                 if (showing.stopExact != null) {
@@ -1123,27 +1198,27 @@ internal fun LocalUiaDevScreen(
                 }
             }
             DevUiaView.OfferBiometric -> {
-                Text("Harw-PIN eingerichtet. Möchtest du zusätzlich Fingerabdruck oder eine von Android als stark eingestufte Gesichtserkennung verwenden?", Modifier.padding(16.dp))
+                Text(stringResource(R.string.local_uia_room_biometric_offer), Modifier.padding(16.dp))
                 Button(onClick = { session.chooseBiometric(true) }, modifier = Modifier.padding(horizontal = 16.dp)) {
-                    Text("Biometrie einrichten")
+                    Text(stringResource(R.string.local_uia_room_biometric_offer_accept))
                 }
                 TextButton(onClick = { session.chooseBiometric(false) }, modifier = Modifier.padding(horizontal = 16.dp)) {
-                    Text("Nur Harw-PIN")
+                    Text(stringResource(R.string.local_uia_room_biometric_offer_decline))
                 }
             }
             is DevUiaView.Gate -> {
                 if (!showing.prompt) {
-                    Text(when {
-                        showing.recovering -> "Vorhandene lokale Einrichtung abschließen"
-                        showing.new -> "Lokalen Assistenten einrichten"
-                        else -> "Lokaler Assistent gesperrt"
-                    }, Modifier.padding(16.dp))
+                    Text(stringResource(when {
+                        showing.recovering -> R.string.local_uia_room_gate_resume
+                        showing.new -> R.string.local_uia_room_gate_new
+                        else -> R.string.local_uia_room_gate_locked
+                    }), Modifier.padding(16.dp))
                     Button(onClick = session::prompt, modifier = Modifier.padding(horizontal = 16.dp)) {
-                        Text(when {
-                            showing.recovering -> "Mit bisheriger Harw-PIN fortsetzen"
-                            showing.new -> "Harw-PIN festlegen"
-                            else -> "Mit Harw-PIN entsperren"
-                        })
+                        Text(stringResource(when {
+                            showing.recovering -> R.string.local_uia_room_gate_resume_action
+                            showing.new -> R.string.local_uia_room_gate_new_action
+                            else -> R.string.local_uia_room_gate_unlock_action
+                        }))
                     }
                 } else {
                     PinPad(session, showing, activity, onCancel = onBack)
@@ -1208,6 +1283,7 @@ internal fun LocalUiaDevScreen(
                                         imageDraft.value != null
                                     ) return@stage false
                                     imageDraft.value = UiaRoomImageDraft(current.snapshot.lease, current.snapshot.revision, selected)
+                                    photoAgain = false
                                     libraryOpen = false
                                     true
                                 }
@@ -1215,24 +1291,89 @@ internal fun LocalUiaDevScreen(
                         PrivateLibraryGate(
                             expectedPort, available.second, onBack = closeLibrary,
                             captionReceiver = receiver, imageReceiver = imageReceiver,
+                            destination = answerer?.destination ?: UiaRoomDestination.OnDevice,
                         )
                     } else {
                         BackHandler(onBack = closeLibrary)
                         Text(
-                            if (library == null) "Die private Library wird geprüft …"
-                            else "Die private Library ist für dieses Profil nicht verfügbar.",
+                            stringResource(
+                                if (library == null) R.string.local_uia_room_library_checking
+                                else R.string.local_uia_room_library_unavailable,
+                            ),
                             Modifier.padding(16.dp),
                         )
-                        TextButton(onClick = closeLibrary) { Text("Zurück") }
+                        TextButton(onClick = closeLibrary) { Text(stringResource(R.string.common_back)) }
                     }
                     return@Column
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    TextButton(onClick = { libraryOpen = true }) { Text("Private Library") }
+                    TextButton(onClick = { libraryOpen = true }) { Text(stringResource(R.string.local_uia_room_library)) }
                     TextButton(
                         enabled = (roomState as? UiaRoomState.Open)?.permitsSend == true,
-                        onClick = { choosingModel = true },
-                    ) { Text(chosenModel?.label ?: "Modell wählen") }
+                        onClick = { if (uia == null) choosingModel = true else choosingUiaModel = true },
+                    ) {
+                        Text(
+                            if (uia == null) chosenModel?.label ?: stringResource(R.string.local_uia_room_choose_model)
+                            else localUiaRoomModelLabel(setup?.model ?: LocalUiaModelState.Loading),
+                        )
+                    }
+                }
+                if (uia != null) {
+                    if (setup?.missing == true) {
+                        Text(stringResource(R.string.local_uia_room_missing_notice), Modifier.padding(horizontal = 16.dp))
+                    }
+                    if (photoAgain && imageDraft.value == null) {
+                        Text(stringResource(R.string.local_uia_room_photo_again), Modifier.padding(horizontal = 16.dp))
+                    }
+                    val bookPort = book
+                    if (openRoom != null && bookPort != null) {
+                        // Reminders are reconciled here, so this stays composed while
+                        // the room is open, also across conversation parts.
+                        val extras = remember(openRoom.snapshot, bookPort) {
+                            LocalUiaRoomExtras(session.profile.key, uia, openRoom.snapshot.pairs, bookPort)
+                        }
+                        Box(Modifier.fillMaxWidth().heightIn(max = 320.dp)) { roomExtras(extras) }
+                    }
+                    if (choosingUiaModel && openRoom != null) {
+                        val closeChoice = {
+                            choosingUiaModel = false
+                            setupVersion += 1
+                        }
+                        AlertDialog(
+                            onDismissRequest = closeChoice,
+                            title = { Text(stringResource(R.string.local_uia_room_model_title, answerer?.name.orEmpty())) },
+                            text = {
+                                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                                    LocalUiaModelChoiceSection(
+                                        uia, enabled = openRoom.permitsSend, onChanged = { setupVersion += 1 },
+                                    )
+                                }
+                            },
+                            confirmButton = {},
+                            dismissButton = {
+                                TextButton(onClick = closeChoice) { Text(stringResource(R.string.local_uia_room_close)) }
+                            },
+                        )
+                    }
+                    photoQuestion?.let { question ->
+                        AlertDialog(
+                            onDismissRequest = { photoQuestion = null },
+                            title = { Text(stringResource(R.string.local_uia_room_photo_send_title)) },
+                            text = {
+                                Text(stringResource(R.string.local_uia_room_photo_send_body, question.choice.providerName))
+                            },
+                            confirmButton = {
+                                // Records the consent only; the user presses Send again.
+                                TextButton(onClick = {
+                                    photoConsent = question
+                                    photoQuestion = null
+                                }) { Text(stringResource(R.string.local_uia_room_photo_send_allow)) }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { photoQuestion = null }) { Text(stringResource(R.string.common_cancel)) }
+                            },
+                        )
+                    }
                 }
                 if (choosingModel) {
                     val manager = remember(context) { ModelManager(ModelStore(context.applicationContext)) }
@@ -1266,18 +1407,18 @@ internal fun LocalUiaDevScreen(
                     val installed = catalog?.getOrNull().orEmpty()
                     AlertDialog(
                         onDismissRequest = { choosingModel = false },
-                        title = { Text("Privater Assistent · lokales Modell") },
+                        title = { Text(stringResource(R.string.local_uia_room_local_model_title)) },
                         text = {
                             Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
                                 when {
-                                    catalog == null -> Text("Modelle werden geladen …")
-                                    catalog?.isFailure == true -> Text("Lokaler Modellkatalog konnte nicht geladen werden.")
-                                    installed.isEmpty() -> Text("Keine lokalen Modelle installiert.")
+                                    catalog == null -> Text(stringResource(R.string.local_uia_room_models_loading))
+                                    catalog?.isFailure == true -> Text(stringResource(R.string.local_uia_room_models_failed))
+                                    installed.isEmpty() -> Text(stringResource(R.string.local_uia_room_models_empty))
                                 }
                                 TextButton(onClick = { chosenModel = null; choosingModel = false }) {
-                                    Text("Aktives lokales Modell verwenden")
+                                    Text(stringResource(R.string.local_uia_room_use_active_local_model))
                                 }
-                                Text("Dieser Raum verwendet ausschließlich lokale GGUF-Modelle. Private Nachrichten werden nicht an API-Anbieter gesendet.")
+                                Text(stringResource(R.string.local_uia_room_local_model_only))
                                 val configured = installed.firstOrNull { it.id == (chosenModel?.id ?: activeModel) }
                                 if (configured != null) {
                                     ProjectorBlock(
@@ -1296,7 +1437,7 @@ internal fun LocalUiaDevScreen(
                             }
                         },
                         confirmButton = {},
-                        dismissButton = { TextButton(onClick = { choosingModel = false }) { Text("Schließen") } },
+                        dismissButton = { TextButton(onClick = { choosingModel = false }) { Text(stringResource(R.string.local_uia_room_close)) } },
                     )
                 }
                 UiaRoomPanel(
@@ -1304,9 +1445,31 @@ internal fun LocalUiaDevScreen(
                     onRequestUnlock = session::requestReauth,
                     onRetryOpen = { if (session.allowsLocalAction()) showing.chat.reload() },
                     onSubmit = { request ->
-                        ownerStillCurrent() && session.allowsLocalAction() &&
-                            (request.image == null || imageDraft.value === request.image) &&
-                            showing.chat.submit(request, activity, session.profile, chosenModel?.id)
+                        val current = ownerStillCurrent() && session.allowsLocalAction() &&
+                            (request.image == null || imageDraft.value === request.image)
+                        val model = setup?.model
+                        val choice = (model as? LocalUiaModelState.Chosen)?.choice
+                        val photo = request.image?.selection
+                        when {
+                            !current -> false
+                            uia == null -> showing.chat.submit(request, activity, session.profile, chosenModel?.id)
+                            setup?.missing == true -> {
+                                setupVersion += 1
+                                false
+                            }
+                            model == null || !model.sendable -> {
+                                choosingUiaModel = true
+                                false
+                            }
+                            // Attaching is not consent to send this photo to a provider.
+                            photo != null && choice != null && !choice.onDevice &&
+                                photoConsent?.covers(photo, choice.destination) != true -> {
+                                photoQuestion = RoomPhotoConsent(photo, choice)
+                                false
+                            }
+                            else -> showing.chat.submit(request, activity, session.profile, model.sentModel)
+                                .also { if (it) photoAgain = false }
+                        }
                     },
                     onRequestCancel = showing.chat::cancel,
                     onDismissIssue = showing.chat::dismissIssue,
@@ -1323,72 +1486,123 @@ internal fun LocalUiaDevScreen(
                             expected.isFor(showing.chat.states.value)
                     },
                     transcriptPosition = work.privateTranscriptPosition,
-                    memoryPort = remember(lease) { lease?.let { session.manualMemory() } },
+                    // Its bookmarks never reach a model. A UIA has a real memory instead.
+                    memoryPort = remember(lease) { if (uia == null) lease?.let { session.manualMemory() } else null },
                     memoryAllowed = session::allowsLocalAction,
+                    answerer = answerer,
+                    onContinue = { segment ->
+                        ownerStillCurrent() && session.allowsLocalAction() && showing.chat.continueRoom(segment)
+                    },
+                    loadEarlier = if (uia == null || lease == null) null else ({ segment ->
+                        if (!ownerStillCurrent() || session.view.value !== showing) null
+                        else showing.chat.earlierPart(lease, segment)
+                    }),
                     linkedWorkCard = {
-                        if (cloudTarget != null && cloudPort != null) {
-                            val target = cloudTarget
-                            if (target != null) ManualCloudWorkCard(
-                                target = target, port = cloudPort, selection = cloudTask,
-                                allowed = { permitsCloud(target) },
-                            )
-                        }
-                        val generation = workHostState?.generation
-                        if (lease != null && generation != null && workConnection != null) {
-                            OutlinedButton(
-                                enabled = !work.searchOpening && workHostState.local && workHostState.online,
-                                onClick = {
-                                    if (!work.searchOpening && mayUseWork(generation)) {
-                                        work.searchOpening = true
-                                        work.searchIssue = false
-                                        scope.launch {
-                                            fun authorized() = mayUseWork(generation)
-                                            try {
-                                                val previous = work.search
-                                                work.search = if (previous != null && previous.generation == generation &&
-                                                    workConnection.localAssistantSearchTargetCurrent(previous, ::authorized)
-                                                ) previous else workConnection.localAssistantSearchTarget(generation, ::authorized)
-                                                work.searchOpen = work.search != null && authorized()
-                                                work.searchIssue = !work.searchOpen && authorized()
-                                            } catch (error: CancellationException) {
-                                                throw error
-                                            } catch (_: Exception) {
-                                                work.searchIssue = authorized()
-                                            } finally {
-                                                work.searchOpening = false
+                        RoomWorkArea(uia != null, workAreaOpen, { workAreaOpen = !workAreaOpen }) {
+                            if (cloudTarget != null && cloudPort != null) {
+                                val target = cloudTarget
+                                if (target != null) ManualCloudWorkCard(
+                                    target = target, port = cloudPort, selection = cloudTask,
+                                    allowed = { permitsCloud(target) },
+                                )
+                            }
+                            val generation = workHostState?.generation
+                            if (lease != null && generation != null && workConnection != null) {
+                                OutlinedButton(
+                                    enabled = !work.searchOpening && workHostState.local && workHostState.online,
+                                    onClick = {
+                                        if (!work.searchOpening && mayUseWork(generation)) {
+                                            work.searchOpening = true
+                                            work.searchIssue = false
+                                            scope.launch {
+                                                fun authorized() = mayUseWork(generation)
+                                                try {
+                                                    val previous = work.search
+                                                    work.search = if (previous != null && previous.generation == generation &&
+                                                        workConnection.localAssistantSearchTargetCurrent(previous, ::authorized)
+                                                    ) previous else workConnection.localAssistantSearchTarget(generation, ::authorized)
+                                                    work.searchOpen = work.search != null && authorized()
+                                                    work.searchIssue = !work.searchOpen && authorized()
+                                                } catch (error: CancellationException) {
+                                                    throw error
+                                                } catch (_: Exception) {
+                                                    work.searchIssue = authorized()
+                                                } finally {
+                                                    work.searchOpening = false
+                                                }
                                             }
                                         }
-                                    }
-                                },
-                            ) { Text("Lokale Sessions suchen") }
-                            if (work.searchIssue) Text("Der lokale Host ist für die Suche gerade nicht verfügbar.")
-                            LocalUiaWorkCard(
-                                work,
-                                enabled = workHostState.local && workHostState.online &&
-                                    (work.link?.generation == generation || work.link == null && workHostState.canCreate),
-                                onOpen = { link ->
-                                    if (mayUseWork(link.generation)) work.detail = true
-                                },
-                                onCreate = {
-                                    if (!work.starting && work.link == null && mayUseWork(generation)) {
-                                        work.starting = true
-                                        work.issue = null
-                                        scope.launch {
-                                            try {
-                                                val result = workConnection.createLocalUiaWorkSession(generation) {
-                                                    mayUseWork(generation)
-                                                }
-                                                if (mayUseWork(generation)) {
-                                                    if (result is LocalUiaWorkCreate.Created) work.link = result.link
-                                                    else work.issue = result
-                                                }
-                                            } finally { work.starting = false }
+                                    },
+                                ) { Text(stringResource(R.string.local_uia_room_sessions_search)) }
+                                if (work.searchIssue) Text(stringResource(R.string.local_uia_room_sessions_search_unavailable))
+                                LocalUiaWorkCard(
+                                    work,
+                                    enabled = workHostState.local && workHostState.online &&
+                                        (work.link?.generation == generation || work.link == null && workHostState.canCreate),
+                                    onOpen = { link ->
+                                        if (mayUseWork(link.generation)) work.detail = true
+                                    },
+                                    onCreate = {
+                                        if (!work.starting && work.link == null && mayUseWork(generation)) {
+                                            work.starting = true
+                                            work.issue = null
+                                            scope.launch {
+                                                try {
+                                                    val result = workConnection.createLocalUiaWorkSession(generation, uia?.id) {
+                                                        mayUseWork(generation)
+                                                    }
+                                                    if (mayUseWork(generation)) {
+                                                        if (result is LocalUiaWorkCreate.Created) work.link = result.link
+                                                        else work.issue = result
+                                                    }
+                                                } finally { work.starting = false }
+                                            }
                                         }
-                                    }
-                                },
-                            )
+                                    },
+                                )
+                            }
                         }
                     },
+                )
+            }
+        }
+    }
+}
+
+/** The user agreed that this photo goes to exactly this destination. */
+private class RoomPhotoConsent(private val image: PrivateLibraryAssistantImage, val choice: uniffi.harw_mobile_ffi.UiaModelChoice) {
+    fun covers(photo: PrivateLibraryAssistantImage, destination: String): Boolean =
+        image === photo && choice.destination == destination
+}
+
+/** The anonymous room shows its cards directly, the room of a UIA behind one toggle. */
+@Composable
+private fun RoomWorkArea(collapsible: Boolean, open: Boolean, onToggle: () -> Unit, cards: @Composable () -> Unit) {
+    if (!collapsible) {
+        cards()
+        return
+    }
+    TextButton(onClick = onToggle) {
+        Text(stringResource(if (open) R.string.local_uia_room_work_hide else R.string.local_uia_room_work_show))
+    }
+    if (open) Column(
+        Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        cards()
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            shape = MaterialTheme.shapes.medium,
+        ) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(stringResource(R.string.local_uia_room_server_title), style = MaterialTheme.typography.titleSmall)
+                for (line in listOf(
+                    R.string.local_uia_room_server_background, R.string.local_uia_room_server_initiative,
+                    R.string.local_uia_room_server_devices, R.string.local_uia_room_server_team,
+                )) Text(
+                    stringResource(R.string.local_uia_room_list_item, stringResource(line)),
+                    style = MaterialTheme.typography.bodySmall,
                 )
             }
         }
@@ -1544,6 +1758,7 @@ private fun PrivateLibraryGate(
     onBack: () -> Unit,
     captionReceiver: PrivateLibraryCaptionReceiver?,
     imageReceiver: PrivateLibraryImageReceiver?,
+    destination: UiaRoomDestination,
 ) {
     val active by port.active.collectAsState()
     var setup by remember(port.lease) { mutableStateOf<PrivateLibrarySetup?>(null) }
@@ -1552,23 +1767,23 @@ private fun PrivateLibraryGate(
     var failure by remember(port.lease) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     if (!active) {
-        TextButton(onClick = onBack) { Text("Zurück") }
-        Text("Die private Bibliothek wurde gesperrt.", Modifier.padding(16.dp))
+        TextButton(onClick = onBack) { Text(stringResource(R.string.common_back)) }
+        Text(stringResource(R.string.local_uia_room_library_locked), Modifier.padding(16.dp))
         return
     }
     if (setup == PrivateLibrarySetup.Ready) {
         PrivateLibraryScreen(
             port, onBack = onBack, draftReceiver = null, captionReceiver = captionReceiver,
-            assistantImageReceiver = imageReceiver,
+            assistantImageReceiver = imageReceiver, destination = destination,
         )
         return
     }
     Column(Modifier.fillMaxSize().padding(16.dp)) {
-        TextButton(onClick = onBack) { Text("Zurück") }
-        Text("Private Library für dieses lokale Vault-Profil einrichten")
-        Text("Die Library speichert Bilder und Beschreibungen nur verschlüsselt auf diesem Gerät.")
+        TextButton(onClick = onBack) { Text(stringResource(R.string.common_back)) }
+        Text(stringResource(R.string.local_uia_room_library_setup_title))
+        Text(stringResource(R.string.local_uia_room_library_setup_body))
         if (failure || setup == PrivateLibrarySetup.Unavailable) {
-            Text("Die Einrichtung konnte nicht bestätigt werden. Öffne den privaten Raum erneut.")
+            Text(stringResource(R.string.local_uia_room_library_setup_failed))
         }
         Button(
             enabled = !busy && !failure && setup == PrivateLibrarySetup.New,
@@ -1586,6 +1801,6 @@ private fun PrivateLibraryGate(
                     } finally { busy = false }
                 }
             },
-        ) { Text("Verschlüsselte Library einrichten") }
+        ) { Text(stringResource(R.string.local_uia_room_library_setup_action)) }
     }
 }

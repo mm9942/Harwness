@@ -46,6 +46,8 @@ pub mod model;
 // Runde 5, Teil E: Lernen aus Freigaben.
 pub mod container_wiring;
 pub mod permission_rules;
+// PR 180, Projektgedächtnis: ein aufgelöster Kontext für alle Speicher.
+pub mod project_memory;
 pub mod sandbox;
 pub mod security_signals;
 pub mod services;
@@ -62,12 +64,12 @@ mod test_support;
 
 pub use approval::ApprovalChain;
 pub use assembly::{
-    PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture,
-    PersonalTurnLease, PersonalTurnMessage, PersonalUiaBinding, PersonalUiaComposer, RootSession,
-    RuntimeAssembly, RuntimeAssemblyBuilder, RuntimeNarrowing, RuntimeStores, SessionLifecycleHook,
-    TurnLimits, default_approval_mode,
+    PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnDisclosure,
+    PersonalTurnFuture, PersonalTurnLease, PersonalTurnMessage, PersonalUiaBinding,
+    PersonalUiaComposer, RootSession, RuntimeAssembly, RuntimeAssemblyBuilder, RuntimeNarrowing,
+    RuntimeStores, SessionLifecycleHook, TurnLimits, default_approval_mode,
 };
-pub use assembly::{personal_persona, personal_recall};
+pub use assembly::{personal_data, personal_persona, personal_recall};
 // Runde 5, Teil E.
 pub use auto_classifier::{AutoModeHandle, ModelClassifierBackend, PrefilterContext};
 pub use budget::child_limits;
@@ -81,6 +83,7 @@ pub use contributors::{
     AssemblyContributor, AssemblyInputs, AssemblyParts, GatewayContributor,
     GatewayDiagnosticsContributor, InfrastructureContributor, default_contributors,
 };
+pub use dream_run::DreamScope;
 pub use embedded::{EffectiveRights, EmbeddedAgent, RightsFlags};
 pub use error::{RuntimeError, RuntimeResult};
 pub use guard_wiring::{
@@ -92,10 +95,19 @@ pub use handoff::{
     read_handoff,
 };
 pub use harw_provider_http::SecretResolver;
-pub use memory_wiring::{MemoryCaptureObserver, MemoryConsolidationHook, spawn_startup_sweep};
+pub use memory_wiring::{
+    MemoryCaptureObserver, MemoryConsolidationHook, SessionFactStores, open_session_fact_stores,
+    spawn_startup_sweep, start_memory_jobs,
+};
 pub use model::{ModelSource, build_root_model, build_root_model_with_resolver};
 // Runde 5, Teil E.
 pub use permission_rules::{ApprovalLearner, LearnKey, LearnOffer};
+pub use project_memory::{
+    SharedFactReader, allows_fact_origin, bind_new_session, discover_memory_project, fact_label,
+    job_store_root, knowledge_filter, knowledge_matches, knowledge_origin, knowledge_store,
+    ledger_matches, open_home_context, open_tier_store, prepare_project_home, recheck,
+    resolve_home_context, session_binding, write_origin,
+};
 pub use sandbox::{permissions_for_tier, plan_node_sandbox, root_sandbox};
 pub use services::{PlanServices, RuntimeServices, RuntimeServicesParts, ServiceSurface};
 pub use session_title::{

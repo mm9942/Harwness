@@ -34,6 +34,8 @@ use crate::conn::{Effect, bounded, upgrade_node};
 use crate::{ConnectOptions, NodeEndpoint, RemoteConnection};
 
 #[cfg(feature = "onion")]
+mod genesis;
+#[cfg(feature = "onion")]
 mod managed;
 
 const HUB_PAIR_PATH: &str = "/v1/hub/direct-owner-placement-pair";
@@ -118,7 +120,8 @@ impl OwnerStatusDevice {
             key,
         });
         Ok(Self {
-            local: LocalNode::new(local.identity.clone(), signer),
+            local: LocalNode::new(local.identity.clone(), signer)
+                .with_required_transport(local.required_transport()),
             binding: DeviceBinding {
                 node,
                 key_fingerprint,

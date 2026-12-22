@@ -21,4 +21,12 @@
         <item quantity="one">Actualización silenciosa enviada a Android · %1$d repetición en esta serie</item>
         <item quantity="other">Actualización silenciosa enviada a Android · %1$d repeticiones en esta serie</item>
     </plurals>
+    <string name="dod_medium_channel">DoD · Hallazgos de gravedad media</string>
+    <string name="dod_medium_title">Hallazgos de gravedad media de Harw</string>
+    <string name="dod_medium_message">Abre DoD para revisarlos.</string>
+    <string name="dod_medium_note">Una sola notificación silenciosa con el número de hallazgos. Desactivada de forma predeterminada.</string>
+    <plurals name="dod_medium_count">
+        <item quantity="one">%1$d hallazgo nuevo de gravedad media</item>
+        <item quantity="other">%1$d hallazgos nuevos de gravedad media</item>
+    </plurals>
 </resources>

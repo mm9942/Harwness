@@ -167,7 +167,8 @@ pub(crate) async fn client(
         local.public_key.clone(),
         Custodian(Arc::clone(source)),
     )
-    .map_err(|_| UNAVAILABLE)?;
+    .map_err(|_| UNAVAILABLE)?
+    .with_required_transport(source.enrollment.local.required_transport());
     let context =
         NodeContext::new(credentials, std::slice::from_ref(&profile)).map_err(|_| UNAVAILABLE)?;
     // Only an existing managed enrollment may be used. Failure to mount it

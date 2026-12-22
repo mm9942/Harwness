@@ -80,14 +80,19 @@ pub struct DelegationTarget {
 /// sichtbaren Ziele.
 ///
 /// # Description
-/// Verwendet exakt dieselben Prädikate wie
+/// Verwendet dieselben Grundprädikate wie
 /// [`crate::child_controller::ManagedAgentSpawner::admit`]
 /// (über [`crate::child_controller::can_delegate_to`]): die geschlossene
 /// Spawn-Matrix ([`harw_agent_dsl::roles::can_spawn`], die `uia-worker`
 /// selbst als Rolle trägt, Addendum J) und — für ein `ChildOrchestrator`-Ziel
-/// — die exakte Freigabeliste `allowed_child_orchestrators`. Damit kann die
-/// dem Modell gezeigte Liste nie mehr zeigen, als tatsächlich admittiert
-/// werden dürfte.
+/// — die exakte Freigabeliste `allowed_child_orchestrators`.
+///
+/// Das ist die obere Grenze. Der Controller wendet auf das Ergebnis und bei
+/// der Admission dieselben weiteren Filter an: die Verbote der Wurzelsitzung
+/// (`transfer_to_*`), die in der Definition des Aufrufers deklarierten Worker
+/// und die Eignung (Grenzen, nötige Werkzeuge und Rechte). Damit kann die dem
+/// Modell gezeigte Liste nie mehr zeigen, als tatsächlich admittiert werden
+/// dürfte.
 ///
 /// `remaining_depth == 0` liefert immer eine leere Liste — auf dieser Tiefe
 /// dürfte ohnehin kein Kind mehr entstehen.
@@ -100,7 +105,8 @@ pub struct DelegationTarget {
 ///   registrierten Rollen des Spawners zu befüllen, niemals zu erfinden.
 /// - `allowed_child_orchestrators` (`&[String]`): exakte Namen, die
 ///   `caller_role` laut seiner eigenen, eingefrorenen Agentendefinition als
-///   Kind-Orchestrator delegieren darf.
+///   Kind-Orchestrator delegieren darf. `*` ist hier kein Name; der Controller
+///   löst es vorher auf.
 /// - `remaining_depth` (`u32`): verbleibende Tiefe bis zur harten
 ///   Tiefengrenze; `0` bedeutet „keine Kinder mehr möglich".
 ///

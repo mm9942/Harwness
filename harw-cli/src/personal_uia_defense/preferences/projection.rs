@@ -69,8 +69,11 @@ pub(super) fn show(locked: &Locked<'_>, frame: &Frame) -> Result<Value> {
             Some(json!({"id":row.id,"revision":row.revision,"value":row.value,"context":d.context,
                 "position":d.position,"request_id":d.receipt.request.request_id,"accepted_unix":d.receipt.accepted_unix}))
         }).collect::<Vec<_>>();
-        json!({"field":p.field,"active":at<p.expires_unix,"expires_unix":p.expires_unix,"pinned":p.pinned,"observations":rows})
+        let mut view=json!({"field":p.field,"active":at<p.expires_unix,"pinned":p.pinned,"observations":rows});
+        show_end(&mut view,"expires_unix",p.expires_unix);
+        view
     }).collect::<Vec<_>>();
+    let decisions: Vec<_> = decisions.into_iter().map(Decision::view).collect();
     Ok(
         json!({"state":"reviewed_local_history","revision":locked.current.revision,
         "scope":locked.principal,"fields":fields,"decision_receipts":decisions,
@@ -149,7 +152,8 @@ fn summarize(p: &Policy, prior: &[&Decision], at: i64) -> Option<Value> {
     } else {
         "explicit_owner_preference"
     };
-    let mut view = json!({"field":p.field, "valid_until_unix":p.expires_unix,"support":support,"confidence":confidence});
+    let mut view = json!({"field":p.field,"support":support,"confidence":confidence});
+    show_end(&mut view, "valid_until_unix", p.expires_unix);
     if !conflict && !evidence_only {
         if let Some(answer) = answer {
             view["historical_choice"] = json!(answer);
@@ -178,6 +182,7 @@ fn project(a: &Assignment, policies: &Preferences, target: Holdout<'_>) -> (Valu
         .iter()
         .filter_map(|p| summarize(p, &visible, target.now))
         .collect::<Vec<_>>();
+    let visible: Vec<_> = visible.into_iter().map(Decision::view).collect();
     (
         json!(visible),
         json!({"fields":summary,"automatic_answer":false,"changes_proposal":false,

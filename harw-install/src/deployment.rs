@@ -1,4 +1,6 @@
-//! The embedded deployment assets: every file under `deploy/`, compiled in.
+//! The embedded deployment assets: every file under `deploy/`, compiled in,
+//! except `site/`, `owner-profile/`, `isolated-launchers/` and `embedded/`,
+//! which hold reference files and templates of other tools.
 //!
 //! # One source of truth (Crypto Masterplan v2 §22, §40, H10)
 //! `deploy/` at the repository root is the **only** place a systemd unit,
@@ -90,7 +92,8 @@ macro_rules! deployment_asset {
     };
 }
 
-/// Every file under `deploy/`, sorted by path.
+/// Every file under `deploy/` except the directories named in the module
+/// documentation, sorted by path.
 ///
 /// # Description
 /// Adding a file under `deploy/` without listing it here fails the parity

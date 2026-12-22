@@ -95,6 +95,9 @@ fn unread(
             message: "Water the plants".to_owned(),
             due: now,
             created_at: now,
+            kind: None,
+            source: None,
+            expires_at: None,
         }),
         delivery: ReadState::default(),
         retry_until: Some(now.checked_sub(SignedDuration::from_hours(72))?),
@@ -291,5 +294,153 @@ fn a_full_stored_inbox_keeps_delivering_without_publishing_twice() -> TestResult
             .retry_until
             .is_some_and(|until| until > now && until < Timestamp::MAX)
     );
+    Ok(())
+}
+
+#[test]
+fn rows_without_a_kind_keep_their_stored_form_and_accept_their_retry() -> TestResult {
+    let (_folder, dir) = private_directory()?;
+    let (record, member) = fixture()?;
+    let now = Timestamp::now();
+    let mut row = unread(0, owner(&record, &member)?, now)?;
+    let stored = serde_json::to_value(&row)?;
+    let body = stored["body"].as_object().ok_or("no body")?;
+    let fields: BTreeSet<_> = body.keys().map(String::as_str).collect();
+    assert_eq!(
+        fields,
+        BTreeSet::from(["created_at", "due", "grant_revision", "message"])
+    );
+    let loaded: Reminder = serde_json::from_value(stored)?;
+    assert!(
+        loaded
+            .body
+            .as_ref()
+            .is_some_and(|body| body.kind.is_none() && body.source.is_none())
+    );
+    let empty = serde_json::to_value(Reminders::default())?;
+    assert_eq!(empty, json!({"events": []}));
+
+    row.id = WorkId::try_from_str("older")?;
+    {
+        let mut store = Transaction::<Reminders>::begin(&dir, &record.instance)?;
+        store.data.events.push(row);
+        store.save()?;
+    }
+    let revision = NonZeroU64::MIN.saturating_add(1);
+    let retry = |text: &str| {
+        enqueue_reminder(
+            &dir,
+            &record,
+            &member,
+            &WorkId::try_from_str("older").map_err(|_| invalid())?,
+            text,
+            now,
+            now,
+            revision,
+            Timestamp::MAX,
+        )
+    };
+    retry("Water the plants")?;
+    assert!(retry("Water the garden").is_err());
+    let inbox = storage::read::<Reminders>(&dir, &record.instance)?;
+    assert_eq!(inbox.events.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_known_key_never_changes_and_undeliverable_notices_are_refused() -> TestResult {
+    use AssistantNoticeKind::{Briefing, Research};
+
+    let (_folder, dir) = private_directory()?;
+    let (record, member) = fixture()?;
+    let now = Timestamp::now();
+    let writer = Writer {
+        dir: &dir,
+        record: &record,
+        member: &member,
+        grant_revision: NonZeroU64::MIN,
+        due: None,
+        created_at: now,
+        retry_until: Timestamp::MAX,
+    };
+    let send = |kind, id: &str, source, text: &str, expires_at| {
+        let id = WorkId::try_from_str(id).map_err(|_| invalid())?;
+        notices::enqueue(&writer, kind, &id, source, text, expires_at)
+    };
+    let source = |id: &str| Some(AssistantNoticeSource::Schedule { id: id.into() });
+    let later = now.checked_add(SignedDuration::from_hours(1))?;
+    send(Research, "one", source("plan"), "News", Some(later))?;
+    send(Research, "one", source("plan"), "News", Some(later))?;
+    assert!(send(Briefing, "one", source("plan"), "News", Some(later)).is_err());
+    assert!(send(Research, "one", source("other"), "News", Some(later)).is_err());
+    assert!(send(Research, "one", source("plan"), "Other", Some(later)).is_err());
+    assert!(send(Research, "one", source("plan"), "News", None).is_err());
+
+    assert!(send(Research, "two", None, "a\u{2028}b", None).is_err());
+    assert!(send(Research, "two", None, "a\u{2029}b", None).is_err());
+    assert!(send(Research, "two", source("not valid"), "News", None).is_err());
+    assert!(send(Research, "two", None, "News", Some(now)).is_err());
+    let opening = harw_protocol::uia::personal_interaction_item_id(ContentDigest::of(b"x"))?;
+    assert!(send(Research, opening.as_str(), None, "News", None).is_err());
+    assert!(send(Research, "..", None, "News", None).is_err());
+    let inbox = storage::read::<Reminders>(&dir, &record.instance)?;
+    assert_eq!(inbox.events.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn reading_for_the_owner_keeps_the_first_time_on_a_full_device_list() -> TestResult {
+    let now = Timestamp::now();
+    let later = now.checked_add(SignedDuration::from_secs(60))?;
+    let mut delivery = ReadState::default();
+    for index in 0..MAX_DEVICES {
+        delivery.ack(ContentDigest::of(&index.to_be_bytes()), false)?;
+    }
+    let device = ContentDigest::of(b"tablet");
+    assert_eq!(delivery.mark_read(device, now), (now, false));
+    assert_eq!(delivery.mark_read(device, later), (now, true));
+    assert!(delivery.valid() && delivery.read_at() == Some(now));
+    assert!(!delivery.delivered.contains_key(&device));
+    Ok(())
+}
+
+#[test]
+fn an_expired_notice_makes_room_only_after_its_last_retry() -> TestResult {
+    let who = ContentDigest::of(b"phone");
+    let now = Timestamp::now();
+    let mut row = unread(0, who, now)?;
+    let expiry = now.checked_add(SignedDuration::from_secs(1))?;
+    if let Some(body) = &mut row.body {
+        body.expires_at = Some(expiry);
+    }
+    assert!(!row.settled(who, None, now));
+    assert!(row.settled(who, None, expiry));
+    row.retry_until = Some(Timestamp::MAX);
+    assert!(!row.settled(who, None, expiry));
+    Ok(())
+}
+
+#[test]
+fn notice_shares_are_unique_and_never_ahead_of_their_counter() -> TestResult {
+    let share = |device: &str, revision: u64| -> Result<_, Box<dyn std::error::Error>> {
+        Ok(NoticeShare {
+            device: DeviceId::try_from_str(device)?,
+            binding: ContentDigest::of(device.as_bytes()),
+            expires_at: Timestamp::MAX,
+            revision: NonZeroU64::new(revision).ok_or("revision")?,
+        })
+    };
+    let valid = |sharing| {
+        Reminders {
+            sharing_revision: 2,
+            sharing,
+            ..Reminders::default()
+        }
+        .valid()
+    };
+    assert!(valid(vec![share("phone", 1)?, share("desktop", 2)?]));
+    assert!(!valid(vec![share("phone", 1)?, share("phone", 2)?]));
+    assert!(!valid(vec![share("phone", 2)?, share("desktop", 2)?]));
+    assert!(!valid(vec![share("phone", 3)?]));
     Ok(())
 }

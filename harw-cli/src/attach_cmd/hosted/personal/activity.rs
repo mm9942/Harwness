@@ -2,6 +2,7 @@
 //! completed send in this live selection can open a confirmation carrier.
 
 mod follow;
+mod tasks;
 
 use std::{io::Read as _, path::Path};
 
@@ -20,6 +21,8 @@ use serde_json::json;
 use super::{
     CHANGED, Capability, Chat, Command, Kind, OptionRow, Report, UNAVAILABLE, digest, store::Watch,
 };
+
+pub(super) use tasks::{TasksArgs, WorkView};
 
 pub(super) const REFERENCE: &str =
     "Eine private, aktuelle Statusreferenz des Owners ist erforderlich.";

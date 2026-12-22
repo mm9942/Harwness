@@ -44,30 +44,41 @@
 //! - Model and effort are **not** part of the durable snapshot. They hold for
 //!   the life of the process and fall back to the factory's values after a
 //!   restart.
+//! - The user's limits are held the same way; the host keeps them durable and
+//!   hands them in again. They only narrow what the factory set, and hold from
+//!   the next turn on.
+//!
+//! [`CoreRuntime::session_limits`] answers from its own table and never waits
+//! for a running turn.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use harw_core::cancel::{CancelReason, CancelToken};
+use harw_core::child_controller::RootOrderLimits;
 use harw_core::dod_taint::pending_ask_reason;
 use harw_core::mode::InteractionMode;
+use harw_core::model::ModelRetryProgress;
 use harw_core::turn_loop::{
-    TurnControl, resume_after_resolved_approval, resume_after_resolved_question,
+    TurnControl, TurnLimits, resume_after_resolved_approval, resume_after_resolved_question,
 };
 use harw_core::{
-    AgentEvent, AgentEventKind, AgentSession, ApprovalResolution, CoreError, ModelProvider,
-    StateStore, TurnInput as CoreTurnInput, TurnOutcome as CoreOutcome, run_turn_durable,
+    AgentEvent, AgentEventKind, AgentSession, ApprovalResolution, AutoCompactPolicy, CoreError,
+    ModelError, ModelProvider, StateStore, TurnInput as CoreTurnInput, TurnOutcome as CoreOutcome,
+    TurnTokenBudget, compact_session_now, run_turn_durable,
 };
 use harw_protocol::approvals::ApprovalKind;
 use harw_protocol::items::TurnItem;
 use harw_protocol::{AgentOrchestrationStatus, ApprovalRequest, SessionEvent, TurnEvent};
 use harw_session_host::HostError;
 use harw_session_host::driver::{
-    CancelSignal, DriverEvent, DriverFuture, EventSink, ExecutionAdmission, LiveAgent, Setting,
-    TurnDriver, TurnInput, TurnOutcome,
+    CancelSignal, CompactionEnd, DriverEvent, DriverFuture, EventSink, ExecutionAdmission,
+    FailureCause, LastCompaction, LiveAgent, SessionLimits, SessionLimitsView, Setting, TurnDriver,
+    TurnInput, TurnOutcome,
 };
 use harw_session_store::{
     ApprovalRecord, ApprovalResolutionRecord, ApprovalStore, SessionStoreError,
@@ -79,6 +90,7 @@ use harw_types::{
 use tokio::sync::mpsc;
 
 use crate::DriverBridgeError;
+use crate::retry::{POLL_INTERVAL, RetryNotices};
 
 /// What the bridge needs to assemble a core runtime.
 #[derive(Clone, Debug)]
@@ -236,6 +248,26 @@ pub trait CoreRuntime: Send + Sync + 'static {
         setting: Setting,
     ) -> CoreFuture<'a, ()>;
 
+    /// Compact the idle session's history. No turn: neither the approval
+    /// state nor a waiting mode selection is touched.
+    fn compact_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _cancel: CancelToken,
+        _events: CoreEvents,
+    ) -> CoreFuture<'a, CompactionEnd> {
+        Box::pin(async { Err(DriverBridgeError::NotImplemented("session compaction")) })
+    }
+
+    /// Limits, ceilings and usage of a session; must not wait for a running
+    /// turn. `Ok(None)` = the session was not loaded in this process.
+    fn session_limits(
+        &self,
+        _session_id: &SessionId,
+    ) -> Result<Option<SessionLimitsView>, DriverBridgeError> {
+        Err(DriverBridgeError::NotImplemented("session limits"))
+    }
+
     /// Model name for summaries, when known.
     fn model_name(&self, session_id: &SessionId) -> Option<String>;
 
@@ -306,13 +338,20 @@ impl CoreRuntime for UnconfiguredRuntime {
 // The driver
 // ---------------------------------------------------------------------------
 
+/// What the driver keeps of a leg beyond an approval park.
+struct LegControl {
+    control: TurnControl,
+    /// Observer installed in `control`; a resumed leg reports through it too.
+    retry: ModelRetryProgress,
+}
+
 /// Production [`TurnDriver`] wrapping the `harw-core` durable turn loop.
 pub struct CoreTurnDriver {
     runtime: Arc<dyn CoreRuntime>,
     approvals: ApprovalStore,
     /// Control block of the leg that is (or was last) running per session;
     /// kept across an approval park so a resumed leg stays cancellable.
-    controls: Mutex<HashMap<SessionId, TurnControl>>,
+    controls: Mutex<HashMap<SessionId, LegControl>>,
     /// Request id each parked session waits on (set when a leg parks).
     parked: Mutex<HashMap<SessionId, ItemId>>,
     /// Where prompt images are checked and stored; `None` = images refused.
@@ -361,9 +400,10 @@ impl CoreTurnDriver {
         })
     }
 
-    /// Store prompt images (`turn.submit` `images`) in `store`. The caller
-    /// installs the same store as the process media source so the provider
-    /// can read the images back.
+    /// Keep prompt images (`turn.submit` `images`) in `store`; the host puts
+    /// them there before it accepts a message. The caller installs the same
+    /// store as the process media source so the provider can read the images
+    /// back.
     #[must_use]
     pub fn with_media_store(mut self, store: Arc<harw_media::MediaStore>) -> Self {
         self.media = Some(store);
@@ -383,31 +423,6 @@ impl CoreTurnDriver {
         Ok(self.with_media_store(store))
     }
 
-    /// Decode, check and store the images of a submission.
-    fn ingest_images(
-        &self,
-        images: &[harw_protocol::session_wire::SubmitImage],
-    ) -> Result<Vec<harw_protocol::MediaRef>, DriverBridgeError> {
-        use base64::Engine as _;
-        if images.is_empty() {
-            return Ok(Vec::new());
-        }
-        let store = self.media.as_ref().ok_or_else(|| {
-            DriverBridgeError::Runtime("this host has no media store for prompt images".into())
-        })?;
-        images
-            .iter()
-            .map(|image| {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(image.data_b64.as_bytes())
-                    .map_err(|_| DriverBridgeError::Runtime("image is not valid base64".into()))?;
-                store
-                    .put(&bytes)
-                    .map_err(|error| DriverBridgeError::Runtime(format!("image refused: {error}")))
-            })
-            .collect()
-    }
-
     /// Build the production driver: [`HarwCoreRuntime`] over `factory`.
     ///
     /// # Errors
@@ -422,7 +437,7 @@ impl CoreTurnDriver {
 
     fn controls(
         &self,
-    ) -> Result<MutexGuard<'_, HashMap<SessionId, TurnControl>>, DriverBridgeError> {
+    ) -> Result<MutexGuard<'_, HashMap<SessionId, LegControl>>, DriverBridgeError> {
         self.controls
             .lock()
             .map_err(|_| DriverBridgeError::Runtime("turn control table poisoned".to_owned()))
@@ -431,7 +446,7 @@ impl CoreTurnDriver {
     fn remember_control(
         &self,
         session: &SessionId,
-        control: TurnControl,
+        control: LegControl,
     ) -> Result<(), DriverBridgeError> {
         self.controls()?.insert(session.clone(), control);
         Ok(())
@@ -464,14 +479,18 @@ impl CoreTurnDriver {
     }
 
     /// Run one leg to its end, streaming events and honouring `cancel`.
-    async fn pump(
-        runtime_leg: CoreFuture<'_, CoreOutcome>,
+    async fn pump<T>(
+        runtime_leg: CoreFuture<'_, T>,
         mut events: mpsc::UnboundedReceiver<CoreEvent>,
         cancel: &mut CancelSignal,
         token: &CancelToken,
+        retry: ModelRetryProgress,
         sink: &Arc<dyn EventSink>,
-    ) -> Result<CoreOutcome, DriverBridgeError> {
+    ) -> Result<T, DriverBridgeError> {
         let mut leg = runtime_leg;
+        let mut notices = RetryNotices::new(retry);
+        let mut poll = tokio::time::interval(POLL_INTERVAL);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut watching = true;
         let mut open = true;
         if *cancel.borrow() {
@@ -494,9 +513,11 @@ impl CoreTurnDriver {
                         watching = true;
                     }
                 }
+                _ = poll.tick() => notices.poll(sink),
                 result = &mut leg => break result,
             }
         };
+        notices.clear(sink);
         while let Ok(event) = events.try_recv() {
             forward(sink, event);
         }
@@ -515,7 +536,12 @@ impl CoreTurnDriver {
             Ok(outcome) => outcome,
             Err(error) => {
                 self.forget_control(session);
-                return Err(error);
+                return match error {
+                    DriverBridgeError::Model { cause, reason } => {
+                        Ok(TurnOutcome::FailedWith { cause, reason })
+                    }
+                    other => Err(other),
+                };
             }
         };
         match outcome {
@@ -929,7 +955,9 @@ impl TurnDriver for CoreTurnDriver {
             );
             let rewrite_sink = Arc::clone(&sink);
             let media = self.media.clone();
+            let retry = ModelRetryProgress::default();
             let control = TurnControl::new()
+                .with_retry_progress(retry.clone())
                 .with_work_audit(sink.work_audit(&input))
                 .with_hosted_title_source(input.title_seed_human)
                 .with_rewrite_replacement_id(input.rewrite_replacement_id.clone())
@@ -942,11 +970,16 @@ impl TurnDriver for CoreTurnDriver {
                         .is_some_and(|store| store.contains(reference))
                 }));
             let token = control.cancel_token().clone();
-            self.remember_control(&input.session_id, control.clone())?;
+            self.remember_control(
+                &input.session_id,
+                LegControl {
+                    control: control.clone(),
+                    retry: retry.clone(),
+                },
+            )?;
             let (tx, rx) = mpsc::unbounded_channel();
-            let media = self.ingest_images(&input.images).map_err(HostError::from)?;
             let mut core_input = CoreTurnInput::user(input.text)
-                .with_images(media)
+                .with_images(input.images)
                 .with_rewind_before(input.rewind_before.clone())
                 .with_control(control);
             core_input.files = input.files;
@@ -954,7 +987,7 @@ impl TurnDriver for CoreTurnDriver {
             self.runtime
                 .bind_live_sink(&input.session_id, Arc::clone(&sink));
             let leg = self.runtime.run_turn(&input.session_id, core_input, tx);
-            let result = Self::pump(leg, rx, &mut cancel, &token, &sink).await;
+            let result = Self::pump(leg, rx, &mut cancel, &token, retry, &sink).await;
             self.settle(&input.session_id, &sink, result)
                 .await
                 .map_err(HostError::from)
@@ -971,10 +1004,10 @@ impl TurnDriver for CoreTurnDriver {
         Box::pin(async move {
             let record = self.resolved_decision(&session_id).await?;
             let resolution = resolution_of(&record);
-            let token = match self.controls()?.get(&session_id) {
-                Some(control) => control.cancel_token().clone(),
+            let (token, retry) = match self.controls()?.get(&session_id) {
+                Some(leg) => (leg.control.cancel_token().clone(), leg.retry.clone()),
                 // Host restart between park and resume: no live token.
-                None => CancelToken::new(),
+                None => (CancelToken::new(), ModelRetryProgress::default()),
             };
             // The core only accepts the actor bound when it parked; the
             // resolver (`record.actor`) stays in the durable record as audit.
@@ -1026,7 +1059,7 @@ impl TurnDriver for CoreTurnDriver {
                 self.runtime
                     .resume_after_approval(&session_id, bound, resolution, tx)
             };
-            let result = Self::pump(leg, rx, &mut cancel, &token, &sink).await;
+            let result = Self::pump(leg, rx, &mut cancel, &token, retry, &sink).await;
             self.settle(&session_id, &sink, result)
                 .await
                 .map_err(HostError::from)
@@ -1041,6 +1074,36 @@ impl TurnDriver for CoreTurnDriver {
                 .await
                 .map_err(HostError::from)
         })
+    }
+
+    fn compact_session(
+        &self,
+        session_id: &SessionId,
+        mut cancel: CancelSignal,
+        sink: Arc<dyn EventSink>,
+    ) -> DriverFuture<'_, CompactionEnd> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            let token = CancelToken::new();
+            let (tx, rx) = mpsc::unbounded_channel();
+            self.runtime.bind_live_sink(&session_id, Arc::clone(&sink));
+            let leg = self
+                .runtime
+                .compact_session(&session_id, token.clone(), tx);
+            let retry = ModelRetryProgress::default();
+            Self::pump(leg, rx, &mut cancel, &token, retry, &sink)
+                .await
+                .map_err(HostError::from)
+        })
+    }
+
+    fn session_limits(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<SessionLimitsView>, HostError> {
+        self.runtime
+            .session_limits(session_id)
+            .map_err(HostError::from)
     }
 
     fn model_name(&self, session_id: &SessionId) -> Option<String> {
@@ -1137,6 +1200,12 @@ struct Slot {
     applied_model: Option<ModelId>,
     /// Effort selection this core already received.
     applied_effort: Option<ReasoningEffort>,
+    /// Turn limits the factory set; the user's limits only narrow them.
+    ceiling: Option<TurnLimits>,
+    /// Compaction threshold in percent the factory set.
+    factory_percent: Option<u8>,
+    /// The user's limits this core works with.
+    limits: SessionLimits,
 }
 
 /// Operator selections of this process, waiting for the next turn start.
@@ -1145,6 +1214,153 @@ struct Selection {
     model: Option<ModelId>,
     effort: Option<ReasoningEffort>,
     mode: Option<InteractionMode>,
+    /// `None`: the user's limits were never handed in.
+    limits: Option<SessionLimits>,
+}
+
+/// What one session's limits looked like when its core last reported. A
+/// running turn holds the slot, so this lives outside of it.
+#[derive(Clone)]
+struct LimitsSnapshot {
+    /// `None`: the core never compacts by itself, its window is unknown.
+    policy: Option<AutoCompactPolicy>,
+    factory_percent: Option<u8>,
+    ceiling: Option<TurnLimits>,
+    usage: TurnUsage,
+    last_compaction: Option<LastCompaction>,
+    delegation: bool,
+    /// The current core counts its child agents since a turn began.
+    order_begun: bool,
+}
+
+#[derive(Clone)]
+enum TurnUsage {
+    /// No turn since the session was loaded.
+    Unknown,
+    /// A running or parked turn; its counters are shared with the core.
+    Live {
+        control: Box<TurnControl>,
+        started: Instant,
+    },
+    /// Only the numbers: a control block would keep the turn's sink alive.
+    Ended {
+        rounds: u32,
+        tokens: u64,
+        took: Duration,
+    },
+}
+
+impl TurnUsage {
+    fn ended(self) -> Self {
+        match self {
+            Self::Live { control, started } => Self::Ended {
+                rounds: control.model_rounds(),
+                tokens: control.fresh_tokens_used(),
+                took: started.elapsed(),
+            },
+            other => other,
+        }
+    }
+}
+
+impl LimitsSnapshot {
+    /// Show the user's compaction threshold before the core has it.
+    fn narrow(&mut self, limits: &SessionLimits) {
+        let percent = limits.compact_percent.or(self.factory_percent);
+        self.policy = self
+            .policy
+            .map(|policy| policy.with_user_threshold_percent(percent));
+    }
+
+    /// Follow the numbers the core announces while a leg runs.
+    fn observe(&mut self, event: &TurnEvent) {
+        match event {
+            TurnEvent::ContextUpdated {
+                window_tokens,
+                reserve_tokens,
+                ..
+            } if *window_tokens > 0 => {
+                self.policy = self.policy.map(|policy| {
+                    let policy = policy.rescaled(*window_tokens);
+                    match reserve_tokens {
+                        Some(reserve) => policy.with_output_reserve(*reserve),
+                        None => policy,
+                    }
+                });
+            }
+            TurnEvent::CompactionApplied {
+                tokens_before: Some(tokens_before),
+                tokens_after: Some(tokens_after),
+                summarized,
+                ..
+            } => {
+                self.last_compaction = Some(LastCompaction {
+                    tokens_before: *tokens_before,
+                    tokens_after: *tokens_after,
+                    summarized: *summarized,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn view(self, agents_tokens: Option<u64>) -> SessionLimitsView {
+        let policy = self.policy.filter(|policy| policy.context_window_tokens() > 0);
+        // The largest value of a type means "no limit".
+        let ceiling = self.ceiling;
+        let (used_rounds, used_tokens, used_seconds) = match self.usage.ended() {
+            TurnUsage::Ended {
+                rounds,
+                tokens,
+                took,
+            } => (Some(rounds), Some(tokens), Some(took.as_secs())),
+            _ => (None, None, None),
+        };
+        SessionLimitsView {
+            window_tokens: policy.map(|policy| policy.context_window_tokens()),
+            threshold_tokens: policy.map(|policy| policy.effective_compact_threshold_tokens()),
+            default_threshold_tokens: policy
+                .map(|policy| policy.default_compact_threshold_tokens()),
+            reserve_tokens: policy.map(|policy| policy.output_reserve_tokens()),
+            ceiling_rounds: ceiling
+                .map(|limits| limits.max_model_rounds)
+                .filter(|rounds| *rounds != u32::MAX),
+            ceiling_tokens: ceiling
+                .map(|limits| limits.max_output_tokens_total)
+                .filter(|tokens| *tokens != u64::MAX),
+            // Never 0: a ceiling below a minute still admits the smallest
+            // value, and the shorter time wins anyway.
+            ceiling_minutes: ceiling
+                .and_then(|limits| u32::try_from(limits.wall_time.as_secs() / 60).ok())
+                .map(|minutes| minutes.max(1)),
+            used_rounds,
+            used_tokens,
+            used_seconds,
+            used_agents_tokens: agents_tokens,
+            last_compaction: self.last_compaction,
+            delegation: Some(self.delegation),
+        }
+    }
+}
+
+/// The factory's turn limits narrowed by the user's: per field the lower one
+/// holds. Without a user value the ceiling stays exactly as it is.
+fn narrowed_limits(ceiling: Option<TurnLimits>, user: &SessionLimits) -> Option<TurnLimits> {
+    if user.turn_rounds.is_none() && user.turn_tokens.is_none() && user.turn_minutes.is_none() {
+        return ceiling;
+    }
+    let mut limits = ceiling.unwrap_or_else(TurnLimits::unlimited);
+    if let Some(rounds) = user.turn_rounds {
+        limits.max_model_rounds = limits.max_model_rounds.min(rounds);
+    }
+    if let Some(tokens) = user.turn_tokens {
+        limits.max_output_tokens_total = limits.max_output_tokens_total.min(tokens);
+    }
+    if let Some(minutes) = user.turn_minutes {
+        let wall_time = Duration::from_secs(u64::from(minutes).saturating_mul(60));
+        limits.wall_time = limits.wall_time.min(wall_time);
+    }
+    Some(limits)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1166,6 +1382,9 @@ pub struct HarwCoreRuntime {
     spawners: Mutex<HashMap<SessionId, Arc<harw_core::ManagedAgentSpawner>>>,
     /// Settings for the next turn start; they outlive the cached slot.
     selections: Mutex<HashMap<SessionId, Selection>>,
+    /// Leaf lock: never held across an await or while taking another lock.
+    /// An entry outlives the cached slot.
+    limits_view: Mutex<HashMap<SessionId, LimitsSnapshot>>,
 }
 
 impl std::fmt::Debug for HarwCoreRuntime {
@@ -1187,6 +1406,7 @@ impl HarwCoreRuntime {
             live_sinks: Mutex::new(HashMap::new()),
             spawners: Mutex::new(HashMap::new()),
             selections: Mutex::new(HashMap::new()),
+            limits_view: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1319,6 +1539,45 @@ impl HarwCoreRuntime {
             .map_err(|_| DriverBridgeError::Runtime("selection table poisoned".into()))
     }
 
+    /// Change the limits snapshot of a loaded session.
+    fn note_limits(&self, session: &SessionId, change: impl FnOnce(&mut LimitsSnapshot)) {
+        if let Ok(mut views) = self.limits_view.lock()
+            && let Some(view) = views.get_mut(session)
+        {
+            change(view);
+        }
+    }
+
+    /// Start the snapshot of a newly built core. What is known about earlier
+    /// turns stays; the count of child tokens belonged to the old core.
+    fn publish_limits(
+        &self,
+        session: &SessionId,
+        policy: Option<AutoCompactPolicy>,
+        ceiling: Option<TurnLimits>,
+        delegation: bool,
+    ) {
+        let factory_percent = policy.and_then(|policy| policy.user_threshold_percent());
+        if let Ok(mut views) = self.limits_view.lock() {
+            let (usage, last_compaction) = match views.remove(session) {
+                Some(old) => (old.usage.ended(), old.last_compaction),
+                None => (TurnUsage::Unknown, None),
+            };
+            views.insert(
+                session.clone(),
+                LimitsSnapshot {
+                    policy,
+                    factory_percent,
+                    ceiling,
+                    usage,
+                    last_compaction,
+                    delegation,
+                    order_begun: false,
+                },
+            );
+        }
+    }
+
     /// Record one setting of `session` for its next turn start.
     fn select(
         &self,
@@ -1329,8 +1588,22 @@ impl HarwCoreRuntime {
         Ok(())
     }
 
-    /// The selections for a turn that starts now. Model and effort stay
-    /// recorded for a later rehydrated slot; the mode is handed out once.
+    /// The selections without the mode, which waits for a turn.
+    fn sticky_selection(&self, session: &SessionId) -> Result<Selection, DriverBridgeError> {
+        Ok(self
+            .selections()?
+            .get(session)
+            .map(|selection| Selection {
+                model: selection.model.clone(),
+                effort: selection.effort,
+                mode: None,
+                limits: selection.limits,
+            })
+            .unwrap_or_default())
+    }
+
+    /// The selections for a turn that starts now. Model, effort and limits
+    /// stay recorded for a later rehydrated slot; the mode is handed out once.
     fn take_selection(&self, session: &SessionId) -> Result<Selection, DriverBridgeError> {
         Ok(self
             .selections()?
@@ -1339,8 +1612,85 @@ impl HarwCoreRuntime {
                 model: selection.model.clone(),
                 effort: selection.effort,
                 mode: selection.mode.take(),
+                limits: selection.limits,
             })
             .unwrap_or_default())
+    }
+
+    /// Bring model, effort and limits of `selection` into `slot`.
+    fn apply_selection(&self, session_id: &SessionId, slot: &mut Slot, selection: Selection) {
+        let Selection {
+            model,
+            effort,
+            limits,
+            mode: _,
+        } = selection;
+        // Only a new selection is applied: repeating the old one every turn
+        // would overwrite a change made inside the session.
+        if model.is_some() && model != slot.applied_model {
+            slot.core.session.set_active_model(model.clone());
+            slot.applied_model = model;
+        }
+        if effort.is_some() && effort != slot.applied_effort {
+            slot.core.session.set_reasoning_effort(effort);
+            slot.applied_effort = effort;
+        }
+        if let Some(limits) = limits {
+            let session = &mut slot.core.session;
+            // Always from the ceiling, so a raised limit is not kept down by
+            // the one before.
+            session.set_default_turn_limits(narrowed_limits(slot.ceiling, &limits));
+            if let Some(policy) = session.auto_compact().copied() {
+                let percent = limits.compact_percent.or(slot.factory_percent);
+                session.set_auto_compact(Some(policy.with_user_threshold_percent(percent)));
+            }
+            slot.limits = limits;
+        }
+        self.note_policy(session_id, slot);
+    }
+
+    fn note_policy(&self, session_id: &SessionId, slot: &Slot) {
+        let policy = slot.core.session.auto_compact().copied();
+        self.note_limits(session_id, |view| view.policy = policy);
+    }
+
+    /// Put the user's token limit on the turn, start the shared budget of its
+    /// child agents and count from here. Only for a new user turn: a resumed
+    /// one keeps its budgets.
+    fn begin_turn_budget(
+        &self,
+        session_id: &SessionId,
+        slot: &Slot,
+        mut control: TurnControl,
+    ) -> TurnControl {
+        if let Some(tokens) = slot.limits.turn_tokens {
+            control = control.with_token_budget(TurnTokenBudget::new(tokens, 0));
+        }
+        let started = Instant::now();
+        if let Some(spawner) = &slot.core.spawner {
+            // Without limits too: the order of the turn before must not go on.
+            spawner.begin_root_order(
+                session_id,
+                RootOrderLimits {
+                    max_tokens: slot.limits.agents_tokens,
+                    deadline: slot
+                        .core
+                        .session
+                        .default_turn_limits()
+                        .and_then(|limits| started.checked_add(limits.wall_time)),
+                },
+            );
+        }
+        let usage = TurnUsage::Live {
+            control: Box::new(control.clone()),
+            started,
+        };
+        let order_begun = slot.core.spawner.is_some();
+        self.note_limits(session_id, |view| {
+            view.usage = usage;
+            view.order_begun = order_begun;
+        });
+        control
     }
 
     /// Give back a mode that did not become durable, unless a newer one was
@@ -1366,21 +1716,9 @@ impl HarwCoreRuntime {
         slot: &mut Slot,
         rewrites_history: bool,
     ) -> Result<(), DriverBridgeError> {
-        let Selection {
-            model,
-            effort,
-            mode,
-        } = self.take_selection(session_id)?;
-        // Only a new selection is applied: repeating the old one every turn
-        // would overwrite a change made inside the session.
-        if model.is_some() && model != slot.applied_model {
-            slot.core.session.set_active_model(model.clone());
-            slot.applied_model = model;
-        }
-        if effort.is_some() && effort != slot.applied_effort {
-            slot.core.session.set_reasoning_effort(effort);
-            slot.applied_effort = effort;
-        }
+        let selection = self.take_selection(session_id)?;
+        let mode = selection.mode;
+        self.apply_selection(session_id, slot, selection);
         if let Some(mode) = mode
             && mode != slot.core.session.mode()
         {
@@ -1439,6 +1777,13 @@ impl HarwCoreRuntime {
         {
             self.return_mode(session_id, mode);
         }
+        self.note_policy(session_id, slot);
+        if !parked {
+            self.note_limits(session_id, |view| {
+                let usage = std::mem::replace(&mut view.usage, TurnUsage::Unknown);
+                view.usage = usage.ended();
+            });
+        }
         result
     }
 
@@ -1494,15 +1839,16 @@ impl HarwCoreRuntime {
         let persisted_mode = core.session.mode();
         // A selection still waiting for its turn is newer than the default
         // the factory put into the rebuilt session.
-        let selected_model = self
-            .selections()?
-            .get(session_id)
-            .and_then(|selection| selection.model.clone());
+        let selected = self.sticky_selection(session_id)?;
+        let selected_model = selected.model;
         self.note_model(
             session_id,
             selected_model.as_ref().or(core.session.active_model()),
         );
         self.note_spawner(session_id, core.spawner.clone());
+        let ceiling = core.session.default_turn_limits();
+        let delegation = core.spawner.is_some();
+        let policy = core.session.auto_compact().copied();
         let live = core.session.agent_events().map(|hub| {
             LiveForwarder(
                 tokio::spawn(forward_live(
@@ -1522,6 +1868,9 @@ impl HarwCoreRuntime {
             taken_mode: None,
             applied_model: None,
             applied_effort: None,
+            ceiling,
+            factory_percent: policy.and_then(|policy| policy.user_threshold_percent()),
+            limits: SessionLimits::default(),
         }));
         // Hydration awaits external storage. Admission may have changed while
         // it ran; never publish a legacy/wider core under a newer admission.
@@ -1539,7 +1888,13 @@ impl HarwCoreRuntime {
         Ok(Arc::clone(
             self.slots()?
                 .entry(session_id.clone())
-                .or_insert_with(|| slot),
+                .or_insert_with(|| {
+                    self.publish_limits(session_id, policy, ceiling, delegation);
+                    if let Some(limits) = selected.limits {
+                        self.note_limits(session_id, |view| view.narrow(&limits));
+                    }
+                    slot
+                }),
         ))
     }
 
@@ -1552,11 +1907,13 @@ impl HarwCoreRuntime {
 }
 
 /// Drive `leg` while forwarding the session's event channels into `events`.
+/// `observe` sees every turn event first.
 async fn drive<F>(
     leg: F,
     session_events: &mut mpsc::UnboundedReceiver<SessionEvent>,
     turn_events: &mut mpsc::UnboundedReceiver<TurnEvent>,
     events: &CoreEvents,
+    observe: &(dyn Fn(&TurnEvent) + Send + Sync),
 ) -> F::Output
 where
     F: Future,
@@ -1566,6 +1923,7 @@ where
         tokio::select! {
             biased;
             Some(event) = turn_events.recv() => {
+                observe(&event);
                 let _ = events.send(CoreEvent::Turn(event));
             }
             Some(event) = session_events.recv() => {
@@ -1575,12 +1933,35 @@ where
         }
     };
     while let Ok(event) = turn_events.try_recv() {
+        observe(&event);
         let _ = events.send(CoreEvent::Turn(event));
     }
     while let Ok(event) = session_events.try_recv() {
         let _ = events.send(CoreEvent::Session(event));
     }
     output
+}
+
+/// Keep the cause of a failed model call. The reason leaves out what the label
+/// of the cause already says.
+fn leg_error(error: CoreError) -> DriverBridgeError {
+    let failure = match error {
+        CoreError::Model(failure) => failure,
+        other => return DriverBridgeError::Core(other.to_string()),
+    };
+    let (cause, inner) = match &failure {
+        ModelError::Auth { message } => (FailureCause::ProviderAuth, Some(message)),
+        ModelError::QuotaExceeded { .. } => (FailureCause::Quota, None),
+        ModelError::ContextLength { .. } => (FailureCause::ContextLength, None),
+        ModelError::Refusal { detail } => (FailureCause::Refusal, detail.as_ref()),
+        ModelError::RequestFailed(message) => (FailureCause::RequestFailed, Some(message)),
+        _ => (FailureCause::RequestFailed, None),
+    };
+    let reason = inner
+        .filter(|text| !text.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| failure.to_string());
+    DriverBridgeError::Model { cause, reason }
 }
 
 /// Map the end of a leg and persist a mode the finished turn left behind.
@@ -1604,7 +1985,7 @@ async fn finish_leg(
             CoreError::SessionStore(_) | CoreError::TurnRejected(_)
         ),
     };
-    let result = result.map_err(|error| DriverBridgeError::Core(error.to_string()));
+    let result = result.map_err(leg_error);
     let mode = core.session.mode();
     if settled && mode != *persisted_mode {
         match core.session.persist_state(core.store.as_ref()).await {
@@ -1696,6 +2077,9 @@ impl CoreRuntime for HarwCoreRuntime {
         }
         drop(admissions);
         self.selections()?.remove(session_id);
+        if let Ok(mut views) = self.limits_view.lock() {
+            views.remove(session_id);
+        }
         Ok(())
     }
 
@@ -1715,7 +2099,8 @@ impl CoreRuntime for HarwCoreRuntime {
         self.slots()?.remove(session_id);
         self.note_spawner(session_id, None);
         // `selections` stays: the operator chose those settings for the next
-        // turn, which runs on the rehydrated core.
+        // turn, which runs on the rehydrated core. So does `limits_view`: the
+        // last turn is still the last turn.
         Ok(())
     }
 
@@ -1792,7 +2177,7 @@ impl CoreRuntime for HarwCoreRuntime {
     fn run_turn<'a>(
         &'a self,
         session_id: &'a SessionId,
-        input: CoreTurnInput,
+        mut input: CoreTurnInput,
         events: CoreEvents,
     ) -> CoreFuture<'a, CoreOutcome> {
         Box::pin(async move {
@@ -1800,6 +2185,7 @@ impl CoreRuntime for HarwCoreRuntime {
             let mut guard = slot.lock().await;
             self.start_turn(session_id, &mut guard, input.rewind_before.is_some())
                 .await?;
+            input.control = self.begin_turn_budget(session_id, &guard, input.control);
             let Slot {
                 core,
                 session_events,
@@ -1813,7 +2199,9 @@ impl CoreRuntime for HarwCoreRuntime {
                 &self.approvals,
                 input,
             );
-            let result = drive(leg, session_events, turn_events, &events).await;
+            let observe =
+                |event: &TurnEvent| self.note_limits(session_id, |view| view.observe(event));
+            let result = drive(leg, session_events, turn_events, &events, &observe).await;
             self.end_leg(session_id, &mut guard, result).await
         })
     }
@@ -1844,7 +2232,9 @@ impl CoreRuntime for HarwCoreRuntime {
                 actor,
                 resolution,
             );
-            let result = drive(leg, session_events, turn_events, &events).await;
+            let observe =
+                |event: &TurnEvent| self.note_limits(session_id, |view| view.observe(event));
+            let result = drive(leg, session_events, turn_events, &events, &observe).await;
             self.end_leg(session_id, &mut guard, result).await
         })
     }
@@ -1876,7 +2266,9 @@ impl CoreRuntime for HarwCoreRuntime {
                 &decision.call_id,
                 result,
             );
-            let result = drive(leg, session_events, turn_events, &events).await;
+            let observe =
+                |event: &TurnEvent| self.note_limits(session_id, |view| view.observe(event));
+            let result = drive(leg, session_events, turn_events, &events, &observe).await;
             self.end_leg(session_id, &mut guard, result).await
         })
     }
@@ -1949,9 +2341,92 @@ impl CoreRuntime for HarwCoreRuntime {
                     })?;
                     self.select(session_id, |selection| selection.effort = Some(effort))?;
                 }
+                Setting::Limits(limits) => {
+                    limits.check().map_err(DriverBridgeError::InvalidSetting)?;
+                    self.select(session_id, |selection| selection.limits = Some(limits))?;
+                    self.note_limits(session_id, |view| view.narrow(&limits));
+                }
             }
             Ok(())
         })
+    }
+
+    fn compact_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        cancel: CancelToken,
+        events: CoreEvents,
+    ) -> CoreFuture<'a, CompactionEnd> {
+        Box::pin(async move {
+            let slot = self.existing_slot(session_id).await?;
+            let mut guard = slot.lock().await;
+            let selection = self.sticky_selection(session_id)?;
+            self.apply_selection(session_id, &mut guard, selection);
+            let Slot {
+                core,
+                session_events,
+                turn_events,
+                ..
+            } = &mut *guard;
+            let leg = compact_session_now(
+                &mut core.session,
+                core.model.as_ref(),
+                core.store.as_ref(),
+                cancel,
+            );
+            let observe =
+                |event: &TurnEvent| self.note_limits(session_id, |view| view.observe(event));
+            let result = drive(leg, session_events, turn_events, &events, &observe).await;
+            self.note_policy(session_id, &guard);
+            let outcome = match result {
+                Ok(outcome) => outcome,
+                Err(CoreError::Model(ModelError::Cancelled)) => {
+                    return Ok(CompactionEnd::Cancelled);
+                }
+                Err(error) => return Err(leg_error(error)),
+            };
+            if outcome.no_op {
+                return Ok(CompactionEnd::Nothing);
+            }
+            // Also without an event sink in the session.
+            self.note_limits(session_id, |view| {
+                view.last_compaction = Some(LastCompaction {
+                    tokens_before: outcome.tokens_before,
+                    tokens_after: outcome.tokens_after,
+                    summarized: outcome.summarized,
+                });
+            });
+            Ok(CompactionEnd::Applied {
+                tokens_before: outcome.tokens_before,
+                tokens_after: outcome.tokens_after,
+                summarized: outcome.summarized,
+            })
+        })
+    }
+
+    fn session_limits(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<SessionLimitsView>, DriverBridgeError> {
+        let snapshot = self
+            .limits_view
+            .lock()
+            .map_err(|_| DriverBridgeError::Runtime("limits table poisoned".into()))?
+            .get(session_id)
+            .cloned();
+        let Some(snapshot) = snapshot else {
+            return Ok(None);
+        };
+        let spawner = self
+            .spawners
+            .lock()
+            .ok()
+            .and_then(|spawners| spawners.get(session_id).cloned());
+        // Without a begun order the spawner answers 0 for "not counted".
+        let agents_tokens = spawner
+            .filter(|_| snapshot.order_begun)
+            .map(|spawner| spawner.root_order_tokens_used(session_id));
+        Ok(Some(snapshot.view(agents_tokens)))
     }
 
     fn model_name(&self, session_id: &SessionId) -> Option<String> {
@@ -2500,9 +2975,8 @@ mod live_events {
         fn load_session_state<'a>(
             &'a self,
             _: &'a SessionId,
-        ) -> Pin<
-            Box<dyn Future<Output = StateStoreResult<Option<SessionStateSnapshot>>> + Send + 'a>,
-        > {
+        ) -> Pin<Box<dyn Future<Output = StateStoreResult<Option<SessionStateSnapshot>>> + Send + 'a>>
+        {
             Box::pin(async move {
                 Ok(self
                     .states
@@ -2591,7 +3065,10 @@ mod live_events {
         set_mode(&runtime, &sid, InteractionMode::Explore).await?;
         assert!(store.modes().is_empty());
         assert_eq!(in_effect(&runtime, &sid).await?.0, InteractionMode::Chat);
-        assert!(matches!(turn(&runtime, &sid).await?, CoreOutcome::Completed));
+        assert!(matches!(
+            turn(&runtime, &sid).await?,
+            CoreOutcome::Completed
+        ));
         assert_eq!(in_effect(&runtime, &sid).await?.0, InteractionMode::Explore);
         assert_eq!(store.modes(), vec![InteractionMode::Explore]);
 
@@ -2677,7 +3154,10 @@ mod live_events {
             if forget {
                 runtime.forget_session(&sid)?;
             }
-            assert!(matches!(turn(&runtime, &sid).await?, CoreOutcome::Completed));
+            assert!(matches!(
+                turn(&runtime, &sid).await?,
+                CoreOutcome::Completed
+            ));
             assert_eq!(in_effect(&runtime, &sid).await?.0, mode);
             assert_eq!(store.modes().len(), written + 1);
             assert_eq!(store.modes().last(), Some(&mode));
@@ -2695,7 +3175,10 @@ mod live_events {
             let sid = SessionId::new();
             set_mode(&runtime, &sid, InteractionMode::Plan).await?;
             store.fail_next_state.store(true, Ordering::SeqCst);
-            assert!(matches!(turn(&runtime, &sid).await?, CoreOutcome::Completed));
+            assert!(matches!(
+                turn(&runtime, &sid).await?,
+                CoreOutcome::Completed
+            ));
             assert!(store.modes().is_empty());
             if forget {
                 runtime.forget_session(&sid)?;
@@ -2892,16 +3375,8 @@ mod live_events {
         }
     }
 
-    #[tokio::test]
-    async fn run_turn_binds_the_leg_sink() -> TestResult {
-        let dir = tempfile::tempdir()?;
-        let runtime = Arc::new(BindRecorder::default());
-        let driver = CoreTurnDriver::with_runtime(
-            CoreDriverConfig::new(dir.path().to_path_buf()),
-            Arc::clone(&runtime) as Arc<dyn CoreRuntime>,
-        )?;
-        let session = SessionId::new();
-        let input = TurnInput {
+    fn leg_input(session: &SessionId) -> TurnInput {
+        TurnInput {
             files: Vec::new(),
             file_context: String::new(),
             session_id: session.clone(),
@@ -2916,13 +3391,564 @@ mod live_events {
             origin: ConnectionId::next(),
             rewind_before: None,
             rewrite_replacement_id: None,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn run_turn_binds_the_leg_sink() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let runtime = Arc::new(BindRecorder::default());
+        let driver = CoreTurnDriver::with_runtime(
+            CoreDriverConfig::new(dir.path().to_path_buf()),
+            Arc::clone(&runtime) as Arc<dyn CoreRuntime>,
+        )?;
+        let session = SessionId::new();
+        let input = leg_input(&session);
         let cancel = tokio::sync::watch::channel(false).1;
         let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
         let outcome = TurnDriver::run_turn(&driver, input, cancel, sink).await?;
         assert!(matches!(outcome, TurnOutcome::Completed));
         let bound = runtime.0.lock().map_err(|_| "poisoned")?.clone();
         assert_eq!(bound, vec![session]);
+        Ok(())
+    }
+
+    /// Waits out one rate limit, as the provider's retry layer does.
+    struct LimitedModel;
+
+    impl ModelProvider for LimitedModel {
+        fn respond<'a>(&'a self, _: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+            Box::pin(async {
+                let wait = harw_core::model::begin_rate_limit_wait(POLL_INTERVAL * 3);
+                tokio::time::sleep(POLL_INTERVAL * 3).await;
+                drop(wait);
+                Ok(harw_core::ModelResponse::text("ok"))
+            })
+        }
+    }
+
+    struct LimitedFactory(SharedStoreFactory);
+
+    impl CoreSessionFactory for LimitedFactory {
+        fn build(
+            &self,
+            session_id: &SessionId,
+            title: Option<&str>,
+            wiring: SessionWiring,
+        ) -> Result<CoreSession, DriverBridgeError> {
+            let mut core = self.0.build(session_id, title, wiring)?;
+            core.model = Arc::new(LimitedModel);
+            Ok(core)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_turn_reports_its_wait_and_clears_it() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let driver = CoreTurnDriver::with_factory(
+            CoreDriverConfig::new(dir.path().to_path_buf()),
+            Arc::new(LimitedFactory(SharedStoreFactory(Arc::default()))),
+        )?;
+        let sink = Arc::new(RecordingSink::default());
+        let cancel = tokio::sync::watch::channel(false).1;
+        let input = leg_input(&SessionId::new());
+        let outcome = TurnDriver::run_turn(&driver, input, cancel, Arc::clone(&sink) as _).await?;
+        assert!(matches!(outcome, TurnOutcome::Completed));
+        let events = sink.0.lock().map_err(|_| "poisoned")?;
+        let waits: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::RateLimit { retry_after_ms } => Some(*retry_after_ms),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(waits.as_slice(), [Some(_), None]), "{waits:?}");
+        Ok(())
+    }
+
+    /// Fails every call the way a provider adapter reports it.
+    struct FailingModel(fn() -> ModelError);
+
+    impl ModelProvider for FailingModel {
+        fn respond<'a>(&'a self, _: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+            let failure = (self.0)();
+            Box::pin(async move { Err(failure) })
+        }
+    }
+
+    struct FailingFactory(SharedStoreFactory, fn() -> ModelError);
+
+    impl CoreSessionFactory for FailingFactory {
+        fn build(
+            &self,
+            session_id: &SessionId,
+            title: Option<&str>,
+            wiring: SessionWiring,
+        ) -> Result<CoreSession, DriverBridgeError> {
+            let mut core = self.0.build(session_id, title, wiring)?;
+            core.model = Arc::new(FailingModel(self.1));
+            Ok(core)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_error_keeps_its_cause_and_the_provider_text() -> TestResult {
+        let provider_text = "p".repeat(512);
+        let cases: [(fn() -> ModelError, FailureCause, &str); 5] = [
+            (
+                || ModelError::RequestFailed("p".repeat(512)),
+                FailureCause::RequestFailed,
+                &provider_text,
+            ),
+            // Without a text of its own the general wording has to do.
+            (
+                || ModelError::EmptyResponse,
+                FailureCause::RequestFailed,
+                "model returned no usable response",
+            ),
+            (
+                || ModelError::Auth {
+                    message: "token expired".to_owned(),
+                },
+                FailureCause::ProviderAuth,
+                "token expired",
+            ),
+            (
+                || ModelError::Refusal {
+                    detail: Some("policy".to_owned()),
+                },
+                FailureCause::Refusal,
+                "policy",
+            ),
+            (
+                || ModelError::Refusal { detail: None },
+                FailureCause::Refusal,
+                "model refused the request",
+            ),
+        ];
+        for (failure, cause, reason) in cases {
+            let dir = tempfile::tempdir()?;
+            let driver = CoreTurnDriver::with_factory(
+                CoreDriverConfig::new(dir.path().to_path_buf()),
+                Arc::new(FailingFactory(SharedStoreFactory(Arc::default()), failure)),
+            )?;
+            let cancel = tokio::sync::watch::channel(false).1;
+            let input = leg_input(&SessionId::new());
+            let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
+            let outcome = TurnDriver::run_turn(&driver, input, cancel, sink).await?;
+            assert_eq!(
+                outcome,
+                TurnOutcome::FailedWith {
+                    cause,
+                    reason: reason.to_owned(),
+                }
+            );
+        }
+        Ok(())
+    }
+
+    const CEILING: TurnLimits = TurnLimits {
+        max_model_rounds: 8,
+        max_tool_calls: 5,
+        max_output_tokens_total: 50_000,
+        wall_time: Duration::from_secs(600),
+        tool_result_max_bytes: 9_000,
+    };
+
+    /// Cores with a host ceiling and a known context window.
+    struct CappedFactory {
+        store: Arc<dyn StateStore>,
+        model: Arc<dyn ModelProvider>,
+        spawner: bool,
+    }
+
+    impl CoreSessionFactory for CappedFactory {
+        fn build(
+            &self,
+            session_id: &SessionId,
+            _: Option<&str>,
+            wiring: SessionWiring,
+        ) -> Result<CoreSession, DriverBridgeError> {
+            let spawner = self.spawner.then(|| {
+                let (events, _) = mpsc::unbounded_channel();
+                let manager = harw_core::SessionManager::new(events);
+                Arc::new(harw_core::ManagedAgentSpawner::new(
+                    Arc::new(Mutex::new(manager)),
+                    harw_core::ChildLimits::conservative(),
+                ))
+            });
+            Ok(CoreSession {
+                session: AgentSession::new_with_id(
+                    session_id.clone(),
+                    harw_types::roles::AgentRole::Assistant,
+                    None,
+                    harw_extension_api::ExtensionRegistryBuilder::default().build(),
+                    wiring.event_tx,
+                )
+                .with_turn_event_sink(wiring.turn_tx)
+                .with_default_turn_limits(CEILING)
+                .with_auto_compact(Some(AutoCompactPolicy::for_context_window(100_000))),
+                model: Arc::clone(&self.model),
+                store: Arc::clone(&self.store),
+                spawner,
+            })
+        }
+    }
+
+    fn capped_runtime(
+        model: impl ModelProvider + 'static,
+        spawner: bool,
+        root: &std::path::Path,
+    ) -> HarwCoreRuntime {
+        let factory = CappedFactory {
+            store: Arc::new(harw_core::InMemoryStateStore::new()),
+            model: Arc::new(model),
+            spawner,
+        };
+        HarwCoreRuntime::new(Arc::new(factory), root)
+    }
+
+    fn echo() -> harw_core::EchoModelProvider {
+        harw_core::EchoModelProvider::new("Arbeitsstand")
+    }
+
+    async fn turn_limits(
+        runtime: &HarwCoreRuntime,
+        session: &SessionId,
+    ) -> Result<Option<TurnLimits>, DriverBridgeError> {
+        let slot = runtime.existing_slot(session).await?;
+        let guard = slot.lock().await;
+        Ok(guard.core.session.default_turn_limits())
+    }
+
+    #[test]
+    fn the_lower_limit_wins_per_field() {
+        let user = SessionLimits {
+            turn_rounds: Some(20),
+            turn_tokens: Some(30_000),
+            turn_minutes: Some(2),
+            ..SessionLimits::default()
+        };
+        assert_eq!(
+            narrowed_limits(Some(CEILING), &user),
+            Some(TurnLimits {
+                max_output_tokens_total: 30_000,
+                wall_time: Duration::from_secs(120),
+                ..CEILING
+            })
+        );
+        assert_eq!(
+            narrowed_limits(None, &user),
+            Some(TurnLimits {
+                max_model_rounds: 20,
+                max_output_tokens_total: 30_000,
+                wall_time: Duration::from_secs(120),
+                ..TurnLimits::unlimited()
+            })
+        );
+        // Limits that are not about the turn leave the ceiling untouched.
+        let other = SessionLimits {
+            agents_tokens: Some(10_000),
+            compact_percent: Some(40),
+            ..SessionLimits::default()
+        };
+        assert_eq!(narrowed_limits(None, &other), None);
+        assert_eq!(narrowed_limits(Some(CEILING), &other), Some(CEILING));
+    }
+
+    #[tokio::test]
+    async fn limits_hold_from_the_next_turn_until_they_are_reset() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let runtime = capped_runtime(echo(), false, dir.path());
+        let sid = SessionId::new();
+        assert_eq!(runtime.session_limits(&sid)?, None);
+        turn(&runtime, &sid).await?;
+        assert_eq!(turn_limits(&runtime, &sid).await?, Some(CEILING));
+
+        let limits = SessionLimits {
+            turn_rounds: Some(3),
+            compact_percent: Some(40),
+            ..SessionLimits::default()
+        };
+        runtime
+            .apply_setting(&sid, Setting::Limits(limits))
+            .await?;
+        assert_eq!(turn_limits(&runtime, &sid).await?, Some(CEILING));
+        let view = runtime.session_limits(&sid)?.ok_or("no view")?;
+        assert_eq!(view.threshold_tokens, Some(40_000));
+        assert!(view.default_threshold_tokens > Some(40_000));
+        assert_eq!(view.ceiling_rounds, Some(8));
+
+        let narrowed = TurnLimits {
+            max_model_rounds: 3,
+            ..CEILING
+        };
+        turn(&runtime, &sid).await?;
+        assert_eq!(turn_limits(&runtime, &sid).await?, Some(narrowed));
+        // A rehydrated core gets them again, and its ceiling is the host's.
+        runtime.forget_session(&sid)?;
+        turn(&runtime, &sid).await?;
+        assert_eq!(turn_limits(&runtime, &sid).await?, Some(narrowed));
+        let view = runtime.session_limits(&sid)?.ok_or("no view")?;
+        assert_eq!(view.ceiling_rounds, Some(8));
+        assert_eq!(view.threshold_tokens, Some(40_000));
+
+        // Raising goes back up to the ceiling, never over it.
+        let raised = SessionLimits {
+            turn_rounds: Some(100),
+            ..SessionLimits::default()
+        };
+        runtime
+            .apply_setting(&sid, Setting::Limits(raised))
+            .await?;
+        turn(&runtime, &sid).await?;
+        assert_eq!(turn_limits(&runtime, &sid).await?, Some(CEILING));
+        runtime
+            .apply_setting(&sid, Setting::Limits(SessionLimits::default()))
+            .await?;
+        turn(&runtime, &sid).await?;
+        assert_eq!(turn_limits(&runtime, &sid).await?, Some(CEILING));
+        let view = runtime.session_limits(&sid)?.ok_or("no view")?;
+        assert_eq!(view.threshold_tokens, view.default_threshold_tokens);
+
+        let invalid = SessionLimits {
+            compact_percent: Some(99),
+            ..SessionLimits::default()
+        };
+        assert!(matches!(
+            runtime.apply_setting(&sid, Setting::Limits(invalid)).await,
+            Err(DriverBridgeError::InvalidSetting(_))
+        ));
+        runtime.discard_unpublished_session(&sid)?;
+        assert_eq!(runtime.session_limits(&sid)?, None);
+        Ok(())
+    }
+
+    /// Asks for one more tool call in every round.
+    struct RestlessModel;
+
+    impl ModelProvider for RestlessModel {
+        fn respond<'a>(&'a self, _: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+            Box::pin(async {
+                let call = serde_json::json!({
+                    "id": ToolCallId::new(),
+                    "name": "no.such.tool",
+                    "arguments": {},
+                });
+                let mut response = harw_core::ModelResponse::text("weiter");
+                response.tool_calls = vec![
+                    serde_json::from_value(call)
+                        .map_err(|error| ModelError::RequestFailed(error.to_string()))?,
+                ];
+                Ok(response)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_round_limit_ends_the_turn() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let runtime = capped_runtime(RestlessModel, false, dir.path());
+        let sid = SessionId::new();
+        let limits = SessionLimits {
+            turn_rounds: Some(1),
+            ..SessionLimits::default()
+        };
+        runtime
+            .apply_setting(&sid, Setting::Limits(limits))
+            .await?;
+        assert!(matches!(
+            turn(&runtime, &sid).await?,
+            CoreOutcome::Cancelled {
+                reason: CancelReason::Budget
+            }
+        ));
+        let view = runtime.session_limits(&sid)?.ok_or("no view")?;
+        assert_eq!(view.used_rounds, Some(1));
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct Gate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    /// Answers once the test lets it.
+    struct WaitingModel(Arc<Gate>);
+
+    impl ModelProvider for WaitingModel {
+        fn respond<'a>(&'a self, _: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+            Box::pin(async move {
+                self.0.entered.notify_one();
+                self.0.release.notified().await;
+                Ok(harw_core::ModelResponse::text("ok"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_running_turn_carries_its_budgets_and_shows_its_usage() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let gate = Arc::new(Gate::default());
+        let runtime = capped_runtime(WaitingModel(Arc::clone(&gate)), true, dir.path());
+        let sid = SessionId::new();
+        let limits = SessionLimits {
+            turn_tokens: Some(20_000),
+            turn_minutes: Some(1),
+            agents_tokens: Some(30_000),
+            ..SessionLimits::default()
+        };
+        runtime
+            .apply_setting(&sid, Setting::Limits(limits))
+            .await?;
+        // Loaded, but no turn yet: unknown, not zero.
+        let view = runtime.session_limits(&sid)?.ok_or("no view")?;
+        assert_eq!(
+            (view.used_rounds, view.used_tokens, view.used_seconds),
+            (None, None, None)
+        );
+        assert_eq!(view.used_agents_tokens, None);
+        assert_eq!(view.last_compaction, None);
+        assert_eq!(view.delegation, Some(true));
+        assert_eq!(view.ceiling_minutes, Some(10));
+
+        let watch = async {
+            gate.entered.notified().await;
+            // The turn holds the slot; the answer does not wait for it.
+            let view = runtime.session_limits(&sid)?.ok_or("no view")?;
+            assert_eq!(view.used_rounds, Some(1));
+            assert_eq!(view.used_agents_tokens, Some(0));
+            let running = runtime
+                .limits_view
+                .lock()
+                .map_err(|_| "poisoned")?
+                .get(&sid)
+                .cloned()
+                .ok_or("no snapshot")?;
+            let TurnUsage::Live { control, .. } = running.usage else {
+                return Err("no live usage".into());
+            };
+            assert_eq!(
+                control.token_budget(),
+                Some(TurnTokenBudget::new(20_000, 0))
+            );
+            gate.release.notify_one();
+            TestResult::Ok(())
+        };
+        let (outcome, watched) = tokio::join!(turn(&runtime, &sid), watch);
+        watched?;
+        assert!(matches!(outcome?, CoreOutcome::Completed));
+        assert_eq!(
+            turn_limits(&runtime, &sid).await?.map(|l| l.wall_time),
+            Some(Duration::from_secs(60))
+        );
+        let ended = runtime
+            .limits_view
+            .lock()
+            .map_err(|_| "poisoned")?
+            .get(&sid)
+            .cloned()
+            .ok_or("no snapshot")?;
+        assert!(matches!(ended.usage, TurnUsage::Ended { rounds: 1, .. }));
+
+        // The count of child tokens belonged to the forgotten core.
+        runtime.forget_session(&sid)?;
+        let view = runtime.session_limits(&sid)?.ok_or("no view")?;
+        assert_eq!(view.used_rounds, Some(1));
+        assert_eq!(view.used_agents_tokens, None);
+        runtime.open_session(&sid, None).await?;
+        let view = runtime.session_limits(&sid)?.ok_or("no view")?;
+        assert_eq!(view.used_agents_tokens, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_manual_compaction_is_no_turn() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let runtime = capped_runtime(echo(), false, dir.path());
+        let sid = SessionId::new();
+        let compact = async |cancel: CancelToken| {
+            let (events, received) = mpsc::unbounded_channel();
+            let end = runtime.compact_session(&sid, cancel, events).await;
+            (end, received)
+        };
+        turn(&runtime, &sid).await?;
+        let (end, _) = compact(CancelToken::new()).await;
+        assert_eq!(end?, CompactionEnd::Nothing);
+
+        {
+            let slot = runtime.existing_slot(&sid).await?;
+            let mut guard = slot.lock().await;
+            let history = guard.core.session.history_mut();
+            for i in 0..12 {
+                history.push_user_text(format!("frage {i}"));
+                history.push_assistant_text("x".repeat(20_000), None);
+            }
+        }
+        set_mode(&runtime, &sid, InteractionMode::Plan).await?;
+        let stopped = CancelToken::new();
+        stopped.cancel(CancelReason::User);
+        let (end, _) = compact(stopped).await;
+        assert_eq!(end?, CompactionEnd::Cancelled);
+        let view = runtime.session_limits(&sid)?.ok_or("no view")?;
+        assert_eq!(view.last_compaction, None);
+
+        let (end, mut received) = compact(CancelToken::new()).await;
+        let CompactionEnd::Applied {
+            tokens_before,
+            tokens_after,
+            summarized,
+        } = end?
+        else {
+            return Err("nothing was compacted".into());
+        };
+        assert!(tokens_after < tokens_before);
+        let mut announced = 0;
+        while let Ok(event) = received.try_recv() {
+            if let CoreEvent::Turn(TurnEvent::CompactionApplied { turn_id, .. }) = event {
+                assert_eq!(turn_id, None);
+                announced += 1;
+            }
+        }
+        assert_eq!(announced, 1);
+        let view = runtime.session_limits(&sid)?.ok_or("no view")?;
+        assert_eq!(
+            view.last_compaction,
+            Some(LastCompaction {
+                tokens_before,
+                tokens_after,
+                summarized,
+            })
+        );
+        // The usage is still that of the turn before.
+        assert_eq!(view.used_rounds, Some(1));
+
+        // The mode still waits for a turn and is handed out there.
+        assert_eq!(in_effect(&runtime, &sid).await?.0, InteractionMode::Chat);
+        turn(&runtime, &sid).await?;
+        assert_eq!(in_effect(&runtime, &sid).await?.0, InteractionMode::Plan);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_runtime_without_the_new_methods_says_so() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let driver = CoreTurnDriver::with_runtime(
+            CoreDriverConfig::new(dir.path().to_path_buf()),
+            Arc::new(BindRecorder::default()),
+        )?;
+        let session = SessionId::new();
+        let cancel = tokio::sync::watch::channel(false).1;
+        let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
+        assert!(matches!(
+            TurnDriver::compact_session(&driver, &session, cancel, sink).await,
+            Err(HostError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            TurnDriver::session_limits(&driver, &session),
+            Err(HostError::NotImplemented(_))
+        ));
         Ok(())
     }
 }

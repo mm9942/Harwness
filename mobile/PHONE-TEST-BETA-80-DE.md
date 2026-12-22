@@ -29,25 +29,43 @@ Testgerät oder einen wiederhergestellten Teststand.
 Prüfe unter **Cloud-Verbindung** die **App-Version 0.4.20-beta.19 (80)**.
 Profil, lokaler Verlauf und bestehender PIN-Zugang müssen erhalten bleiben.
 
-## Persönliche UIA auswählen
+## Persönliche UIA wählen und öffnen
 
-Die Auswahl braucht weder Datei noch QR-Code noch Status-Hub. Bereite je
-Quelle zwei UIAs mit demselben langen Namen und eine dritte mit abweichendem
-Namensende vor. Verwende pro UIA ein eigenes Testwort.
+Die Wahl ist eine feste Einstellung dieses Geräts, einmal für **Lokal** und
+einmal für **Cloud**. Sie braucht weder Datei noch QR-Code noch Status-Hub.
+Bereite je Quelle zwei UIAs mit demselben langen Namen und eine dritte mit
+abweichendem Namensende vor. Verwende pro UIA ein eigenes Testwort.
 
-1. Öffne offline **Menü → Persönliche UIA**. Prüfe unter **Auf diesem Gerät**
-   die vollständigen Namen mit **Auswahl 1** und **Auswahl 2** ohne interne
-   Kennungen. Wähle die zweite UIA. Prüfe **Lokal**, Name und Modell. Gehe
-   zurück, ohne zu senden. Bei **Abbrechen** bleibt ein alter Entwurf erhalten.
-   Sende die Testwörter erst mit betriebsbereitem Modell.
-2. Verbinde das registrierte Testgerät über **Nur Onion**. Prüfe die langen
-   Namen und Nummern auch unter **Auf dem Server**. Nur freigegebene UIAs
-   dürfen sichtbar sein. Nutze **Gespräch zum Schreiben
-   öffnen → Nachricht senden → Neueste Nachrichten lesen**. Bei unklarer
-   Zustellung **Nachrichtenstatus prüfen**, ohne erneut zu senden.
-3. Vergleiche nach **UIA wechseln** und **Aktualisieren** die Verläufe.
-   Bei unveränderter Liste müssen Nummern je Quelle und Testwörter je Chat
-   zugeordnet bleiben. Prüfe auch die lokalen Chats nach dem Wiederöffnen.
+1. Öffne offline **Einstellungen → Persönliche UIA → Lokal**. Prüfe die
+   vollständigen Namen mit **Auswahl 1** und **Auswahl 2** ohne interne
+   Kennungen. Wähle die zweite UIA und prüfe ihr Modell.
+2. Tippe im Reiter **Lokal** auf **Menü → Persönliche UIA**. Während der lokale
+   Host startet, zeigt die Seite den Fortschritt. Danach muss sich hinter der
+   PIN der private Chat genau dieser UIA öffnen, keine Arbeits-Session.
+   **Zurück** führt zur Seite mit dem Knopf **… öffnen**. Der Chat darf sich
+   nicht von selbst erneut öffnen. Tippe in einem zweiten Durchlauf während
+   des Starts auf **Abbrechen**. Dann darf sich nichts öffnen.
+3. Tippe auf **Neue Arbeits-Session**. Prüfe **Lokal**, Name und Modell im
+   neuen Entwurf. Gehe zurück, ohne zu senden. Gibt es schon einen Entwurf
+   für eine andere UIA, fragt die App nach. Bei **Abbrechen** bleibt der alte
+   Entwurf erhalten. Sende die Testwörter erst mit betriebsbereitem Modell.
+4. Verbinde das registrierte Testgerät über **Nur Onion**. Prüfe die langen
+   Namen und Nummern auch unter **Einstellungen → Persönliche UIA → Cloud**.
+   Nur freigegebene UIAs dürfen sichtbar sein. Wähle eine und tippe im Reiter
+   **Cloud** auf **Menü → Persönliche UIA**. Ihr Gespräch öffnet sich zuerst
+   nur zum Lesen. Nutze **Gespräch zum Schreiben öffnen → Nachricht senden →
+   Neueste Nachrichten lesen**. Bei unklarer Zustellung **Nachrichtenstatus
+   prüfen**, ohne erneut zu senden.
+5. Wechsle die UIA über **Einstellungen der Server-UIA** oder **Einstellungen
+   der lokalen UIA** und vergleiche die Verläufe. Bei unveränderter Liste
+   müssen Nummern je Quelle und Testwörter je Chat zugeordnet bleiben. Prüfe
+   auch die lokalen Chats nach dem Wiederöffnen.
+
+Einen Server brauchen Arbeit bei geschlossener App, Nachrichten, die die UIA
+von sich aus beginnt, die Nutzung auf mehreren Geräten und Teamarbeit.
+
+Wird eine UIA auf dem Handy gelöscht, ist ihr verschlüsselter privater Chat
+nicht mehr erreichbar. Prüfe das nur mit einer Test-UIA.
 
 ## Dokument im persönlichen Gespräch besprechen
 

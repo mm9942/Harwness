@@ -282,6 +282,16 @@ async fn run_chain_with(
     arguments: Value,
     limits: ChildLimits,
 ) -> TestResult<(WaveOutcome, usize)> {
+    run_chain_over(mode, arguments, limits, Vec::new()).await
+}
+
+/// Wie [`run_chain_with`]; `overrides` ersetzt Katalogeinträge gleichen Namens.
+async fn run_chain_over(
+    mode: Mode,
+    arguments: Value,
+    limits: ChildLimits,
+    overrides: Vec<DelegationTargetInfo>,
+) -> TestResult<(WaveOutcome, usize)> {
     let started = Arc::new(AtomicUsize::new(0));
     let tmp = std::env::temp_dir().join(format!(
         "harw-delegate-wave-chain-{}-{}",
@@ -301,9 +311,12 @@ async fn run_chain_with(
                 "executor" => Some("reduce_to_read_execute"),
                 _ => None,
             },
-            // Der Root-Orchestrator deklariert nichts: es gilt die
-            // sichtbare Menge.
-            |_caller| None,
+            // Ohne Deklaration hätte der Root-Orchestrator als Kind kein
+            // Ziel (kein Rückfall auf die sichtbare Menge).
+            |caller| {
+                (caller == "root-orchestrator")
+                    .then(|| vec!["explorer".to_owned(), "executor".to_owned()])
+            },
         ),
         outcomes: Arc::new(Mutex::new(Vec::new())),
     };
@@ -342,6 +355,7 @@ async fn run_chain_with(
             info("explorer", true),
             info("executor", false),
         ])
+        .with_delegation_catalog(overrides)
         .with_external_root_parent(
             uia.clone(),
             SpawnContext {
@@ -499,6 +513,127 @@ async fn work_mode_chain_delegates_every_visible_target() -> TestResult {
         report.to_json()["results"][2]["error"],
         json!("Ziel geheim ist für dich nicht delegierbar; delegierbar sind: executor, explorer")
     );
+    Ok(())
+}
+
+/// Ein Katalogeintrag, der ohne `required` nicht starten darf.
+fn requiring(name: &str, required: &[Permission]) -> DelegationTargetInfo {
+    DelegationTargetInfo {
+        required_permissions: required.iter().copied().collect(),
+        ..info(name, false)
+    }
+}
+
+/// Der `executor` braucht `ExecuteProcess`; sein Reducer lässt es ihm, solange
+/// der Aufrufer es selbst hält.
+#[tokio::test]
+async fn an_executor_that_requires_processes_runs_in_a_wave() -> TestResult {
+    let (outcome, started) = run_chain_over(
+        Mode::Work,
+        wave(&["executor"]),
+        ChildLimits::conservative(),
+        vec![requiring("executor", &[Permission::ExecuteProcess])],
+    )
+    .await?;
+    let report = outcome.map_err(TestError::Unexpected)?;
+    assert_eq!(
+        statuses(&report),
+        vec![("executor".to_owned(), "completed")]
+    );
+    assert_eq!(started, 1);
+    Ok(())
+}
+
+/// Ein Worker, der schreiben muss, startet nicht halb ausgestattet: die Welle
+/// nennt das fehlende Recht und die einzelne Delegation, und keine Ablehnung
+/// führt ihn als startbar.
+#[tokio::test]
+async fn a_writing_worker_is_refused_with_the_missing_permission() -> TestResult {
+    let (outcome, started) = run_chain_over(
+        Mode::Work,
+        wave(&["executor", "explorer", "geheim"]),
+        ChildLimits::conservative(),
+        vec![requiring("executor", &[Permission::WriteWorkspace])],
+    )
+    .await?;
+    let report = outcome.map_err(TestError::Unexpected)?;
+    assert_eq!(
+        statuses(&report),
+        vec![
+            ("executor".to_owned(), "unavailable"),
+            ("explorer".to_owned(), "completed"),
+            ("geheim".to_owned(), "unavailable"),
+        ]
+    );
+    assert_eq!(started, 1, "nur der explorer");
+    let rendered = report.to_json();
+    let message = rendered["results"][0]["error"].as_str().unwrap_or_default();
+    assert!(message.contains("WriteWorkspace"), "{message}");
+    assert!(message.contains("agents.delegate"), "{message}");
+    assert_eq!(
+        rendered["results"][2]["error"],
+        json!("Ziel geheim ist für dich nicht delegierbar; delegierbar sind: explorer")
+    );
+    Ok(())
+}
+
+/// Bleibt kein startbares Ziel übrig, nennt ein ungeeignetes trotzdem seinen
+/// Grund — den der Laufzeit in denselben Worten wie eine einzelne Delegation.
+#[tokio::test]
+async fn unsuitable_targets_keep_their_reason_when_nothing_can_start() -> TestResult {
+    let overrides = || {
+        vec![
+            requiring("executor", &[Permission::WriteWorkspace]),
+            // Dieses Recht hält der Aufrufer selbst nicht.
+            requiring("explorer", &[Permission::NetworkAccess]),
+        ]
+    };
+    let (outcome, started) = run_chain_over(
+        Mode::Work,
+        wave(&["executor", "explorer"]),
+        ChildLimits::conservative(),
+        overrides(),
+    )
+    .await?;
+    let report = outcome.map_err(TestError::Unexpected)?;
+    assert_eq!(
+        statuses(&report),
+        vec![
+            ("executor".to_owned(), "unavailable"),
+            ("explorer".to_owned(), "unavailable"),
+        ]
+    );
+    assert_eq!(started, 0);
+    let rendered = report.to_json();
+    assert!(
+        rendered["results"][0]["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("WriteWorkspace")),
+        "{rendered}"
+    );
+    assert_eq!(
+        rendered["results"][1]["error"],
+        json!(harw_core::turn_loop::unsuitable_target_message(
+            "explorer",
+            "permission NetworkAccess is not held"
+        ))
+    );
+
+    // Ohne ein solches Ziel in der Anfrage bleibt es bei der Pauschalmeldung.
+    let (outcome, started) = run_chain_over(
+        Mode::Work,
+        wave(&["geheim"]),
+        ChildLimits::conservative(),
+        overrides(),
+    )
+    .await?;
+    let Err(message) = outcome else {
+        return Err(TestError::Unexpected(
+            "a wave without any target must be rejected".to_owned(),
+        ));
+    };
+    assert_eq!(started, 0);
+    assert!(message.contains(super::NO_TARGETS), "{message}");
     Ok(())
 }
 

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use common::{TestError, TestResult, ctx};
 use harw_dod_cap::{Bound, Capability, ReadScope, SensorError, SensorHandle};
-use harw_dod_sentinel::health::{DegradeReason, RetryPolicy, SensorHealth};
+use harw_dod_sentinel::health::{DegradeReason, NOT_PRESENT_RECHECK, RetryPolicy, SensorHealth};
 use harw_dod_sentinel::{Sentinel, SentinelConfig};
 use harw_dod_signals::{EventKind, HostSample, Sensor, SensorReading};
 use harw_observe::{FieldName, FieldValue, MetricKey, MetricValue, TelemetrySink};
@@ -236,6 +236,85 @@ fn test_full_lifecycle_healthy_transient_and_permanent_sensors() -> TestResult {
     assert_eq!(sink.count_by_name("harw_sentinel_sensors_degraded"), 2);
     assert_eq!(sink.count_by_name("harw_sentinel_buffer_utilization"), 4);
     Ok(())
+}
+
+/// Ein Gerät ohne Temperatursensor (z. B. eine virtuelle Maschine): kein
+/// Fehler in der Telemetrie, kein Ereignis, keine Degradation. Später
+/// ergänzte Hardware liefert ab der nächsten Nachprüfung.
+#[test]
+fn test_absent_hardware_stays_neutral_until_it_is_added() -> TestResult {
+    let start = Timestamp::UNIX_EPOCH;
+    let recheck = start
+        .checked_add(NOT_PRESENT_RECHECK)
+        .map_err(ctx("timestamp in range"))?;
+    let early = start
+        .checked_add(SignedDuration::from_secs(3599))
+        .map_err(ctx("timestamp in range"))?;
+    let thermal = ScriptedSensor::new(
+        "thermal-0",
+        Capability::ReadSysfsThermal,
+        vec![
+            Err(SensorError::NotPresent),
+            Ok(SensorReading {
+                samples: vec![sample("thermal-0", "temperature_celsius_cpu", 45.0, recheck)],
+                events: vec![],
+            }),
+        ],
+    );
+    let sink = Arc::new(RecordingSink::default());
+    let mut sentinel = Sentinel::new(
+        vec![as_sensor(&thermal)],
+        Arc::clone(&sink) as Arc<dyn TelemetrySink>,
+        SentinelConfig::default(),
+    );
+
+    for now in [start, early] {
+        let round = sentinel.poll_all(now);
+        assert!(round.samples.is_empty());
+        assert!(round.events.is_empty());
+        assert_eq!(thermal.calls(), 1);
+        assert_eq!(sentinel.degraded_count(), 0);
+        assert_eq!(
+            sentinel.health_snapshot()[0].1,
+            SensorHealth::NotPresent {
+                next_check: recheck
+            }
+        );
+    }
+    assert_eq!(sink.count_by_name("harw_sentinel_sensor_errors_total"), 0);
+    assert_eq!(sentinel.buffer().event_len(), 0);
+
+    let found = sentinel.poll_all(recheck);
+    assert_eq!(found.samples.len(), 1);
+    assert_eq!(sentinel.health_snapshot()[0].1, SensorHealth::Bound);
+    Ok(())
+}
+
+/// Ein sicherheitsrelevanter Sensor darf „nicht vorhanden" nicht melden:
+/// seine fehlende Quelle bleibt ein Fehler mit Ereignis.
+#[test]
+fn test_a_listener_claiming_absent_hardware_degrades_with_an_event() {
+    let listener = ScriptedSensor::new(
+        "listener-0",
+        Capability::ReadProcNet,
+        vec![Err(SensorError::NotPresent)],
+    );
+    let sink = Arc::new(RecordingSink::default());
+    let mut sentinel = Sentinel::new(
+        vec![as_sensor(&listener)],
+        Arc::clone(&sink) as Arc<dyn TelemetrySink>,
+        SentinelConfig::default(),
+    );
+
+    let round = sentinel.poll_all(Timestamp::UNIX_EPOCH);
+    assert_eq!(round.events.len(), 1);
+    assert_eq!(sink.count_by_name("harw_sentinel_sensor_errors_total"), 1);
+    assert_eq!(
+        sentinel.health_snapshot()[0].1,
+        SensorHealth::Degraded {
+            reason: DegradeReason::Permanent
+        }
+    );
 }
 
 #[test]

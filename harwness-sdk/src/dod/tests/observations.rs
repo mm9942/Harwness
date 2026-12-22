@@ -103,6 +103,7 @@ fn projection() -> Result<DodSnapshot, Box<dyn std::error::Error>> {
             network_ingress: Some(true),
             network_egress: None,
         }),
+        attribution: None,
     });
     let visit = DodSourceIdentity(harw_types::SessionId::new());
     Ok(DodSnapshot::from_wire(

@@ -73,8 +73,8 @@
     <string name="personal_uia_local_definitions">Definiciones de UIA locales</string>
     <string name="personal_uia_unnamed_local_definition">UIA local sin nombre</string>
     <string name="personal_uia_option_number">Opción %1$d</string>
-    <string name="personal_uia_inherit_default">Predeterminada del proyecto o del perfil</string>
-    <string name="personal_uia_use_profile">Usar la UIA activa del perfil</string>
+    <string name="personal_uia_inherit_default">Predeterminada del proyecto o, si no hay, Ajustes &gt; UIA personal &gt; Local</string>
+    <string name="personal_uia_use_profile">Usar la UIA de Ajustes &gt; UIA personal &gt; Local</string>
     <string name="personal_uia_set_project">Usar %1$s como predeterminada del proyecto</string>
     <string name="personal_uia_clear_project">Quitar la UIA predeterminada del proyecto (%1$s)</string>
     <string name="personal_uia_directory_phone">En este dispositivo</string>
@@ -88,8 +88,6 @@
     <string name="personal_uia_draft_title">¿Usar el borrador local con esta UIA?</string>
     <string name="personal_uia_draft_detail">El borrador tiene otra selección de UIA. Revisa el texto, los adjuntos y el modelo antes de enviarlo con esta UIA. Si cancelas, el borrador no cambiará.</string>
     <string name="personal_uia_draft_review">Revisar borrador</string>
-    <string name="personal_uia_directory_switch">Cambiar de UIA</string>
-    <string name="personal_uia_directory_saved">Gestionar selecciones guardadas</string>
     <string name="personal_uia_directory_work">Estado de las tareas y referencias de trabajo</string>
     <string name="personal_uia_directory_details">Detalles de la UIA y estado de las tareas</string>
     <string name="personal_uia_persona_check">Comprobar la versión de la persona</string>

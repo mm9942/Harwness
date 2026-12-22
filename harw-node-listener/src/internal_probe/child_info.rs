@@ -7,6 +7,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 use harw_node_transport::{
@@ -20,13 +21,14 @@ use harw_protocol::{
     },
     e2ee::{MAX_SEALED_CONTROL_FRAME_BYTES, SealedControlFrame, receipt::SignedChildInfoReceipt},
 };
-use harw_types::NodeId;
+use harw_types::{ContentDigest, NodeId};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt as _, Limited};
 use hyper::body::Incoming;
 use tokio::sync::watch;
 
 use super::attempt_child_info::{AttemptPeer, Attempts};
+use super::intake_limits::IntakeLimits;
 use harw_protocol::internal_probe::runtime;
 
 mod channels;
@@ -62,6 +64,12 @@ pub enum SealedChildInfoReceiptOutcome {
 /// Trusted composition installs a fixed recipient adapter on this route.
 /// The application must separately resolve the recipient and current grant.
 pub trait InternalSealedChildInfoHandler: Send + Sync {
+    /// Opaque commitment to the granted tenant for the shared intake budget.
+    /// Routes without one share a single budget and are never unlimited.
+    fn tenant_scope(&self) -> Option<ContentDigest> {
+        None
+    }
+
     /// No extra capability is implied by a ChildInfo enrollment. Only a
     /// separately registered, direct per-attempt policy can opt in.
     fn allows_route(&self, _route: runtime::Route) -> bool {
@@ -154,6 +162,7 @@ impl InternalPeerAdmission {
 #[derive(Clone)]
 pub(super) struct Service {
     attempts: Arc<Attempts>,
+    limits: Arc<IntakeLimits>,
     publication: OnionPublication,
     draining: watch::Receiver<bool>,
     local_node: NodeId,
@@ -166,6 +175,7 @@ pub(super) struct Service {
 impl Service {
     pub(super) fn new(
         attempts: Arc<Attempts>,
+        limits: Arc<IntakeLimits>,
         publication: OnionPublication,
         draining: watch::Receiver<bool>,
         local_node: NodeId,
@@ -173,6 +183,7 @@ impl Service {
     ) -> Self {
         Self {
             attempts,
+            limits,
             publication,
             draining,
             local_node,
@@ -216,6 +227,15 @@ impl Service {
         if admission.is_live() {
             let _ = self.probed.set(admission.attempt.clone());
         }
+    }
+
+    /// Whether the budget currently admits one more sealed message.
+    pub(super) fn intake_ready(&self, admission: &InternalPeerAdmission) -> bool {
+        self.limits.ready(
+            admission.key_fingerprint(),
+            admission.attempt.handler.tenant_scope(),
+            Instant::now(),
+        )
     }
 
     pub(super) async fn receive(&self, request: Request<Incoming>) -> Response<NodeBody> {
@@ -294,6 +314,20 @@ impl Service {
                 Rejected => child_info_reply(StatusCode::FORBIDDEN),
                 _ => child_info_reply(StatusCode::SERVICE_UNAVAILABLE),
             };
+        }
+        // Charge the authenticated transport key before the handler verifies
+        // any signature. Fields of the unverified frame select no budget.
+        if let Err(limit) = self.limits.admit(
+            admission.key_fingerprint(),
+            handler.tenant_scope(),
+            bytes.len(),
+            Instant::now(),
+        ) {
+            tracing::debug!(
+                limit = limit.label(),
+                "sealed child information intake limited"
+            );
+            return child_info_reply(StatusCode::TOO_MANY_REQUESTS);
         }
         let result = tokio::select! {
             biased;

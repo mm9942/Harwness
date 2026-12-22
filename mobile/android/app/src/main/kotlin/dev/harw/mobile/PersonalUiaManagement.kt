@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -37,10 +38,10 @@ import uniffi.harw_mobile_ffi.MobilePersonalUiaPermissions
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSetup
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as Status
 
-internal fun managementNotice(status: Status, pause: Boolean?): Int = when (status) {
+internal fun managementNotice(status: Status, pause: Boolean?, work: Boolean = false): Int = when (status) {
     Status.APPLIED -> when (pause) {
-        true -> R.string.uia_paused_confirmed
-        false -> R.string.uia_resumed_confirmed
+        true -> if (work) R.string.uia_work_paused_confirmed else R.string.uia_paused_confirmed
+        false -> if (work) R.string.uia_work_resumed_confirmed else R.string.uia_resumed_confirmed
         null -> R.string.uia_management_unconfirmed
     }
     Status.UNAVAILABLE -> R.string.uia_management_unavailable
@@ -62,7 +63,14 @@ internal fun permissionLabel(capability: Capability) = when (capability) {
     Capability.MANAGE_LIFECYCLE -> R.string.uia_cap_lifecycle
 }
 
-private enum class ManagementPage { Permissions, Lifecycle, Setup }
+// The coordinator reserves the last representable time for a grant without an end.
+private val PermanentGrantEnd: Instant = Instant.parse("9999-12-30T22:00:00Z")
+
+/** Such a grant lasts until the owner withdraws it. Anything unreadable is not permanent. */
+internal fun personalUiaGrantPermanent(expiresAt: String): Boolean =
+    runCatching { !Instant.parse(expiresAt).isBefore(PermanentGrantEnd) }.getOrDefault(false)
+
+private enum class ManagementPage { Permissions, Lifecycle, Work, Setup }
 
 private class ManagementRead(val page: ManagementPage) {
     val started = SystemClock.elapsedRealtime()
@@ -84,8 +92,9 @@ private class ManagementRead(val page: ManagementPage) {
     }
 }
 
-/** Permissions describe what was effective at read time. A lifecycle change
- * always obtains a separate live owner review, even for an offline UIA. */
+/** Permissions describe what was effective at read time. A change of the UIA
+ * or of its new work always obtains its own live owner review, even for an
+ * offline UIA. */
 @Composable
 internal fun PersonalUiaManagement(
     access: PersonalUiaAccess, entry: PersonalUiaEntry, name: String, coordinator: String,
@@ -119,7 +128,7 @@ internal fun PersonalUiaManagement(
             var review: MobilePersonalUiaLifecycle? = null
             try {
                 val grants = if (page == ManagementPage.Permissions) access.permissions(entry) else null
-                if (page == ManagementPage.Lifecycle) review = access.lifecycle(entry)
+                if (page == ManagementPage.Lifecycle || page == ManagementPage.Work) review = access.lifecycle(entry)
                 val setup = if (page == ManagementPage.Setup) access.setup(entry) else null
                 ensureActive()
                 if (reading !== pending || !current()) return@launch
@@ -130,7 +139,9 @@ internal fun PersonalUiaManagement(
                 }
                 if (result == Status.READY) {
                     val complete = when (page) {
-                        ManagementPage.Lifecycle -> review?.review != null && review.paused != null && review.grantRevision != null
+                        // An unreported work state is a valid answer and is shown as such.
+                        ManagementPage.Lifecycle, ManagementPage.Work ->
+                            review?.review != null && review.paused != null && review.grantRevision != null
                         ManagementPage.Permissions -> grants?.grantRevision != null && grants.capabilities.isNotEmpty()
                         ManagementPage.Setup -> setup?.grantRevision != null && setup.checkedAt != null && setup.expiresAt != null
                     }
@@ -161,13 +172,25 @@ internal fun PersonalUiaManagement(
     OutlinedButton(enabled = idle() && reading == null, onClick = { open(ManagementPage.Lifecycle) }) {
         Text(stringResource(R.string.uia_management_title))
     }
+    OutlinedButton(enabled = idle() && reading == null, onClick = { open(ManagementPage.Work) }) {
+        Text(stringResource(R.string.uia_work_title))
+    }
     OutlinedButton(enabled = idle() && reading == null, onClick = { open(ManagementPage.Setup) }) {
         Text(stringResource(R.string.uia_setup))
     }
+    PersonalUiaSlots(
+        PersonalUiaSlotProps(
+            access = access, entry = entry, name = name, coordinator = coordinator, current = current,
+            idle = { idle() && reading == null },
+            canChange = canChange, onProtect = onProtect, onRetire = onRetire,
+        ),
+    ).Management()
     val pending = reading ?: return
     if (!current()) return
     val control = pending.control
-    val pause = control?.paused?.not()
+    val work = pending.page == ManagementPage.Work
+    // Absent means the coordinator did not report it, never "not paused".
+    val pause = (if (work) control?.workPaused else control?.paused)?.not()
     val review = control?.review
     val writing = control != null && pending.running != null
     AlertDialog(
@@ -182,13 +205,23 @@ internal fun PersonalUiaManagement(
                 val status = pending.status
                 when {
                     status == null -> Text(stringResource(R.string.uia_management_check))
-                    status != Status.READY -> Text(stringResource(managementNotice(status, pause)))
+                    status != Status.READY -> Text(stringResource(managementNotice(status, pause, work)))
                     pending.page == ManagementPage.Setup -> pending.setup?.let { PersonalUiaSetup(it, pending.started) }
                     pending.page == ManagementPage.Lifecycle && control != null && pause != null -> {
                         Text(stringResource(R.string.uia_permission_revision, control.grantRevision.toString()))
                         Text(stringResource(R.string.personal_uia_settings_revision, control.configRevision.toString()))
                         Text(stringResource(if (pause) R.string.uia_review_pause else R.string.uia_review_resume))
                         if (!canChange()) Text(stringResource(R.string.uia_management_pending))
+                    }
+                    work && control != null -> {
+                        Text(stringResource(R.string.uia_permission_revision, control.grantRevision.toString()))
+                        control.workRevision?.let { Text(stringResource(R.string.uia_work_revision, it.toString())) }
+                        Text(stringResource(when (pause) {
+                            true -> R.string.uia_review_work_pause
+                            false -> R.string.uia_review_work_resume
+                            null -> R.string.uia_work_unreported
+                        }))
+                        if (pause != null && !canChange()) Text(stringResource(R.string.uia_management_pending))
                     }
                     else -> pending.permissions?.let { grants ->
                         Text(stringResource(R.string.uia_permission_revision, grants.grantRevision.toString()))
@@ -204,7 +237,10 @@ internal fun PersonalUiaManagement(
                         if (remaining <= 0L || elapsed || expires == null) {
                             Text(stringResource(R.string.uia_grant_expired))
                         } else {
-                            Text(stringResource(R.string.uia_grant_until, personalUiaTimestamp(expires)))
+                            Text(
+                                if (personalUiaGrantPermanent(expires)) stringResource(R.string.uia_grant_permanent)
+                                else stringResource(R.string.uia_grant_until, personalUiaTimestamp(expires)),
+                            )
                             grants.capabilities.forEach { Text(stringResource(permissionLabel(it))) }
                         }
                     }
@@ -220,7 +256,8 @@ internal fun PersonalUiaManagement(
                     ) {
                         pending.running = jobs.launch(start = CoroutineStart.LAZY) {
                             val result = try {
-                                access.applyLifecycle(entry, review, pause)
+                                if (work) access.applyWorkIntake(entry, review, pause)
+                                else access.applyLifecycle(entry, review, pause)
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (_: Exception) {
@@ -232,13 +269,18 @@ internal fun PersonalUiaManagement(
                             ensureActive()
                             if (reading === pending && current()) {
                                 pending.status = result
-                                if (personalSettingsRetire(result)) onRetire(managementNotice(result, pause))
+                                if (personalSettingsRetire(result)) onRetire(managementNotice(result, pause, work))
                             }
                         }
                         pending.running?.start()
                     }
                 },
-            ) { Text(stringResource(if (pause) R.string.uia_pause else R.string.uia_resume)) }
+            ) {
+                Text(stringResource(when {
+                    work -> if (pause) R.string.uia_work_pause else R.string.uia_work_resume
+                    else -> if (pause) R.string.uia_pause else R.string.uia_resume
+                }))
+            }
         },
         dismissButton = {
             TextButton(enabled = !writing, onClick = ::close) { Text(stringResource(R.string.directory_cancel)) }

@@ -8,6 +8,13 @@
 //! einem Vorfall gehört, trägt der [`crate::Dispatcher`] über
 //! [`IncidentGrouper::bind_job`] ein.
 //!
+//! # Boot
+//! Eine Kernel-ID bezeichnet eine Cgroup nur innerhalb eines Boots. Geführt
+//! wird deshalb je Cgroup **und** Boot ([`GroupInput::scope_boot`]): ein
+//! Befund nach einem Neustart tritt nie dem Vorfall einer früheren Cgroup mit
+//! derselben ID bei. Ein unbekannter Boot (auch in älteren Zuständen) ist ein
+//! eigener Fall und gleicht nie einem bekannten.
+//!
 //! # Rolle
 //! Ein Vorfall wird von der Rolle seines **schwersten** Befunds triagiert
 //! (README §3.3: „gruppiert, Rolle des höchsten Befunds"). Der Rang folgt
@@ -45,6 +52,7 @@
 //! let mut grouper = IncidentGrouper::new(600, 64);
 //! let first = GroupInput {
 //!     cgroup_kid: 7,
+//!     scope_boot: None,
 //!     rule_id: RULE_EGRESS_FLOW,
 //!     finding_id: "3f2c9a10-7b1e-4c2d-9e8f-0a1b2c3d4e5f",
 //!     role: TriageRole::Egress,
@@ -127,6 +135,8 @@ impl fmt::Display for IncidentId {
 pub struct GroupInput<'a> {
     /// Kernel-ID der Cgroup.
     pub cgroup_kid: u64,
+    /// Boot, in dem `cgroup_kid` gilt; `None`, wenn unbekannt.
+    pub scope_boot: Option<&'a str>,
     /// Regel-Kennung (Klasse des Befunds).
     pub rule_id: &'a str,
     /// Befund-Kennung.
@@ -246,18 +256,38 @@ pub(crate) struct CgroupWindow {
     touched_unix: i64,
 }
 
+// Identität einer geführten Cgroup (Moduldoku, „Boot"). Die Ordnung
+// vergleicht zuerst die Kernel-ID; ohne Boot kommt vor mit Boot.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct CgroupKey {
+    // Kernel-ID.
+    cgroup_kid: u64,
+    // Boot, in dem sie gilt; `None`, wenn unbekannt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope_boot: Option<String>,
+}
+
 // Persistierbarer Inhalt eines `IncidentGrouper` (ohne Konfiguration).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct GrouperState {
     // Nächste Vorfall-Nummer.
     next_incident: u64,
-    // Cgroups nach Kernel-ID; gelesen mit höchstens
+    // Cgroups ohne bekannten Boot nach Kernel-ID; gelesen mit höchstens
     // `MAX_TRACKED_CGROUPS_LIMIT` Einträgen (`read_cgroups`).
     #[serde(
         serialize_with = "crate::serde_map::serialize",
         deserialize_with = "read_cgroups"
     )]
     cgroups: BTreeMap<u64, CgroupWindow>,
+    // Cgroups mit ihrem Boot, mit derselben Grenze (`read_boot_cgroups`).
+    // Fehlt in älteren Zuständen; ein älterer Leser übergeht das Feld und
+    // beginnt mit diesen Cgroups neu.
+    #[serde(
+        default,
+        serialize_with = "crate::serde_map::serialize",
+        deserialize_with = "read_boot_cgroups"
+    )]
+    boot_cgroups: BTreeMap<CgroupKey, CgroupWindow>,
 }
 
 // Liest die wartenden Befunde einer Cgroup mit höchstens
@@ -281,21 +311,34 @@ where
     crate::serde_map::deserialize_pairs_at_most(deserializer, MAX_TRACKED_CGROUPS_LIMIT)
 }
 
+// Liest die Cgroups mit Boot, mit derselben Grenze wie `read_cgroups`. Die
+// Summe beider Tabellen prüft `Dispatcher::restore` (`cgroup_count`).
+fn read_boot_cgroups<'de, D>(deserializer: D) -> Result<BTreeMap<CgroupKey, CgroupWindow>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    crate::serde_map::deserialize_pairs_at_most(deserializer, MAX_TRACKED_CGROUPS_LIMIT)
+}
+
 impl GrouperState {
-    // Zahl der Cgroups in O(1), ohne eine anzusehen (Vorabprüfung in
-    // `Dispatcher::restore` gegen `MAX_TRACKED_CGROUPS_LIMIT`).
+    // Zahl der Cgroups mit und ohne Boot in O(1), ohne eine anzusehen
+    // (Vorabprüfung in `Dispatcher::restore` gegen
+    // `MAX_TRACKED_CGROUPS_LIMIT`).
     pub(crate) fn cgroup_count(&self) -> usize {
-        self.cgroups.len()
+        self.cgroups.len().saturating_add(self.boot_cgroups.len())
     }
 
     // Ob jede Cgroup höchstens `max` wartende Befunde hat. Liest nur die
     // Längen, keinen Befund; ein Durchlauf über die Cgroups, deren Zahl
     // `Dispatcher::restore` vorher begrenzt hat.
     pub(crate) fn entries_within(&self, max: usize) -> bool {
-        self.cgroups.values().all(|slot| slot.entries.len() <= max)
+        self.cgroups
+            .values()
+            .chain(self.boot_cgroups.values())
+            .all(|slot| slot.entries.len() <= max)
     }
 
-    // Testzugang zu den wartenden Befunden einer Cgroup: so entstehen
+    // Testzugang zu den wartenden Befunden einer Cgroup ohne Boot: so entstehen
     // Zustände über `MAX_ENTRIES_PER_CGROUP`, die das Dekodieren nie liefert,
     // um die Vorabprüfung von `Dispatcher::restore` allein zu prüfen.
     #[cfg(test)]
@@ -325,8 +368,8 @@ pub struct IncidentGrouper {
     next_incident: u64,
     // Zeit des letzten Aufräumens; je Sekunde höchstens ein Durchlauf.
     last_prune_unix: Option<i64>,
-    // Cgroups nach Kernel-ID.
-    cgroups: BTreeMap<u64, CgroupWindow>,
+    // Cgroups nach Kernel-ID und Boot.
+    cgroups: BTreeMap<CgroupKey, CgroupWindow>,
 }
 
 impl IncidentGrouper {
@@ -352,7 +395,7 @@ impl IncidentGrouper {
         }
     }
 
-    /// Anzahl der aktuell geführten Cgroups.
+    /// Anzahl der aktuell geführten Cgroups (je Boot einzeln gezählt).
     #[must_use]
     pub fn tracked_cgroups(&self) -> usize {
         self.cgroups.len()
@@ -380,18 +423,19 @@ impl IncidentGrouper {
     /// Die Einordnung.
     pub fn observe(&mut self, input: GroupInput<'_>, now_unix: i64) -> Grouping {
         self.prune(now_unix);
-        if !self.cgroups.contains_key(&input.cgroup_kid) {
+        let key = CgroupKey {
+            cgroup_kid: input.cgroup_kid,
+            scope_boot: input.scope_boot.map(str::to_owned),
+        };
+        if !self.cgroups.contains_key(&key) {
             self.make_room();
         }
         let window = self.window_secs;
-        let slot = self
-            .cgroups
-            .entry(input.cgroup_kid)
-            .or_insert_with(|| CgroupWindow {
-                entries: Vec::new(),
-                incident: None,
-                touched_unix: now_unix,
-            });
+        let slot = self.cgroups.entry(key).or_insert_with(|| CgroupWindow {
+            entries: Vec::new(),
+            incident: None,
+            touched_unix: now_unix,
+        });
         slot.touched_unix = now_unix;
         if slot.incident.as_ref().is_some_and(|incident| {
             !within(
@@ -486,11 +530,22 @@ impl IncidentGrouper {
     /// - `incident_id` (`IncidentId`): der Vorfall.
     /// - `job` (`TriageJobId`): der Auftrag.
     pub fn bind_job(&mut self, cgroup_kid: u64, incident_id: IncidentId, job: TriageJobId) {
-        if let Some(slot) = self.cgroups.get_mut(&cgroup_kid)
-            && let Some(incident) = slot.incident.as_mut()
-            && incident.incident_id == incident_id
+        // Die Kernel-ID kann in mehreren Boots geführt sein; die
+        // Vorfall-Kennung ist eindeutig und wählt den richtigen.
+        let first = CgroupKey {
+            cgroup_kid,
+            scope_boot: None,
+        };
+        for (_, slot) in self
+            .cgroups
+            .range_mut(first..)
+            .take_while(|(key, _)| key.cgroup_kid == cgroup_kid)
         {
-            incident.job = Some(job);
+            if let Some(incident) = slot.incident.as_mut()
+                && incident.incident_id == incident_id
+            {
+                incident.job = Some(job);
+            }
         }
     }
 
@@ -549,22 +604,32 @@ impl IncidentGrouper {
                 .cgroups
                 .iter()
                 .min_by_key(|(_, slot)| slot.touched_unix)
-                .map(|(kid, _)| *kid);
+                .map(|(key, _)| key.clone());
             match quietest {
-                Some(kid) => {
-                    self.cgroups.remove(&kid);
+                Some(key) => {
+                    self.cgroups.remove(&key);
                 }
                 None => break,
             }
         }
     }
 
-    // Persistierbarer Inhalt.
+    // Persistierbarer Inhalt: Cgroups ohne Boot in der bisherigen Form, die
+    // übrigen daneben.
     pub(crate) fn export(&self) -> GrouperState {
-        GrouperState {
+        let mut state = GrouperState {
             next_incident: self.next_incident,
-            cgroups: self.cgroups.clone(),
+            cgroups: BTreeMap::new(),
+            boot_cgroups: BTreeMap::new(),
+        };
+        for (key, slot) in &self.cgroups {
+            if key.scope_boot.is_some() {
+                state.boot_cgroups.insert(key.clone(), slot.clone());
+            } else {
+                state.cgroups.insert(key.cgroup_kid, slot.clone());
+            }
         }
+        state
     }
 
     // Baut den Grouper aus einem Zustand: prüft jede Cgroup (auch die, die
@@ -590,11 +655,31 @@ impl IncidentGrouper {
         };
         let GrouperState {
             next_incident,
-            mut cgroups,
+            cgroups,
+            boot_cgroups,
         } = state;
         if next_incident < 1 {
             return Err(invalid);
         }
+        // Ein Eintrag mit Boot nennt ihn auch; sonst fiele er unten mit einem
+        // ohne Boot zusammen.
+        if !boot_cgroups
+            .keys()
+            .all(|key| key.scope_boot.as_deref().is_some_and(is_uuid_v4))
+        {
+            return Err(invalid);
+        }
+        let mut cgroups: BTreeMap<CgroupKey, CgroupWindow> = cgroups
+            .into_iter()
+            .map(|(cgroup_kid, slot)| {
+                let key = CgroupKey {
+                    cgroup_kid,
+                    scope_boot: None,
+                };
+                (key, slot)
+            })
+            .chain(boot_cgroups)
+            .collect();
         for slot in cgroups.values() {
             // Jeder wartende Befund hat eine KI-Route, und seine Rolle ist die
             // seiner Regel.
@@ -649,6 +734,7 @@ mod tests {
     fn input<'a>(kid: u64, rule: &'a str, finding: &'a str, at: i64) -> GroupInput<'a> {
         GroupInput {
             cgroup_kid: kid,
+            scope_boot: None,
             rule_id: rule,
             finding_id: finding,
             role: role_of(rule),
@@ -965,7 +1051,7 @@ mod tests {
 
     // Die geführten Kernel-IDs in aufsteigender Reihenfolge.
     fn kids(grouper: &IncidentGrouper) -> Vec<u64> {
-        grouper.cgroups.keys().copied().collect()
+        grouper.cgroups.keys().map(|key| key.cgroup_kid).collect()
     }
 
     #[test]
@@ -1042,6 +1128,128 @@ mod tests {
                 what: "incident grouper"
             })
         );
+        Ok(())
+    }
+
+    // Zwei Boots.
+    const BOOT_A: &str = "0a0a0a0a-1a2b-4c3d-8e4f-5a6b7c8d9e0f";
+    const BOOT_B: &str = "0b0b0b0b-1a2b-4c3d-8e4f-5a6b7c8d9e0f";
+
+    // Wie `input`, in einem Boot.
+    fn booted<'a>(
+        boot: Option<&'a str>,
+        kid: u64,
+        rule: &'a str,
+        finding: &'a str,
+        at: i64,
+    ) -> GroupInput<'a> {
+        GroupInput {
+            scope_boot: boot,
+            ..input(kid, rule, finding, at)
+        }
+    }
+
+    #[test]
+    fn test_a_reused_kernel_id_never_groups_across_boots() -> TestResult {
+        let mut grouper = IncidentGrouper::new(600, 16);
+        let ids: Vec<String> = (1..=6).map(id).collect();
+        let at = |n: usize| ids.get(n).map(String::as_str).unwrap_or_default();
+        // Drei Regeln auf derselben Kernel-ID, je in einem anderen Boot.
+        for (n, (boot, rule)) in [
+            (None, RULE_EGRESS_FLOW),
+            (Some(BOOT_A), RULE_EXEC_WRITABLE_PATH),
+            (Some(BOOT_B), RULE_BASELINE_DEVIATION),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                grouper.observe(booted(boot, 7, rule, at(n), 0), 0),
+                Grouping::Standalone,
+                "{boot:?}"
+            );
+        }
+        assert_eq!(grouper.tracked_cgroups(), 3);
+        // Im selben Boot entsteht der Vorfall, nur aus dessen Befunden.
+        let formed = grouper.observe(booted(Some(BOOT_A), 7, RULE_EGRESS_FLOW, at(3), 1), 1);
+        let Grouping::Formed {
+            incident_id,
+            earlier_finding_ids,
+            ..
+        } = formed
+        else {
+            return Err(TestError::Unexpected(format!("{formed:?}")));
+        };
+        assert_eq!(earlier_finding_ids, [at(1)]);
+        // Die Bindung trifft genau diesen Vorfall, auch nach einer Rundreise.
+        let job = TriageJobId::from_u64(5);
+        grouper.bind_job(7, incident_id, job);
+        let mut restored = IncidentGrouper::import(600, 16, grouper.export(), &RouteTable::new())?;
+        assert_eq!(restored.export(), grouper.export());
+        assert!(matches!(
+            restored.observe(booted(Some(BOOT_A), 7, RULE_EGRESS_FLOW, at(4), 2), 2),
+            Grouping::Joined { job: Some(bound), .. } if bound == job
+        ));
+        // Der andere Boot tritt ihm nicht bei.
+        assert_eq!(
+            restored.observe(
+                booted(Some(BOOT_B), 7, RULE_BASELINE_DEVIATION, at(5), 2),
+                2
+            ),
+            Grouping::Standalone
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_older_grouper_state_loads_and_is_not_joined_by_a_known_boot() -> TestResult {
+        let routes = RouteTable::new();
+        let mut grouper = IncidentGrouper::new(600, 16);
+        let (a, b, c) = (id(1), id(2), id(3));
+        grouper.observe(input(7, RULE_EGRESS_FLOW, &a, 0), 0);
+        let mut json = serde_json::to_value(grouper.export())?;
+        json.as_object_mut()
+            .and_then(|fields| fields.remove("boot_cgroups"))
+            .ok_or_else(missing("boot cgroups"))?;
+        let mut older = IncidentGrouper::import(600, 16, serde_json::from_value(json)?, &routes)?;
+        assert_eq!(older.export(), grouper.export());
+        assert_eq!(
+            older.observe(booted(Some(BOOT_A), 7, RULE_EXEC_WRITABLE_PATH, &b, 1), 1),
+            Grouping::Standalone
+        );
+        // Ohne Boot läuft das alte Fenster weiter.
+        assert!(matches!(
+            older.observe(input(7, RULE_EXEC_WRITABLE_PATH, &c, 2), 2),
+            Grouping::Formed { earlier_finding_ids, .. } if earlier_finding_ids == [a.as_str()]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_import_rejects_a_boot_window_without_a_valid_boot() -> TestResult {
+        let routes = RouteTable::new();
+        for boot in [None, Some("not-a-boot")] {
+            let mut state = IncidentGrouper::new(600, 16).export();
+            state.boot_cgroups.insert(
+                CgroupKey {
+                    cgroup_kid: 7,
+                    scope_boot: boot.map(str::to_owned),
+                },
+                CgroupWindow {
+                    entries: Vec::new(),
+                    incident: None,
+                    touched_unix: 0,
+                },
+            );
+            assert_eq!(state.cgroup_count(), 1);
+            assert_eq!(
+                IncidentGrouper::import(600, 16, state, &routes).err(),
+                Some(DispatchError::InvalidState {
+                    what: "incident grouper"
+                }),
+                "{boot:?}"
+            );
+        }
         Ok(())
     }
 }

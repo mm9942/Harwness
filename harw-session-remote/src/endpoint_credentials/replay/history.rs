@@ -5,6 +5,8 @@
 //! credential. The local operator approves a pair and its work context.
 //! Direct, one-time commissioned channels use their own live lease protocol.
 
+use std::num::NonZeroU64;
+
 use harw_protocol::e2ee::{
     child_info::{SEALED_CHILD_INFO_CHANNEL, SEALED_CHILD_INFO_OPERATION},
     context::{ControlFence, SealedControlContext},
@@ -228,6 +230,43 @@ impl Pair {
         now >= self.not_before_ms && now < self.not_after_ms
     }
 
+    /// The recipient's encryption key moves forward for the same work, with
+    /// its own credential, context and storage. Both endpoints, the recipient's
+    /// signing key, the issuer and the policy stay the same.
+    fn replaces_recipient_key(&self, prior: &Self) -> bool {
+        self.namespace == prior.namespace
+            && self.issuer == prior.issuer
+            && self.issuer_version == prior.issuer_version
+            && self.policy == prior.policy
+            && self.work == prior.work
+            && self.attempt == prior.attempt
+            && self.owner_epoch >= prior.owner_epoch
+            && self.grant >= prior.grant
+            && self.context != prior.context
+            && self.storage != prior.storage
+            && self.sender.subject == prior.sender.subject
+            && self.sender.transport == prior.sender.transport
+            && self.recipient.subject == prior.recipient.subject
+            && self.recipient.transport == prior.recipient.transport
+            && self.recipient.signing == prior.recipient.signing
+            && self.recipient.signing_key == prior.recipient.signing_key
+            && self.recipient.enrollment > prior.recipient.enrollment
+            && self.recipient.credential != prior.recipient.credential
+            && self.recipient.recipient > prior.recipient.recipient
+            && self.recipient.recipient_key != prior.recipient.recipient_key
+    }
+
+    /// Under one lease only the key that opens messages may change, and the
+    /// approved time is never extended. An operator who needs more time needs
+    /// a new lease.
+    fn replaces_only_recipient_key(&self, prior: &Self) -> bool {
+        self.replaces_recipient_key(prior)
+            && self.grant == prior.grant
+            && self.owner_epoch == prior.owner_epoch
+            && self.sender == prior.sender
+            && self.not_after_ms <= prior.not_after_ms
+    }
+
     fn advances(&self, event: &Event) -> bool {
         let prior = &event.pair;
         let old_keys = [prior.sender.signing_key, prior.recipient.signing_key];
@@ -237,7 +276,9 @@ impl Pair {
             && self.policy >= prior.policy
             && (self.work != prior.work
                 || self.attempt > prior.attempt
-                || self.attempt == prior.attempt && self.grant > prior.grant)
+                || self.attempt == prior.attempt
+                    && (self.grant > prior.grant
+                        || !event.revoked && self.replaces_only_recipient_key(prior)))
             && advances(
                 self.issuer_version,
                 self.issuer,
@@ -258,11 +299,24 @@ impl Pair {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Event {
     revoked: bool,
     pair: Pair,
+    /// When this pair replaced the recipient key of a still approved pair.
+    /// Absent in earlier histories, whose bytes and head digest stay the same.
+    /// An older binary refuses a history that contains this field, so after a
+    /// downgrade nothing at this path is admitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaced_at_ms: Option<NonZeroU64>,
+}
+
+impl Event {
+    /// The time is not part of what the operator approves.
+    fn same(&self, other: &Self) -> bool {
+        self.revoked == other.revoked && self.pair == other.pair
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -296,6 +350,7 @@ impl History {
             return Ok(Event {
                 revoked: true,
                 pair: previous.pair.clone(),
+                replaced_at_ms: None,
             });
         };
         let next = &approval.0;
@@ -303,6 +358,7 @@ impl History {
             return Ok(Event {
                 revoked: false,
                 pair: next.clone(),
+                replaced_at_ms: None,
             });
         }
         if self.rows.len() >= RETAIN - 1 || !self.rows.iter().all(|event| next.advances(event)) {
@@ -311,6 +367,7 @@ impl History {
         Ok(Event {
             revoked: false,
             pair: next.clone(),
+            replaced_at_ms: None,
         })
     }
 }

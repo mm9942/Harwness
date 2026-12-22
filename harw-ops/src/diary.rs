@@ -38,8 +38,13 @@
 //! Schreiben geht `AgentEventKind::Knowledge { area: "diary",
 //! id: "<agent>/<datum>" }` über den Hub.
 //!
+//! In einem isolierten Projekt gilt nur das Tagebuch seines Anteils; Fehler
+//! nennen dessen Pfad nicht.
+//!
 //! # Fehler
-//! - [`OpError::NotAvailable`] — kein Knowledge-Store im Kontext.
+//! - [`OpError::NotAvailable`] — kein Knowledge-Store im Kontext, oder das
+//!   Projektgedächtnis ist nicht verfügbar, geändert oder darf aus dieser
+//!   Unterhaltung nicht lernen (`note`).
 //! - [`OpError::InvalidArguments`] — Grammatik, ungültiges Datum/Agent, leerer Text.
 //! - [`OpError::Execution`] — Ein-/Ausgabefehler des Speichers.
 
@@ -52,6 +57,7 @@ use crate::knowledge_args::{FlagSpec, KnowledgeArgs};
 use crate::knowledge_common::{
     AREA_DIARY, KnowledgeCaller, knowledge_store, map_knowledge_error, publish_knowledge,
 };
+use crate::project_memory;
 
 /// Flags von `show`.
 const SHOW_FLAGS: &[FlagSpec] = &[
@@ -114,11 +120,20 @@ impl harw_operations::FromRawArgs for DiaryArgs {
     )
 )]
 async fn diary(ctx: &OpContext, args: DiaryArgs) -> Result<OpOutput, OpError> {
+    dispatch(ctx, &args).map_err(|error| project_memory::redact(ctx, error))
+}
+
+/// Wählt den Speicher der Sitzung und führt den Subcommand aus.
+fn dispatch(ctx: &OpContext, args: &DiaryArgs) -> Result<OpOutput, OpError> {
+    let writes = args.tokens.first().map(String::as_str) == Some("note");
+    if writes {
+        project_memory::resolve_learnable(ctx)?;
+    }
     let store = knowledge_store(ctx)?;
     let caller = KnowledgeCaller::from_context(ctx);
     let now = jiff::Timestamp::now();
     let output = run_diary_as(&store, &caller, &args.tokens, now)?;
-    if args.tokens.first().map(String::as_str) == Some("note") {
+    if writes {
         publish_knowledge(
             ctx,
             AREA_DIARY,
@@ -551,15 +566,53 @@ fn validate_agent(raw: &str) -> Result<&str, OpError> {
     Ok(raw)
 }
 
+/// Isolierte Projekte für die Tests von `/diary`, `/palace`, `/kanban` und
+/// `/skills`.
+#[cfg(test)]
+pub(crate) mod isolated_support {
+    use std::sync::Arc;
+
+    use harw_knowledge::KnowledgeStore;
+    use harw_memory::{PartId, ProjectId};
+    use harw_operations::OpContext;
+
+    use crate::project_memory::fixture::IsolatedProject;
+    use crate::test_support::{TestResult, ctx};
+
+    /// Kontext des Projekts; eingetragen ist der Speicher des Profils.
+    pub(crate) fn context(project: &IsolatedProject) -> TestResult<OpContext> {
+        let profile = harw_home::knowledge_dir(&project.profile_dir());
+        let mut services = project.services();
+        services.insert(Arc::new(KnowledgeStore::new(&profile)));
+        crate::knowledge_test_support::op_context(services)
+    }
+
+    /// Verzeichnet die Sitzung als Leser eines fremden Anteils.
+    pub(crate) fn read_foreign_part(project: &IsolatedProject, op: &OpContext) -> TestResult {
+        let foreign = PartId::parse(&"a".repeat(64)).map_err(ctx("foreign part"))?;
+        let owner = ProjectId::parse(&"b".repeat(32)).map_err(ctx("foreign project"))?;
+        let parts = project.parts();
+        parts
+            .create(&foreign, &owner)
+            .map_err(ctx("create foreign part"))?;
+        parts
+            .record_reader(&foreign, op.session_id().as_str(), &project.project()?)
+            .map(|_| ())
+            .map_err(ctx("record reader"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::run_diary;
+    use super::isolated_support::{context, read_foreign_part};
+    use super::{DiaryArgs, run_diary};
     use crate::knowledge_test_support::temporary_store;
+    use crate::project_memory::fixture::{IsolatedProject, Reads};
     use crate::test_support::{TestError, TestResult, ctx};
     use crate::testutil::toks;
     use harw_knowledge::AgentId;
     use harw_operations::operation::Surface;
-    use harw_operations::{OpError, Operation};
+    use harw_operations::{OpContext, OpError, OpOutput, Operation};
 
     fn noon() -> TestResult<jiff::Timestamp> {
         jiff::Timestamp::from_second(1_758_715_200).map_err(ctx("valid timestamp"))
@@ -936,6 +989,73 @@ mod tests {
         );
         assert_eq!(data["hits"][0]["text"], "treffer 52");
         std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    async fn run_op(op: &OpContext, tokens: &[&str]) -> Result<OpOutput, OpError> {
+        let args = DiaryArgs {
+            tokens: toks(tokens),
+        };
+        super::diary(op, args).await
+    }
+
+    #[tokio::test]
+    async fn an_isolated_note_stays_in_the_part_and_readers_may_only_read() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let op = context(&project)?;
+        run_op(&op, &["note", "Tomaten", "gießen"])
+            .await
+            .map_err(ctx("note"))?;
+        assert!(project.layout()?.knowledge.join("diary/operator").is_dir());
+        assert!(!harw_home::knowledge_dir(&project.profile_dir()).exists());
+
+        read_foreign_part(&project, &op)?;
+        let refused = run_op(&op, &["note", "fremdes", "Wissen"]).await;
+        assert!(
+            matches!(refused, Err(OpError::NotAvailable(_))),
+            "{refused:?}"
+        );
+        let found = run_op(&op, &["search", "Tomaten"])
+            .await
+            .map_err(ctx("search"))?;
+        assert!(found.text.contains("Tomaten"), "{}", found.text);
+        run_op(&op, &["show"]).await.map_err(ctx("show"))?;
+        let leaked = run_op(&op, &["search", "fremdes"])
+            .await
+            .map_err(ctx("search refused note"))?;
+        assert!(
+            leaked.text.starts_with("Keine sichtbaren"),
+            "{}",
+            leaked.text
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_isolated_storage_error_hides_the_part() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let op = context(&project)?;
+        let own = crate::knowledge_common::knowledge_store(&op).map_err(ctx("part store"))?;
+        let now = jiff::Timestamp::now();
+        let tomorrow = now
+            .checked_add(jiff::SignedDuration::from_secs(86_400))
+            .map_err(ctx("timestamp in range"))?;
+        // Beide Tage: der Test darf über Mitternacht laufen.
+        for at in [now, tomorrow] {
+            let date = at.strftime("%Y-%m-%d").to_string();
+            let day = own.diary_path(&AgentId::new("operator"), &date);
+            let lock = harw_knowledge::lock::lock_path_for(&day);
+            let dir = lock.parent().ok_or(TestError::Missing("diary directory"))?;
+            std::fs::create_dir_all(dir).map_err(ctx("create diary directory"))?;
+            std::os::unix::fs::symlink(&project.folder, &lock).map_err(ctx("link lock"))?;
+        }
+        let result = run_op(&op, &["note", "hallo"]).await;
+        let Err(OpError::InvalidArguments(message)) = &result else {
+            return Err(TestError::Unexpected(format!("{result:?}")));
+        };
+        assert!(message.contains("knowledge lock is a symlink"), "{message}");
+        assert!(!message.contains(project.part()?.as_str()), "{message}");
         Ok(())
     }
 }

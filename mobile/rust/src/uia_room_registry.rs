@@ -857,6 +857,30 @@ mod tests {
     }
 
     #[test]
+    fn revoke_locks_the_selected_uia_and_the_next_unlock_selects_it_again() -> TestResult {
+        use crate::uia_room_enrollment::SelectError;
+        let f = Fixture::new()?;
+        let reg = Registry::default();
+        f.platform(1)?;
+        let h = f.open(&reg, Mode::Provision).expect("native new");
+        let owner = reg.get(h, f.scope).expect("exact scope");
+        let selected = owner.select_uia("reader").expect("selected");
+        let (room, lease) = owner.room();
+        assert!(room != *owner.room_id());
+        assert!(lease.load(&room).is_ok());
+        assert!(owner.book().is_ok());
+        assert!(reg.revoke(h, f.scope));
+        assert!(lease.load(&room).is_err());
+        assert!(matches!(owner.book(), Err(SelectError::Locked)));
+        f.platform(2)?;
+        let next = f.open(&reg, Mode::Existing).expect("real existing");
+        let owner = reg.get(next, f.scope).expect("exact scope");
+        assert!(owner.select_uia("reader") == Ok(selected));
+        assert!(owner.room().0 == room);
+        Ok(())
+    }
+
+    #[test]
     fn platform_phase_and_missing_ledger_must_not_open_or_create() -> TestResult {
         let f = Fixture::new()?;
         let registry = Registry::default();

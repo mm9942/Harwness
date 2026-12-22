@@ -183,7 +183,10 @@ impl TranscriptReader {
 fn symlink_error(path: &Path) -> SessionStoreError {
     SessionStoreError::Io(std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
-        format!("transcript must not be a symbolic link: {}", path.display()),
+        format!(
+            "transcript must not be a symbolic link: {}",
+            crate::session_route::shown_path(path)
+        ),
     ))
 }
 

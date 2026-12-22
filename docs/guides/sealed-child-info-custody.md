@@ -5,7 +5,148 @@ built with `onion-internal-probe`. It prepares storage for the existing sealed
 Worker completion route. Direct-only commissioned attempts use their own
 signed live lease and registration. The encrypted broker has its own separate
 mailbox key. No owner command here activates an attempt, sends a message,
-reconciles an uncertain send or signs a receipt.
+reconciles an uncertain send or signs a receipt. The issuing command below
+signs endpoint credentials and nothing else.
+
+## Issue endpoint keys and credentials
+
+`harw admin endpoint-credentials` works offline and only for the internal
+plane. Run it as the owner on a trusted machine. Every directory it writes to
+must be private (0700) and owned by you, and each destination must not exist
+yet. Without `--confirm` a call only prints a review and creates nothing.
+
+Create the issuer once per deployment and tenant.
+
+```sh
+harw admin endpoint-credentials issuer --directory "$ISSUER_DIR" --issuer "$ISSUER" \
+  --issuer-version 1 --deployment "$DEPLOYMENT" --tenant "$TENANT"
+```
+
+Repeat the same call with `--confirm` and the printed `confirm` value. The
+directory then holds `issuer.seed`, `issuer.pub` and `issuer.json`. Keep it
+offline and never copy it to a sending or receiving machine. Whoever holds
+`issuer.seed` can issue credentials for this deployment and tenant.
+
+Describe one pair of endpoints in a private file (0600, in a 0700
+directory). It holds public facts only. A field that is not listed here is
+refused.
+
+```toml
+purposes = ["sealed-control"]   # or "direct", or both
+owner_epoch = 7
+policy_revision = 1
+valid_from_ms = 1767225600000
+valid_until_ms = 1767312000000
+
+[sender]
+session = "<child session>"
+node = "<sending node>"
+transport_key = "<64 hex digits, fingerprint of the node's transport key>"
+signing_version = 1
+recipient_version = 1
+revision = 1
+serial = 101
+role = { kind = "runtime", instance = "<instance>", work_id = "<work>", attempt = 1 }
+
+[recipient]
+session = "<parent session>"
+node = "<receiving node>"
+transport_key = "<64 hex digits>"
+signing_version = 1
+recipient_version = 1
+revision = 1
+serial = 102
+role = { kind = "owner" }
+```
+
+The sender must be a runtime. Sessions, nodes, transport keys and serials of
+both endpoints must differ. A credential is valid for at most seven days.
+Never reuse a serial with the same issuer. The command knows no serials from
+earlier runs, so keep your own record.
+
+```sh
+harw admin endpoint-credentials pair --issuer-directory "$ISSUER_DIR" \
+  --directory "$PAIR_DIR" --request "$REQUEST"
+```
+
+Review the printed issuer key, versions, serials and validity, then repeat
+the call with `--confirm`. The value covers the exact request, the issuer and
+the destination. Any change requires a new review. The published result names
+the digests of both credentials and of all public keys. Use the credential
+digests in the grants.
+
+Each run creates four independent private keys and two directories:
+
+- `sender/` for the sending machine: `issuer.pub`, `sender.credential`,
+  `recipient.credential`, `sender-signing.seed`, `sender-encryption.seed`
+- `recipient/` for the receiving machine: `issuer.pub`, `sender.credential`,
+  `recipient.credential`, `recipient-signing.seed`,
+  `recipient-encryption.seed`
+
+Move each directory only to its own machine, keep the modes 0700 and 0600,
+and do not leave the seeds of one side on the other. The transport public
+keys, among them `sender-transport.pub` and `route-transport.pub`, come from
+the node enrollment. This command does not create them.
+
+A run that stops early leaves a directory named `.harw-endpoint-pending-`
+followed by a digest beside the destination. The command never reuses or
+deletes it. Review it, choose a new destination and issue fresh keys. If the
+command reports that the result was published but not confirmed, inspect the
+destination first. Do not delete it and do not issue it again unseen.
+
+Issued files grant nothing on their own. `child-info-journal provision` below
+still requires its own approval at each end.
+
+## Separate key purposes and keys held by the AuthHub
+
+| Purpose | AuthHub namespace | Use |
+| --- | --- | --- |
+| Endpoint credential issuer | `harw.endpoint-credential-issuer.<scope digest>` | signs endpoint credentials |
+| Sealed message signing | `harw.sealed-message-signing` | signs sealed messages and their receipts |
+| Sealed message recipient | `harw.sealed-message-recipient` | reserved for opening sealed messages |
+
+The AuthHub refuses every operation on these three purposes by default, even
+if a peer has a grant for the namespace. To enable one, first complete the
+policy review and the review of the trusted computing base. Then record the
+digests of both in the hub configuration.
+
+```toml
+[endpoint_key_review]
+policy_review = "<64 lowercase hex digits>"
+tcb_review = "<64 lowercase hex digits>"
+purposes = ["sealed-message-signing"]
+```
+
+The hub checks that both digests are present and differ. It cannot check the
+reviews themselves. An enabled issuer or message key signs only the fixed
+inputs of its own purpose. The caller also still needs an ordinary grant.
+
+A sender or recipient on the sealed route can then use one exact message
+signing key from the AuthHub in place of its signing seed file.
+
+```toml
+signing_key = { purpose = "sealed-message-signing", key = "<key name>", version = 1, public_key = "<64 hex digits>" }
+```
+
+Place the line before the first table of the configuration. The Worker uses
+the `[infrastructure]` section it already has. The recipient configuration
+needs its own `[infrastructure]` section with `auth_socket`, and accepts that
+section only together with `signing_key`. The version must equal the signing
+version in the grant, and `public_key` is the digest of the exact public key
+in the signed credential. The `pair` command always creates its own signing
+keys, so the credential for an AuthHub key must be issued separately.
+
+- The version is mandatory. There is no form that selects the latest key.
+- If the key is missing, disabled, different or unreachable, the mount fails.
+  Nothing falls back to a seed file or to another version.
+- A signing seed file beside the configuration is refused together with
+  `signing_key`. Remove the file deliberately after review.
+- The reference works on the sealed route only. A configuration with
+  `channels` still needs the seed file, because direct endpoint proofs are
+  not a fixed input of the hub policy.
+- Decryption still reads `recipient-encryption.seed`. The AuthHub opens only
+  its own envelope format and cannot open existing sealed messages, so there
+  is no reference form for the recipient key.
 
 ## Prepare a fresh grant
 
@@ -49,6 +190,29 @@ Open and inspect retained storage without sending any traffic.
 harw admin child-info-journal --sender-config "$SENDER" verify
 harw admin child-info-journal --recipient-config "$RECIPIENT" verify
 ```
+
+`verify` also prints a `queue` object with counts and times only: queued
+messages and bytes, oldest expiry, delivery and receipt lag, uncertain and
+expired deliveries, retries and refusals. `null` means unknown or not
+applicable, never zero. A recipient counts only the rejections its ledger
+still retains, not messages that an intake limit refused earlier.
+
+On the machine that runs the internal mailboxes, in a build with
+`onion-child-info-broker`, use the broker configuration.
+
+```sh
+harw admin child-info-journal --broker-config "$BROKER" verify
+```
+
+It reads beside the running gateway, changes nothing and names mailboxes only
+by their position in the configuration. `storage: incomplete` means that at
+least one mailbox could not be read. Refusals and retries can lag by about
+ten seconds, and counts not yet written are lost when the gateway stops.
+Every other operation is refused with `--broker-config`.
+
+Each `[[mailboxes]]` entry may set `tenant` to an owner-chosen, non-zero
+64-digit hex digest. Mailboxes with the same value share one intake budget.
+All mailboxes without a value share one common budget.
 
 ## Upgrade existing journals
 

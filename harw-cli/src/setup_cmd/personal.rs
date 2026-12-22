@@ -152,14 +152,8 @@ mod hosted {
             return Err(CHANGED.into());
         }
         let request = PlanArgs {
-            goal: Goal::SelectUia,
             definition: Some(definition.clone()),
-            provider: None,
-            model: None,
-            instance: None,
-            device: None,
-            source_receipt: None,
-            expect_proposal: None,
+            ..PlanArgs::new(Goal::SelectUia)
         };
         let (candidate, proposal, snapshot) =
             selection::proposal(site, root, &request, issued.saturating_add(PLAN_TTL))?;

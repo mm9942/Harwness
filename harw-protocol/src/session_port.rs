@@ -214,6 +214,15 @@ pub trait SessionPort: Send + Sync {
         unsupported(crate::methods::METHOD_CLOUD_ASSISTANT_SHARED)
     }
 
+    /// Stop the exact running message of this connection. `true` promises that
+    /// this run saves no reply; `false` claims nothing.
+    fn cloud_assistant_cancel(
+        &self,
+        _params: crate::session_wire::CloudAssistantCancelV1,
+    ) -> PortFuture<'_, bool> {
+        unsupported(crate::methods::METHOD_CLOUD_ASSISTANT_CANCEL)
+    }
+
     /// Explicit owner-only empty Cloud work publication or read-only reconciliation.
     fn manual_cloud_work(
         &self,
@@ -319,6 +328,15 @@ pub trait SessionPort: Send + Sync {
         Err(PortError::Revoked)
     }
 
+    /// Read, ask for or decide device access. After an uncertain result read the
+    /// request again, never repeat the change.
+    fn device_access(
+        &self,
+        _command: crate::device_access::Command,
+    ) -> PortFuture<'_, crate::device_access::Reply> {
+        unsupported(crate::device_access::METHOD)
+    }
+
     /// `session.projects` (observe, feature `projects`).
     fn projects(&self, _params: ProjectsParams) -> PortFuture<'_, ProjectsResult> {
         unsupported(METHOD_SESSION_PROJECTS)
@@ -390,6 +408,44 @@ pub trait SessionPort: Send + Sync {
     /// Non-creating assignment to an existing project. No transcript or row is returned.
     fn set_existing_project(&self, _params: SetProjectParams) -> PortFuture<'_, ()> {
         unsupported(crate::methods::METHOD_SESSION_SET_EXISTING_PROJECT)
+    }
+    /// Owner-only creation. The reply carries the real project key.
+    fn project_create(
+        &self,
+        _params: crate::project_memory::ProjectCreateParams,
+    ) -> PortFuture<'_, crate::project_memory::ProjectCreateResult> {
+        unsupported(crate::methods::METHOD_PROJECT_CREATE)
+    }
+    fn project_memory(
+        &self,
+        _params: crate::project_memory::ProjectMemoryTarget,
+    ) -> PortFuture<'_, crate::project_memory::ProjectMemoryView> {
+        unsupported(crate::methods::METHOD_PROJECT_MEMORY_GET)
+    }
+    /// Compare-and-set. After an uncertain result read again, never repeat.
+    fn project_memory_update(
+        &self,
+        _params: crate::project_memory::ProjectMemoryUpdateParams,
+    ) -> PortFuture<'_, crate::project_memory::ProjectMemoryChange> {
+        unsupported(crate::methods::METHOD_PROJECT_MEMORY_UPDATE)
+    }
+    fn project_memory_sources(
+        &self,
+        _params: crate::project_memory::ProjectMemoryTarget,
+    ) -> PortFuture<'_, crate::project_memory::ProjectMemorySourcesResult> {
+        unsupported(crate::methods::METHOD_PROJECT_MEMORY_SOURCES)
+    }
+    fn project_memory_relink(
+        &self,
+        _params: crate::project_memory::ProjectMemoryRelinkParams,
+    ) -> PortFuture<'_, crate::project_memory::ProjectMemoryChange> {
+        unsupported(crate::methods::METHOD_PROJECT_MEMORY_RELINK)
+    }
+    fn project_memory_delete(
+        &self,
+        _params: crate::project_memory::ProjectMemoryDeleteParams,
+    ) -> PortFuture<'_, crate::project_memory::ProjectMemoryChange> {
+        unsupported(crate::methods::METHOD_PROJECT_MEMORY_DELETE)
     }
     fn auto_title_probe(
         &self,
@@ -852,6 +908,28 @@ mod tests {
             let err = ready(Bare.adopt(session)).err();
             assert!(matches!(err, Some(PortError::Protocol(m)) if m.contains("session.adopt")));
         }
+    }
+
+    #[test]
+    fn project_memory_default_body_answers_protocol_error() {
+        use super::SessionPort;
+        let target = crate::project_memory::ProjectMemoryTarget {
+            project_key: "notes".into(),
+            instance_id: None,
+        };
+        let err = ready(Bare.project_memory(target)).err();
+        assert!(matches!(err, Some(PortError::Protocol(m)) if m.contains("project.memory.get")));
+    }
+
+    #[test]
+    fn device_access_default_body_answers_protocol_error() {
+        use super::SessionPort;
+        let command = crate::device_access::Command::List {
+            after: None,
+            limit: 1,
+        };
+        let err = ready(Bare.device_access(command)).err();
+        assert!(matches!(err, Some(PortError::Protocol(m)) if m.contains("device.access_v1")));
     }
 
     #[test]

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="server_visibility_note">Tu servidor descifra, procesa y almacena este contenido. El proveedor del modelo seleccionado recibe lo que se envía al modelo. Onion/TLS solo protege el transporte; no oculta el contenido ni al servidor ni al proveedor.</string>
+    <string name="server_visibility_note_provider">Tu servidor descifra, procesa y almacena este contenido. El proveedor del modelo, %1$s, recibe lo que se envía al modelo. Onion/TLS solo protege el transporte; no oculta el contenido ni al servidor ni al proveedor.</string>
+</resources>

@@ -11,6 +11,13 @@ pub const METHOD_ASSISTANT_HISTORY: &str = "assistant.history.get";
 pub const METHOD_ASSISTANT_HISTORY_PART: &str = "assistant.history.part";
 pub const METHOD_ASSISTANT_SUBMIT: &str = "assistant.turn.submit";
 pub const METHOD_ASSISTANT_SUBMIT_STATUS: &str = "assistant.turn.status";
+pub const METHOD_ASSISTANT_SUBMIT_CANCEL: &str = "assistant.turn.cancel";
+pub const METHOD_ASSISTANT_SUBMIT_V2: &str = "assistant.turn.submit.v2";
+pub const METHOD_ASSISTANT_HISTORY_V2: &str = "assistant.history.get.v2";
+pub const METHOD_ASSISTANT_TURN_LIVE: &str = "assistant.turn.live";
+pub const METHOD_ASSISTANT_ATTACHMENT_PUT: &str = "assistant.attachment.put";
+pub const METHOD_ASSISTANT_ATTACHMENT_READ: &str = "assistant.attachment.read";
+pub const METHOD_ASSISTANT_ATTACHMENT_CAPABILITY: &str = "assistant.attachment.capability";
 pub const METHOD_ASSISTANT_CYCLE_PREVIEW: &str = "assistant.cycle.preview";
 pub const METHOD_ASSISTANT_CYCLE_START: &str = "assistant.cycle.start";
 pub const METHOD_ASSISTANT_JOB_STATUS: &str = "assistant.activity.status";
@@ -27,6 +34,30 @@ pub const METHOD_ASSISTANT_MEMORY: &str = "assistant.memory";
 pub const METHOD_ASSISTANT_PLANNING: &str = "assistant.planning";
 pub const METHOD_ASSISTANT_OUTREACH: &str = "assistant.outreach";
 pub const METHOD_ASSISTANT_SCHEDULING: &str = "assistant.scheduling";
+pub const METHOD_ASSISTANT_PERSONA_EDITOR: &str = "assistant.persona-editor";
+pub const METHOD_ASSISTANT_LEARNING_CONTROL: &str = "assistant.learning-control";
+pub const METHOD_ASSISTANT_CHAT_SETTINGS: &str = "assistant.chat-settings";
+pub const METHOD_ASSISTANT_THREADS: &str = "assistant.threads";
+pub const METHOD_ASSISTANT_INTENTS: &str = "assistant.intents";
+pub const METHOD_ASSISTANT_CAPABILITIES: &str = "assistant.capabilities";
+pub const METHOD_ASSISTANT_PROVISIONING: &str = "assistant.provisioning";
+pub const METHOD_ASSISTANT_NOTICES: &str = "assistant.notices";
+pub const METHOD_ASSISTANT_APPROVALS: &str = "assistant.approvals";
+pub const METHOD_ASSISTANT_WORK_LIST: &str = "assistant.work.page";
+pub const METHOD_ASSISTANT_WORK_CONTROL: &str = "assistant.work.control";
+pub const METHOD_ASSISTANT_WATCHES: &str = "assistant.watches";
+pub const METHOD_ASSISTANT_CONTACT: &str = "assistant.contact";
+pub const METHOD_ASSISTANT_POLICY: &str = "assistant.policy";
+pub const METHOD_ASSISTANT_DEVICES: &str = "assistant.devices";
+pub const METHOD_ASSISTANT_NOTEBOOK: &str = "assistant.notebook";
+pub const METHOD_ASSISTANT_AUTOMATION: &str = "assistant.automation";
+pub const METHOD_ASSISTANT_TOPICS: &str = "assistant.topics";
+pub const METHOD_ASSISTANT_RESULT_DECISION: &str = "assistant.result-decision";
+pub const METHOD_ASSISTANT_COOPERATION: &str = "assistant.cooperation";
+pub const METHOD_ASSISTANT_DEFENSE: &str = "assistant.defense-assignment";
+pub const METHOD_ASSISTANT_SESSION_CONTROL: &str = "assistant.session-control";
+/// First request on a fresh Assistant channel that serves one project conversation.
+pub const METHOD_ASSISTANT_PROJECT: &str = "assistant.project.bind";
 pub const METHOD_SESSION_LIST: &str = "session.list";
 pub const METHOD_SESSION_CREATE: &str = "session.create";
 pub const METHOD_SESSION_ATTACH: &str = "session.attach";
@@ -71,6 +102,12 @@ pub const METHOD_SESSION_ADOPT: &str = "session.adopt";
 pub const METHOD_SESSION_CREATE_IN: &str = "session.create_in";
 pub const METHOD_SESSION_SET_PROJECT: &str = "session.set_project";
 pub const METHOD_SESSION_SET_EXISTING_PROJECT: &str = "session.set_existing_project";
+pub const METHOD_PROJECT_CREATE: &str = "project.create";
+pub const METHOD_PROJECT_MEMORY_GET: &str = "project.memory.get";
+pub const METHOD_PROJECT_MEMORY_UPDATE: &str = "project.memory.update";
+pub const METHOD_PROJECT_MEMORY_SOURCES: &str = "project.memory.sources";
+pub const METHOD_PROJECT_MEMORY_RELINK: &str = "project.memory.relink";
+pub const METHOD_PROJECT_MEMORY_DELETE: &str = "project.memory.delete";
 pub const METHOD_SESSION_RENAME: &str = "session.rename";
 pub const METHOD_AUTO_TITLE_SEED: &str = "session.auto_title_seed";
 pub const METHOD_AUTO_TITLE_PROBE: &str = "session.auto_title_probe";
@@ -89,6 +126,7 @@ pub const METHOD_CLOUD_ASSISTANT_MODELS: &str = "cloud_assistant.models";
 pub const METHOD_CLOUD_ASSISTANT_SUBMIT_MODEL: &str = "cloud_assistant.submit_model";
 pub const METHOD_CLOUD_ASSISTANT_REVOKE: &str = "cloud_assistant.revoke";
 pub const METHOD_CLOUD_ASSISTANT_SHARED: &str = "cloud_assistant.shared";
+pub const METHOD_CLOUD_ASSISTANT_CANCEL: &str = "cloud_assistant.cancel";
 
 // Minor 4, feature `manage`.
 pub const METHOD_COMMANDS_LIST: &str = "commands.list";
@@ -150,6 +188,17 @@ pub const PROJECT_METHODS: &[&str] = &[
 
 /// Optional non-creating assignment, separate from the legacy project table.
 pub const EXISTING_PROJECT_ASSIGNMENT_METHODS: &[&str] = &[METHOD_SESSION_SET_EXISTING_PROJECT];
+
+/// Optional feature `project_memory_v1`. Own table, not part of
+/// `PROJECT_METHODS`; never exposed as a model tool.
+pub const PROJECT_MEMORY_METHODS: &[&str] = &[
+    METHOD_PROJECT_CREATE,
+    METHOD_PROJECT_MEMORY_GET,
+    METHOD_PROJECT_MEMORY_UPDATE,
+    METHOD_PROJECT_MEMORY_SOURCES,
+    METHOD_PROJECT_MEMORY_RELINK,
+    METHOD_PROJECT_MEMORY_DELETE,
+];
 
 /// Minor 5, feature `archive_checkpoint_v1`. Separate from base commands.
 pub const ARCHIVE_CHECKPOINT_METHODS: &[&str] = &[
@@ -255,6 +304,7 @@ mod tests {
             .iter()
             .chain(PROJECT_METHODS)
             .chain(EXISTING_PROJECT_ASSIGNMENT_METHODS)
+            .chain(PROJECT_MEMORY_METHODS)
             .chain(ARCHIVE_CHECKPOINT_METHODS)
             .chain(ARCHIVE_RETAINED_REWRITE_METHODS)
             .chain(MEDIA_METHODS)
@@ -285,6 +335,12 @@ mod tests {
             PROJECT_METHODS
                 .iter()
                 .all(|name| name.starts_with("session."))
+        );
+        assert_eq!(PROJECT_MEMORY_METHODS.len(), 6);
+        assert!(
+            PROJECT_MEMORY_METHODS
+                .iter()
+                .all(|name| name.starts_with("project."))
         );
         assert!(
             GATEWAY_READ_METHODS

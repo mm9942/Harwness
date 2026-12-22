@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 use crate::{
     cli::GlobalArgs,
     output::Printer,
-    personal_uia_grant::Target,
+    personal_uia_grant::{GrantTerm, Target},
     personal_uia_provision::{INVALID_CONFIRMATION, STORAGE_ERROR},
     personal_uia_recall::ProcessorRoutePolicy,
 };
@@ -47,17 +47,22 @@ pub(crate) use persona::{
 #[cfg(feature = "onion-internal-probe")]
 pub(crate) use spaces::MemorySource;
 pub(crate) use spaces::install_memory;
+pub(crate) use spaces::{SetupSpace, setup_space};
 pub(crate) use spaces::{SpaceSelection, with_outreach_fact};
 #[cfg(test)]
 pub(crate) use storage::open_fact_store;
-pub(crate) use storage::{MemoryRecord, RecallDirectory};
+pub(crate) use storage::{MemoryRecord, RecallDirectory, StandingPersona};
 
 // A private selector in its own digest domain. It is not a valid fact name.
 pub(crate) const PERSONA_DISCLOSURE_SLOT: &str = "persona/definition";
+// The standing approval for ordinary messages. Also not a valid fact name, and
+// no memory row can use it.
+pub(crate) const PERSONA_STANDING_SLOT: &str = "persona/standing";
 
 const MAX_STDIN_BYTES: usize = 3 * 1024;
 const MAX_TTL: SignedDuration = SignedDuration::from_secs(24 * 60 * 60);
 const FACT_DESCRIPTION: &str = "Owner-approved Personal UIA fact";
+const EXPIRY_REQUIRED: &str = "Ohne Ablaufzeitpunkt erfordert die Freigabe ein aktives Owner-Gerät. Gib für andere Geräte --expires-at an.";
 
 #[derive(Args, Debug)]
 pub struct MemoryArgs {
@@ -142,9 +147,10 @@ struct ObservationArgs {
 struct GrantArgs {
     #[arg(long)]
     fact: String,
-    /// Absoluter RFC-3339-Ablauf, höchstens 24 Stunden.
+    /// Absoluter RFC-3339-Ablauf. Ohne Angabe gilt die Freigabe eines Owner-Geräts bis zum Ende
+    /// der Gerätefreigabe. Andere Geräte brauchen einen Zeitpunkt innerhalb von 24 Stunden.
     #[arg(long)]
-    expires_at: String,
+    expires_at: Option<String>,
     /// Der Fakt darf dem Modell mitgeteilt und in Antworten des kanonischen Gesprächs sichtbar werden.
     #[arg(long)]
     allow_canonical_readership: bool,
@@ -157,12 +163,14 @@ struct GrantArgs {
 }
 
 impl GrantArgs {
-    fn expiry(&self) -> Result<Timestamp, String> {
+    fn expiry(&self) -> Result<Option<Timestamp>, String> {
         if !self.allow_canonical_readership {
             return Err("Bestätige die Leserschaft des kanonischen Gesprächs mit --allow-canonical-readership.".into());
         }
         self.expires_at
-            .parse()
+            .as_deref()
+            .map(str::parse::<Timestamp>)
+            .transpose()
             .map_err(|_| "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.".into())
     }
 }
@@ -209,7 +217,7 @@ impl ResultSource {
     }
 }
 
-fn reviewed_result(grant: &GrantArgs, work: &str) -> Result<(WorkId, Timestamp), String> {
+fn reviewed_result(grant: &GrantArgs, work: &str) -> Result<(WorkId, Option<Timestamp>), String> {
     if grant.allow_corrections {
         return Err("Gesprächskorrekturen können nur für einen manuell freigegebenen Fakt aktiviert werden.".into());
     }
@@ -221,7 +229,8 @@ struct GrantInput {
     body: Option<Zeroizing<String>>,
     processor_route: Option<String>,
     digest: ContentDigest,
-    expires_at: Timestamp,
+    /// `None` asks for the exact expiry of the current send grant.
+    expires_at: Option<Timestamp>,
     result_source: Option<ResultSource>,
     allow_corrections: bool,
 }
@@ -229,7 +238,7 @@ struct GrantInput {
 impl GrantInput {
     fn new(
         body: Zeroizing<String>,
-        expires_at: Timestamp,
+        expires_at: Option<Timestamp>,
         result_source: Option<ResultSource>,
     ) -> Result<Self, HostError> {
         let digest = fact_text_projection_digest(FACT_DESCRIPTION, &body)
@@ -521,7 +530,7 @@ fn review(
     };
     let (mut next, send_grant) = if let Some(grant) = grant {
         let send = target.current_send_grant()?;
-        check_expiry(Timestamp::now(), grant.expires_at, send.expires_at)?;
+        let expires_at = approved_expiry(target, grant.expires_at, send.expires_at)?;
         let processor_route = if followed_result {
             followed_processor(home, target, catalog)?
         } else if let Some(processor) = &grant.processor_route {
@@ -537,7 +546,7 @@ fn review(
                 fact_name: fact_name.to_owned(),
                 fact_digest: grant.digest,
                 processor_route,
-                expires_at: grant.expires_at,
+                expires_at,
             },
             revision,
         )?;
@@ -629,7 +638,7 @@ fn review(
         fact: fact_name.to_owned(),
         fact_digest: next.fact_digest,
         revision,
-        expires_at: (!next.revoked).then_some(next.expires_at),
+        term: ApprovalTerm((!next.revoked).then_some(next.expires_at)),
         allow_canonical_readership: !next.revoked,
         model_route: catalog.model_route.clone(),
         result_source: result_source.cloned(),
@@ -700,7 +709,7 @@ fn review_forget(
         fact: fact_name.to_owned(),
         fact_digest: current.fact_digest,
         revision: next.revision,
-        expires_at: None,
+        term: ApprovalTerm(None),
         allow_canonical_readership: false,
         model_route: None,
         result_source: None,
@@ -850,6 +859,84 @@ fn check_expiry(
     Ok(())
 }
 
+/// An Owner device may keep an approval for as long as its own send grant.
+fn check_owner_expiry(
+    now: Timestamp,
+    requested: Timestamp,
+    current_send: Timestamp,
+) -> Result<(), HostError> {
+    if requested <= now || requested > current_send {
+        return Err(HostError::Denied(
+            "Die Freigabe muss in der Zukunft und spätestens mit der Sendefreigabe ablaufen."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Runs under the policy guard. Without a date the approval ends exactly with
+/// the send grant, so preview and confirmation stay equal.
+fn approved_expiry(
+    target: &Target,
+    requested: Option<Timestamp>,
+    send: Timestamp,
+) -> Result<Timestamp, HostError> {
+    // An unreadable device registry means the stricter rule.
+    let owner = crate::personal_uia_grant::active_device(target.remote_dir(), target.member())
+        .is_ok_and(|device| device.tier == harw_types::PermissionTier::Owner);
+    resolve_expiry(owner, Timestamp::now(), requested, send)
+}
+
+fn resolve_expiry(
+    owner: bool,
+    now: Timestamp,
+    requested: Option<Timestamp>,
+    send: Timestamp,
+) -> Result<Timestamp, HostError> {
+    if requested.is_none() && !owner {
+        return Err(HostError::Denied(EXPIRY_REQUIRED.into()));
+    }
+    let expiry = requested.unwrap_or(send);
+    if owner {
+        check_owner_expiry(now, expiry, send)?;
+    } else {
+        check_expiry(now, expiry, send)?;
+    }
+    Ok(expiry)
+}
+
+/// The stored expiry of an approval, or `None` without one. Only its display
+/// follows the device grant and names an endless approval as such.
+#[derive(Clone, Copy)]
+struct ApprovalTerm(Option<Timestamp>);
+
+impl ApprovalTerm {
+    fn text(self) -> String {
+        match self.0 {
+            Some(time) if time == harw_session_host::uia_grants::UNTIL_REVOKED => {
+                "\nGültig bis zum Widerruf. Die Freigabe endet auch, wenn die Gerätefreigabe widerrufen oder ersetzt wird, und wirkt nur, solange das Gerät ein Owner-Gerät ist.".to_owned()
+            }
+            Some(time) => format!("\nAblauf: {time}"),
+            None => String::new(),
+        }
+    }
+}
+
+impl Serialize for ApprovalTerm {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        GrantTerm::new(self.0).serialize(serializer)
+    }
+}
+
+/// Add the displayed term of an approval to a reported row.
+fn with_term(mut row: serde_json::Value, expires_at: Option<Timestamp>) -> serde_json::Value {
+    let term = serde_json::json!(ApprovalTerm(expires_at));
+    if let (Some(row), serde_json::Value::Object(term)) = (row.as_object_mut(), term) {
+        row.extend(term);
+    }
+    row
+}
+
 fn read_fact_body(input: impl Read) -> Result<Zeroizing<String>, String> {
     let mut buffer = Zeroizing::new(Vec::new());
     input
@@ -907,7 +994,8 @@ struct Report {
     fact: String,
     fact_digest: ContentDigest,
     revision: NonZeroU64,
-    expires_at: Option<Timestamp>,
+    #[serde(flatten)]
+    term: ApprovalTerm,
     allow_canonical_readership: bool,
     model_route: Option<harw_session_host::uia_catalog::PersonalUiaModelRoute>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -940,9 +1028,7 @@ impl Report {
                 )
             },
         );
-        let expiry = self
-            .expires_at
-            .map_or_else(String::new, |value| format!("\nAblauf: {value}"));
+        let expiry = self.term.text();
         let result = self
             .result_source
             .as_ref()
@@ -1210,6 +1296,88 @@ mod tests {
         assert!(checked_result_body("Unsicherer Richtungswechsel \u{202e}\n".into()).is_err());
         assert!(checked_result_body("Unsichere Steuersequenz \u{001b}[2J\n".into()).is_err());
         assert!(checked_result_body(format!("{}\n", "x".repeat(MAX_STDIN_BYTES))).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_owner_device_can_keep_an_approval_as_long_as_its_send_grant() -> TestResult {
+        let now = Timestamp::now();
+        let after = |seconds: i64| {
+            now.checked_add(SignedDuration::from_secs(seconds))
+                .map_err(ctx("fixture time"))
+        };
+        let day = after(24 * 60 * 60)?;
+        let later = after(48 * 60 * 60)?;
+        let permanent = harw_session_host::uia_grants::UNTIL_REVOKED;
+        let owner = |requested, send| resolve_expiry(true, now, requested, send);
+        let other = |requested, send| resolve_expiry(false, now, requested, send);
+
+        for send in [day, later, permanent] {
+            // Exactly the send grant, never a duration from now.
+            assert!(matches!(owner(None, send), Ok(expiry) if expiry == send));
+            assert!(matches!(other(None, send), Err(HostError::Denied(_))));
+            assert!(owner(Some(now), send).is_err());
+            assert!(other(Some(now), send).is_err());
+            assert!(matches!(other(Some(day), send), Ok(expiry) if expiry == day));
+        }
+        assert!(matches!(owner(Some(later), permanent), Ok(expiry) if expiry == later));
+        assert!(owner(Some(permanent), later).is_err());
+        assert!(owner(Some(later), day).is_err());
+        assert!(other(Some(later), permanent).is_err());
+        assert!(other(Some(permanent), permanent).is_err());
+
+        // The shared limit for foreign recipients stays at 24 hours.
+        assert!(check_expiry(now, day, permanent).is_ok());
+        assert!(check_expiry(now, later, permanent).is_err());
+        assert!(check_expiry(now, permanent, permanent).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_endless_approval_is_shown_as_until_revoked_and_a_dated_one_as_before() {
+        use serde_json::json;
+
+        let now = Timestamp::now();
+        let row = |expiry| with_term(json!({"revision": 1}), expiry);
+        assert_eq!(row(Some(now)), json!({"revision": 1, "expires_at": now}));
+        assert_eq!(row(None), json!({"revision": 1, "expires_at": null}));
+        let permanent = Some(harw_session_host::uia_grants::UNTIL_REVOKED);
+        assert_eq!(
+            row(permanent),
+            json!({"revision": 1, "expires_at": null, "until_revoked": true})
+        );
+        assert_eq!(ApprovalTerm(Some(now)).text(), format!("\nAblauf: {now}"));
+        assert!(ApprovalTerm(None).text().is_empty());
+        let text = ApprovalTerm(permanent).text();
+        assert!(text.contains("bis zum Widerruf") && !text.contains("9999"));
+    }
+
+    #[test]
+    fn a_missing_expiry_is_no_error_but_a_malformed_one_is() -> TestResult {
+        let base = ["memory", "--device", "device-a"];
+        let common = ["--fact", "named-fact", "--allow-canonical-readership"];
+        for action in [
+            vec!["grant"],
+            vec!["grant-result", "--trigger", "trigger-a", "--work", "work-a"],
+            vec!["grant-work-result", "--work", "work-a"],
+        ] {
+            let parse = |tail: &[&str]| {
+                let args = [base.as_slice(), action.as_slice(), common.as_slice(), tail].concat();
+                MemoryCommand::try_parse_from(args).map(|command| match command.args.action {
+                    MemoryAction::Grant(grant)
+                    | MemoryAction::GrantResult { grant, .. }
+                    | MemoryAction::GrantWorkResult { grant, .. } => Some(grant.expiry()),
+                    _ => None,
+                })
+            };
+            let undated = parse(&[]).map_err(ctx("undated grant"))?;
+            assert!(matches!(undated, Some(Ok(None))));
+            let dated =
+                parse(&["--expires-at", "2026-12-13T23:59:00Z"]).map_err(ctx("dated grant"))?;
+            assert!(matches!(dated, Some(Ok(Some(_)))));
+            let malformed = parse(&["--expires-at", "tomorrow"]).map_err(ctx("malformed grant"))?;
+            assert!(matches!(malformed, Some(Err(_))));
+        }
         Ok(())
     }
 }

@@ -1,10 +1,13 @@
 //! Pinned presentation refresh for the explicitly selected personal assistant.
 
+mod capabilities;
+mod cooperation;
+pub use cooperation::AssistantCooperationView;
 mod dod_reader;
 pub use dod_reader::DodReader;
 mod endpoint;
 mod session_context;
-pub use endpoint::EndpointVisit;
+pub use endpoint::{EndpointListing, EndpointVisit};
 mod inbox;
 mod learning;
 mod lifecycle;
@@ -14,6 +17,7 @@ mod permissions;
 mod persona_revision;
 mod planning;
 mod recovery;
+mod reviews;
 mod scheduling;
 mod settings;
 mod setup;
@@ -29,11 +33,11 @@ use harw_session_remote::{
 
 use crate::{
     AssistantActivityReference, AssistantActivityStatus, AssistantConversation,
-    AssistantHistoryReader, AssistantInstanceRef, AssistantPresentationSnapshot,
-    AssistantSubmitReceipt, AssistantSubmitStatus, AssistantWorkDriverReference,
-    AssistantWorkDriverStatus, ConnectionProfile, DiscoveryPage, DiscoveryRequest, NodeContext,
-    PersonalUiaSelection, PersonalUiaUpdate, RemoteCallErrorKind, RemoteConnectError,
-    RemoteConnectErrorKind, SdkError,
+    AssistantConversationV2, AssistantHistoryReader, AssistantInstanceRef,
+    AssistantPresentationSnapshot, AssistantSubmitReceipt, AssistantSubmitStatus,
+    AssistantWorkDriverReference, AssistantWorkDriverStatus, ConnectionProfile, DiscoveryPage,
+    DiscoveryRequest, NodeContext, PersonalUiaSelection, PersonalUiaUpdate, RemoteCallErrorKind,
+    RemoteConnectError, RemoteConnectErrorKind, SdkError,
 };
 
 /// Read-only presentation client for one reviewed Client Onion profile.
@@ -239,6 +243,52 @@ impl AssistantPresentationClient {
             ));
         }
         Ok(AssistantConversation::new(
+            channel,
+            selected,
+            selection.receipt_selection(),
+            stop.disarm(),
+        ))
+    }
+
+    /// Open the second conversation version: one selected thread, purposes, a
+    /// restriction, the queue choice and files. A server without it refuses the
+    /// visit. This never falls back to `open_conversation` on its own, because
+    /// the first version cannot keep these choices.
+    ///
+    /// # Errors
+    /// Refuses older servers, stale epochs and foreign selections.
+    pub async fn open_conversation_v2<'selection>(
+        &self,
+        selection: &'selection PersonalUiaSelection,
+    ) -> crate::Result<AssistantConversationV2<'selection>> {
+        let selected = selection
+            .presentation()
+            .ok_or_else(|| SdkError::invalid("assistant", "no selected Assistant"))?;
+        self.validate_target(&selected.instance)?;
+        let cancellation = ConnectCancellation::new();
+        let stop = cancellation.clone().drop_guard();
+        let channel = match &self.managed {
+            Some(owner) => {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+                Box::pin(owner.connect_assistant_conversation_v2(deadline, &cancellation))
+                    .await
+                    .map_err(SdkError::from_rollover)?
+            }
+            None => {
+                let connector = self.context.onion_connector().await?;
+                Box::pin(
+                    connector.connect_assistant_conversation_v2(&self.profile.0, &cancellation),
+                )
+                .await
+                .map_err(RemoteConnectError::from_remote)?
+            }
+        };
+        if channel.coordinator_epoch() != selected.instance.coordinator.epoch.get() {
+            return Err(SdkError::RemoteCall(
+                RemoteCallErrorKind::AssistantCoordinatorChanged,
+            ));
+        }
+        Ok(AssistantConversationV2::new(
             channel,
             selected,
             selection.receipt_selection(),

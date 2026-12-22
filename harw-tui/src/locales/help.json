@@ -1126,5 +1126,65 @@
     "ko": "DoD 분류 모델: 표시, <provider>/<model> 설정, 해제 (사람만)",
     "vi": "Mô hình phân loại DoD: hiển thị, đặt <provider>/<model>, xóa (chỉ con người)",
     "hi": "DoD ट्राइएज मॉडल: दिखाएँ, <provider>/<model> सेट करें, हटाएँ (केवल मनुष्य)"
+  },
+  "help.action.toggle_assistant": {
+    "en": "Open Assistant / switch to session chat",
+    "de": "Assistent öffnen / zum Sitzungschat wechseln",
+    "es": "Abrir asistente / cambiar al chat de la sesión",
+    "fr": "Ouvrir l’assistant / revenir à la discussion",
+    "pt": "Abrir assistente / ir para o chat da sessão",
+    "ja": "アシスタントを開く / セッションチャットへ切替",
+    "zh-CN": "打开助手 / 切换到会话聊天",
+    "ko": "어시스턴트 열기 / 세션 대화로 전환",
+    "vi": "Mở trợ lý / chuyển sang chat của phiên",
+    "hi": "सहायक खोलें / सत्र चैट पर जाएँ"
+  },
+  "help.fixed.assistant_views": {
+    "en": "Assistant pane (focused): inbox, choose, chat, activity",
+    "de": "Assistenten-Fläche (fokussiert): Posteingang, Auswahl, Chat, Aktivität",
+    "es": "Panel del asistente (enfocado): bandeja, elegir, chat, actividad",
+    "fr": "Volet Assistant (actif) : réception, choix, chat, activité",
+    "pt": "Painel do assistente (em foco): caixa de entrada, escolher, chat, atividade",
+    "ja": "アシスタントパネル（フォーカス中）: 受信箱、選択、会話、アクティビティ",
+    "zh-CN": "助手面板（已聚焦）：收件箱、选择、聊天、活动",
+    "ko": "어시스턴트 패널(포커스): 받은편지함, 선택, 대화, 활동",
+    "vi": "Khung trợ lý (đang chọn): hộp thư, chọn, chat, hoạt động",
+    "hi": "सहायक पैनल (फ़ोकस में): इनबॉक्स, चुनें, चैट, गतिविधि"
+  },
+  "help.fixed.assistant_close": {
+    "en": "Assistant pane (focused): close and disconnect",
+    "de": "Assistenten-Fläche (fokussiert): schließen und trennen",
+    "es": "Panel del asistente (enfocado): cerrar y desconectar",
+    "fr": "Volet Assistant (actif) : fermer et déconnecter",
+    "pt": "Painel do assistente (em foco): fechar e desconectar",
+    "ja": "アシスタントパネル（フォーカス中）: 閉じて切断",
+    "zh-CN": "助手面板（已聚焦）：关闭并断开连接",
+    "ko": "어시스턴트 패널(포커스): 닫고 연결 끊기",
+    "vi": "Khung trợ lý (đang chọn): đóng và ngắt kết nối",
+    "hi": "सहायक पैनल (फ़ोकस में): बंद करें और डिस्कनेक्ट करें"
+  },
+  "help.fixed.assistant_switch": {
+    "en": "Assistant pane: focus by mouse",
+    "de": "Assistenten-Fläche: mit der Maus fokussieren",
+    "es": "Panel del asistente: enfocar con el ratón",
+    "fr": "Volet Assistant : activer à la souris",
+    "pt": "Painel do assistente: focar com o mouse",
+    "ja": "アシスタントパネル: マウスでフォーカス",
+    "zh-CN": "助手面板：用鼠标聚焦",
+    "ko": "어시스턴트 패널: 마우스로 포커스",
+    "vi": "Khung trợ lý: chọn bằng chuột",
+    "hi": "सहायक पैनल: माउस से फ़ोकस करें"
+  },
+  "help.fixed.assistant_switch_chords": {
+    "en": "Left click",
+    "de": "Linksklick",
+    "es": "Clic izquierdo",
+    "fr": "Clic gauche",
+    "pt": "Clique esquerdo",
+    "ja": "左クリック",
+    "zh-CN": "左键单击",
+    "ko": "왼쪽 클릭",
+    "vi": "Nhấp trái",
+    "hi": "बायाँ क्लिक"
   }
 }

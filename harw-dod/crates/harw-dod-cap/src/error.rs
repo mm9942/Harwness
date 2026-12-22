@@ -16,6 +16,11 @@
 //! fehlerhaft", obwohl der überwachte Baum in Ordnung war und der Parser das
 //! Problem hatte.
 //!
+//! Ein zweites Paar gehört ebenso auseinandergehalten:
+//! [`SensorError::NotPresent`] ist eine **belegte** Abwesenheit (die Hardware
+//! gibt es auf diesem Gerät nicht), [`SensorError::SourceUnavailable`] nur
+//! eine nicht erreichbare Quelle. Ohne Beleg gilt immer das zweite.
+//!
 //! `Display`, `Debug`, `std::error::Error` und die `From`-Konvertierung für
 //! `#[from]`-Varianten entstehen über `#[derive(harw_macros::HarwError)]`
 //! (Muster: `harw-plan/src/error.rs`). Kein `anyhow`, kein `thiserror`.
@@ -59,7 +64,7 @@ pub enum Permanence {
 /// **Inhaltsfrei:** kein Feldwert, kein Pfad, keine gelesene Zeile erscheint
 /// in einer dieser Varianten oder ihrer `Display`-Ausgabe. Ein Sensorfehler
 /// wird geloggt, und was geloggt wird, verlässt den Host — deshalb trägt
-/// keine Variante mehr Kontext, als zum Unterscheiden der fünf Fälle nötig
+/// keine Variante mehr Kontext, als zum Unterscheiden der sechs Fälle nötig
 /// ist.
 #[derive(Debug, HarwError)]
 pub enum SensorError {
@@ -75,6 +80,17 @@ pub enum SensorError {
     /// Zum Beispiel ein `/sys`-Pfad, den der laufende Kernel nicht anbietet.
     #[msg("sensor source is unavailable on this host")]
     SourceUnavailable,
+
+    /// Die Hardware dieses Sensors gibt es auf diesem Gerät nicht.
+    ///
+    /// Nur mit positivem Beleg: das Elternverzeichnis wurde vollständig
+    /// aufgelistet und enthält kein passendes Gerät (z. B. keine
+    /// Thermalzone in einer virtuellen Maschine). Nur Hardware-Sensoren
+    /// dürfen diese Variante liefern. Alles Unsichere — fehlende
+    /// Berechtigung, fehlendes oder unlesbares Elternverzeichnis — bleibt
+    /// [`Self::SourceUnavailable`] oder [`Self::Io`].
+    #[msg("sensor hardware is not present on this machine")]
+    NotPresent,
 
     /// Die Quelle existiert, hat aber nicht die erwartete Form.
     ///
@@ -138,6 +154,9 @@ impl SensorError {
     /// - [`Self::SourceUnavailable`] → `Permanent`: „unavailable on this
     ///   host“ beschreibt eine Eigenschaft der Hardware-/Kernel-Konfiguration
     ///   dieses Hosts, die sich innerhalb eines Sensor-Laufs nicht ändert.
+    /// - [`Self::NotPresent`] → `Permanent`: wer diesen Fall nicht gesondert
+    ///   behandelt, sieht ihn damit weiterhin als Fehler. Nur der Sentinel
+    ///   macht daraus für Hardware-Sensoren einen neutralen Zustand.
     /// - [`Self::MalformedSource`] → `Transient`: `/proc`- und `/sys`-Dateien
     ///   sind Momentaufnahmen; eine unerwartete Form kann eine flüchtige,
     ///   kernel-interne Inkonsistenz sein, die beim nächsten Poll verschwunden
@@ -165,7 +184,9 @@ impl SensorError {
     #[must_use]
     pub const fn permanence(&self) -> Permanence {
         match self {
-            Self::OutsideScope | Self::SourceUnavailable | Self::ToolFault => Permanence::Permanent,
+            Self::OutsideScope | Self::SourceUnavailable | Self::NotPresent | Self::ToolFault => {
+                Permanence::Permanent
+            }
             Self::MalformedSource | Self::Io(_) => Permanence::Transient,
         }
     }
@@ -189,6 +210,11 @@ mod tests {
             SensorError::SourceUnavailable.permanence(),
             Permanence::Permanent
         );
+    }
+
+    #[test]
+    fn test_permanence_not_present_is_permanent() {
+        assert_eq!(SensorError::NotPresent.permanence(), Permanence::Permanent);
     }
 
     #[test]
@@ -224,6 +250,14 @@ mod tests {
         assert_eq!(
             SensorError::SourceUnavailable.to_string(),
             "sensor source is unavailable on this host"
+        );
+    }
+
+    #[test]
+    fn test_not_present_display_is_exact_and_content_free() {
+        assert_eq!(
+            SensorError::NotPresent.to_string(),
+            "sensor hardware is not present on this machine"
         );
     }
 

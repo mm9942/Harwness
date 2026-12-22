@@ -81,6 +81,7 @@ impl AssistantMemoryProvider for Fleet {
             member,
             identity: Identity::from_member(member),
             send: None,
+            device_grant: Some((admission.grant_revision(), admission.expires_at())),
             processor: None,
             source_epoch: Some(admission.instance().coordinator.epoch),
             now: Timestamp::now(),
@@ -98,6 +99,7 @@ impl AssistantMemoryProvider for Fleet {
             member: member.clone(),
             record: record.clone(),
             snapshot,
+            device_grant: context.device_grant,
             deadline: reply.expires_at,
         };
         Ok((reply, Box::new(witness)))
@@ -105,9 +107,51 @@ impl AssistantMemoryProvider for Fleet {
 }
 
 pub(super) struct Snapshot {
-    scope: ContentDigest,
-    projects: Vec<project::Project>,
-    expiry: Timestamp,
+    pub(super) scope: ContentDigest,
+    pub(super) projects: Vec<project::Project>,
+    /// State of the store shared between assistants, if the reply shows it.
+    pub(super) shared: Option<ContentDigest>,
+    pub(super) expiry: Timestamp,
+}
+
+impl Enrollment {
+    /// A share can last until the device grant ends. Every reply keeps a
+    /// deadline of its own, also for older clients.
+    pub(super) fn deadline(
+        &self,
+        context: &Context<'_>,
+        until: Timestamp,
+    ) -> Result<Timestamp, HostError> {
+        Ok(self.expires_at.min(until).min(
+            context
+                .now
+                .checked_add(super::super::super::MAX_TTL)
+                .map_err(|_| unavailable())?,
+        ))
+    }
+
+    pub(super) fn reply(
+        &self,
+        context: &Context<'_>,
+        request: &AssistantMemoryRequest,
+        deadline: Timestamp,
+        partial: bool,
+        result: ResultView,
+    ) -> AssistantMemoryReply {
+        AssistantMemoryReply {
+            instance: request.instance.clone(),
+            definition: request.definition.clone(),
+            config_revision: request.config_revision,
+            grant_revision: request.grant_revision,
+            sharing_revision: self.revision,
+            checked_at: context.now,
+            expires_at: deadline,
+            access: self.access,
+            writable: self.access.writable(),
+            partial,
+            result,
+        }
+    }
 }
 
 pub(super) fn review(
@@ -132,7 +176,9 @@ pub(super) fn review(
     }
     recheck()?;
     let namespace = Namespace::new(record, context.member, Mode::Hosted)?;
-    let mut store = store::Store::existing(context.instance, &namespace, request.action.writes())?;
+    // An action on the shared spaces only reads this store.
+    let exclusive = request.action.writes() && !request.action.requires_spaces_v2();
+    let mut store = store::Store::existing(context.instance, &namespace, exclusive)?;
     let mut state = store.read()?;
     let mut enrollment = state
         .clients
@@ -152,11 +198,17 @@ pub(super) fn review(
     {
         return Err(HostError::Revoked);
     }
+    if let Request::Shared { action } = &request.action {
+        return enrollment.review_shared(context, until, request, action, digest(&state)?, || {
+            store.current()?;
+            recheck()
+        });
+    }
     let partial = enrollment.narrow_projects(&state, context, &request.action);
     if enrollment.spaces.is_empty() && enrollment.projects.is_empty() {
         return Err(HostError::Revoked);
     }
-    let mut deadline = enrollment.expires_at.min(until);
+    let mut deadline = enrollment.deadline(context, until)?;
     let (result, commit) = if request.action.writes() {
         enrollment.stage(context, &mut state, request, store.head(), &mut deadline)?
     } else {
@@ -165,19 +217,7 @@ pub(super) fn review(
             false,
         )
     };
-    let reply = AssistantMemoryReply {
-        instance: request.instance.clone(),
-        definition: request.definition.clone(),
-        config_revision: request.config_revision,
-        grant_revision: request.grant_revision,
-        sharing_revision: enrollment.revision,
-        checked_at: context.now,
-        expires_at: deadline,
-        access: enrollment.access,
-        writable: enrollment.access.writable(),
-        partial,
-        result,
-    };
+    let reply = enrollment.reply(context, request, deadline, partial, result);
     reply.validate_for(request).map_err(|_| unavailable())?;
     // A project on another search page is not a dependency of this frame.
     if let ResultView::Records { rows, .. } = &reply.result {
@@ -192,6 +232,7 @@ pub(super) fn review(
     let snapshot = Snapshot {
         scope: digest(&state)?,
         projects: enrollment.projects,
+        shared: None,
         expiry: enrollment.expires_at,
     };
     if commit {
@@ -211,6 +252,8 @@ struct Witness {
     member: VerifiedUserMembership,
     record: PersonalUiaRecord,
     snapshot: Snapshot,
+    /// The delivery guard rechecks this exact grant before each frame.
+    device_grant: Option<(NonZeroU64, Timestamp)>,
     deadline: Timestamp,
 }
 
@@ -228,6 +271,7 @@ impl AssistantNotebookWitness for Witness {
             member: &self.member,
             identity: Identity::from_member(&self.member),
             send: None,
+            device_grant: self.device_grant,
             processor: None,
             source_epoch: Some(self.source.instance.coordinator.epoch),
             now: Timestamp::now(),
@@ -267,6 +311,27 @@ pub(super) fn release(
         .iter()
         .any(|pin| !pin.current(&state, context, snapshot.expiry))
     {
+        return Err(PortError::Revoked);
+    }
+    // Keep the second store locked for reading until the frame is out.
+    let remote = crate::session_serve_remote::remote_state_dir(context.home);
+    let root = snapshot
+        .shared
+        .map(|_| shared::root(&remote.map_err(|_| HostError::Revoked)?))
+        .transpose()
+        .map_err(|_| PortError::Revoked)?;
+    let shared_namespace =
+        Namespace::shared(context.catalog, context.member).map_err(|_| PortError::Revoked)?;
+    let assistants = root
+        .as_ref()
+        .map(|root| {
+            let mut store = store::Store::open(root, &shared_namespace, false)?;
+            let current = digest(&store.read()?)?;
+            Ok::<_, HostError>((store, current))
+        })
+        .transpose()
+        .map_err(|_| PortError::Revoked)?;
+    if assistants.as_ref().map(|(_, current)| *current) != snapshot.shared {
         return Err(PortError::Revoked);
     }
     store.current().map_err(|_| PortError::Revoked)?;

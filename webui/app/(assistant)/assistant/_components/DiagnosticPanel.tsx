@@ -1,8 +1,11 @@
 "use client";
 
-import { useState, type JSX } from "react";
+import { useState, type JSX, type ReactNode } from "react";
 
-import { stages, type Diagnostics, type Inspection, type Operation, type Target } from "@/lib/diagnostics";
+import {
+  approvals, features, owners, presences, providers, reachable, sessionStates, stages,
+  type Counts, type Diagnostics, type Inspection, type Observed, type Operation, type SessionDetail, type Target,
+} from "@/lib/diagnostics";
 import { CodeForm } from "./CodeForm";
 import type { Run } from "./useAssistant";
 
@@ -32,15 +35,18 @@ export function DiagnosticPanel({ data, ...props }: Props & { data: Diagnostics 
           Nachrichten und Protokolltexte bleiben auf dem Gerät.</p>
         <ul className="assistant-list">
           {endpoints.map(endpoint => <li key={endpoint.key}>
-            <button disabled={busy} onClick={() => void run({
+            <button disabled={busy || !reachable(endpoint)} onClick={() => void run({
               action: "endpoint", target: endpoint.key, operation: { op: "select" },
             })}>
               <strong><bdi>{endpoint.node}</bdi></strong>
               <span>{endpoint.seconds} s</span>
-              <small>{kinds[endpoint.kind]} · {domains[endpoint.domain]} · {endpoint.capture ? "Erfassung möglich" : "Nur Ansicht"}</small>
+              <small>{kinds[endpoint.kind]} · {domains[endpoint.domain]} · {!reachable(endpoint) ? "Nur Status, derzeit nicht abrufbar"
+                : endpoint.capture ? "Erfassung möglich" : "Nur Ansicht"}</small>
             </button>
+            <Verified row={endpoint} />
           </li>)}
         </ul>
+        {data.truncated && <p>Es gibt weitere Geräte, die hier nicht angezeigt werden können.</p>}
         {!endpoints.length && <p>Derzeit ist kein Gerät freigegeben.</p>}
         {invitation ? <aside>
           <p>Auf Android die Diagnose öffnen, diesen Code eingeben und das Gerät prüfen.</p>
@@ -49,6 +55,71 @@ export function DiagnosticPanel({ data, ...props }: Props & { data: Diagnostics 
         </aside> : <button disabled={busy} onClick={() => void run({ action: "invite_endpoint" })}>Android einladen</button>}
       </>}
     </section>
+  );
+}
+
+function Verified({ row }: { row: Target }): JSX.Element | null {
+  const { presence, observed, identity } = row;
+  if (presence == null || observed == null || identity == null) return null;
+  const time = new Date(Number(observed));
+  return (
+    <p>
+      {presences[presence]} · Zuletzt bestätigt{" "}
+      <time dateTime={time.toISOString()}>{time.toLocaleString("de-DE", { dateStyle: "short", timeStyle: "medium" })}</time>
+      {identity.device !== null && <> · Gerät <bdi>{identity.device}</bdi></>}
+      {" "}· Mandant <bdi>{identity.tenant}</bdi> · Inhaber <bdi>{identity.owner}</bdi> · Aussteller <bdi>{identity.issuer}</bdi>
+      {" "}· Protokoll {identity.protocol}{!!identity.features.length && <> · Unterstützt {identity.features.map(name => features[name]).join(", ")}</>}
+    </p>
+  );
+}
+
+const certainties = { known: "", unknown: "", partial: " (unvollständig)", stale: " (veraltet)" } as const;
+
+function ago(age: string): string {
+  return "vor " + (BigInt(age) / BigInt(1000)).toString() + " s";
+}
+
+function counted(value: Counts): string {
+  return `${value.running} laufen, ${value.waiting} warten, ${value.done} fertig, ${value.failed} fehlgeschlagen`;
+}
+
+function Fact<T>({ name, fact, none, show }: {
+  name: string; fact: Observed<T>; none?: string; show: (value: T) => ReactNode;
+}): JSX.Element {
+  const value = fact.value === null ? none ?? "Unbekannt" : show(fact.value);
+  return (
+    <div>
+      <dt>{name}</dt>
+      <dd>{fact.certainty === "unknown" ? "Unbekannt" : <>
+        {value}{certainties[fact.certainty]}
+        {fact.age !== null && fact.age !== "0" && <> · {ago(fact.age)}</>}
+      </>}</dd>
+    </div>
+  );
+}
+
+function SessionFacts({ id, age, detail }: { id: string; age: string | null; detail: SessionDetail }): JSX.Element {
+  const time = new Date(Number(detail.observed));
+  return (
+    <dl className="assistant-facts">
+      <div><dt>{owners[detail.owner]}</dt><dd><bdi>{id}</bdi></dd></div>
+      <Fact name="Zustand" fact={detail.state} show={value =>
+        sessionStates[value.state] + (value.depth === undefined ? "" : ` (${value.depth})`)} />
+      <Fact name="Schritt" fact={detail.stage} show={value => stages[value]} />
+      <Fact name="Freigabe" fact={detail.approval} none="Keine"
+        show={value => <>{approvals[value.kind]} · <bdi>{value.id}</bdi></>} />
+      <Fact name="Modellanfrage" fact={detail.request} show={value => stages[value]} />
+      <Fact name="Modelldienst" fact={detail.provider} show={value => providers[value]} />
+      <Fact name="Agenten" fact={detail.workers} show={counted} />
+      <Fact name="Aufträge" fact={detail.jobs} show={counted} />
+      <Fact name="Verbindung" fact={detail.attached}
+        show={value => value ? "Ein Client ist verbunden" : "Kein Client ist verbunden"} />
+      <div>
+        <dt>Gelesen</dt>
+        <dd><time dateTime={time.toISOString()}>{time.toLocaleString("de-DE", { dateStyle: "short", timeStyle: "medium" })}</time>
+          {" "}· Letztes Ereignis {age === null ? "unbekannt" : ago(age)}</dd>
+      </div>
+    </dl>
   );
 }
 
@@ -66,6 +137,7 @@ function Observation({ host, row, view, run, busy }: Props & { row: Target; view
         <span>{kinds[row.kind]} · {domains[row.domain]} · Noch {row.seconds} s</span>
         <button disabled={busy} onClick={() => send({ op: "status" })}>Status lesen</button>
       </div>
+      <Verified row={row} />
       {status && <p>{status.captures} Erfassungen · {status.subscriptions} Abos
         {status.age !== null && <> · Bei Abfrage letztes Ereignis vor {status.age} ms</>}</p>}
       {view.state && <p role="alert">{states[view.state]}</p>}
@@ -112,9 +184,11 @@ function Observation({ host, row, view, run, busy }: Props & { row: Target; view
           <input required autoComplete="off" maxLength={128} value={session} onChange={e => edit(e.target.value)} />
         </label>
         <button disabled={busy || !session} type="submit">Zustand lesen</button>
-        {view.session && <p><bdi>{view.session.id}</bdi> · {view.session.state}
+        {view.session && !view.session.detail && <p><bdi>{view.session.id}</bdi> · {view.session.state}
           {view.session.age !== null && <> · Letztes Ereignis vor {view.session.age} ms</>}</p>}
       </form>}
+      {row.kind === "server" && view.session?.detail
+        && <SessionFacts id={view.session.id} age={view.session.age} detail={view.session.detail} />}
     </>
   );
 }

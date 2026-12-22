@@ -1,5 +1,10 @@
 package dev.harw.mobile
 
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
+import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -11,6 +16,7 @@ import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.Domain
 import uniffi.harw_mobile_ffi.MobileEndpoint
 import uniffi.harw_mobile_ffi.MobileEndpointActivity
+import uniffi.harw_mobile_ffi.MobileEndpointPresence
 import uniffi.harw_mobile_ffi.MobileEndpointReview
 import uniffi.harw_mobile_ffi.MobileEndpointVisit
 
@@ -24,6 +30,29 @@ internal data class EndpointDisclosure(
 
 internal fun endpointInvitation(text: String): ULong? =
     text.takeIf { it.length == 16 && !it.startsWith('0') && it.all { c -> c in '0'..'9' } }?.toULongOrNull()
+
+/** Sharing deadlines in minutes. The longest equals the lease limit that Rust
+ * enforces independently (harw_protocol::endpoint::MAX_LEASE_SECS, 600 s). */
+internal val EndpointShareMinutes = listOf(1, 2, 5, 10)
+internal const val DefaultEndpointShareMinutes = 10
+
+/** Null for anything not offered, so an unexpected value never widens a grant. */
+internal fun endpointShareSeconds(minutes: Int): UShort? =
+    minutes.takeIf { it in EndpointShareMinutes }?.let { (it * 60).toUShort() }
+
+/** Local end time if sharing started at [nowMs]. Rust times the actual lease. */
+internal fun endpointShareEnd(minutes: Int, nowMs: Long, locale: Locale, zone: ZoneId): String =
+    DateTimeFormatter.ofLocalizedTime(FormatStyle.MEDIUM).withLocale(locale).withZone(zone)
+        .format(Instant.ofEpochMilli(nowMs).plusSeconds(minutes * 60L))
+
+/** Observation time on the server clock. Never an age against the local clock. */
+internal fun endpointObservedTime(ms: ULong, locale: Locale, zone: ZoneId): String =
+    DateTimeFormatter.ofLocalizedTime(FormatStyle.MEDIUM).withLocale(locale).withZone(zone)
+        .format(Instant.ofEpochMilli(ms.coerceAtMost(Long.MAX_VALUE.toULong()).toLong()))
+
+/** A server without presence lists live grants only, so its rows stay usable. */
+internal val MobileEndpoint.readable: Boolean
+    get() = presence == null || presence == MobileEndpointPresence.REACHABLE
 
 internal fun WorkspaceState.endpointAnchor() = PinnedOnionAnchor.of(this)?.takeUnless { stopping }
 
@@ -70,15 +99,33 @@ internal class EndpointAccess(
         closeViewer(active)
     }
 
+    /** Ends running recordings only. Live views and the share stay. */
+    fun stopCaptures() {
+        sharing?.stopCaptures()
+    }
+
     fun stopAll() {
         generation = Any()
         stopSharing()
         visits.toList().forEach(::closeViewer)
     }
 
-    private fun retire(visit: MobileEndpointVisit) {
+    /** Leaving the foreground. A share ends as suspended and is not resumable.
+     * Safe to repeat, because the dialog and the Activity both observe a pause. */
+    fun suspendAll() {
+        generation = Any()
+        val active = sharing
+        sharing = null
+        mutableDisclosure.value = null
+        if (active != null && visits.remove(active)) end(active) { it.pause() }
+        visits.toList().forEach(::closeViewer)
+    }
+
+    private fun retire(visit: MobileEndpointVisit) = end(visit) { it.retire() }
+
+    private inline fun end(visit: MobileEndpointVisit, leave: (MobileEndpointVisit) -> Unit) {
         try {
-            visit.retire()
+            leave(visit)
         } finally {
             visit.close()
         }
@@ -86,12 +133,17 @@ internal class EndpointAccess(
 
     suspend fun share(
         visit: MobileEndpointVisit, anchor: PinnedOnionAnchor,
-        reviewer: MobileEndpointReview, domain: Domain, allowCapture: Boolean,
+        reviewer: MobileEndpointReview, domain: Domain,
+        allowSubscribe: Boolean, allowCapture: Boolean, minutes: Int,
     ): Boolean {
+        val seconds = endpointShareSeconds(minutes) ?: return false
         if (!current(visit, anchor) || sharing != null) return false
         var retained = false
         try {
-            visit.share(reviewer.reviewId, domain, allowCapture, 600u.toUShort())
+            visit.share(
+                reviewId = reviewer.reviewId, domain = domain, allowCapture = allowCapture,
+                durationSecs = seconds, allowSubscribe = allowSubscribe,
+            )
             currentCoroutineContext().ensureActive()
             if (!current(visit, anchor) || sharing != null) return false
             val first = visit.activity() ?: return false
@@ -123,8 +175,9 @@ internal class EndpointAccess(
 internal class EndpointCaptureReceipts {
     private class Receipt(val endpoint: MobileEndpoint, val id: ULong, val started: Long)
     private val pending = ArrayList<Receipt>()
+    // Every refresh moves the remaining and the observation time.
     private fun same(a: MobileEndpoint, b: MobileEndpoint) =
-        a.copy(remainingSecs = b.remainingSecs) == b
+        a.copy(remainingSecs = b.remainingSecs, observedAtMs = b.observedAtMs) == b
 
     fun id(endpoint: MobileEndpoint, now: Long): ULong? {
         pending.removeAll { now < it.started || now - it.started > 600_000L }

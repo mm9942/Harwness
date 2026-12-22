@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="personal_uia_settings_hub">Choisir une UIA sur cet appareil ou sur un serveur. Vérifier le modèle du serveur et son effort de raisonnement.</string>
     <string name="personal_uia_settings_title">Modèle du serveur et effort de raisonnement</string>
     <string name="personal_uia_settings_applied">Changement de modèle confirmé. Rouvrez cette UIA pour utiliser ses nouveaux réglages.</string>
     <string name="personal_uia_settings_unsupported">Ce coordinateur ne prend pas en charge les réglages du modèle.</string>

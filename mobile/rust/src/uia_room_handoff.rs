@@ -9,7 +9,9 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::uia_room_store::{RoomId, RoomLog, RoomVault};
-use crate::uia_room_vault::{SealedRoomVault, UnwrappedMaterial, VaultError};
+use crate::uia_room_vault::{
+    BookEntry, BookError, SealedRoomVault, UiaBook, UnwrappedMaterial, VaultError,
+};
 
 const FORMAT: u8 = 1;
 const VERIFIER_BYTES: usize = 1952; // FIPS 204 ML-DSA-65.
@@ -241,6 +243,51 @@ impl Drop for BorrowedSecretFrame<'_> {
 /// Scoped native read/append only. It cannot create a missing pre-enrolled room.
 pub(crate) struct AuthenticatedRoomLease {
     store: SealedRoomVault,
+}
+
+/// Rooms and books of the phone UIAs in the same unlocked vault. Only
+/// `create_sibling_room` and `create_book` write something new, and only when
+/// the enrollment owner has proved that nothing is there yet.
+impl AuthenticatedRoomLease {
+    pub(crate) fn require_active(&self) -> Result<(), VaultError> {
+        self.store.require_active()
+    }
+
+    /// Lease for another room under the same unlock. The room may be missing.
+    pub(crate) fn sibling(&self, id: RoomId) -> Result<Self, VaultError> {
+        Ok(Self {
+            store: self.store.sibling(id)?,
+        })
+    }
+
+    /// This lease's own room, or `None` if it was never written.
+    pub(crate) fn existing(&self) -> Result<Option<RoomLog>, VaultError> {
+        self.store.load_existing(self.store.id())
+    }
+
+    pub(crate) fn create_sibling_room(&self) -> Result<bool, VaultError> {
+        self.store.create_sibling_room()
+    }
+
+    pub(crate) fn read_book(&self) -> Result<Option<UiaBook>, VaultError> {
+        self.store.read_book()
+    }
+
+    pub(crate) fn create_book(&self) -> Result<UiaBook, VaultError> {
+        self.store.create_book()
+    }
+
+    pub(crate) fn replace_entries(
+        &self,
+        expected_revision: u64,
+        entries: Vec<BookEntry>,
+    ) -> Result<UiaBook, BookError> {
+        self.store.replace_entries(expected_revision, entries)
+    }
+
+    pub(crate) fn raise_book_segments(&self, expected_segments: u32) -> Result<UiaBook, BookError> {
+        self.store.raise_book_segments(expected_segments)
+    }
 }
 
 #[cfg(feature = "vault-uia-chat")]
@@ -509,6 +556,32 @@ mod tests {
             open_room(&*lease, &fixture.id),
             Err(RoomFailure::Vault(RoomHandoffError::RecoveryRequired))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn sibling_lease_never_creates_its_missing_room_on_load() -> TestResult {
+        let fixture = Fixture::new()?;
+        drop(fixture.provision());
+        let owner = UiaRoomHandoff::from_enrollment(Some(fixture.enrollment())).expect("owner");
+        let lease = owner
+            .accept_authenticated_frame(&owner.reserve().expect("admit"), &mut fixture.frame()[..])
+            .expect("lease");
+        let files = std::fs::read_dir(fixture.dir.path())?.count();
+        let id = RoomId::for_uia(&fixture.id, "reader", 0).expect("derived room");
+        let sibling = lease.sibling(id.clone()).expect("sibling lease");
+        assert!(matches!(
+            sibling.load(&id),
+            Err(RoomHandoffError::RecoveryRequired)
+        ));
+        assert!(matches!(
+            open_room(&sibling, &id),
+            Err(RoomFailure::Vault(RoomHandoffError::RecoveryRequired))
+        ));
+        assert!(matches!(sibling.existing(), Ok(None)));
+        assert_eq!(std::fs::read_dir(fixture.dir.path())?.count(), files);
+        owner.revoke();
+        assert!(matches!(sibling.existing(), Err(VaultError::Locked)));
         Ok(())
     }
 

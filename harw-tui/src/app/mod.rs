@@ -93,6 +93,7 @@
 //! ```
 
 mod agent_event_state;
+pub(crate) mod assistant_pane;
 mod composer;
 mod composition;
 mod conversation_state;
@@ -1008,6 +1009,9 @@ pub struct ChatApp {
     /// Optionale Plan-/Ziel-Dienste der Composition-Root für [`PlanGraphCell`]
     /// und [`GoalCell`]; `None` degradiert beide zu Systemzeilen.
     plan_services: Option<TuiPlanServices>,
+    /// The personal Assistant beside this chat; its own composer and driver
+    /// (see [`assistant_pane`]).
+    pub(crate) assistant: assistant_pane::AssistantPane,
     /// Terminal windows are independent of every chat composer and overlay.
     #[cfg(all(unix, feature = "onion-terminal"))]
     pub(crate) terminal_workspace: Option<RefCell<remote_terminal::Workspace>>,
@@ -1071,6 +1075,8 @@ impl std::fmt::Debug for ChatApp {
                 &self.session_ui.pending_quit.is_some(),
             )
             .field("hard_quit_requested", &self.session_ui.hard_quit_requested)
+            // Never its content: it belongs to another private conversation.
+            .field("assistant_open", &self.assistant.is_open())
             .finish()
     }
 }
@@ -2553,10 +2559,7 @@ pub(crate) struct QuitArm {
     at: Instant,
 }
 
-#[cfg(all(
-    unix,
-    any(feature = "onion-terminal", feature = "onion-operator-command")
-))]
+/// A window of the session chat waits for the user.
 fn chat_modal_active(app: &ChatApp) -> bool {
     app.session_ui.overlay.is_some()
         || app.approval.sudo.is_open()
@@ -2589,6 +2592,41 @@ fn route_pinned_command(app: &mut ChatApp, line: &str) -> bool {
     true
 }
 
+/// Handles `/assistant [close]` at the composer boundary, before input
+/// history, the generic slash pipeline, or any chat submission. A line that
+/// carries more text than the command stays an ordinary message.
+fn route_assistant_command(app: &mut ChatApp, line: &str) -> bool {
+    let line = line.trim();
+    let Some(argument) = line.strip_prefix("/assistant") else {
+        return false;
+    };
+    if line.contains('\n')
+        || !(argument.is_empty() || argument.starts_with(char::is_whitespace))
+        || assistant_pane::hidden(app)
+    {
+        return false;
+    }
+    app.interaction.input.clear();
+    app.interaction.command_popup = None;
+    app.interaction.mention_popup = None;
+    // Some callers run outside the language scope of the key routing.
+    crate::i18n::with_language(app.language, || match argument.trim() {
+        "" => {
+            app.assistant.open();
+            assistant_pane::changed(app);
+        }
+        "close" => {
+            app.assistant.close();
+            assistant_pane::changed(app);
+        }
+        _ => app.push_line(
+            Role::System,
+            tr("commands.assistant.usage", "Usage: /assistant [close]"),
+        ),
+    });
+    true
+}
+
 fn deferred_chat_input_allowed(app: &ChatApp) -> bool {
     #[cfg(all(unix, feature = "onion-terminal"))]
     if let Some(workspace) = app.terminal_workspace.as_ref() {
@@ -2601,6 +2639,7 @@ fn deferred_chat_input_allowed(app: &ChatApp) -> bool {
 /// Applies the TTY owner's focus before chat scroll, prompts, or composer.
 /// A consumed event carries whether the viewport needs a redraw.
 fn route_workspace_input(app: &mut ChatApp, input: QueuedTuiEvent) -> Result<TuiEvent, bool> {
+    let fresh = input.captured_at.is_some();
     #[cfg(all(unix, feature = "onion-terminal"))]
     if let Some(workspace) = app.terminal_workspace.as_ref()
         && !matches!(&input.event, TuiEvent::Draw)
@@ -2617,8 +2656,9 @@ fn route_workspace_input(app: &mut ChatApp, input: QueuedTuiEvent) -> Result<Tui
             return Err(true);
         }
     }
-    let _ = app;
-    Ok(input.event)
+    crate::i18n::with_language(app.language, || {
+        assistant_pane::route(app, input.event, fresh)
+    })
 }
 
 /// Betreibt den asynchronen `tokio::select!`-Event-Loop bis zum Verlassen.
@@ -2717,6 +2757,8 @@ pub(crate) async fn run_loop(
     // Runde 6, Teil B: ein fertiger `!`-Befehl weckt die Schleife.
     app.operator_shell.set_waker(frame_req.clone());
     app.remote_workspace.set_waker(frame_req.clone());
+    // Antworten und Fristen der Assistenten-Fläche wecken die Schleife.
+    app.assistant.set_waker(frame_req.clone());
     // PL-97 D5: ein fertiger DoD-Markenabruf weckt die Schleife.
     app.monitoring.dod_mark_waker = Some(frame_req.clone());
     // Hochformat: Zellproportion für die quadratischen Mission-Fenster.
@@ -2990,6 +3032,10 @@ pub(crate) async fn run_loop(
                             }
                         }
                         HarwEvent::Command(raw) => {
+                            if route_assistant_command(app, &raw) {
+                                frame_req.schedule_frame();
+                                continue;
+                            }
                             if let Some(request) = resume_request(&raw) {
                                 return Ok(request);
                             }
@@ -5678,6 +5724,9 @@ fn defer_busy_command(app: &mut ChatApp, raw: String) {
 /// Änderung nur im Controller vor, angewendet wird sie an der nächsten
 /// Turn-Grenze.
 fn route_busy_command(app: &mut ChatApp, raw: String) -> BusyKeyOutcome {
+    if route_assistant_command(app, &raw) {
+        return BusyKeyOutcome::Redraw;
+    }
     // Runde 6, Teil B: `!`/`!!` läuft sofort (immediate) auf dem Host, nie
     // hinter dem Turn; das Ergebnis wird erst nach dem Ende eingereiht.
     if operator_shell::intercept(app, &raw) {
@@ -5785,6 +5834,9 @@ fn queue_busy_key(app: &mut ChatApp, key: KeyEvent) -> BusyKeyOutcome {
         InputAction::Submit(text) => {
             #[cfg(all(unix, feature = "onion-operator-command"))]
             if route_pinned_command(app, &text) {
+                return BusyKeyOutcome::Redraw;
+            }
+            if route_assistant_command(app, &text) {
                 return BusyKeyOutcome::Redraw;
             }
             app.remember_input(&text);

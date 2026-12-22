@@ -127,6 +127,12 @@ fn ensure_home_with_profile(home: &Path, profile: &str) -> HomeResult<Scaffolded
 
     write_bundle(home, &mut report)?;
 
+    // Isolierte Projekte auch in einem später angelegten Profil schützen. Ohne
+    // isoliertes Projekt oder mit beschädigter Registry passiert hier nichts.
+    let protected = crate::project_memory::protect_profile(home, profile)
+        .map_err(|error| error.into_home_error(home))?;
+    report.written_files.extend(protected);
+
     Ok(report)
 }
 
@@ -398,6 +404,28 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&home).map_err(ctx("remove temporary scaffold"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_later_profile_is_protected_and_a_damaged_registry_does_not_block() -> TestResult {
+        let world = crate::project_registry::tests::World::new()?;
+        let folder = world.folder("garden")?;
+        world.isolate(&folder)?;
+
+        let first = ensure_home_with_profile(&world.home, "later")?;
+        let settings = world
+            .home
+            .join("profiles/later/projects")
+            .join(crate::project::project_key(&folder))
+            .join("settings.toml");
+        assert!(first.written_files.contains(&settings));
+        assert!(settings.is_file());
+        let second = ensure_home_with_profile(&world.home, "later")?;
+        assert!(second.written_files.is_empty());
+
+        std::fs::write(paths::project_registry_path(&world.home), "damaged")?;
+        ensure_home_with_profile(&world.home, "another")?;
         Ok(())
     }
 

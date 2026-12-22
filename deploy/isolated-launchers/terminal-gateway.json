@@ -1,0 +1,16 @@
+{
+  "execution_scope": "isolated",
+  "node": null,
+  "state_dir": "/var/lib/harw-isolated-launchers/terminal-gateway",
+  "state_dir_identity": null,
+  "grant_file": "/etc/harw-isolated-launchers/terminal-grants.json",
+  "limits": {},
+  "profiles": [
+    {
+      "id": "isolated-shell",
+      "account": "harw-isolated-terminal",
+      "launcher_uid": null,
+      "socket": "/run/harw-isolated-terminal/launcher.sock"
+    }
+  ]
+}

@@ -1,11 +1,16 @@
 package dev.harw.mobile
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -13,14 +18,23 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.dp
 import uniffi.harw_mobile_ffi.MobileMemoryAccess
 import uniffi.harw_mobile_ffi.MobileMemoryRight as Right
 import uniffi.harw_mobile_ffi.MobileMemoryRow
 import uniffi.harw_mobile_ffi.MobileMemorySource
 import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerCommand as Command
 import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerResult as Outcome
+import uniffi.harw_mobile_ffi.MobileSharedMemoryGrant
+import uniffi.harw_mobile_ffi.MobileSharedMemoryPurpose as SharedPurpose
+import uniffi.harw_mobile_ffi.MobileSharedMemoryRecipient
+import uniffi.harw_mobile_ffi.MobileSharedMemoryRecord
+import uniffi.harw_mobile_ffi.MobileSharedMemoryRight as SharedRight
+import uniffi.harw_mobile_ffi.MobileSharedMemoryState as SharedState
 
 private val factId = Regex("[a-z0-9][a-z0-9-]{0,59}")
 internal fun validMemoryId(value: String) = factId.matches(value)
@@ -109,6 +123,9 @@ internal fun MemorySources(result: Outcome.Sources, actions: OwnerActions) {
     }
     Text(memoryRights(result.access))
     if (!result.access.view) Text(stringResource(R.string.memory_text_hidden))
+    if (result.access.share) OutlinedButton(enabled = !changed, onClick = {
+        actions.load(Command.SharedMemory)
+    }) { Text(stringResource(R.string.shared_memory_title)) }
     OutlinedTextField(
         value = query, onValueChange = { query = it }, singleLine = true,
         modifier = Modifier.fillMaxWidth(), enabled = !changed,
@@ -237,14 +254,14 @@ private fun MemoryDetails(
         return
     }
     listOf(
-        Triple(Right.Read, R.string.memory_read, row.readRevision),
-        Triple(Right.Inference, R.string.memory_inference, row.inferenceRevision),
-        Triple(Right.Outreach, R.string.memory_outreach, row.outreachRevision),
+        Triple(Right.READ, R.string.memory_read, row.readRevision),
+        Triple(Right.INFERENCE, R.string.memory_inference, row.inferenceRevision),
+        Triple(Right.OUTREACH, R.string.memory_outreach, row.outreachRevision),
     ).forEach { (right, title, revision) ->
         val label = stringResource(title)
         val status = when {
             revision == null -> stringResource(R.string.memory_inactive)
-            right == Right.Inference && !row.inference || right == Right.Outreach && !row.outreach ->
+            right == Right.INFERENCE && !row.inference || right == Right.OUTREACH && !row.outreach ->
                 stringResource(R.string.memory_inactive_revision, revision.toString())
             else -> stringResource(R.string.uia_permission_revision, revision.toString())
         }
@@ -263,4 +280,241 @@ private fun MemoryDetails(
         }) { Text(stringResource(R.string.memory_forget)) }
     }
     if (back != null) TextButton(onClick = back) { Text(stringResource(R.string.common_back)) }
+}
+
+private val sharedDays = listOf(1, 7, 30, 90)
+
+private fun sharedRightLabel(right: SharedRight) = when (right) {
+    SharedRight.READ -> R.string.shared_memory_read
+    SharedRight.WRITE -> R.string.shared_memory_write
+}
+
+/** Neither right implies the other. State the limit wherever one is chosen. */
+private fun sharedRightHint(right: SharedRight) = when (right) {
+    SharedRight.READ -> R.string.shared_memory_read_only_hint
+    SharedRight.WRITE -> R.string.shared_memory_write_only_hint
+}
+
+private fun sharedPurposeLabel(purpose: SharedPurpose) = when (purpose) {
+    SharedPurpose.CONVERSATION -> R.string.shared_memory_purpose_conversation
+    SharedPurpose.LESSONS -> R.string.shared_memory_purpose_lessons
+}
+
+private fun sharedStateLabel(state: SharedState) = when (state) {
+    SharedState.ACTIVE -> R.string.shared_memory_active
+    SharedState.EXPIRED -> R.string.shared_memory_expired
+    SharedState.PAUSED -> R.string.shared_memory_paused
+    SharedState.UNAVAILABLE -> R.string.shared_memory_unavailable
+    SharedState.MODEL_CHANGED -> R.string.shared_memory_model_changed
+}
+
+@Composable
+private fun sharedTerms(
+    instance: String, right: SharedRight, purpose: SharedPurpose, expiresAt: String?,
+    provider: String?, model: String?,
+): String {
+    val lines = mutableListOf(
+        stringResource(R.string.shared_memory_recipient, instance),
+        stringResource(sharedRightLabel(right)),
+        stringResource(R.string.shared_memory_purpose, stringResource(sharedPurposeLabel(purpose))),
+    )
+    if (right == SharedRight.READ) lines.add(
+        if (provider == null || model == null) stringResource(R.string.shared_memory_route_unknown)
+        else stringResource(R.string.shared_memory_route, provider, model),
+    )
+    lines.add(
+        if (expiresAt == null) stringResource(R.string.shared_memory_no_end)
+        else stringResource(R.string.shared_memory_expires, personalUiaTimestamp(expiresAt)),
+    )
+    return lines.joinToString("\n")
+}
+
+@Composable
+private fun sharedRecords(records: List<MobileSharedMemoryRecord>): String {
+    if (records.isEmpty()) return stringResource(R.string.shared_memory_records_none)
+    val lines = records.map { row ->
+        stringResource(R.string.shared_memory_record, row.fact, row.revision.toString()) + "\n" +
+            stringResource(R.string.shared_memory_author, row.author,
+                stringResource(sharedPurposeLabel(row.purpose)), personalUiaTimestamp(row.updated))
+    }
+    return lines.joinToString("\n")
+}
+
+@Composable
+private fun SharedChoice(label: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth()
+            .selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
+            .padding(vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected = selected, onClick = null, enabled = enabled)
+        Text(label)
+    }
+}
+
+/** Nothing is preselected. The host resolves the recipient and the end again. */
+@Composable
+private fun ShareEditor(
+    space: String, index: UInt, recipients: List<MobileSharedMemoryRecipient>, actions: OwnerActions,
+    back: () -> Unit,
+) {
+    var recipient by remember { mutableStateOf<Int?>(null) }
+    var right by remember { mutableStateOf<SharedRight?>(null) }
+    var use by remember { mutableStateOf<SharedPurpose?>(null) }
+    var days by remember { mutableStateOf<Int?>(null) }
+    var unlimited by remember { mutableStateOf(false) }
+    Text(stringResource(R.string.shared_memory_grant, space), style = MaterialTheme.typography.titleSmall)
+    recipients.forEachIndexed { position, row ->
+        val label = if (row.active) row.instance else stringResource(R.string.shared_memory_recipient_inactive, row.instance)
+        SharedChoice(label, recipient == position, actions.canChange && row.active) {
+            recipient = position
+            actions.changed(true)
+        }
+    }
+    HorizontalDivider()
+    val target = recipient
+    // A read right names the exact model that processes the entries.
+    val unrouted = target != null && recipients[target].let { it.provider == null || it.model == null }
+    if (unrouted) Text(stringResource(R.string.shared_memory_route_unknown))
+    SharedRight.entries.forEach { item ->
+        val label = stringResource(sharedRightLabel(item)) + "\n" + stringResource(sharedRightHint(item))
+        SharedChoice(label, right == item, actions.canChange && (item == SharedRight.WRITE || !unrouted)) {
+            right = item
+            actions.changed(true)
+        }
+    }
+    // Reading always serves conversation. Only writing has a second purpose.
+    if (right == SharedRight.READ) {
+        Text(stringResource(R.string.shared_memory_purpose, stringResource(R.string.shared_memory_purpose_conversation)))
+    }
+    if (right == SharedRight.WRITE) SharedPurpose.entries.forEach { item ->
+        val label = stringResource(R.string.shared_memory_purpose, stringResource(sharedPurposeLabel(item)))
+        SharedChoice(label, use == item, actions.canChange) {
+            use = item
+            actions.changed(true)
+        }
+    }
+    HorizontalDivider()
+    sharedDays.forEach { count ->
+        SharedChoice(stringResource(R.string.shared_memory_days, count.toString()), days == count, actions.canChange) {
+            days = count
+            unlimited = false
+            actions.changed(true)
+        }
+    }
+    SharedChoice(stringResource(R.string.shared_memory_no_end), unlimited, actions.canChange) {
+        days = null
+        unlimited = true
+        actions.changed(true)
+    }
+    val chosen = right
+    val purpose = if (chosen == SharedRight.READ) SharedPurpose.CONVERSATION else use
+    val duration = days
+    val complete = (unlimited || duration != null) && (chosen == SharedRight.WRITE || !unrouted)
+    OutlinedButton(
+        enabled = actions.canChange && complete && target != null && chosen != null && purpose != null,
+        onClick = {
+            if (complete && target != null && chosen != null && purpose != null) {
+                actions.load(Command.PreviewSharedGrant(index, target.toUInt(), chosen, purpose, duration?.toUShort()))
+            }
+        },
+    ) { Text(stringResource(R.string.owner_preview)) }
+    TextButton(onClick = back) { Text(stringResource(R.string.uia_notes_discard)) }
+}
+
+@Composable
+internal fun SharedMemoryView(result: Outcome.SharedMemory, actions: OwnerActions) {
+    var sharing by remember { mutableStateOf<Int?>(null) }
+    var id by remember { mutableStateOf("") }
+    val target = sharing
+    if (target != null) {
+        ShareEditor(result.spaces[target].space, target.toUInt(), result.recipients, actions) {
+            actions.changed(false)
+            sharing = null
+        }
+        return
+    }
+    Text(stringResource(R.string.shared_memory_title), style = MaterialTheme.typography.titleMedium)
+    Text(stringResource(R.string.shared_memory_intro))
+    if (result.spaces.isEmpty()) Text(stringResource(R.string.shared_memory_empty))
+    else if (result.recipients.isEmpty()) Text(stringResource(R.string.shared_memory_no_recipients))
+    result.spaces.forEachIndexed { position, row ->
+        HorizontalDivider()
+        Text(row.space, style = MaterialTheme.typography.titleSmall)
+        Text(stringResource(R.string.shared_memory_counts, row.records.toString(), row.readers.toString(),
+            row.writers.toString()))
+        OutlinedButton(enabled = id.isEmpty(), onClick = { actions.load(Command.OpenShared(position.toUInt())) }) {
+            Text(stringResource(R.string.shared_memory_open))
+        }
+        if (result.recipients.isNotEmpty()) {
+            OutlinedButton(enabled = actions.canChange && id.isEmpty(), onClick = { sharing = position }) {
+                Text(stringResource(R.string.shared_memory_grant, row.space))
+            }
+        }
+    }
+    HorizontalDivider()
+    val taken = result.spaces.any { it.space == id }
+    Text(stringResource(R.string.shared_memory_new), style = MaterialTheme.typography.titleSmall)
+    OutlinedTextField(
+        value = id, onValueChange = { id = it; actions.changed(it.isNotEmpty()) },
+        modifier = Modifier.fillMaxWidth(), singleLine = true,
+        label = { Text(stringResource(R.string.shared_memory_id)) },
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+        isError = id.isNotEmpty() && (taken || !validMemoryId(id)),
+    )
+    Text(stringResource(if (taken) R.string.shared_memory_exists else R.string.memory_id_rule))
+    val summary = stringResource(R.string.shared_memory_create_confirm, id)
+    OutlinedButton(enabled = actions.canChange && !taken && validMemoryId(id), onClick = {
+        actions.review(Command.CreateShared(id), summary)
+    }) { Text(stringResource(R.string.owner_review)) }
+}
+
+@Composable
+private fun sharedGrantSummary(row: MobileSharedMemoryGrant): String {
+    val terms = sharedTerms(row.instance, row.right, row.purpose, row.expiresAt, row.provider, row.model)
+    val state = stringResource(sharedStateLabel(row.state))
+    return terms + "\n" + stringResource(R.string.shared_memory_state, state, row.revision.toString())
+}
+
+@Composable
+internal fun SharedMemorySpace(result: Outcome.SharedSpace, actions: OwnerActions) {
+    Text(result.space.space, style = MaterialTheme.typography.titleMedium)
+    if (result.grants.isEmpty()) Text(stringResource(R.string.shared_memory_no_grants))
+    val confirm = stringResource(R.string.shared_memory_withdraw_confirm)
+    result.grants.forEachIndexed { position, row ->
+        HorizontalDivider()
+        val summary = sharedGrantSummary(row)
+        Text(summary)
+        OutlinedButton(enabled = actions.canChange, onClick = {
+            actions.review(Command.WithdrawShared(position.toUInt()), "$confirm\n\n${result.space.space}\n$summary")
+        }) { Text(stringResource(R.string.shared_memory_withdraw)) }
+    }
+    HorizontalDivider()
+    Text(stringResource(R.string.shared_memory_entries), style = MaterialTheme.typography.titleSmall)
+    Text(sharedRecords(result.records))
+    TextButton(onClick = { actions.load(Command.SharedMemory) }) { Text(stringResource(R.string.shared_memory_overview)) }
+}
+
+/** Shows only the effect the host returned. The dialog repeats the same text. */
+@Composable
+internal fun SharedMemoryPreview(result: Outcome.SharedPreview, actions: OwnerActions) {
+    val replaced = result.replaces
+    val lines = mutableListOf(
+        stringResource(R.string.shared_memory_grant, result.space),
+        sharedTerms(result.instance, result.right, result.purpose, result.expiresAt, result.provider, result.model),
+        stringResource(sharedRightHint(result.right)),
+    )
+    if (replaced != null) lines.add(stringResource(R.string.shared_memory_replaces, replaced.toString()))
+    lines.add("\n" + stringResource(
+        if (result.right == SharedRight.READ) R.string.shared_memory_records_read else R.string.shared_memory_records_write,
+    ))
+    lines.add(sharedRecords(result.records))
+    val summary = lines.joinToString("\n")
+    Text(stringResource(R.string.shared_memory_preview), style = MaterialTheme.typography.titleMedium)
+    Text(summary)
+    OutlinedButton(enabled = actions.canChange, onClick = {
+        actions.review(Command.ConfirmSharedGrant, summary)
+    }) { Text(stringResource(R.string.owner_review)) }
+    TextButton(onClick = { actions.load(Command.SharedMemory) }) { Text(stringResource(R.string.shared_memory_overview)) }
 }

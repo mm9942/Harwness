@@ -23,27 +23,36 @@
 //! - **Strom:** verliert der Strom seine Position (`Lagged`, `Resync`), hängt
 //!   sich die Sitzung ab dem Stand des Hosts neu an; Wiedergabe-Frames älterer
 //!   Positionen zählen nicht als Ereignisse dieses Turns.
+//! - **Anhänge:** [`RemoteSession::send_with_attachments`] lädt Dateien und
+//!   Bilder zuerst hoch und sendet den Prompt danach genau einmal. Wechselt die
+//!   Verbindung dazwischen, geht es dort weiter, wo der Host steht.
 //!
 //! # Grenzen
+//! - Anhänge brauchen [`RemoteBuilder::with_attachments`] und die Zusage des
+//!   Hosts; sonst wird nichts gesendet, auch kein Prompt ohne sie.
+//!   [`RemoteSession::attachments`] kennt nur Nachrichten, die diese Sitzung
+//!   seit dem Anhängen gesehen hat, samt der mitgelieferten letzten Einträge.
 //! - `send` setzt voraus, dass kein anderer Client gleichzeitig Turns derselben
 //!   Sitzung fährt. Steht der eigene Prompt hinter laufenden Turns, wartet
 //!   `send` auf deren Ende mit.
-//! - Eine verlorene Verbindung beendet `send` mit einem Fehler; eine
-//!   automatische Wiederverbindung gibt es hier noch nicht (sie kommt aus
-//!   `harw-session-remote`, sobald sie dort vorhanden ist).
+//! - Eine Knotenverbindung wird vor ihrer Grenze erneuert. Sitzungen ziehen
+//!   beim nächsten Aufruf oder während eines laufenden `send` um, ab dem
+//!   letzten Stand und nur bei derselben Host-Epoche; erneut gesendet wird
+//!   nichts. Scheitert die Erneuerung, bleibt die alte Verbindung. Ein
+//!   ungeplanter Verlust beendet `send` weiterhin mit einem Fehler.
 //!
 //! # Nebenläufigkeit
 //! [`RemoteHarwness`] ist billig klonbar. `send` nimmt `&mut self`: eine
 //! [`RemoteSession`] fährt nie zwei Turns zugleich.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use harw_protocol::session_wire::{
     ApprovalRespondParams, AttachParams, CreateParams, Cursor, DEFAULT_TAIL_ITEMS, FrameEnvelope,
-    InterruptParams, SessionFrame, StreamProfile, SubmitParams,
+    InterruptParams, SessionFrame, StreamProfile, SubmitImage, SubmitParams,
 };
 use harw_protocol::{FrameSource, PortError, SessionPort};
 use harw_session_client::{
@@ -61,9 +70,12 @@ use crate::remote_error::call_error;
 use crate::session::{TurnReport, TurnStatus};
 use crate::{ConnectionProfile, NodeContext, RemoteCallErrorKind, RemoteSessionRef, RemoteSource};
 
+mod attachments;
 mod control;
 mod plan_status;
+mod renewal;
 mod views;
+pub use attachments::{OutgoingAttachment, RemoteAttachment};
 pub use plan_status::{ObservedGoalV1, ObservedKanbanV1, ObservedPlanV1, PlanStatusSnapshotV1};
 pub use views::{
     AgentGraphV1, AgentNodeV1, ObservationCursorV1, ObservationPageV1, SessionRowV1, WorkspaceV1,
@@ -106,6 +118,7 @@ pub struct RemoteBuilder {
     plan_status: bool,
     session_views: bool,
     session_management: bool,
+    attachments: bool,
     target: Option<RemoteTarget>,
     transport: Option<crate::TransportProfile>,
     label: String,
@@ -114,6 +127,7 @@ pub struct RemoteBuilder {
     turn_timeout: Option<Duration>,
 }
 
+#[derive(Clone)]
 enum RemoteTarget {
     Unix(PathBuf),
     Node {
@@ -134,6 +148,30 @@ impl RemoteTarget {
             Self::Unix(_) => false,
         }
     }
+}
+
+/// Wählt die Route einmal; auch die Erneuerung nimmt diesen Weg.
+async fn dial(target: RemoteTarget, options: ConnectOptions) -> Result<(RemotePort, RemoteSource)> {
+    Ok(match target {
+        RemoteTarget::Unix(socket) => (
+            RemotePort::new(connect_unix(socket, options).await.map_err(|error| {
+                SdkError::Session {
+                    detail: error.to_string(),
+                }
+            })?),
+            RemoteSource::local(),
+        ),
+        RemoteTarget::Node {
+            context,
+            profile,
+            route,
+        } => {
+            let (connection, origin) = context.connect(&profile, route, options).await?;
+            (RemotePort::new(connection), origin)
+        }
+        #[cfg(feature = "onion")]
+        RemoteTarget::Managed(target) => target.connect(options).await?,
+    })
 }
 
 impl std::fmt::Debug for RemoteBuilder {
@@ -196,6 +234,15 @@ impl RemoteBuilder {
     #[must_use]
     pub fn with_session_management(mut self) -> Self {
         self.session_management = true;
+        self
+    }
+
+    /// Opt in to sending files and images and to reading them back on this
+    /// connection. This only offers existing features; the host decides on
+    /// every call.
+    #[must_use]
+    pub fn with_attachments(mut self) -> Self {
+        self.attachments = true;
         self
     }
 
@@ -315,6 +362,13 @@ impl RemoteBuilder {
                 .features
                 .push(features::EXISTING_PROJECT_ASSIGNMENT_V1.to_owned());
         }
+        if self.attachments {
+            for feature in harw_session_client::attachment_features() {
+                if !options.features.iter().any(|name| name == feature) {
+                    options.features.push(feature.to_owned());
+                }
+            }
+        }
         let target = self
             .target
             .ok_or_else(|| SdkError::invalid("socket", "a connection route must be set"))?;
@@ -334,33 +388,25 @@ impl RemoteBuilder {
                 });
             }
         }
-        let (port, origin) = match target {
-            RemoteTarget::Unix(socket) => (
-                RemotePort::new(connect_unix(socket, options).await.map_err(|error| {
-                    SdkError::Session {
-                        detail: error.to_string(),
-                    }
-                })?),
-                RemoteSource::local(),
-            ),
-            RemoteTarget::Node {
-                context,
-                profile,
-                route,
-            } => {
-                let (connection, origin) = context.connect(&profile, route, options).await?;
-                (RemotePort::new(connection), origin)
-            }
-            #[cfg(feature = "onion")]
-            RemoteTarget::Managed(target) => target.connect(options).await?,
-        };
+        let (port, origin) = dial(target.clone(), options.clone()).await?;
+        let views =
+            views::ViewGrants::negotiated(self.session_views, port.connection().hello_ack());
+        let manage = control::ManageGrants::negotiated(
+            self.session_management,
+            port.connection().hello_ack(),
+        );
+        let attachment_rights = attachments::AttachmentRights::negotiated(
+            self.attachments,
+            port.connection().hello_ack(),
+        );
+        let link = renewal::spawn(port, origin.clone(), move || {
+            dial(target.clone(), options.clone())
+        });
         Ok(RemoteHarwness {
-            views: views::ViewGrants::negotiated(self.session_views, port.connection().hello_ack()),
-            manage: control::ManageGrants::negotiated(
-                self.session_management,
-                port.connection().hello_ack(),
-            ),
-            port: Arc::new(port),
+            views,
+            manage,
+            attachment_rights,
+            link,
             origin,
             approvals: self.approvals,
             label: self.label,
@@ -375,7 +421,8 @@ impl RemoteBuilder {
 pub struct RemoteHarwness {
     views: views::ViewGrants,
     manage: control::ManageGrants,
-    port: Arc<dyn SessionPort>,
+    attachment_rights: attachments::AttachmentRights,
+    link: renewal::Link,
     origin: RemoteSource,
     approvals: Arc<dyn ApprovalHandler>,
     label: String,
@@ -399,6 +446,7 @@ impl RemoteHarwness {
             plan_status: false,
             session_views: false,
             session_management: false,
+            attachments: false,
             target: None,
             transport: None,
             label: "harwness-sdk".to_owned(),
@@ -414,6 +462,11 @@ impl RemoteHarwness {
         &self.origin
     }
 
+    /// Der aktuelle Port für Aufrufe ohne eigenen Sitzungsstrom.
+    fn port(&self) -> Arc<dyn SessionPort> {
+        renewal::current(&self.link)
+    }
+
     /// Die Sitzungen, die der Host kennt und die dieser Client sehen darf.
     ///
     /// # Fehler
@@ -421,7 +474,7 @@ impl RemoteHarwness {
     /// Verbindungs- oder Zugriffsfehler.
     pub async fn sessions(&self) -> Result<Vec<RemoteSessionInfo>> {
         let list = self
-            .port
+            .port()
             .list()
             .await
             .map_err(|error| call_error(&self.origin, error, session_error))?;
@@ -449,7 +502,7 @@ impl RemoteHarwness {
     /// das anschließende Anhängen fehlgeschlagen ist.
     pub async fn create_session(&self, title: Option<&str>) -> Result<RemoteSession> {
         let created = self
-            .port
+            .port()
             .create(CreateParams {
                 workspace: None,
                 title: title.map(str::to_owned),
@@ -503,8 +556,9 @@ impl RemoteHarwness {
         session: harw_types::SessionId,
         from: Option<Cursor>,
     ) -> Result<RemoteSession, PortError> {
-        let (ack, source) = self
-            .port
+        let mut link = self.link.clone();
+        let port = Arc::clone(&link.borrow_and_update());
+        let (ack, source) = port
             .attach(AttachParams {
                 session_id: session.clone(),
                 from,
@@ -520,7 +574,13 @@ impl RemoteHarwness {
             id: SessionId::from_core(&session),
             origin: self.origin.clone(),
             wire_id: session,
-            port: Arc::clone(&self.port),
+            port,
+            link,
+            host_epoch: ack.host_epoch,
+            observed: ack.head,
+            live_seen: None,
+            seen_items: HashSet::new(),
+            seen_attachments: attachments::SeenAttachments::default(),
             approvals: Arc::clone(&self.approvals),
             compact: self.compact,
             turn_timeout: self.turn_timeout,
@@ -530,12 +590,28 @@ impl RemoteHarwness {
             resume: None,
             may_approve: ack.granted.approve,
             may_control: ack.granted.control,
+            attachment_rights: self.attachment_rights,
             answered: AnsweredSet::new(),
             keys: IdempotencyKeys::new(&self.label),
             stash: VecDeque::new(),
         })
     }
 }
+
+/// Begrenzt einen ganzen Turn, falls `limit` gesetzt ist.
+async fn within<T>(limit: Option<Duration>, work: impl Future<Output = Result<T>>) -> Result<T> {
+    match limit {
+        Some(limit) => tokio::time::timeout(limit, work)
+            .await
+            .map_err(|_| SdkError::Turn {
+                detail: format!("the turn did not finish within {limit:?}"),
+            })?,
+        None => work.await,
+    }
+}
+
+/// Obergrenze für das Anhängen am Nachfolger einer erneuerten Verbindung.
+const RENEWAL_ATTACH_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Was während eines Turns eingesammelt wird: die Zählung der Wurzelsitzung
 /// (aus `harw-session-client`) und wie viele Freigaben vorgelegt wurden.
@@ -550,7 +626,22 @@ pub struct RemoteSession {
     id: SessionId,
     origin: RemoteSource,
     wire_id: harw_types::SessionId,
+    /// Der Port, an dem `source` hängt.
     port: Arc<dyn SessionPort>,
+    /// Der veröffentlichte Port; nach einer Erneuerung ein anderer als `port`.
+    link: renewal::Link,
+    /// Nur ein Nachfolger mit derselben Host-Epoche wird angenommen.
+    host_epoch: u64,
+    /// Position des letzten verarbeiteten Ereignisses.
+    observed: Cursor,
+    /// Zuletzt verarbeitetes Ereignis (Generation, Live-Index, Identität); ein
+    /// Nachfolger wiederholt es mit höherem `durable`.
+    live_seen: Option<(u32, u32, String)>,
+    /// Kennungen verarbeiteter Einträge; die Wiedergabe liefert sie unter
+    /// einer anderen Turn-Kennung erneut.
+    seen_items: HashSet<harw_types::ItemId>,
+    /// Dateien und Bilder der gesehenen Nachrichten.
+    seen_attachments: attachments::SeenAttachments,
     approvals: Arc<dyn ApprovalHandler>,
     compact: bool,
     turn_timeout: Option<Duration>,
@@ -565,6 +656,7 @@ pub struct RemoteSession {
     resume: Option<Cursor>,
     may_approve: bool,
     may_control: bool,
+    attachment_rights: attachments::AttachmentRights,
     answered: AnsweredSet,
     keys: IdempotencyKeys,
     /// Frames, die beim Leeren des Stroms auftauchten und beachtet werden
@@ -629,16 +721,11 @@ impl RemoteSession {
         F: FnMut(&SdkEvent),
     {
         let text = text.into();
-        let timeout = self.turn_timeout;
-        let work = self.run_turn(text, &mut on_event);
-        match timeout {
-            Some(limit) => tokio::time::timeout(limit, work)
-                .await
-                .map_err(|_| SdkError::Turn {
-                    detail: format!("the turn did not finish within {limit:?}"),
-                })?,
-            None => work.await,
-        }
+        within(
+            self.turn_timeout,
+            self.run_turn(text, Vec::new(), Vec::new(), &mut on_event),
+        )
+        .await
     }
 
     /// Hängt die Sitzung beim Host ab und lässt die Verbindung los. Die
@@ -650,6 +737,7 @@ impl RemoteSession {
     /// [`SdkError::Session`] oder [`SdkError::RemoteCall`], wenn der Host
     /// das Abhängen nicht bestätigt.
     pub async fn detach(mut self) -> Result<()> {
+        self.follow().await;
         self.source = None;
         self.port
             .detach(self.wire_id.clone())
@@ -663,7 +751,9 @@ impl RemoteSession {
     /// [`SdkError::Turn`] oder [`SdkError::RemoteCall`], wenn der Host
     /// ablehnt oder die Verbindung fehlschlägt.
     pub async fn cancel(&self) -> Result<()> {
-        self.port
+        // Ohne `&mut self` zieht die Sitzung nicht um; nach dem Auslaufen der
+        // alten Verbindung lebt nur noch die veröffentlichte.
+        renewal::current(&self.link)
             .interrupt(InterruptParams {
                 session_id: self.wire_id.clone(),
                 turn_id: None,
@@ -679,10 +769,12 @@ impl RemoteSession {
     async fn run_turn(
         &mut self,
         text: String,
+        images: Vec<SubmitImage>,
+        files: Vec<String>,
         on_event: &mut dyn FnMut(&SdkEvent),
     ) -> Result<TurnReport> {
         self.drain().await?;
-        let ahead = self.submit(text).await?;
+        let ahead = self.submit(text, images, files).await?;
         // Die Ereignisse der Turns davor gehören nicht zu diesem Turn.
         let mut run = Run {
             tally: TurnTally::behind(ahead),
@@ -714,11 +806,29 @@ impl RemoteSession {
         if let Some(kind) = self.stream_end {
             return Err(SdkError::RemoteCall(kind));
         }
+        self.follow().await;
+        // Frames a move left over from an abandoned turn are old by now; they
+        // must not end the next one.
+        for envelope in std::mem::take(&mut self.stash) {
+            self.check_frame(&envelope)?;
+            if matches!(
+                envelope.frame,
+                SessionFrame::Turn(_) | SessionFrame::Child { .. }
+            ) {
+                self.admit(&envelope, false);
+            } else {
+                self.stash.push_back(envelope);
+            }
+        }
         let authenticated = !self.origin.is_local();
         while let Some(source) = self.source.as_mut() {
-            let envelope = match tokio::time::timeout(Duration::ZERO, source.next()).await {
+            let item = tokio::time::timeout(Duration::ZERO, source.next()).await;
+            let envelope = match item {
                 Ok(Ok(Some(envelope))) => envelope,
                 Ok(Err(error)) if authenticated => {
+                    if matches!(error, PortError::Transport(_)) && self.follow().await {
+                        continue;
+                    }
                     return Err(self.end_stream(RemoteCallErrorKind::from_port(error)));
                 }
                 Ok(Ok(None)) if authenticated => {
@@ -730,6 +840,9 @@ impl RemoteSession {
                     {
                         break;
                     }
+                    if self.follow().await {
+                        continue;
+                    }
                     return Err(self.end_stream(RemoteCallErrorKind::Transport));
                 }
                 _ => break,
@@ -737,8 +850,7 @@ impl RemoteSession {
             self.check_frame(&envelope)?;
             match envelope.frame {
                 SessionFrame::Turn(_) | SessionFrame::Child { .. } => {
-                    self.tracker
-                        .accept_event(&envelope.cursor, &frame_identity(&envelope.frame));
+                    self.admit(&envelope, false);
                 }
                 // Eine offene Freigabe oder ein Neuaufbau darf nicht verloren
                 // gehen, nur weil sie vor dem Absenden eintraf.
@@ -765,6 +877,80 @@ impl RemoteSession {
         Err(self.end_stream(kind))
     }
 
+    /// Ob ein Turn- oder Kind-Ereignis neu ist; dann wird es gemerkt. Nach
+    /// einem Umzug liefert der Nachfolger Verarbeitetes mit höherem `durable`
+    /// erneut, das der Cursorvergleich des [`StreamTracker`] nicht erkennt.
+    /// `ahead`: Turns vor dem eigenen laufen noch.
+    fn admit(&mut self, envelope: &FrameEnvelope, ahead: bool) -> bool {
+        // Before the replay check: older messages have attachments too.
+        self.seen_attachments.observe(&envelope.frame);
+        let cursor = envelope.cursor;
+        let identity = frame_identity(&envelope.frame);
+        // A live index names one event of this host; replayed records have 0.
+        // A root delta has its index to itself, and a merged delta carries the
+        // index of its last part, so its content need not match the replay.
+        let delta = cursor.live > 0
+            && matches!(
+                &envelope.frame,
+                SessionFrame::Turn(
+                    harw_protocol::TurnEvent::AssistantDelta { .. }
+                        | harw_protocol::TurnEvent::ReasoningDelta { .. }
+                )
+            );
+        let repeated = self
+            .live_seen
+            .as_ref()
+            .is_some_and(|(generation, live, seen)| {
+                *generation == cursor.generation
+                    && ((cursor.live == *live && (delta || identity == *seen))
+                        || (cursor.live > 0 && cursor.live < *live))
+            });
+        if repeated {
+            self.advance(cursor);
+            return false;
+        }
+        let item = match &envelope.frame {
+            SessionFrame::Turn(harw_protocol::TurnEvent::ItemAdded { turn_id, item })
+            | SessionFrame::Child {
+                event: harw_protocol::TurnEvent::ItemAdded { turn_id, item },
+                ..
+            } => Some((turn_id, item)),
+            _ => None,
+        };
+        if item.is_some_and(|(_, item)| self.seen_items.contains(item.id()))
+            || !self.tracker.accept_event(&cursor, &identity)
+        {
+            return false;
+        }
+        self.advance(cursor);
+        // A record replayed while turns are still ahead is not reported, nor is
+        // a replayed background result (`map_turn_event` wants its own turn
+        // id); their live copies must stay new.
+        if let Some((turn_id, item)) = item
+            && !(turn_id.as_str().starts_with("replay-")
+                && (ahead || matches!(item, harw_protocol::TurnItem::BackgroundResult(_))))
+        {
+            self.seen_items.insert(item.id().clone());
+        }
+        if self.live_seen.as_ref().is_none_or(|(generation, live, _)| {
+            *generation != cursor.generation || cursor.live >= *live
+        }) {
+            self.live_seen = Some((cursor.generation, cursor.live, identity));
+        }
+        true
+    }
+
+    /// Merkt die Position; ein wiedergegebener Eintrag (Live-Index 0) darf den
+    /// Live-Stand nicht zurücksetzen.
+    fn advance(&mut self, cursor: Cursor) {
+        if cursor.generation == self.observed.generation {
+            self.observed.durable = self.observed.durable.max(cursor.durable);
+            self.observed.live = self.observed.live.max(cursor.live);
+        } else {
+            self.observed = self.observed.max(cursor);
+        }
+    }
+
     fn end_stream(&mut self, kind: RemoteCallErrorKind) -> SdkError {
         self.source = None;
         self.stream_end = Some(kind);
@@ -773,7 +959,12 @@ impl RemoteSession {
 
     /// Sendet den Prompt; wiederholt bei veraltetem Stand (derselbe Schlüssel).
     /// Liefert, wie viele Turns vor dem eigenen laufen oder warten.
-    async fn submit(&mut self, text: String) -> Result<usize> {
+    async fn submit(
+        &mut self,
+        text: String,
+        images: Vec<SubmitImage>,
+        files: Vec<String>,
+    ) -> Result<usize> {
         let key = self.keys.next_key();
         for attempt in 0..MAX_SUBMIT_ATTEMPTS {
             if attempt > 0 && !self.origin.is_local() {
@@ -783,13 +974,13 @@ impl RemoteSession {
             let result = self
                 .port
                 .submit(SubmitParams {
-                    files: Vec::new(),
+                    files: files.clone(),
                     session_id: self.wire_id.clone(),
                     text: text.clone(),
                     expect_head: self.tracker.expect_head(),
                     client_msg_id: key.clone(),
                     force: false,
-                    images: Vec::new(),
+                    images: images.clone(),
                     rewind_before: None,
                 })
                 .await
@@ -814,34 +1005,140 @@ impl RemoteSession {
     }
 
     async fn next_frame(&mut self) -> Result<FrameEnvelope> {
-        if let Some(stashed) = self.stash.pop_front() {
-            return Ok(stashed);
+        loop {
+            if let Some(stashed) = self.stash.pop_front() {
+                return Ok(stashed);
+            }
+            if self.source.is_none() {
+                let from = self.resume.take();
+                self.reattach(from).await?;
+            }
+            let item = {
+                let source = self.source.as_mut().ok_or_else(|| SdkError::Session {
+                    detail: "the session is not attached".to_owned(),
+                })?;
+                // `FrameSource::next` is cancel-safe.
+                // Waiting frames go first; the move happens when the old
+                // stream is idle or lost.
+                tokio::select! {
+                    biased;
+                    item = source.next() => Some(item),
+                    () = renewal::moved(&mut self.link) => None,
+                }
+            };
+            let Some(item) = item else {
+                self.follow_in_turn().await;
+                continue;
+            };
+            let lost = matches!(&item, Ok(None) | Err(PortError::Transport(_)));
+            if lost && !self.origin.is_local() && self.follow_in_turn().await {
+                continue;
+            }
+            return match item {
+                Ok(Some(envelope)) => Ok(envelope),
+                Ok(None) if !self.origin.is_local() => {
+                    Err(self.end_stream(RemoteCallErrorKind::Transport))
+                }
+                Err(error) if !self.origin.is_local() => {
+                    Err(self.end_stream(RemoteCallErrorKind::from_port(error)))
+                }
+                Ok(None) => {
+                    self.source = None;
+                    Err(SdkError::Session {
+                        detail: "the host closed the session stream".to_owned(),
+                    })
+                }
+                Err(error) => {
+                    self.source = None;
+                    Err(session_error(error))
+                }
+            };
         }
-        if self.source.is_none() {
-            let from = self.resume.take();
-            self.reattach(from).await?;
+    }
+
+    /// Umzug zwischen zwei Turns, siehe [`Self::switch`].
+    async fn follow(&mut self) -> bool {
+        self.switch().await.is_some()
+    }
+
+    /// Umzug während eines Turns: was am alten Strom schon wartet, geht nicht
+    /// verloren (der Nachfolger gibt ein beendetes Turn-Ende nicht wieder).
+    async fn follow_in_turn(&mut self) -> bool {
+        let Some(old) = self.switch().await else {
+            return false;
+        };
+        if let Some(mut old) = old {
+            while let Ok(Ok(Some(frame))) = tokio::time::timeout(Duration::ZERO, old.next()).await {
+                if matches!(
+                    frame.frame,
+                    SessionFrame::Turn(_)
+                        | SessionFrame::Child { .. }
+                        | SessionFrame::ApprovalRequested(_)
+                        | SessionFrame::Revoked
+                ) {
+                    self.stash.push_back(frame);
+                }
+            }
         }
-        let source = self.source.as_mut().ok_or_else(|| SdkError::Session {
-            detail: "the session is not attached".to_owned(),
-        })?;
-        match source.next().await {
-            Ok(Some(envelope)) => Ok(envelope),
-            Ok(None) if !self.origin.is_local() => {
-                Err(self.end_stream(RemoteCallErrorKind::Transport))
-            }
-            Err(error) if !self.origin.is_local() => {
-                Err(self.end_stream(RemoteCallErrorKind::from_port(error)))
-            }
-            Ok(None) => {
-                self.source = None;
-                Err(SdkError::Session {
-                    detail: "the host closed the session stream".to_owned(),
-                })
-            }
-            Err(error) => {
-                self.source = None;
-                Err(session_error(error))
-            }
+        true
+    }
+
+    /// Zieht die Sitzung auf den veröffentlichten Nachfolger um, ab dem letzten
+    /// Stand, und liefert den alten Strom. `None`, wenn es keinen Nachfolger
+    /// gibt oder er abgelehnt wird; dann bleibt alles unverändert. Gesendet
+    /// wird nur `session.attach`. Rechte werden dabei höchstens enger.
+    async fn switch(&mut self) -> Option<Option<Box<dyn FrameSource>>> {
+        if self.stream_end.is_some() {
+            return None;
+        }
+        let port = renewal::current(&self.link);
+        if Arc::ptr_eq(&port, &self.port) {
+            return None;
+        }
+        let params = self.attach_params(Some(self.resume.unwrap_or(self.observed)));
+        // State changes only after this await, so a cancelled turn keeps it.
+        let attached = tokio::time::timeout(RENEWAL_ATTACH_TIMEOUT, port.attach(params)).await;
+        let Ok(Ok((ack, source))) = attached else {
+            return None;
+        };
+        if ack.session.session_id != self.wire_id
+            || ack.host_epoch != self.host_epoch
+            || !ack.granted.observe
+        {
+            return None;
+        }
+        self.port = port;
+        let old = self.source.replace(source);
+        self.may_approve &= ack.granted.approve;
+        self.may_control &= ack.granted.control;
+        // Loss markers belong to the old attachment. Unread frames of an
+        // earlier move stay, unless a pending loss replays them anyway.
+        let lost = self.resume.is_some();
+        self.stash.retain(|frame| match frame.frame {
+            SessionFrame::ApprovalRequested(_) | SessionFrame::Revoked => true,
+            SessionFrame::Resync { .. } | SessionFrame::Lagged { .. } => false,
+            _ => !lost,
+        });
+        // Without a pending loss the tracker and `admit` keep what they saw,
+        // which filters the events replayed at the boundary.
+        if let Some(from) = self.resume.take() {
+            self.tracker.reattached(Some(from), ack.head);
+            self.observed = from;
+            self.live_seen = None;
+        }
+        Some(old)
+    }
+
+    fn attach_params(&self, from: Option<Cursor>) -> AttachParams {
+        AttachParams {
+            session_id: self.wire_id.clone(),
+            from,
+            profile: if self.compact {
+                StreamProfile::Compact
+            } else {
+                StreamProfile::Full
+            },
+            tail_items: DEFAULT_TAIL_ITEMS,
         }
     }
 
@@ -852,21 +1149,14 @@ impl RemoteSession {
         self.resume = from;
         let (ack, source) = self
             .port
-            .attach(AttachParams {
-                session_id: self.wire_id.clone(),
-                from,
-                profile: if self.compact {
-                    StreamProfile::Compact
-                } else {
-                    StreamProfile::Full
-                },
-                tail_items: DEFAULT_TAIL_ITEMS,
-            })
+            .attach(self.attach_params(from))
             .await
             .map_err(|error| call_error(&self.origin, error, session_error))?;
         self.may_approve = ack.granted.approve;
         self.may_control = ack.granted.control;
         self.tracker.reattached(from, ack.head);
+        self.observed = from.unwrap_or(ack.head);
+        self.live_seen = None;
         self.source = Some(source);
         self.resume = None;
         Ok(())
@@ -882,9 +1172,7 @@ impl RemoteSession {
         if matches!(
             &envelope.frame,
             SessionFrame::Turn(_) | SessionFrame::Child { .. }
-        ) && !self
-            .tracker
-            .accept_event(&envelope.cursor, &frame_identity(&envelope.frame))
+        ) && !self.admit(&envelope, run.tally.is_ahead())
         {
             return Ok(());
         }
@@ -957,6 +1245,12 @@ impl RemoteSession {
             #[allow(unreachable_patterns)]
             _ => review(false, Some("denied".to_owned())),
         };
+        // A slow decision goes out once, on the live attachment. A successor
+        // without the right leaves it to another device.
+        self.follow_in_turn().await;
+        if !self.may_approve {
+            return Ok(());
+        }
         let answer = self
             .port
             .respond(ApprovalRespondParams {
@@ -1025,6 +1319,8 @@ fn to_sdk_request(
 
 #[cfg(test)]
 mod tests {
+    mod attachment_transfer;
+
     use super::*;
     use harw_protocol::session_wire::{RespondResult, SubmitResult};
     use harw_session_client::ApprovalSummary;
@@ -1081,7 +1377,9 @@ mod tests {
     use harw_protocol::TurnEvent;
     use harw_protocol::items::{AssistantMessageItem, ContentPart};
     use harw_protocol::session_wire::{
-        AttachAck, HelloAck, HelloParams, HistoryParams, SessionSummary, SetEffortParams,
+        AttachAck, ClientCaps, FileBeginParams, FileChunkParams, FileFinishParams, FileReadParams,
+        FileReadResult, FileUploadState, HelloAck, HelloParams, HistoryParams, HostedState,
+        MediaGetParams, MediaGetResult, SessionFileRef, SessionSummary, SetEffortParams,
         SetModeParams, SetModelParams,
     };
 
@@ -1104,11 +1402,112 @@ mod tests {
 
     /// Ein Port, dessen `submit` die vorbereiteten Frames in den Strom legt:
     /// zuerst späte Wiedergabe, dann die Frames des eigenen Turns.
+    #[derive(Default)]
     struct ScriptPort {
         queue: Queue,
         after_submit: Mutex<Vec<FrameEnvelope>>,
         position: u32,
         detached: Arc<std::sync::atomic::AtomicBool>,
+        /// Host-Epoche, mit der `attach` antwortet; ohne sie ist es nicht
+        /// vorbereitet.
+        attach_epoch: Option<u64>,
+        files: Arc<HostFiles>,
+    }
+
+    /// Was der Host an Dateien hält und gesendet bekam; es überdauert eine
+    /// Verbindung.
+    #[derive(Default)]
+    struct HostFiles {
+        uploads: Mutex<Vec<HostUpload>>,
+        submits: Mutex<Vec<SubmitParams>>,
+        reads: std::sync::atomic::AtomicUsize,
+        /// Läuft nach dem Speichern des nächsten Teils, dessen Antwort dann
+        /// verloren geht.
+        lose_chunk: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    struct HostUpload {
+        params: FileBeginParams,
+        offset: u64,
+        chunks: Vec<u64>,
+    }
+
+    impl HostFiles {
+        fn upload<T>(
+            &self,
+            file_id: &str,
+            change: impl FnOnce(&mut HostUpload) -> T,
+        ) -> std::result::Result<T, PortError> {
+            let index = file_id
+                .strip_prefix("f-")
+                .and_then(|index| index.parse::<usize>().ok())
+                .ok_or(PortError::NotFound)?;
+            let mut uploads = self.uploads.lock().map_err(|_| PortError::NotFound)?;
+            uploads
+                .get_mut(index)
+                .map(change)
+                .ok_or(PortError::NotFound)
+        }
+
+        fn begin(
+            &self,
+            params: FileBeginParams,
+        ) -> std::result::Result<FileUploadState, PortError> {
+            let mut uploads = self.uploads.lock().map_err(|_| PortError::NotFound)?;
+            let known = uploads.iter().position(|upload| upload.params == params);
+            let index = known.unwrap_or(uploads.len());
+            if known.is_none() {
+                uploads.push(HostUpload {
+                    params,
+                    offset: 0,
+                    chunks: Vec::new(),
+                });
+            }
+            Ok(FileUploadState {
+                file_id: format!("f-{index}"),
+                offset: uploads[index].offset,
+            })
+        }
+
+        fn chunk(
+            &self,
+            params: &FileChunkParams,
+        ) -> std::result::Result<FileUploadState, PortError> {
+            let offset = self.upload(&params.file_id, |upload| {
+                upload.chunks.push(params.offset);
+                upload.offset += params.data_b64.trim_end_matches('=').len() as u64 * 3 / 4;
+                upload.offset
+            })?;
+            let lose = self.lose_chunk.lock().ok().and_then(|mut lose| lose.take());
+            if let Some(lose) = lose {
+                lose();
+                return Err(PortError::Transport("closed".to_owned()));
+            }
+            Ok(FileUploadState {
+                file_id: params.file_id.clone(),
+                offset,
+            })
+        }
+
+        fn finish(
+            &self,
+            params: FileFinishParams,
+        ) -> std::result::Result<SessionFileRef, PortError> {
+            let begun = self.upload(&params.file_id, |upload| upload.params.clone())?;
+            Ok(SessionFileRef {
+                file_id: params.file_id,
+                name: begun.name,
+                mime: begun.mime,
+                size_bytes: begun.size_bytes,
+                sha256: begun.sha256,
+            })
+        }
+
+        /// Der Inhalt jeder lesbaren Datei ist `hello`.
+        fn read(&self) -> String {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            "aGVsbG8=".to_owned()
+        }
     }
 
     fn unsupported<T: Send + 'static>() -> PortFuture<'static, T> {
@@ -1154,8 +1553,37 @@ mod tests {
         fn create(&self, _: CreateParams) -> PortFuture<'_, SessionSummary> {
             unsupported()
         }
-        fn attach(&self, _: AttachParams) -> PortFuture<'_, (AttachAck, Box<dyn FrameSource>)> {
-            unsupported()
+        fn attach(
+            &self,
+            params: AttachParams,
+        ) -> PortFuture<'_, (AttachAck, Box<dyn FrameSource>)> {
+            let Some(host_epoch) = self.attach_epoch else {
+                return unsupported();
+            };
+            let queue = Arc::clone(&self.queue);
+            Box::pin(async move {
+                let head = params.from.unwrap_or_default();
+                let ack = AttachAck {
+                    session: SessionSummary {
+                        session_id: params.session_id,
+                        title: None,
+                        tenant: None,
+                        state: HostedState::Idle,
+                        attached: 1,
+                        updated_at: jiff::Timestamp::UNIX_EPOCH,
+                        model: None,
+                    },
+                    granted: ClientCaps {
+                        approve: false,
+                        ..ClientCaps::ALL
+                    },
+                    head,
+                    replay_from: head,
+                    host_epoch,
+                };
+                let source = Box::new(QueueSource(queue)) as Box<dyn FrameSource>;
+                Ok((ack, source))
+            })
         }
         fn detach(&self, _: harw_types::SessionId) -> PortFuture<'_, ()> {
             self.detached
@@ -1165,7 +1593,43 @@ mod tests {
         fn history(&self, _: HistoryParams) -> PortFuture<'_, Vec<FrameEnvelope>> {
             unsupported()
         }
-        fn submit(&self, _: SubmitParams) -> PortFuture<'_, SubmitResult> {
+        fn file_begin(&self, params: FileBeginParams) -> PortFuture<'_, FileUploadState> {
+            Box::pin(async move { self.files.begin(params) })
+        }
+        fn file_chunk(&self, params: FileChunkParams) -> PortFuture<'_, FileUploadState> {
+            Box::pin(async move { self.files.chunk(&params) })
+        }
+        fn file_finish(&self, params: FileFinishParams) -> PortFuture<'_, SessionFileRef> {
+            Box::pin(async move { self.files.finish(params) })
+        }
+        fn file_read(&self, params: FileReadParams) -> PortFuture<'_, FileReadResult> {
+            Box::pin(async move {
+                Ok(FileReadResult {
+                    file: SessionFileRef {
+                        file_id: "f-0".to_owned(),
+                        name: "notes.txt".to_owned(),
+                        mime: "text/plain".to_owned(),
+                        size_bytes: 5,
+                        sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+                            .to_owned(),
+                    },
+                    offset: params.offset,
+                    data_b64: self.files.read(),
+                })
+            })
+        }
+        fn media_get(&self, params: MediaGetParams) -> PortFuture<'_, MediaGetResult> {
+            Box::pin(async move {
+                Ok(MediaGetResult {
+                    mime: params.media.mime().to_owned(),
+                    data_b64: self.files.read(),
+                })
+            })
+        }
+        fn submit(&self, params: SubmitParams) -> PortFuture<'_, SubmitResult> {
+            if let Ok(mut submits) = self.files.submits.lock() {
+                submits.push(params);
+            }
             if let (Ok(mut queue), Ok(mut script)) = (self.queue.lock(), self.after_submit.lock()) {
                 queue.extend(script.drain(..));
             }
@@ -1245,17 +1709,25 @@ mod tests {
     ) -> (RemoteSession, Arc<std::sync::atomic::AtomicBool>) {
         let detached = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let queue: Queue = Arc::new(Mutex::new(before.into()));
-        let port = Arc::new(ScriptPort {
+        let port: Arc<dyn SessionPort> = Arc::new(ScriptPort {
             queue: Arc::clone(&queue),
             after_submit: Mutex::new(after),
             position,
             detached: Arc::clone(&detached),
+            attach_epoch: None,
+            files: Arc::default(),
         });
         let session = RemoteSession {
             id: SessionId::from_core(&harw_types::SessionId::from_str("s1")),
             origin: RemoteSource::local(),
             wire_id: harw_types::SessionId::from_str("s1"),
+            link: renewal::fixed(Arc::clone(&port)),
             port,
+            host_epoch: 0,
+            observed: head,
+            live_seen: None,
+            seen_items: HashSet::new(),
+            seen_attachments: attachments::SeenAttachments::default(),
             approvals: default_handler(),
             compact: false,
             turn_timeout: None,
@@ -1265,6 +1737,7 @@ mod tests {
             resume: None,
             may_approve: true,
             may_control: false,
+            attachment_rights: attachments::AttachmentRights::default(),
             answered: AnsweredSet::new(),
             keys: IdempotencyKeys::with_epoch("test", "e"),
             stash: VecDeque::new(),
@@ -1523,6 +1996,94 @@ mod tests {
         assert!(matches!(next.frame, SessionFrame::Lagged { .. }));
         assert!(session.stash.is_empty());
         Ok(())
+    }
+
+    fn successor(epoch: u64, frames: Vec<FrameEnvelope>) -> Arc<dyn SessionPort> {
+        Arc::new(ScriptPort {
+            queue: Arc::new(Mutex::new(frames.into())),
+            after_submit: Mutex::new(Vec::new()),
+            position: 0,
+            detached: Arc::default(),
+            attach_epoch: Some(epoch),
+            files: Arc::default(),
+        })
+    }
+
+    /// Fährt einen Turn, veröffentlicht `next` beim ersten Ereignis und
+    /// liefert Sitzung, Bericht und Zahl der Ereignisse.
+    async fn run_across_a_move(
+        first: TurnEvent,
+        next: &Arc<dyn SessionPort>,
+    ) -> std::result::Result<(RemoteSession, TurnReport, usize), Box<dyn std::error::Error>> {
+        let head = Cursor::default();
+        let mut session = scripted(Vec::new(), vec![at(0, 0, 1, first)], head);
+        let (publish, link) = tokio::sync::watch::channel(Arc::clone(&session.port));
+        session.link = link;
+        let mut events = 0_usize;
+        let report = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.send_with("go", |_| {
+                events += 1;
+                if events == 1 {
+                    publish.send_replace(Arc::clone(next));
+                }
+            }),
+        )
+        .await??;
+        Ok((session, report, events))
+    }
+
+    #[tokio::test]
+    async fn a_running_turn_moves_to_the_successor_without_counting_the_boundary_again()
+    -> TestResult {
+        let mut replayed = answer("first");
+        if let TurnEvent::ItemAdded { turn_id, .. } = &mut replayed {
+            *turn_id = TurnId::from_str("replay-0");
+        }
+        // The message is durable by now: the successor replays the record,
+        // then the last delivered event with the grown head, then finishes.
+        let next = successor(
+            0,
+            vec![
+                at(0, 1, 0, replayed),
+                at(0, 1, 1, answer("first")),
+                at(0, 1, 2, done()),
+            ],
+        );
+        let (session, report, events) = run_across_a_move(answer("first"), &next).await?;
+        assert_eq!(report.status, TurnStatus::Completed);
+        assert_eq!(events, 2, "one message and one end");
+        assert!(Arc::ptr_eq(&session.port, &next));
+        assert!(!session.may_approve, "rights only narrow");
+        assert!(!session.may_control, "rights never widen");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_on_the_boundary_is_counted_once() -> TestResult {
+        let call = || TurnEvent::ToolCallRequested {
+            turn_id: TurnId::from_str("t"),
+            call_id: harw_types::ToolCallId::from_str("c"),
+            tool_name: "shell".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        let next = successor(0, vec![at(0, 1, 1, call()), at(0, 1, 2, done())]);
+        let (_, report, events) = run_across_a_move(call(), &next).await?;
+        assert_eq!(report.tool_calls, 1);
+        assert_eq!(events, 2, "one tool call and one end");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_successor_of_another_host_epoch_changes_nothing() {
+        let mut session = scripted(Vec::new(), Vec::new(), Cursor::default());
+        let old = Arc::clone(&session.port);
+        session.link = renewal::fixed(successor(1, Vec::new()));
+        assert!(!session.follow().await);
+        assert!(Arc::ptr_eq(&session.port, &old));
+        assert!(session.source.is_some());
+        assert!(session.may_approve);
+        assert!(session.stream_end.is_none());
     }
 
     #[tokio::test]

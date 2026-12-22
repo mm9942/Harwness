@@ -334,3 +334,23 @@ fn offline_direct_sources_leave_approved_project_rows_visible_as_partial() -> Te
     );
     Ok(())
 }
+
+#[test]
+fn an_undated_project_share_is_never_shortened_to_its_read_grant() -> TestResult {
+    let (f, _) = project_fixture()?;
+    f.change("share", ending(share(&f, true)?, None), None)?;
+    let revision = Some(visit(&f, None, Request::Overview)?.sharing_revision);
+    assert!(visit(&f, revision, project_get()).is_ok());
+    let soon = Timestamp::now().checked_add(jiff::SignedDuration::from_secs(300))?;
+    let scope = GrantScope::record(Right::Read, &selector("repo").checked()?);
+    f.change("shorter-read", f.expiring(scope, Some(soon)), None)?;
+    assert!(matches!(
+        f.prepare(ending(share(&f, true)?, None), None),
+        Err(HostError::Denied(text)) if text == mutations::READ_ENDS_FIRST
+    ));
+    assert!(
+        f.prepare(ending(share(&f, true)?, Some(soon)), None)
+            .is_ok()
+    );
+    Ok(())
+}

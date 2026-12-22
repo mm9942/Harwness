@@ -20,8 +20,6 @@
     <string name="settings_hub_agents_detail">Agentes y biblioteca del perfil local o de nube seleccionado</string>
     <string name="settings_hub_jobs">Tareas</string>
     <string name="settings_hub_jobs_detail">Tareas e historial del perfil local o de nube seleccionado</string>
-    <string name="settings_hub_device_agents">Perfiles de agentes en este dispositivo</string>
-    <string name="settings_hub_device_agents_detail">Crea y activa agentes de interfaz (UIA)</string>
     <string name="settings_hub_commands">Comandos del servidor</string>
     <string name="settings_hub_commands_detail">Comandos del perfil de nube y ayuda sobre comandos de la TUI</string>
     <string name="settings_hub_knowledge">Conocimiento y planificación</string>

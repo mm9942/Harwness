@@ -42,6 +42,7 @@ use ratatui::{
 use serde_json::Value;
 
 use crate::chat_scroll::ChatScroll;
+use crate::i18n::{tr, tr_args};
 use crate::overlay_view::{
     OverlayOutcome, OverlayView, content_height, is_down, is_up, json_str, plain, render_panel,
 };
@@ -502,6 +503,18 @@ impl DodView {
         }
         for sensor in list {
             let health = json_str(sensor, "health").unwrap_or_else(|| "unknown".to_owned());
+            if health == "not_present" {
+                let text = not_present_line(
+                    json_str(sensor, "family").as_deref(),
+                    &json_str(sensor, "id").unwrap_or_default(),
+                    json_str(sensor, "degrade_reason").as_deref() == Some("virtual_machine"),
+                );
+                lines.push(Line::styled(
+                    format!("  {prefix}{text}"),
+                    style::dim_style(theme),
+                ));
+                continue;
+            }
             let health_style = match health.as_str() {
                 "bound" => style::success_style(theme),
                 "retrying" => style::warning_style(theme),
@@ -875,6 +888,31 @@ fn unit_line(unit: &Value, theme: Theme) -> Line<'static> {
     }
 }
 
+/// The neutral line of a sensor whose hardware does not exist on the host,
+/// without readings or errors. `family` is the stable wire key; a row
+/// without a known hardware family is named by its `id`.
+pub(crate) fn not_present_line(family: Option<&str>, id: &str, virtual_machine: bool) -> String {
+    let sensor = match family {
+        Some("thermal") => tr("activity_chrome.dod_family_thermal", "Temperature").to_owned(),
+        Some("gpu") => tr("activity_chrome.dod_family_gpu", "GPU").to_owned(),
+        _ => clean(id),
+    };
+    let args = [("sensor", sensor.as_str())];
+    if virtual_machine {
+        tr_args(
+            "activity_chrome.dod_sensor_not_present_virtual",
+            "{sensor}: not present on this machine (virtual machine)",
+            &args,
+        )
+    } else {
+        tr_args(
+            "activity_chrome.dod_sensor_not_present",
+            "{sensor}: not present on this machine",
+            &args,
+        )
+    }
+}
+
 fn severity_style(severity: &str, theme: Theme) -> Style {
     match severity {
         "critical" => style::error_style(theme).add_modifier(Modifier::BOLD),
@@ -915,9 +953,11 @@ fn finding_line(finding: &Value, verified: bool, theme: Theme) -> Line<'static> 
 #[cfg(test)]
 pub(crate) mod tests {
     use crossterm::event::KeyModifiers;
+    use harw_config::UiLanguage;
     use serde_json::json;
 
     use super::*;
+    use crate::i18n::with_language;
     use crate::overlay_view::buffer_text;
     use crate::test_support::{TestError, TestResult};
 
@@ -1050,6 +1090,56 @@ pub(crate) mod tests {
         }
         assert!(!text.contains("UNVERIFIED"), "{text}");
         assert!(!text.contains('\u{1b}'), "escape sequences are stripped");
+    }
+
+    /// Missing hardware is a dim line of its own, never a fault or a count.
+    #[test]
+    fn dod_missing_hardware_is_a_neutral_line() {
+        let mut sensors = sensors_fixture(false);
+        sensors["warnings"] = json!([]);
+        sensors["sensors"] = json!([
+            {"id": "thermal-0", "family": "thermal", "health": "not_present",
+             "degrade_reason": "virtual_machine", "readings_total": 0, "errors_total": 0},
+            {"id": "gpu-0", "family": "gpu", "health": "not_present",
+             "readings_total": 0, "errors_total": 0},
+        ]);
+        let mut view = DodView::new();
+        view.apply_data(&sensors);
+        let mut lines = Vec::new();
+        view.sensor_lines(Theme::Dark, &mut lines);
+        for expected in [
+            "Temperature: not present on this machine (virtual machine)",
+            "GPU: not present on this machine",
+        ] {
+            let line = lines
+                .iter()
+                .find(|line| line.to_string().ends_with(expected));
+            assert!(
+                line.is_some_and(|line| line.style == style::dim_style(Theme::Dark)
+                    && line.to_string().contains("UNVERIFIED")),
+                "missing {expected:?}"
+            );
+        }
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.to_string().contains("readings"))
+        );
+    }
+
+    /// Needs the `activity_chrome.dod_sensor_not_present*` catalog entries.
+    #[test]
+    fn dod_missing_hardware_is_named_in_german() {
+        with_language(UiLanguage::German, || {
+            assert_eq!(
+                not_present_line(Some("thermal"), "thermal-0", true),
+                "Temperatur: auf diesem Gerät nicht vorhanden (virtuelle Maschine)"
+            );
+            assert_eq!(
+                not_present_line(Some("gpu"), "gpu-0", false),
+                "GPU: auf diesem Gerät nicht vorhanden"
+            );
+        });
     }
 
     #[test]

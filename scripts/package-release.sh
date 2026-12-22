@@ -14,7 +14,9 @@
 # both licenses) and rewrites
 # DIST/SHA256SUMS over every tarball in DIST. This is the layout
 # `harw update` and `scripts/install.sh --binary` read; `make release` and
-# `.github/workflows/release.yml` both call this script.
+# `.github/workflows/release.yml` both call this script. The layout
+# linux-agent-channels is a separate archive with the same binaries,
+# DIST/harw-linux-agent-channels-TAG-TARGET.tar.gz.
 set -euo pipefail
 
 die() { printf 'package-release: %s\n' "$*" >&2; exit 1; }
@@ -44,7 +46,7 @@ case "$target" in
     layout="${layout:-linux-product}"
     binaries+=("$release_dir/killer" "$release_dir/harw-job-exec" "$release_dir/harw-cloud-files")
     case "$layout" in
-      linux-product|linux-custom-terminal-command)
+      linux-product|linux-agent-channels|linux-custom-terminal-command)
         binaries+=("$release_dir/harw-terminal-launcher" "$release_dir/harw-operator-command-launcher") ;;
       linux-custom-terminal) binaries+=("$release_dir/harw-terminal-launcher") ;;
       linux-custom-command) binaries+=("$release_dir/harw-operator-command-launcher") ;;
@@ -57,6 +59,12 @@ esac
 for binary in "${binaries[@]}"; do
   [ -x "$binary" ] || die "missing $binary (build with --target $target first)"
 done
+
+# This profile never takes the name of the product archive, and release
+# tooling matches targets by the prefix harw-TAG-.
+if [[ "$layout" == linux-agent-channels ]]; then
+  stage_name="harw-linux-agent-channels-${tag}-${target}"
+fi
 
 mkdir -p "$dist"
 work="$(mktemp -d)"

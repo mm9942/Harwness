@@ -1,11 +1,14 @@
 //! Trusted hosted access. There is deliberately no mode parameter on the
 //! gateway. Validate the entire selection before opening even the first body.
+//! A name of an own space always means that space. Only another name can mean
+//! a space that the owner shares between assistants.
 
 use harw_memory::{
     learning_gate::looks_like_instruction,
     routing::{
         MemoryProcessingMode, MemorySpaceRef, MemoryStorageScope, ProcessorDestination,
-        RemoteProcessingAuthority, RemoteProcessor, federation::AuthorizedEvidence,
+        RemoteProcessingAuthority, RemoteProcessor,
+        federation::{self, AuthorizedEvidence},
         validate_memory_processing,
     },
 };
@@ -41,6 +44,7 @@ impl SpaceSelection {
 
     /// The caller holds the sender gate. Withhold all metadata on denial. A
     /// preparation, HTTP check and reply commit see the same exact bindings.
+    /// Both stores stay locked for reading until the effect ends.
     pub(crate) fn with_authorized<T>(
         &self,
         location: (&Path, &RecallDirectory),
@@ -71,6 +75,7 @@ impl SpaceSelection {
             member,
             identity: Identity::from_member(member),
             send: None,
+            device_grant: Some((admission.grant_revision(), admission.expires_at())),
             processor: Some(processor),
             source_epoch: None,
             now: Timestamp::now(),
@@ -84,17 +89,59 @@ impl SpaceSelection {
         let namespace = Namespace::new(catalog, member, Mode::Hosted)?;
         let mut store = store::Store::open(context.instance, &namespace, false)?;
         let state = store.read()?;
-        let (proof, expires_at) = state.authorize_all(&context, &destination, &self.0)?;
+        let (own, others) = state.split_own(&self.0);
+        let root = (!others.is_empty())
+            .then(|| shared::root(&remote))
+            .transpose()?;
+        let shared_namespace = Namespace::shared(catalog, member)?;
+        let shared = match &root {
+            Some(root) if self.0.len() <= federation::MAX_SELECTION => {
+                let context = shared::context(&context, root);
+                shared::require_acting(&context)?;
+                let mut store = store::Store::open(root, &shared_namespace, false)?;
+                let state = store.read()?;
+                let approval = state.authorize_shared(&context, processor, &others)?;
+                Some((context, store, state, approval))
+            }
+            Some(_) => return Err(unavailable()),
+            None => None,
+        };
+        let (proof, expires_at) = match &shared {
+            None => state.authorize_all(&context, &destination, &self.0)?,
+            Some((_, _, _, (shared_proof, deadline))) => {
+                let own = if own.is_empty() {
+                    None
+                } else {
+                    Some(state.authorize_all(&context, &destination, &own)?)
+                };
+                let proof = digest(&(
+                    "uia-space-release-mixed/v1",
+                    own.map(|(proof, _)| proof),
+                    shared_proof,
+                    &self.0,
+                ))?;
+                (
+                    proof,
+                    own.map_or(*deadline, |(_, until)| until.min(*deadline)),
+                )
+            }
+        };
         if expected.is_some_and(|p| p != proof) {
             return Err(unavailable());
         }
         let mount = PersonalFactNamespace::from_instance(&catalog.instance);
         let mut hits = Vec::with_capacity(self.0.len());
         for selector in &self.0 {
+            let (state, context, scope) = match &shared {
+                Some((context, _, shared, _)) if !state.spaces.contains_key(&selector.space) => {
+                    (shared, context, MemoryStorageScope::Shared)
+                }
+                _ => (&state, &context, state.kind(&selector.space)?),
+            };
             let (record, value) = state.live_record(selector)?;
-            let body = state.open_body(&context, selector)?;
+            let body = state.open_body(context, selector)?;
             hits.push(AuthorizedEvidence {
-                scope: state.kind(&selector.space)?,
+                scope,
                 namespace: mount.space.clone(),
                 storage_node: catalog.coordinator_node.as_str().to_owned(),
                 selector: selector.clone(),
@@ -105,6 +152,10 @@ impl SpaceSelection {
             });
         }
         store.current()?;
+        if let Some((context, store, _, _)) = &shared {
+            store.current()?;
+            shared::require_root(&remote, context.instance)?;
+        }
         directory.require_current()?;
         require_owner(&remote, member)?;
         if Timestamp::now() >= expires_at {
@@ -115,6 +166,18 @@ impl SpaceSelection {
 }
 
 impl State {
+    /// An own space that is offline or not granted never falls through to a
+    /// shared space of the same name.
+    pub(super) fn split_own(
+        &self,
+        selected: &[RecordSelector],
+    ) -> (Vec<RecordSelector>, Vec<RecordSelector>) {
+        selected
+            .iter()
+            .cloned()
+            .partition(|selector| self.spaces.contains_key(&selector.space))
+    }
+
     pub(super) fn kind(&self, space: &str) -> Result<MemoryStorageScope, HostError> {
         if self.namespace.mode != Mode::Hosted {
             return Err(unavailable());
@@ -140,10 +203,9 @@ impl State {
         {
             return Err(unavailable());
         }
-        let identity = &context.identity;
         let (record, value, read, deadline) = self.read_right(context, selector)?;
         let scope = GrantScope::record(destination.right, selector);
-        let grant = self.grant(identity, &scope, context.now)?;
+        let grant = self.grant(context, &scope)?;
         let disclosure = grant.disclosure.as_ref().ok_or_else(unavailable)?;
         if grant.read_revision != Some(read.revision)
             || disclosure.fact_name != selector.fact
@@ -289,6 +351,7 @@ pub(crate) fn with_outreach_fact<T>(
             member,
             identity: Identity::from_member(member),
             send: Some(&send),
+            device_grant: Some((send.revision, send.expires_at)),
             processor: Some(&processor),
             source_epoch: None,
             now: Timestamp::now(),

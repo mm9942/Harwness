@@ -18,6 +18,7 @@
 //! - [`JobRecordStore`] / [`FsJobRecordStore`]: the backend-independent
 //!   store contract (`create_job`, `claim_job`, `transition`,
 //!   `load_recovery_set`).
+//! - [`owner_budget`]: one shared daily budget for all jobs of one owner.
 //! - [`StoreError`]: typed failures — conflict, stale/lost lease, not found,
 //!   corrupt, I/O, unsupported (Job-Runtime-Doc §22).
 //!
@@ -39,6 +40,7 @@ pub mod error;
 mod fsops;
 pub mod job_record_store;
 pub mod mechanics;
+pub mod owner_budget;
 pub mod record_store;
 
 pub use error::{Conflict, StaleLease, StoreError, StoreResult};

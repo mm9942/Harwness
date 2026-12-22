@@ -21,11 +21,13 @@ use harw_types::{ContentDigest, ItemId};
 use serde::{Deserialize, Serialize};
 
 mod custody;
+mod diagnostics;
 mod history;
 mod migration;
 mod retained;
 
 pub(super) use custody::Role as JournalRole;
+pub use diagnostics::SealedQueueStatus;
 pub use history::{EndpointApproval, EndpointApprovalPin, EndpointApprovalReview};
 pub use migration::{ChildInfoJournal, ChildInfoJournalReview};
 

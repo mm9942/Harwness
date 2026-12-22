@@ -16,6 +16,7 @@ import { NotebookPanel } from "./NotebookPanel";
 import { IncidentEvidence } from "./Evidence";
 import { DiagnosticPanel } from "./DiagnosticPanel";
 import { Preferences, Tasks } from "./Details";
+import { isDomain, SlotHeaders, SlotMessages, SlotSections, slotTabs, type Domain } from "./slots";
 import { useAssistant, type Notice, type Run, type State } from "./useAssistant";
 import "./assistant.css";
 
@@ -52,8 +53,11 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
   dismissManagement: () => void;
   state: State; session: Session; busy?: string; run: Run; dismissEvidence: () => void; dismissNotebook: () => void;
 }) {
-  type Tab = "chat" | "work" | "notebook" | "manage" | "incidents" | "preferences";
-  const [tab, setTab] = useState<Tab>("chat");
+  type Tab = "chat" | "work" | "notebook" | "manage" | "incidents" | "preferences" | Domain;
+  const [chosen, setTab] = useState<Tab>("chat");
+  const tabs = slotTabs(session);
+  // A withdrawn function never leaves its view open.
+  const tab: Tab = isDomain(chosen) && !tabs.some(({ domain }) => domain === chosen) ? "chat" : chosen;
   const [recover, setRecover] = useState(false);
   function discardReview() {
     dismissNotebook();
@@ -81,7 +85,8 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
   const index = new Map(history?.messages.map(m => [m.id, m]));
   const disabled = !!busy;
   const image = avatar(view);
-  const observing = busy === "assigned_incidents" || busy === "original_question" || busy === "setup" || busy === "notebook" || busy === "manage";
+  const observing = busy === "assigned_incidents" || busy === "original_question" || busy === "setup" || busy === "notebook" || busy === "manage" || busy === "domain";
+  const slotProps = { session, state, busy: disabled, run };
   return (
     <>
       <div className="assistant-bar">
@@ -89,6 +94,7 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
           : view.initials && <span className="assistant-avatar" aria-hidden="true">{view.initials}</span>}
         <span className="assistant-presence" data-status={view.availability}>{availability(view)}</span>
         <bdi>{view.instance}</bdi>
+        <SlotHeaders {...slotProps} />
         <button disabled={disabled || session.pending} onClick={() => void run({ action: "discover" })}>UIA wechseln</button>
       </div>
       {state.alert && <p role="status">Neue ungelesene Nachricht im persönlichen Gespräch.</p>}
@@ -104,6 +110,8 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
             && <button disabled={observing} aria-pressed={tab === "manage"} onClick={() => show("manage")}>Verwaltung</button>}
           {session.permissions_supported && caps.includes("discover")
             && <button disabled={observing} aria-pressed={tab === "incidents"} onClick={() => show("incidents")}>Sicherheit</button>}
+          {tabs.map(({ domain, label }) => <button key={domain} disabled={observing} aria-pressed={tab === domain}
+            onClick={() => show(domain)}>{label}</button>)}
           <button disabled={observing} aria-pressed={tab === "preferences"} onClick={() => show("preferences")}>Einstellungen</button>
         </nav>
         {session.pending && <aside>
@@ -113,7 +121,8 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
         </aside>}
         {tab === "preferences" && <Preferences session={session} state={state} busy={disabled} run={run} />}
         {tab === "manage" && <ManagementPanel view={state.management} host={session.host}
-          busy={disabled} pending={session.pending} run={run} dismiss={discardReview} />}
+          busy={disabled} pending={session.pending} run={run} dismiss={discardReview}
+          extra={<SlotSections {...slotProps} />} />}
         {tab === "notebook" && <NotebookPanel dismiss={discardReview} host={session.host} view={state.notebook} busy={disabled} pending={session.pending} run={run}
           remind={note => {
             // Capture the exact open note before run clears the notebook.
@@ -123,6 +132,7 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
           }} />}
         {tab === "incidents" && <IncidentEvidence view={state.incidents} busy={disabled} run={run} />}
         {tab === "work" && <Tasks session={session} state={state} busy={disabled} run={run} />}
+        {tabs.map(({ domain, View }) => tab === domain && <View key={domain} {...slotProps} />)}
         {tab === "chat" && (caps.includes("read_conversation") ? <>
           <div className="assistant-bar">
             {history?.older && <button disabled={disabled} onClick={() => void run({ action: "history", before: history.older! })}>Ältere Nachrichten</button>}
@@ -145,7 +155,7 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
               continuation: id => {
                 const message = index.get(id);
                 const cursor = message?.more;
-                return cursor ? <button disabled={disabled} onClick={() => void run({ action: "history_part", cursor })}>Weiterlesen</button>
+                const action = cursor ? <button disabled={disabled} onClick={() => void run({ action: "history_part", cursor })}>Weiterlesen</button>
                   : message?.truncated ? <span>Gekürzt</span>
                     : session.permissions_supported && view.availability === "available" && history
                       && message && caps.includes("send_message") && noteText(message.text)
@@ -153,6 +163,7 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
                         show("notebook");
                         void run({ action: "notebook", operation: { op: "suggest", head: history.head, turn: id } });
                       }}>Als Notiz vormerken</button> : null;
+                return <>{action}{message && <SlotMessages {...slotProps} message={message} />}</>;
               },
             }} />
           {caps.includes("send_message") ? <>

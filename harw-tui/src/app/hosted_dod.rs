@@ -3,6 +3,7 @@
 mod assignments;
 mod audit;
 mod counts;
+mod detail;
 mod observations;
 
 use std::cell::Cell;
@@ -917,6 +918,7 @@ impl HostedDod {
             if finding.scope_obfuscated {
                 lines.push("Producer obfuscated the originating scope.".into());
             }
+            lines.extend(detail::attribution(finding.attribution.as_ref()));
             if let Some(sample) = view.current_containment(self.selected) {
                 let bit = |value| match value {
                     Some(true) => "yes",
@@ -1022,6 +1024,7 @@ impl HostedDod {
             if let Some(reason) = &sensor.reason {
                 lines.push(clean(reason));
             }
+            lines.extend(detail::sensor(sensor.detail.as_ref()));
         } else {
             lines.push("No sensor rows in this snapshot.".into());
         }

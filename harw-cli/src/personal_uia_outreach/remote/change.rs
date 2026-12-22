@@ -15,14 +15,19 @@ fn clock(minute: u16) -> Result<Time, HostError> {
 }
 
 impl Share {
-    fn contact(&self, event: &Opening) -> Contact {
+    /// The v1 wire format shows at most one day ahead. The stored deadline is
+    /// unchanged and a later visit shows the next day.
+    fn contact(&self, event: &Opening, now: Timestamp) -> Contact {
         let handle = blake3::keyed_hash(&self.key, event.occurrence.to_string().as_bytes());
+        let stored = event.timing.expires_at;
         Contact {
             id: handle.to_hex().to_string(),
             time_zone: event.timing.zone.clone(),
             from_minute: minutes(event.timing.quiet_from),
             until_minute: minutes(event.timing.quiet_until),
-            expires_at: event.timing.expires_at,
+            expires_at: now
+                .checked_add(SignedDuration::from_hours(24))
+                .map_or(stored, |limit| limit.min(stored)),
         }
     }
 
@@ -118,7 +123,7 @@ fn allowed(
                 .iter()
                 .enumerate()
                 .filter(|(_, row)| active(row, catalog, now))
-                .map(|(index, row)| (index, share.contact(row)))
+                .map(|(index, row)| (index, share.contact(row, now)))
                 .filter(|(_, contact)| contact.id == *id);
             let Some((index, contact)) = rows.next() else {
                 return Ok(None);
@@ -171,7 +176,7 @@ pub(super) fn evaluate(
                 .filter(|event| store.enabled && active(event, catalog, now))
                 .map(|event| {
                     *deadline = (*deadline).min(event.timing.expires_at);
-                    share.contact(event)
+                    share.contact(event, now)
                 })
                 .collect();
             return Ok(Outcome::View {

@@ -75,4 +75,13 @@ class PersonalUiaAlertsTest {
         assertNull(consent.reconcile(fresh, MobilePersonalUiaAlert(Status.REVOKED, null, null, 0uL)))
         assertNull(consent.enabled.value)
     }
+
+    @Test
+    fun onlyTheReservedEndCountsAsPermanent() {
+        assertTrue(personalUiaGrantPermanent("9999-12-30T22:00:00.999999999Z"))
+        assertFalse(personalUiaGrantPermanent("9999-12-30T21:59:59Z"))
+        assertFalse(personalUiaGrantPermanent("2027-01-01T10:00:00Z"))
+        assertFalse(personalUiaGrantPermanent(""))
+        assertFalse(personalUiaGrantPermanent("never"))
+    }
 }

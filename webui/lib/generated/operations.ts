@@ -99,6 +99,16 @@ export const WEB_ROUTES: readonly WebRouteDescriptor[] = [
   { operation: "research_deps", path: "/api/research-deps", method: "GET", permission: "Operator", approval: "None" },
   // Recherchiert eine gebundene Frage im Web über einen read-only Kindagenten.
   { operation: "research_web", path: "/api/research-web", method: "GET", permission: "Operator", approval: "None" },
+  // Listet Zustandswechsel der DoD-Sensoren. Nur lesend.
+  { operation: "security.events.list", path: "/api/security/events", method: "GET", permission: "Operator", approval: "None" },
+  // Listet die neuesten DoD-Befunde. Nur lesend.
+  { operation: "security.findings.list", path: "/api/security/findings", method: "GET", permission: "Operator", approval: "None" },
+  // Listet den aufgezeichneten Verlauf von Einfrieren und Freigabe. Nur lesend.
+  { operation: "security.freeze.list", path: "/api/security/freeze", method: "GET", permission: "Operator", approval: "None" },
+  // Listet die Zählerstände der DoD-Sensoren. Nur lesend.
+  { operation: "security.samples.list", path: "/api/security/samples", method: "GET", permission: "Operator", approval: "None" },
+  // Listet die neuesten Modell-Urteile zu DoD-Befunden. Nur lesend.
+  { operation: "security.verdicts.list", path: "/api/security/verdicts", method: "GET", permission: "Operator", approval: "None" },
   // Zeigt aktuellen Session- und Turn-Status.
   { operation: "status", path: "/api/status", method: "GET", permission: "Observer", approval: "None" },
   // Bricht einen laufenden Job kontrolliert ab.

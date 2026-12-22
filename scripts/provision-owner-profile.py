@@ -38,6 +38,10 @@ CONFIG = Path("/etc/harw-owner-profile")
 EXEC_STATE = Path("/var/lib/harw-owner-execution")
 DOD_STATE = Path("/var/lib/harw-dod-watch")
 SENTINEL_STATE = Path("/var/lib/harw-dod")
+LEGACY_DOD = HOME / "dod/watch-v1"
+# harw-runtime/src/dod_watch.rs refuses a legacy namespace that holds this mark.
+HANDED_OVER = "handed-over.v1"
+DOD_STATE_MAX = 32 * 1024 * 1024
 DOD_SOCKET = Path("/run/harw-dod-owner/owner.sock")
 DECISIONS = DOD_STATE / "decisions"
 RELEASES = Path("/usr/local/lib/harw-owner-profile")
@@ -62,6 +66,15 @@ STATE_DIRS = ("terminal-gateway", "terminal-launcher", "commands-gateway", "comm
 DESTINATIONS = (*[CONFIG / name for name in CONFIG_FILES],
                 *[SYSTEM_UNITS / name for name in UNITS], GATEWAY, SENTINEL, GATEWAY_DROPIN)
 POLICY_MAX_BYTES = 1024 * 1024
+# The bounds the terminal broker enforces at startup (harw-terminal/README.md).
+TERMINAL_LIMITS = {
+    "lifetime_secs": (60, 8 * 60 * 60),
+    "idle_secs": (60, 8 * 60 * 60),
+    "detached_grace_secs": (60, 8 * 60 * 60),
+    "sessions_per_device": (1, 8),
+    "sessions_per_node": (1, 8),
+    "output_buffer_bytes": (16 * 1024, 1024 * 1024),
+}
 # `harw device` and the session listener trim Rust's Unicode White_Space set.
 RUST_WHITESPACE = "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 
@@ -384,7 +397,35 @@ def owner_terminal_shell():
     raise Refused("The Owner terminal requires /bin/zsh or /bin/bash")
 
 
-def deployment_files(pin, revision, expires, release, directory_ids, owner_uid):
+def terminal_limits(options):
+    """Keep the installed terminal limits unless this run changes them."""
+    try:
+        installed = read_json(CONFIG / "terminal-gateway.json")
+    except FileNotFoundError:
+        installed = {}
+    limits = installed.get("limits", {}) if isinstance(installed, dict) else None
+    if not isinstance(limits, dict):
+        raise Refused("The installed terminal configuration has no valid limits object")
+    # The broker reads null as a missing field.
+    limits = {name: value for name, value in limits.items() if value is not None}
+    for option in options:
+        name, _, value = option.partition("=")
+        if name not in TERMINAL_LIMITS or re.fullmatch(r"[0-9]{1,10}|default", value) is None:
+            raise Refused(f"Expected --terminal-limit NAME=VALUE with NAME from {', '.join(TERMINAL_LIMITS)}")
+        if value == "default":
+            limits.pop(name, None)
+        else:
+            limits[name] = int(value)
+    for name, value in limits.items():
+        if name not in TERMINAL_LIMITS:
+            raise Refused(f"Unknown terminal limit {name} in the installed configuration")
+        low, high = TERMINAL_LIMITS[name]
+        if type(value) is not int or not low <= value <= high:
+            raise Refused(f"Terminal limit {name} must be between {low} and {high}")
+    return limits
+
+
+def deployment_files(pin, revision, expires, release, directory_ids, owner_uid, limits=None):
     scope = {"execution_scope": "owner_host"}
     identity = {"tenant": TENANT, "device": PHONE, "peer_node": PHONE, "node": NODE,
                 "key_fingerprint": list(bytes.fromhex(pin))}
@@ -404,6 +445,8 @@ def deployment_files(pin, revision, expires, release, directory_ids, owner_uid):
             profile = {"info": command}
         gateway = {"node": NODE, "grant_file": str(grant_path),
                    "profiles": [{**profile, "launcher_uid": 0, "socket": socket}]}
+        if name == "terminal" and limits:
+            gateway["limits"] = limits
         for side, config in (("gateway", gateway), ("launcher", launcher)):
             state = f"{name}-{side}"
             config.update(scope, state_dir=str(EXEC_STATE / state),
@@ -440,6 +483,88 @@ def deploy_lock():
             raise Refused("Unsafe deployment lock")
         fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
+
+
+@contextmanager
+def legacy_dod_state():
+    """Hold the legacy DoD owner's lock and yield its exact checkpoint bytes."""
+    try:
+        protected_parents(LEGACY_DOD)
+        protected_dir(LEGACY_DOD, mode=0o700)
+    except FileNotFoundError as error:
+        raise Refused("No legacy DoD state to hand over") from error
+    lock = LEGACY_DOD / "owner.lock"
+    with read_protected(lock, mode=0o600) as (file, _):
+        try:
+            # The same flock as File::try_lock in the gateway.
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise Refused("Stop the gateway first: the legacy DoD owner is still active") from error
+        if not os.path.samestat(os.fstat(file.fileno()), lock.lstat()):
+            raise Refused("The legacy DoD owner lock was replaced")
+        if os.path.lexists(LEGACY_DOD / HANDED_OVER):
+            raise Refused("The legacy DoD state was already handed over")
+        if os.path.lexists(LEGACY_DOD / "answer-prepare.v1"):
+            raise Refused("A legacy DoD answer is still staged")
+        with read_protected(LEGACY_DOD / "state.v1", mode=0o600) as (source, _):
+            state = source.read(DOD_STATE_MAX + 1)
+        if len(state) > DOD_STATE_MAX:
+            raise Refused("The legacy DoD state exceeds the owner's size limit")
+        yield state
+
+
+def run_dod_handoff(binary, owner, state, confirm):
+    """Let the installed owner binary judge the checkpoint as its own account."""
+    try:
+        result = subprocess.run(
+            [str(binary), "handoff", *(["--confirm", confirm] if confirm else [])],
+            input=state, user=owner.pw_uid, group=owner.pw_gid,
+            extra_groups=[grp.getgrnam("harw-dod-readers").gr_gid],
+            env={"PATH": "/usr/bin:/bin"}, cwd="/", capture_output=True, timeout=120, check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise Refused("DoD handoff outcome unknown; run the same command again") from error
+    if result.returncode != 0:
+        reason = result.stderr[:512].decode("utf-8", "replace").strip()
+        raise Refused(f"DoD handoff refused: {reason or 'no reason reported'}")
+    try:
+        report = json.loads(result.stdout)
+    except ValueError as error:
+        raise Refused("DoD handoff returned no valid report; run the same command again") from error
+    accepted = ("published" if confirm else "preview", "already-published")
+    if (not isinstance(report, dict) or not is_hex(report.get("digest"), 64)
+            or report.get("state") not in accepted
+            or (confirm and report["digest"] != confirm)):
+        raise Refused("DoD handoff returned an unexpected report; run the same command again")
+    return report
+
+
+def hand_over_dod(manifest, release, confirm):
+    """Preview the handoff of the legacy DoD state, or publish the confirmed one."""
+    check_sentinel_layout()
+    owner = dod_account()
+    protected_dir(DOD_STATE)
+    protected_dir(DOD_STATE / "owner", owner.pw_uid, owner.pw_gid, 0o700)
+    binary = release / "harw-dod-owner"
+    try:
+        installed = file_hash(binary, mode=0o555, executable=True)
+    except FileNotFoundError:
+        installed = None
+    if installed != manifest["sha256"]["harw-dod-owner"]:
+        raise Refused("Apply this release before the DoD handoff")
+    with deploy_lock(), legacy_dod_state() as state:
+        report = run_dod_handoff(binary, owner, state, confirm)
+        if confirm:
+            # Published first, marked second. After a crash in between, the same
+            # command finds the published state and only writes the mark.
+            mark = {"format": 1, "handoff_digest": confirm,
+                    "state_sha256": hashlib.sha256(state).hexdigest()}
+            atomic_bytes(json_bytes(mark), LEGACY_DOD / HANDED_OVER)
+    print(json_bytes(report).decode(), end="")
+    if confirm:
+        print("DoD state handed over. The legacy source is marked and its state is unchanged.")
+    else:
+        print(f"Nothing was handed over. To continue, rerun with --confirm-digest {report['digest']}")
 
 
 def save_rollback(changes, provenance):
@@ -515,11 +640,13 @@ def install(args, pin, manifest, release):
         if live_pin() != pin or args.expires <= int(time.time()):
             raise Refused("Owner identity or grant expiry changed during preflight")
         ensure_grant_revision(args.revision)
+        limits = terminal_limits(args.terminal_limit)
         owner = dod_account()
         executables = executable_plan(manifest)
         stage_release(args.manifest.parent, release, manifest, args.input_root)
         ids = setup_state(owner)
-        files = deployment_files(pin, args.revision, args.expires, release, ids, owner.pw_uid)
+        files = deployment_files(pin, args.revision, args.expires, release, ids, owner.pw_uid,
+                                 limits)
         changes = {path: {"mode": mode, "gid": 0, "sha256": hashlib.sha256(data).hexdigest()}
                    for path, (data, mode) in files.items()}
         changes.update({path: after for path, (_, after, _) in executables.items()})
@@ -549,13 +676,22 @@ def main():
     actions.add_argument("--apply", action="store_true", help="install files without restarting services")
     actions.add_argument("--rollback", type=Path, metavar="RECEIPT", help="restore files from a deployment receipt")
     actions.add_argument("--check-identity", action="store_true", help="inspect a device list report from stdin")
+    actions.add_argument("--dod-handoff", action="store_true",
+                         help="hand the legacy DoD state to the installed owner; stop the gateway and "
+                              "harw-dod-owner.service first; previews unless --confirm-digest is given")
     parser.add_argument("--manifest", type=Path, help="absolute path to the recorded release digest manifest")
     parser.add_argument("--input-root", type=Path, default=DEFAULT_INPUT_ROOT,
                         help="absolute protected directory containing the manifest and binaries (default: /root)")
     parser.add_argument("--revision", type=int, help="positive, increasing grant publication revision")
     parser.add_argument("--expires", type=int, help="grant expiration as UTC Unix seconds")
+    parser.add_argument("--terminal-limit", action="append", default=[], metavar="NAME=VALUE",
+                        help="set one terminal limit, or NAME=default to remove it (repeatable)")
+    parser.add_argument("--confirm-digest", metavar="DIGEST",
+                        help="publish the DoD handoff whose preview reported this digest")
     args = parser.parse_args()
     try:
+        if args.confirm_digest is not None and not args.dod_handoff:
+            raise Refused("--confirm-digest requires --dod-handoff")
         if args.check_identity:
             print(owner_pin(json.load(sys.stdin)))
             return 0
@@ -566,6 +702,14 @@ def main():
             with deploy_lock():
                 rollback(args.rollback)
             print("Deployment files restored. Reload the affected service managers before restart.")
+            return 0
+        if args.dod_handoff:
+            if args.manifest is None:
+                raise Refused("Supply --manifest for the DoD handoff")
+            if args.confirm_digest is not None and not is_hex(args.confirm_digest, 64):
+                raise Refused("Expected --confirm-digest as 64 lowercase hex digits")
+            manifest, release = verified_release(args.manifest, args.input_root)
+            hand_over_dod(manifest, release, args.confirm_digest)
             return 0
         if (args.manifest is None or args.revision is None or not 0 < args.revision < 2**64
                 or args.expires is None or not int(time.time()) < args.expires < 2**64):
@@ -578,7 +722,8 @@ def main():
             install(args, pin, manifest, release)
         else:
             files = deployment_files(pin, args.revision, args.expires, release,
-                                     dict.fromkeys(STATE_DIRS), None)
+                                     dict.fromkeys(STATE_DIRS), None,
+                                     terminal_limits(args.terminal_limit))
             executables = executable_plan(manifest)
             preview = {"device": PHONE, "peer_node": PHONE, "tenant": TENANT, "target": NODE,
                        "key_fingerprint": pin, "revision": args.revision, "expires": args.expires,

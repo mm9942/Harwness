@@ -354,7 +354,7 @@ fn test_field_table_exhaustive_tools_section() {
 }
 
 // [tools.doc] (Abschnitt 1.8a, 1 Feld)
-// [session_listener] (17 Felder, alle global-only)
+// [session_listener] (19 Felder, alle global-only)
 #[test]
 fn test_field_table_exhaustive_session_listener_section() {
     let harw_config::SessionListenerSection {
@@ -375,6 +375,8 @@ fn test_field_table_exhaustive_session_listener_section() {
         share_since,
         share_roots,
         share_new_project_root,
+        required_transport,
+        required_client_transport,
     } = harw_config::SessionListenerSection::default();
     let _ = (
         enabled,
@@ -394,6 +396,8 @@ fn test_field_table_exhaustive_session_listener_section() {
         share_since,
         share_roots,
         share_new_project_root,
+        required_transport,
+        required_client_transport,
     );
     for field in [
         "enabled",
@@ -412,6 +416,8 @@ fn test_field_table_exhaustive_session_listener_section() {
         "share_since",
         "share_roots",
         "share_new_project_root",
+        "required_transport",
+        "required_client_transport",
     ] {
         assert_path_in_field_table_exactly_once(&format!("session_listener.{field}"));
     }
@@ -948,7 +954,7 @@ fn test_jobs_cgroup_root_and_trampoline_are_profile_scoped_and_security_critical
 }
 
 // ---------------------------------------------------------------------
-// [memory] (11 Felder) — Projektgedächtnis
+// [memory] (14 Felder) — Projektgedächtnis
 // ---------------------------------------------------------------------
 
 #[test]
@@ -967,6 +973,7 @@ fn test_field_table_exhaustive_memory_section() {
         context_ledger,
         security_signals,
         llm_extraction,
+        isolated_project,
     } = harw_config::MemorySection::default();
     let _ = (
         enabled,
@@ -982,6 +989,7 @@ fn test_field_table_exhaustive_memory_section() {
         context_ledger,
         security_signals,
         llm_extraction,
+        isolated_project,
     );
     for path in [
         "memory.enabled",
@@ -997,9 +1005,24 @@ fn test_field_table_exhaustive_memory_section() {
         "memory.context_ledger",
         "memory.security_signals",
         "memory.llm_extraction",
+        "memory.isolated_project",
     ] {
         assert_path_in_field_table_exactly_once(path);
     }
+}
+
+// `memory.isolated_project` ist ein Schutz-Eintrag: Profil-Ebene und
+// sicherheitsrelevant.
+#[test]
+fn test_memory_isolated_project_is_profile_scoped_and_security_critical() -> TestResult {
+    let entry = FIELD_TABLE
+        .iter()
+        .find(|f| f.path == "memory.isolated_project")
+        .ok_or(common::TestError::Missing("memory.isolated_project path"))?;
+    assert_eq!(entry.scope, harw_config::Scope::Profile);
+    assert_eq!(entry.merge, harw_config::MergeRule::ProfileReplaces);
+    assert!(entry.security_critical);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------

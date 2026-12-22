@@ -3,12 +3,12 @@
 
 use std::{sync::Arc, time::Duration};
 
-use harw_protocol::endpoint::{EndpointRequest, EndpointResponse};
+use harw_protocol::endpoint::{EndpointDescriptorV2, EndpointRequest, EndpointResponse};
 use harw_session_remote::{ConnectCancellation, EndpointConnection};
 
 use super::AssistantPresentationClient;
 use crate::{
-    DiagnosticOperation, DiagnosticResult, DiagnosticViewer, EndpointDescriptor,
+    DiagnosticOperation, DiagnosticResult, DiagnosticViewer, EndpointDescriptor, EndpointRef,
     RemoteCallErrorKind, RemoteConnectError, SdkError,
 };
 
@@ -18,6 +18,16 @@ pub struct EndpointVisit {
     channel: EndpointConnection,
     cancellation: ConnectCancellation,
     viewer: std::sync::OnceLock<DiagnosticViewer>,
+}
+
+/// One directory read with everything the host reports about its rows.
+#[derive(Clone, Debug)]
+pub struct EndpointListing {
+    /// The endpoint and its verified details. `None` means that an older host
+    /// does not report them. It does not mean that the endpoint is offline.
+    pub rows: Vec<(EndpointDescriptor, Option<EndpointDescriptorV2>)>,
+    /// The host has more rows than it could send.
+    pub truncated: bool,
 }
 
 impl AssistantPresentationClient {
@@ -75,11 +85,83 @@ impl EndpointVisit {
         else {
             return Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol));
         };
-        if self.viewer.get_or_init(|| viewer.clone()) != &viewer {
-            self.close();
-            return Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityRevoked));
-        }
+        self.recognize(&viewer)?;
         Ok(endpoints)
+    }
+
+    /// One visit belongs to one exact viewer.
+    fn recognize(&self, viewer: &DiagnosticViewer) -> crate::Result<()> {
+        if self.viewer.get_or_init(|| viewer.clone()) == viewer {
+            return Ok(());
+        }
+        self.close();
+        Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityRevoked))
+    }
+
+    /// Discover granted endpoints with verified identities and their last
+    /// observed presence. Rows which are not reachable are a status only and
+    /// accept no operation. An older host reports no details.
+    ///
+    /// # Errors
+    /// Refuses a changed viewer or a malformed directory.
+    pub async fn listing(&self) -> crate::Result<EndpointListing> {
+        if !self.channel.supports_v2() {
+            let endpoints = self.directory().await?;
+            return Ok(EndpointListing {
+                rows: endpoints.into_iter().map(|row| (row, None)).collect(),
+                truncated: false,
+            });
+        }
+        let EndpointResponse::DirectoryV2 {
+            viewer,
+            endpoints,
+            truncated,
+        } = self.exchange(EndpointRequest::DiscoverV2).await?
+        else {
+            return Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol));
+        };
+        self.recognize(&viewer)?;
+        Ok(EndpointListing {
+            rows: endpoints
+                .into_iter()
+                .map(|row| (row.to_v1(), Some(row)))
+                .collect(),
+            truncated,
+        })
+    }
+
+    /// Read the exact rights which this viewer holds on a reachable endpoint.
+    /// The host answers from its verified evidence.
+    ///
+    /// # Errors
+    /// Refuses rows without rights and a changed authority.
+    pub async fn capabilities(
+        &self,
+        endpoint: &EndpointDescriptorV2,
+    ) -> crate::Result<DiagnosticResult> {
+        self.query_v2(endpoint, DiagnosticOperation::Capabilities)
+            .await
+    }
+
+    /// Perform one reviewed operation on a row with verified details. A
+    /// capture with a purpose and limits needs such a row.
+    /// Never retries effects. Resolve a lost capture acknowledgement using
+    /// CaptureStatus with the same id, on the same authorized target.
+    ///
+    /// # Errors
+    /// Refuses ungranted operations, invalid limits and changed authority.
+    pub async fn query_v2(
+        &self,
+        endpoint: &EndpointDescriptorV2,
+        operation: DiagnosticOperation,
+    ) -> crate::Result<DiagnosticResult> {
+        if self.viewer.get().is_none() || !endpoint.allows(&operation) {
+            return Err(SdkError::invalid(
+                "endpoint",
+                "invalid diagnostic operation",
+            ));
+        }
+        self.ask(&endpoint.target, operation).await
     }
 
     /// Ask an enrolled endpoint on the same account to review this viewer.
@@ -114,12 +196,20 @@ impl EndpointVisit {
                 "invalid diagnostic operation",
             ));
         }
+        self.ask(&endpoint.target, operation).await
+    }
+
+    async fn ask(
+        &self,
+        exact: &EndpointRef,
+        operation: DiagnosticOperation,
+    ) -> crate::Result<DiagnosticResult> {
         let request = EndpointRequest::Query {
-            target: endpoint.target.clone(),
+            target: exact.clone(),
             operation,
         };
         match self.exchange(request).await? {
-            EndpointResponse::Result { target, result } if target == endpoint.target => Ok(result),
+            EndpointResponse::Result { target, result } if &target == exact => Ok(result),
             _ => Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol)),
         }
     }

@@ -1,0 +1,14 @@
+{
+  "uia_approvals.title": {
+    "en": "Open approvals",
+    "de": "Offene Freigaben",
+    "es": "Aprobaciones pendientes",
+    "fr": "Approbations en attente",
+    "pt": "Aprovações pendentes",
+    "ja": "未処理の承認",
+    "zh-CN": "待处理的批准",
+    "ko": "대기 중인 승인",
+    "vi": "Phê duyệt đang chờ",
+    "hi": "लंबित स्वीकृतियाँ"
+  }
+}

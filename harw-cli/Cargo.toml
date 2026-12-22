@@ -30,6 +30,8 @@ default = []
 # Linux release/source-install profile. The listener and launcher policies
 # still require explicit provisioning. Other EOP roles are separate builds.
 linux-product = ["onion-terminal", "onion-fleet-process", "eop-client"]
+# linux-product plus the Internal Onion probe and the sealed ChildInfo broker of the ordinary gateway.
+linux-agent-channels = ["linux-product", "onion-child-info-broker"]
 # Tor onion ingress of the session listener (embedded arti =0.48.0 via harw-onion/service).
 # Build the gateway with: cargo build -p harw-cli --features onion --bin harw
 onion = [

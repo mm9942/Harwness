@@ -26,6 +26,13 @@
 //! nicht der Anfragende. Eine Selbstgenehmigungsprüfung (Anfragender ==
 //! Beantworter) ist ohne neues Feld nicht möglich (Folgearbeit).
 //!
+//! # Isolierte Teile
+//! Anfragen einer an einen Teil gebundenen Session liegen unter
+//! `<root>/.isolated/<PartId>/approvals` (siehe [`crate::session_route`]).
+//! Zugriffe mit Session-ID finden sie von selbst; [`ApprovalStore::pending_all`]
+//! zeigt nur gewöhnliche Sessions, [`ApprovalStore::pending_all_in_part`] nur
+//! einen Teil.
+//!
 //! # Nebenläufigkeit
 //! `ApprovalStore` ist zustandslos bis auf Pfad und TTL (`Send + Sync`).
 //! `resolve` serialisiert über einen `fs4`-Dateilock je Session;
@@ -56,9 +63,9 @@ use harw_types::{
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 
 use crate::error::{SessionStoreError, SessionStoreResult};
+use crate::session_route::{self, PartId, part_sessions_root, shown_path, temp_file_in};
 
 /// Default lifetime of an approval request, measured from `issued_at`.
 ///
@@ -66,6 +73,9 @@ use crate::error::{SessionStoreError, SessionStoreResult};
 /// 30 Minuten (Orchestrator-Entscheidung C-APPR). Danach ist die Anfrage
 /// nicht mehr auflösbar; der pausierte Turn muss neu fragen.
 pub const DEFAULT_APPROVAL_TTL: SignedDuration = SignedDuration::from_mins(30);
+
+/// Directory of all approval state below a sessions root or a part.
+pub(crate) const APPROVALS_DIR: &str = "approvals";
 
 // Dateinamen-Suffixe für den Scan in `pending_all`; müssen zu den
 // `with_extension`-Werten in `pending_path`/`resolved_path` passen.
@@ -141,6 +151,9 @@ enum ResolutionCheck<'a> {
 /// `Send + Sync`; see the module docs for the locking model.
 #[derive(Debug, Clone)]
 pub struct ApprovalStore {
+    /// The directory given at construction, against which sessions are routed.
+    base: PathBuf,
+    /// `<base>/approvals`: the ordinary sessions.
     root: PathBuf,
     ttl: SignedDuration,
 }
@@ -179,7 +192,8 @@ impl ApprovalStore {
     #[must_use]
     pub fn with_ttl(root: &Path, ttl: SignedDuration) -> Self {
         Self {
-            root: root.join("approvals"),
+            base: root.to_path_buf(),
+            root: root.join(APPROVALS_DIR),
             ttl,
         }
     }
@@ -503,7 +517,7 @@ impl ApprovalStore {
             }
             if path_is_symlink(&payload_path)? {
                 return Err(SessionStoreError::UnsafeApprovalPath(
-                    payload_path.display().to_string(),
+                    shown_path(&payload_path).to_string(),
                 ));
             }
             Self::persist_payload(&payload_path, directory, payload)?;
@@ -597,7 +611,7 @@ impl ApprovalStore {
         directory: &Path,
         payload: &serde_json::Value,
     ) -> SessionStoreResult<()> {
-        let mut temp = NamedTempFile::new_in(directory)?;
+        let mut temp = temp_file_in(directory)?;
         serde_json::to_writer(temp.as_file_mut(), payload)?;
         temp.as_file().sync_all()?;
         temp.persist(path)
@@ -639,17 +653,38 @@ impl ApprovalStore {
     /// directories for its pending record. `Ok(None)` for an unknown or
     /// unsafe id. A request id present under more than one session is
     /// ambiguous and an error (fail-closed).
+    ///
+    /// This is a lookup by exact key, not a listing, and therefore also covers
+    /// the sessions of all isolated parts: the host needs the owner before it
+    /// can check access, and without it no approval of an isolated session
+    /// could be answered. The caller must do that check before it reveals the
+    /// session or acts on it.
     pub fn find_session(&self, request: &ItemId) -> SessionStoreResult<Option<SessionId>> {
         let Ok(stem) = safe_component(request.as_str()) else {
             return Ok(None);
         };
+        let mut found = None;
+        Self::find_in(&self.root, stem, &mut found)?;
+        for part in session_route::parts(&self.base)? {
+            if let Some(directory) = part_sessions_root(&self.base, &part)? {
+                Self::find_in(&directory.join(APPROVALS_DIR), stem, &mut found)?;
+            }
+        }
+        Ok(found)
+    }
+
+    // Searches one approvals directory; a second hit overall is an error.
+    fn find_in(
+        approvals: &Path,
+        stem: &str,
+        found: &mut Option<SessionId>,
+    ) -> SessionStoreResult<()> {
         let file = format!("{stem}{PENDING_SUFFIX}");
-        let sessions = match std::fs::read_dir(&self.root) {
+        let sessions = match std::fs::read_dir(approvals) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(SessionStoreError::Io(error)),
         };
-        let mut found: Option<SessionId> = None;
         for entry in sessions {
             let entry = entry?;
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -670,10 +705,10 @@ impl ApprovalStore {
                         "approval request '{stem}' exists under more than one session"
                     ))));
                 }
-                found = Some(SessionId::from_str(name));
+                *found = Some(SessionId::from_str(name));
             }
         }
-        Ok(found)
+        Ok(())
     }
 
     /// Strict listing of the open, unexpired requests of one session,
@@ -823,7 +858,8 @@ impl ApprovalStore {
         Ok(Some(record))
     }
 
-    /// Lists open, unexpired requests across all sessions.
+    /// Lists open, unexpired requests across all ordinary sessions; those of
+    /// isolated parts are left out (see [`Self::pending_all_in_part`]).
     ///
     /// # Description
     /// Durchläuft `<root>/approvals/<session>/*.pending.json`. Offen heißt:
@@ -850,10 +886,37 @@ impl ApprovalStore {
         limit: usize,
         clock: &dyn Clock,
     ) -> SessionStoreResult<Vec<ApprovalRecord>> {
+        self.pending_in(&self.root, limit, clock)
+    }
+
+    /// Like [`Self::pending_all`], for the sessions of exactly one isolated
+    /// part. A part without sessions gives an empty list.
+    ///
+    /// # Errors
+    /// As [`Self::pending_all`], and [`SessionStoreError::Io`] if the part
+    /// directory cannot be verified.
+    pub fn pending_all_in_part(
+        &self,
+        part: &PartId,
+        limit: usize,
+        clock: &dyn Clock,
+    ) -> SessionStoreResult<Vec<ApprovalRecord>> {
+        match part_sessions_root(&self.base, part)? {
+            Some(directory) => self.pending_in(&directory.join(APPROVALS_DIR), limit, clock),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn pending_in(
+        &self,
+        approvals: &Path,
+        limit: usize,
+        clock: &dyn Clock,
+    ) -> SessionStoreResult<Vec<ApprovalRecord>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let sessions = match std::fs::read_dir(&self.root) {
+        let sessions = match std::fs::read_dir(approvals) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(SessionStoreError::Io(error)),
@@ -865,7 +928,7 @@ impl ApprovalStore {
                 Ok(entry) => entry,
                 Err(error) => {
                     tracing::warn!(
-                        root = %self.root.display(),
+                        root = %shown_path(approvals),
                         error = %error,
                         "approval session entry unreadable; skipped"
                     );
@@ -879,7 +942,7 @@ impl ApprovalStore {
                 .and_then(|name| safe_component(name).ok().map(SessionId::from_str))
             else {
                 tracing::warn!(
-                    path = %dir.display(),
+                    path = %shown_path(&dir),
                     "approval session directory name is unsafe; skipped"
                 );
                 continue;
@@ -888,14 +951,14 @@ impl ApprovalStore {
                 Ok(metadata) if metadata.file_type().is_dir() => {}
                 Ok(_) => {
                     tracing::warn!(
-                        path = %dir.display(),
+                        path = %shown_path(&dir),
                         "approval session entry is not a real directory; skipped"
                     );
                     continue;
                 }
                 Err(error) => {
                     tracing::warn!(
-                        path = %dir.display(),
+                        path = %shown_path(&dir),
                         error = %error,
                         "approval session directory unreadable; skipped"
                     );
@@ -927,7 +990,7 @@ impl ApprovalStore {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::warn!(
-                    path = %dir.display(),
+                    path = %shown_path(dir),
                     error = %error,
                     "approval session directory unreadable; skipped"
                 );
@@ -939,7 +1002,7 @@ impl ApprovalStore {
                 Ok(entry) => entry,
                 Err(error) => {
                     tracing::warn!(
-                        path = %dir.display(),
+                        path = %shown_path(dir),
                         error = %error,
                         "approval entry unreadable; skipped"
                     );
@@ -957,7 +1020,7 @@ impl ApprovalStore {
             let path = entry.path();
             if safe_component(stem).is_err() {
                 tracing::warn!(
-                    path = %path.display(),
+                    path = %shown_path(&path),
                     "approval request file name is unsafe; skipped"
                 );
                 continue;
@@ -969,7 +1032,7 @@ impl ApprovalStore {
                 Ok(_) => continue,
                 Err(error) => {
                     tracing::warn!(
-                        path = %resolved.display(),
+                        path = %shown_path(&resolved),
                         error = %error,
                         "approval resolution state unreadable; skipped"
                     );
@@ -980,7 +1043,7 @@ impl ApprovalStore {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     tracing::warn!(
-                        path = %path.display(),
+                        path = %shown_path(&path),
                         error = %error,
                         "approval request file unreadable or not a regular file; skipped"
                     );
@@ -991,7 +1054,7 @@ impl ApprovalStore {
                 Ok(record) => record,
                 Err(error) => {
                     tracing::warn!(
-                        path = %path.display(),
+                        path = %shown_path(&path),
                         error = %error,
                         "approval request file is corrupt; skipped"
                     );
@@ -1000,7 +1063,7 @@ impl ApprovalStore {
             };
             if record.session != *session || record.request != request {
                 tracing::warn!(
-                    path = %path.display(),
+                    path = %shown_path(&path),
                     record_session = %record.session,
                     record_request = %record.request,
                     "approval request is keyed to another path; skipped"
@@ -1038,7 +1101,7 @@ impl ApprovalStore {
                 request: resolution.request.clone(),
             });
         }
-        let mut temp = NamedTempFile::new_in(parent)?;
+        let mut temp = temp_file_in(parent)?;
         serde_json::to_writer(temp.as_file_mut(), resolution)?;
         temp.as_file().sync_all()?;
         temp.persist(path)
@@ -1091,7 +1154,10 @@ impl ApprovalStore {
     }
 
     fn session_dir(&self, session: &SessionId) -> SessionStoreResult<PathBuf> {
-        Ok(self.root.join(safe_component(session.as_str())?))
+        let name = safe_component(session.as_str())?;
+        Ok(session_route::session_dir(&self.base, session)?
+            .join(APPROVALS_DIR)
+            .join(name))
     }
 }
 

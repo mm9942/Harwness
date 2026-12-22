@@ -10,18 +10,21 @@ mod info;
 mod notebook;
 mod owner;
 mod setup;
+mod slots;
 mod store;
 mod submit;
 
 use std::{
     io::{IsTerminal as _, Read as _},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 use clap::{Args, Subcommand, ValueEnum};
-use harw_tui::hosted::personal::{Command, OptionRow, View};
+use harw_tui::hosted::personal::slots::{Domain, notices};
+use harw_tui::hosted::personal::{AssistantConnector, Command, DocumentReader, OptionRow, View};
 use harwness_sdk::{
     AssistantAvailability, AssistantCapability as Capability, AssistantCycleConfirmation,
     AssistantPermissionsReply, AssistantPresentationClient,
@@ -30,12 +33,16 @@ use harwness_sdk::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use super::{PinnedSource, discovery};
 use crate::{cli::GlobalArgs, output::Printer};
+use info::LifecycleScope;
 use store::Store;
 
+/// Separates the protected state of this client from every other surface.
+const DOMAIN: &str = "harw.cli.personal-chat.v1";
 const NOT_SELECTED: &str = "Persönliche UIA zuerst mit --instance oder in der Auswahl festlegen.";
 const CHANGED: &str = "Die geprüfte Ansicht hat sich geändert. Auswahl oder Verlauf erneut öffnen.";
 const UNAVAILABLE: &str = "Keine aktuelle Freigabe oder Verbindung zu dieser persönlichen UIA.";
@@ -82,6 +89,24 @@ enum Operation {
     Inbox,
     /// Markiert den geprüften Verlauf auf den eigenen Geräten als gelesen.
     MarkRead {
+        #[arg(long)]
+        review: String,
+    },
+    /// Zeigt Erinnerungen und Ergebnisse mit eigener Freigabe, neueste zuerst.
+    Notices {
+        #[arg(long)]
+        unread: bool,
+        #[arg(long, requires = "review")]
+        after: Option<String>,
+        #[arg(long)]
+        review: Option<String>,
+    },
+    /// Markiert genau einen Hinweis auf allen eigenen Geräten als gelesen.
+    NoticeAck {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        revision: u64,
         #[arg(long)]
         review: String,
     },
@@ -143,13 +168,23 @@ enum Operation {
     },
     /// Zeigt die eigenständig freigegebene Pause oder Fortsetzung.
     Lifecycle,
-    /// Pausiert diese Instanz nach eigener, zeitlich begrenzter Owner-Freigabe.
+    /// Pausiert diese Instanz nach eigener Owner-Freigabe.
     Pause {
         #[arg(long)]
         review: String,
     },
     /// Setzt genau die zuletzt geprüfte pausierte Instanz fort.
     Resume {
+        #[arg(long)]
+        review: String,
+    },
+    /// Pausiert nur neue Arbeit. Gespräch und laufende Arbeit gehen weiter.
+    PauseWork {
+        #[arg(long)]
+        review: String,
+    },
+    /// Lässt nach Prüfung wieder neue Arbeit zu.
+    ResumeWork {
         #[arg(long)]
         review: String,
     },
@@ -214,6 +249,228 @@ pub(crate) fn run(global: &GlobalArgs, args: ChatArgs) -> Result<(), String> {
     })
 }
 
+/// Reply of the driver to exactly one [`Command`].
+type Reply = Result<View, String>;
+
+/// Driver source of the Assistant pane in the chat TUI. Every opened pane
+/// gets its own thread and runtime; nothing is contacted before that.
+pub(crate) struct AssistantSources {
+    home: PathBuf,
+    /// Last driver. The protected state admits one holder at a time.
+    running: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl AssistantSources {
+    pub(crate) fn new(home: PathBuf) -> Self {
+        Self {
+            home,
+            running: Mutex::new(None),
+        }
+    }
+}
+
+impl AssistantConnector for AssistantSources {
+    fn open(
+        &self,
+        mut commands: mpsc::Receiver<Command>,
+        views: mpsc::Sender<Reply>,
+    ) -> Result<(), String> {
+        let unavailable = || {
+            let language = crate::onboarding::setup_language(&self.home).unwrap_or_default();
+            issue_text(language, UNAVAILABLE).to_owned()
+        };
+        let mut running = self.running.lock().map_err(|_| unavailable())?;
+        let previous = running.take();
+        let home = self.home.clone();
+        let driver = std::thread::Builder::new()
+            .name("assistant-pane".into())
+            .spawn(move || {
+                // A pane closed just now may still hold the state lock.
+                if let Some(previous) = previous {
+                    let _ = previous.join();
+                }
+                // Without a runtime both channels close; the pane reports it.
+                let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        // Closing the pane drops an outstanding call. An
+                        // uncertain delivery stays recorded, never resent.
+                        () = views.closed() => {}
+                        () = session(&home, &mut commands, &views) => {}
+                    }
+                });
+            })
+            .map_err(|_| unavailable())?;
+        *running = Some(driver);
+        Ok(())
+    }
+
+    fn reader(&self) -> Option<DocumentReader> {
+        Some(artifact::selected)
+    }
+}
+
+/// One configured server whose local enrollment was just verified.
+struct Server {
+    alias: String,
+    /// Binding of alias, profile, device, pin and locator.
+    review: String,
+}
+
+struct Servers {
+    verified: Vec<Server>,
+    /// Configured, but without a valid enrollment for this profile.
+    failed: usize,
+}
+
+/// Reads only local state. No server and no assistant is contacted.
+async fn servers(home: &Path, profile: &str) -> Result<Servers, String> {
+    use crate::attach_cmd::{NodeRoute, Target, alias_store, target_from_record};
+    let records = alias_store()?.list().map_err(|error| error.to_string())?;
+    let mut found = Servers {
+        verified: Vec::new(),
+        failed: 0,
+    };
+    for record in &records {
+        match target_from_record(record) {
+            Ok(Target::Node {
+                route: NodeRoute::OnionOnly,
+                ..
+            }) => {}
+            // Local sockets and direct routes never carry an assistant.
+            Ok(_) => continue,
+            Err(_) => {
+                found.failed += 1;
+                continue;
+            }
+        }
+        match discovery::scoped_source(home, &record.alias, DOMAIN).await {
+            Ok((source, review)) if source.enrollment.profile == profile => {
+                found.verified.push(Server {
+                    alias: record.alias.clone(),
+                    review,
+                });
+            }
+            _ => found.failed += 1,
+        }
+    }
+    Ok(found)
+}
+
+/// Next step while no server is open.
+enum Next {
+    Show(Box<View>),
+    /// The picked enrollment is not the reviewed one any more.
+    Changed,
+    Connect(Server),
+}
+
+/// Several servers need a pick. A pick counts only for the exact enrollment
+/// that was on display.
+fn next_step(language: harw_config::UiLanguage, found: Servers, command: &Command) -> Next {
+    if let Command::Server { alias, review } = command {
+        let picked = found
+            .verified
+            .into_iter()
+            .find(|server| server.alias == *alias && server.review == *review);
+        return picked.map_or(Next::Changed, Next::Connect);
+    }
+    let Servers {
+        mut verified,
+        failed,
+    } = found;
+    if verified.len() == 1
+        && !matches!(command, Command::Servers)
+        && let Some(only) = verified.pop()
+    {
+        return Next::Connect(only);
+    }
+    let label = |key: &str, english: &'static str| harw_tui::i18n::tr_for(language, key, english);
+    let mut view = View::default();
+    if failed > 0 {
+        view.rows.push(harw_tui::i18n::tr_args_for(
+            language,
+            "commands.assistant.server_unavailable",
+            "{count} configured server(s) could not be verified on this device.",
+            &[("count", &failed.to_string())],
+        ));
+    }
+    if verified.is_empty() {
+        view.title = label("commands.assistant.title", "Assistant").into();
+        view.rows.push(
+            label(
+                "commands.assistant.setup",
+                "No Assistant is set up on this device. Pair it with the coordinator using harw attach --pair, then check access with harw uia discover --host ALIAS.",
+            )
+            .into(),
+        );
+        view.status = label(
+            "commands.assistant.compact",
+            "F1 Inbox · F2 Choose · F5 Chat · Ctrl+Q Close",
+        )
+        .into();
+    } else {
+        view.title = label("commands.assistant.servers", "Choose an Assistant server").into();
+        view.status = label("personal.choose_keys", "↑↓ Select · Enter Open").into();
+    }
+    view.options = verified
+        .into_iter()
+        .map(|server| OptionRow {
+            label: server.alias.clone(),
+            command: Command::Server {
+                alias: server.alias,
+                review: server.review,
+            },
+            confirmation: None,
+        })
+        .collect();
+    Next::Show(Box::new(view))
+}
+
+/// Serves one pane until its channels close. The list of servers is read
+/// again before every connection.
+async fn session(home: &Path, commands: &mut mpsc::Receiver<Command>, views: &mpsc::Sender<Reply>) {
+    let language = crate::onboarding::setup_language(home).unwrap_or_default();
+    let profile = harw_home::active_profile_name(home);
+    let mut pending = commands.recv().await;
+    while let Some(command) = pending {
+        let reply = match servers(home, &profile).await {
+            Ok(found) => {
+                let several = found.verified.len() > 1;
+                match next_step(language, found, &command) {
+                    Next::Show(view) => Ok(*view),
+                    Next::Changed => Err(CHANGED.to_owned()),
+                    Next::Connect(server) => {
+                        match Chat::connect(home, &profile, &server.alias, None).await {
+                            Ok(mut chat) if chat.store.binding() == server.review => {
+                                chat.servers = several;
+                                // The chat ends here and releases the state lock.
+                                pending = chat.drive(Some(Command::Open), commands, views).await;
+                                continue;
+                            }
+                            Ok(_) => Err(CHANGED.to_owned()),
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let reply = reply.map_err(|error| issue_text(language, &error).to_owned());
+        if views.send(reply).await.is_err() {
+            return;
+        }
+        pending = commands.recv().await;
+    }
+}
+
 struct Report {
     view: View,
     json: Value,
@@ -236,6 +493,36 @@ struct Chat {
     preview: Option<AssistantCycleConfirmation>,
     /// Read-only tracking is opt-in and limited to this interactive session.
     following: Option<String>,
+    /// The caller manages several servers and takes over a server change.
+    servers: bool,
+}
+
+fn issue_text(language: harw_config::UiLanguage, error: &str) -> &str {
+    let label = |key: &str, english: &'static str| harw_tui::i18n::tr_for(language, key, english);
+    match error {
+        activity::REFERENCE => label(
+            "personal.job_required",
+            "Select a current, private owner-approved job reference first.",
+        ),
+        activity::LOST => label(
+            "personal.job_lost",
+            "Admission unconfirmed. Check the saved job status before any retry.",
+        ),
+        NOT_SELECTED => label("personal.not_selected", "Select a personal UIA first."),
+        CHANGED => label(
+            "personal.changed",
+            "The reviewed view changed. Reopen the selection or history.",
+        ),
+        UNAVAILABLE => label(
+            "personal.unavailable",
+            "Access or connection to this UIA is unavailable.",
+        ),
+        UNCERTAIN => label(
+            "personal.uncertain",
+            "Delivery unconfirmed. Check the receipt and history. No automatic retry.",
+        ),
+        _ => error,
+    }
 }
 
 impl Chat {
@@ -244,30 +531,7 @@ impl Chat {
     }
 
     fn issue<'a>(&self, error: &'a str) -> &'a str {
-        match error {
-            activity::REFERENCE => self.label(
-                "personal.job_required",
-                "Select a current, private owner-approved job reference first.",
-            ),
-            activity::LOST => self.label(
-                "personal.job_lost",
-                "Admission unconfirmed. Check the saved job status before any retry.",
-            ),
-            NOT_SELECTED => self.label("personal.not_selected", "Select a personal UIA first."),
-            CHANGED => self.label(
-                "personal.changed",
-                "The reviewed view changed. Reopen the selection or history.",
-            ),
-            UNAVAILABLE => self.label(
-                "personal.unavailable",
-                "Access or connection to this UIA is unavailable.",
-            ),
-            UNCERTAIN => self.label(
-                "personal.uncertain",
-                "Delivery unconfirmed. Check the receipt and history. No automatic retry.",
-            ),
-            _ => error,
-        }
+        issue_text(self.language, error)
     }
 
     fn translated(&self, key: &str, english: &str, args: &[(&str, &str)]) -> String {
@@ -280,8 +544,7 @@ impl Chat {
         alias: &str,
         initial: Option<String>,
     ) -> Result<Self, String> {
-        let (source, binding) =
-            discovery::scoped_source(home, alias, "harw.cli.personal-chat.v1").await?;
+        let (source, binding) = discovery::scoped_source(home, alias, DOMAIN).await?;
         if source.enrollment.profile != profile {
             return Err(CHANGED.into());
         }
@@ -302,6 +565,7 @@ impl Chat {
             completed: None,
             preview: None,
             following: None,
+            servers: false,
         })
     }
 
@@ -508,6 +772,15 @@ impl Chat {
                 confirmation: None,
             });
         }
+        if self.servers {
+            view.options.push(OptionRow {
+                label: self
+                    .label("commands.assistant.other_server", "Choose another server")
+                    .into(),
+                command: Command::Servers,
+                confirmation: None,
+            });
+        }
         Ok(Report {
             view,
             cli_notes: Vec::new(),
@@ -528,13 +801,15 @@ impl Chat {
                 )
             )
         });
+        let header = self.slot_header();
         let pending = self.store.state().current()?.pending.is_some();
         let view = View {
             title: format!("{} · {label}", selected.display_name),
+            assistant: Some(selected.display_name.clone()),
             removal_review: Some(self.removal_review()?),
             valid_until: self.valid_until,
             subtitle: format!(
-                "{id} · {} · {} · v{}{unread}",
+                "{id} · {} · {} · v{}{unread}{header}",
                 self.source.alias,
                 self.availability(selected.availability),
                 selected.config_revision
@@ -581,6 +856,30 @@ impl Chat {
             } => self.suggest_note(item, review, confirm).await,
             Operation::Inbox => self.inbox(None).await,
             Operation::MarkRead { review } => self.inbox(Some(&review)).await,
+            Operation::Notices {
+                unread,
+                after,
+                review,
+            } => {
+                self.domain(Domain::Notices(notices::Action::Page {
+                    after,
+                    unread_only: unread,
+                    review,
+                }))
+                .await
+            }
+            Operation::NoticeAck {
+                id,
+                revision,
+                review,
+            } => {
+                self.domain(Domain::Notices(notices::Action::Acknowledge {
+                    id,
+                    revision,
+                    review,
+                }))
+                .await
+            }
             Operation::History { before, item, part } => {
                 self.history(before.as_deref(), item.as_deref(), part).await
             }
@@ -596,8 +895,22 @@ impl Chat {
             Operation::Apply { index, review } => self.settings(Some((index, &review))).await,
             Operation::Persona => self.persona().await,
             Operation::Lifecycle => self.lifecycle(None).await,
-            Operation::Pause { review } => self.lifecycle(Some((true, &review))).await,
-            Operation::Resume { review } => self.lifecycle(Some((false, &review))).await,
+            Operation::Pause { review } => {
+                self.lifecycle(Some((true, &[LifecycleScope::Instance], &review)))
+                    .await
+            }
+            Operation::Resume { review } => {
+                self.lifecycle(Some((false, &[LifecycleScope::Instance], &review)))
+                    .await
+            }
+            Operation::PauseWork { review } => {
+                self.lifecycle(Some((true, &[LifecycleScope::Work], &review)))
+                    .await
+            }
+            Operation::ResumeWork { review } => {
+                self.lifecycle(Some((false, &[LifecycleScope::Work], &review)))
+                    .await
+            }
             Operation::Watch { kind, reference } => self.watch(kind, &reference).await,
             Operation::Activity => self.activity().await,
             Operation::Assigned => self.assigned().await,
@@ -666,30 +979,46 @@ impl Chat {
             )
         });
         let drive = async {
-            let mut pending = commands.recv().await;
-            while let Some(command) = pending {
-                let mut result = self
-                    .execute(command)
-                    .await
-                    .map_err(|error| self.issue(&error).to_owned());
-                if result.is_err() {
-                    self.retire();
-                }
-                let live = result
-                    .as_mut()
-                    .ok()
-                    .and_then(|view| self.activity_stream(view));
-                if views.send(result).await.is_err() {
-                    break;
-                }
-                pending = self.next_command(&mut commands, live).await;
-            }
+            let first = commands.recv().await;
+            let _ = self.drive(first, &mut commands, &views).await;
         };
         tokio::select! {
             result = &mut terminal => result,
             () = drive => terminal.await,
         }
         .map_err(|_| "Terminalansicht ist beendet.".to_owned())?
+    }
+
+    /// Answers every command with exactly one view until a channel closes.
+    /// Returns a server change to a caller that manages several servers.
+    async fn drive(
+        &mut self,
+        first: Option<Command>,
+        commands: &mut mpsc::Receiver<Command>,
+        views: &mpsc::Sender<Reply>,
+    ) -> Option<Command> {
+        let mut pending = first;
+        while let Some(command) = pending {
+            if self.servers && matches!(command, Command::Servers | Command::Server { .. }) {
+                return Some(command);
+            }
+            let mut result = self
+                .execute(command)
+                .await
+                .map_err(|error| self.issue(&error).to_owned());
+            if result.is_err() {
+                self.retire();
+            }
+            let live = result
+                .as_mut()
+                .ok()
+                .and_then(|view| self.activity_stream(view));
+            if views.send(result).await.is_err() {
+                return None;
+            }
+            pending = self.next_command(commands, live).await;
+        }
+        None
     }
 
     async fn execute(&mut self, command: Command) -> Result<View, String> {
@@ -712,12 +1041,12 @@ impl Chat {
             self.retire();
             return Ok(self.chooser(&rows)?.view);
         }
-        let result = match command {
+        let mut result = match command {
             Command::Open | Command::Directory | Command::Select { .. } | Command::Latest => {
                 if self.require(Capability::ReadConversation).is_ok() {
                     self.history(None, None, None).await?
                 } else {
-                    self.access_menu()?
+                    self.menu()?
                 }
             }
             Command::Inbox => self.inbox(None).await?,
@@ -732,10 +1061,12 @@ impl Chat {
                 review,
                 confirm,
             } => self.suggest_note(item, review, confirm).await?,
-            Command::EditNote(_) => return Err(CHANGED.into()),
+            Command::EditNote(_) | Command::Servers | Command::Server { .. } => {
+                return Err(CHANGED.into());
+            }
             Command::Settings => self.settings(None).await?,
             Command::Apply { index, review } => self.settings(Some((index, &review))).await?,
-            Command::Capabilities => self.access_menu()?,
+            Command::Capabilities => self.menu()?,
             Command::Assigned => self.assigned().await?,
             Command::Endpoints { review } => self.endpoints(review.as_deref()).await?,
             Command::Learning { action, deadline } => self.learning(action, deadline).await?,
@@ -753,7 +1084,11 @@ impl Chat {
             }
             Command::Persona => self.persona().await?,
             Command::Lifecycle => self.lifecycle(None).await?,
-            Command::Transition { pause, review } => self.lifecycle(Some((pause, &review))).await?,
+            Command::Transition { pause, review } => {
+                // The checksum names which of the two offered changes this is.
+                let scopes = [LifecycleScope::Instance, LifecycleScope::Work];
+                self.lifecycle(Some((pause, &scopes, &review))).await?
+            }
             Command::Receipt => self.lookup().await?,
             Command::Acknowledge { review } => self.acknowledge(&review)?,
             Command::Activity => {
@@ -773,21 +1108,24 @@ impl Chat {
                 }
                 self.forget()?
             }
+            Command::Domain(command) => Box::pin(self.domain(command)).await?,
         };
+        self.decorate(&mut result);
         self.verify().await?;
         Ok(result.view)
     }
 }
 
 // Do not compare clocks on different devices. Charge the whole round trip
-// against the coordinator-reported lifetime and cap a display at one day.
+// against the coordinator-reported lifetime. A grant until revoked ends at
+// Timestamp::MAX, which stays far in the future here. The live check with the
+// host decides about a revocation.
 fn projection_deadline(
     start: Instant,
     checked: jiff::Timestamp,
     expiry: jiff::Timestamp,
 ) -> Result<Instant, String> {
-    let nanos = (expiry.as_nanosecond() - checked.as_nanosecond()).min(86_400_000_000_000);
-    let elapsed = Duration::from_nanos(u64::try_from(nanos).map_err(|_| CHANGED)?);
+    let elapsed = Duration::try_from(expiry.duration_since(checked)).map_err(|_| CHANGED)?;
     start
         .checked_add(elapsed)
         .filter(|until| Instant::now() < *until)
@@ -874,6 +1212,169 @@ fn read_message() -> Result<Zeroizing<String>, String> {
         return Err(ERROR.into());
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod server_tests {
+    use super::*;
+    use harw_config::UiLanguage;
+
+    fn found(names: &[&str], failed: usize) -> Servers {
+        Servers {
+            verified: names
+                .iter()
+                .map(|name| Server {
+                    alias: (*name).to_owned(),
+                    review: format!("binding-{name}"),
+                })
+                .collect(),
+            failed,
+        }
+    }
+
+    fn step(names: &[&str], failed: usize, command: &Command) -> Next {
+        next_step(UiLanguage::English, found(names, failed), command)
+    }
+
+    #[test]
+    fn a_single_verified_server_opens_and_several_need_a_pick() {
+        assert!(matches!(
+            step(&["one"], 2, &Command::Open),
+            Next::Connect(server) if server.alias == "one"
+        ));
+        for (names, command) in [
+            (&["one", "two"][..], Command::Open),
+            (&["one"][..], Command::Servers),
+        ] {
+            let view = match step(names, 0, &command) {
+                Next::Show(view) => *view,
+                _ => View::default(),
+            };
+            assert!(view.assistant.is_none());
+            assert_eq!(view.options.len(), names.len());
+            assert!(matches!(
+                &view.options[0].command,
+                Command::Server { alias, review }
+                    if alias == "one" && review == "binding-one"
+            ));
+        }
+    }
+
+    #[test]
+    fn a_pick_counts_only_for_the_reviewed_enrollment() {
+        let pick = |review: &str| Command::Server {
+            alias: "two".into(),
+            review: review.into(),
+        };
+        assert!(matches!(
+            step(&["one", "two"], 0, &pick("binding-two")),
+            Next::Connect(server) if server.alias == "two"
+        ));
+        for (names, review) in [
+            (&["one", "two"][..], "older"),
+            (&["one"][..], "binding-two"),
+        ] {
+            assert!(matches!(step(names, 0, &pick(review)), Next::Changed));
+        }
+    }
+
+    #[test]
+    fn unverified_servers_are_not_reported_as_missing() {
+        let rows = |failed| match step(&[], failed, &Command::Open) {
+            Next::Show(view) => {
+                // Only the pane shows this view; it cannot quit the program.
+                assert!(view.status.ends_with("Ctrl+Q Close"), "{}", view.status);
+                view.rows
+            }
+            _ => Vec::new(),
+        };
+        assert_eq!(rows(0).len(), 1);
+        let failed = rows(3);
+        assert_eq!(failed.len(), 2);
+        assert!(failed[0].starts_with("3 configured"), "{failed:?}");
+    }
+}
+
+#[cfg(test)]
+mod notice_command_tests {
+    use super::*;
+    use crate::cli::{Cli, Command as RootCommand, UiaAction};
+    use clap::Parser as _;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(
+            ["harw", "uia", "chat", "--host", "studio"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    }
+
+    fn operation(args: &[&str]) -> Result<Operation, Box<dyn std::error::Error>> {
+        let Some(RootCommand::Uia { action }) = parse(args)?.command else {
+            return Err("Missing action".into());
+        };
+        let UiaAction::Chat(ChatArgs {
+            operation: Some(operation),
+            ..
+        }) = action
+        else {
+            return Err("Missing operation".into());
+        };
+        Ok(operation)
+    }
+
+    #[test]
+    fn notices_pages_need_the_review_of_the_page_before() -> TestResult {
+        assert!(parse(&["notices"]).is_ok());
+        assert!(parse(&["notices", "--unread"]).is_ok());
+        let next = operation(&["notices", "--after", "c", "--review", "t", "--unread"])?;
+        assert!(matches!(
+            next,
+            Operation::Notices {
+                unread: true,
+                after: Some(after),
+                review: Some(review),
+            } if after == "c" && review == "t"
+        ));
+        assert!(parse(&["notices", "--after", "c"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn notice_ack_binds_one_reviewed_notice() -> TestResult {
+        let ack = operation(&[
+            "notice-ack",
+            "--id",
+            "n",
+            "--revision",
+            "1",
+            "--review",
+            "t",
+        ])?;
+        assert!(matches!(
+            ack,
+            Operation::NoticeAck { id, revision: 1, review } if id == "n" && review == "t"
+        ));
+        for args in [
+            &["notice-ack", "--revision", "1", "--review", "t"][..],
+            &["notice-ack", "--id", "n", "--review", "t"][..],
+            &["notice-ack", "--id", "n", "--revision", "1"][..],
+            &[
+                "notice-ack",
+                "--id",
+                "n",
+                "--revision",
+                "x",
+                "--review",
+                "t",
+            ][..],
+        ] {
+            assert!(parse(args).is_err());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

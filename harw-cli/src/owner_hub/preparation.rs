@@ -692,6 +692,7 @@ mod tests {
             assert!(selected.prepare_assignment("tenant", next, remote).is_err());
             for wrong in [
                 format!("managed_status = true\n{pin}"),
+                format!("genesis_status = true\n{pin}"),
                 format!("loopback_address = \"127.0.0.1:3210\"\n{pin}"),
                 pin.replace(".onion:443", ".onion:0"),
                 pin.replace("owner_epoch = 41", "owner_epoch = 42"),

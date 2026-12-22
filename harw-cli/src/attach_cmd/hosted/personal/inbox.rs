@@ -55,7 +55,9 @@ impl Chat {
             row.config_revision
         );
         report.json["checked_at"] = json!(reply.checked_at);
-        report.json["expires_at"] = json!(reply.expires_at);
+        let until_revoked = reply.expires_at == jiff::Timestamp::MAX;
+        report.json["until_revoked"] = json!(until_revoked);
+        report.json["expires_at"] = json!((!until_revoked).then_some(reply.expires_at));
         report.json["unread_count"] = json!(reply.unread_count);
         report.json["initials"] = json!(reply.initials);
         report.json["has_avatar"] = json!(reply.avatar_png.is_some());

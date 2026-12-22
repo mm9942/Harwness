@@ -1,24 +1,43 @@
 package dev.harw.mobile
 
+import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+private const val RoomPrefs = "local_uia_rooms"
+
 internal object LocalUiaVaultReset {
     private val guard = Any()
     private val sessions = mutableSetOf<LocalUiaDevSession>()
     private var resetting: LocalUiaProfile? = null
 
-    fun open(app: HarwApplication, profile: LocalUiaProfile, access: VaultAccess = VaultAccess.Vault): LocalUiaDevSession? =
-        synchronized(guard) {
+    /** [uia] selects the private room of one phone UIA after the unlock; null is the anonymous room. */
+    fun open(
+        app: HarwApplication, profile: LocalUiaProfile, access: VaultAccess = VaultAccess.Vault,
+        uia: LocalPersonalUiaChoice? = null,
+    ): LocalUiaDevSession? {
+        require(uia == null || access == VaultAccess.Vault)
+        return synchronized(guard) {
             if (resetting == profile) return null
-            LocalUiaDevSession(app, profile, access).also { session ->
+            LocalUiaDevSession(app, profile, access, uia).also { session ->
                 sessions.add(session)
                 session.lifetime.invokeOnCompletion { synchronized(guard) { sessions.remove(session) } }
             }
         }
+    }
+
+    /** Raised before a reset deletes anything, so that work planned for the old rooms is recognizable. */
+    fun epoch(context: Context, profile: String): Long =
+        context.getSharedPreferences(RoomPrefs, Context.MODE_PRIVATE).getLong(epochKey(profile), 0L)
+
+    private fun epochKey(profile: String) = "epoch_$profile"
+
+    private fun raiseEpoch(context: Context, profile: String): Boolean =
+        context.getSharedPreferences(RoomPrefs, Context.MODE_PRIVATE).edit()
+            .putLong(epochKey(profile), epoch(context, profile) + 1).commit()
 
     suspend fun erase(app: HarwApplication, profile: LocalUiaProfile): Boolean {
         val active = synchronized(guard) {
@@ -36,7 +55,7 @@ internal object LocalUiaVaultReset {
                 } != true
             ) return false
             withContext(Dispatchers.IO) {
-                if (LocalUiaDevCapability.current(app) != profile) return@withContext false
+                if (LocalUiaDevCapability.current(app) != profile || !raiseEpoch(app, profile.key)) return@withContext false
                 AndroidVaultPinStateStore.localProfiles(app).eraseVault(profile) {
                     AndroidVaultPinStateStore.eraseScope(app, it)
                 }

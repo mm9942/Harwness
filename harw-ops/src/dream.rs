@@ -57,13 +57,21 @@
 //! bereits als sichtbar bestätigten Bericht gelesen; `review` entscheidet
 //! nur über sichtbare Berichte.
 //!
+//! # Isoliertes Projekt
+//! Alle Subcommands sehen nur die Traumberichte des eigenen Anteils. Geträumt
+//! wird nur von Hand, und `run` startet nur, wenn der Starter nachweislich in
+//! diesen Anteil schreibt. `agent_idea` lässt sich nur ablehnen, weil sie auf
+//! gemeinsame Dateien zielt.
+//!
 //! # Fläche
 //! Nur `Surface::Command` (`channel_reduced`), kein Modell-Werkzeug:
 //! Traumberichte sind review-gated und für den Operator bestimmt.
 //!
 //! # Fehler
 //! - [`OpError::NotAvailable`] — kein Knowledge-Store bzw. (für `run`) kein
-//!   Traum-Starter im Kontext.
+//!   Traum-Starter im Kontext; oder das Projektgedächtnis ist nicht
+//!   verfügbar, geändert oder darf aus dieser Unterhaltung nicht lernen (`run`,
+//!   `accept`, `reject`).
 //! - [`OpError::InvalidArguments`] — Grammatik, unbekannte/mehrdeutige Id,
 //!   bereits entschiedener Vorschlag, Konflikt beim Schreibpfad.
 //! - [`OpError::Execution`] — Index-/Ein-/Ausgabefehler, gescheiterter oder
@@ -88,7 +96,7 @@ use harw_session_store::JobStore;
 use jiff::Timestamp;
 
 use crate::dream_run::{
-    DreamLauncher, DreamRunError, DreamSettings, DreamTrigger, SchedulerDecision,
+    DreamLauncher, DreamRunError, DreamSettings, DreamTrigger, SchedulerDecision, dream_allowed,
     scheduler_decision,
 };
 use crate::knowledge_args::KnowledgeArgs;
@@ -97,6 +105,7 @@ use crate::knowledge_common::{
     knowledge_store, map_knowledge_error, publish_knowledge,
 };
 use crate::learn::{LearnProposalStore, LearnTarget, file_external_proposal};
+use crate::project_memory::{self, refuse_isolated};
 
 /// Diary-Agent einer angenommenen Reflexion ohne (gültiges) Ziel — derselbe
 /// Vorgabe-Agent wie die Diary-Verdrahtung der Laufzeit.
@@ -148,6 +157,13 @@ impl harw_operations::FromRawArgs for DreamArgs {
     )
 )]
 async fn dream(ctx: &OpContext, args: DreamArgs) -> Result<OpOutput, OpError> {
+    dispatch(ctx, &args)
+        .await
+        .map_err(|error| project_memory::redact(ctx, error))
+}
+
+/// Verteilt auf die Subcommands.
+async fn dispatch(ctx: &OpContext, args: &DreamArgs) -> Result<OpOutput, OpError> {
     let store = knowledge_store(ctx)?;
     let caller = KnowledgeCaller::from_context(ctx);
     let parsed = KnowledgeArgs::parse(&args.tokens, &[])?;
@@ -158,23 +174,54 @@ async fn dream(ctx: &OpContext, args: DreamArgs) -> Result<OpOutput, OpError> {
                 .service::<Arc<ResolvedConfig>>()
                 .map(|config| DreamSettings::from_config(config))
                 .unwrap_or_default();
-            let jobs = ctx.service::<Arc<JobStore>>().cloned();
-            run_status(
+            let scope = project_memory::resolve(ctx)?;
+            // Ein fremdes Ledger sagt nichts über die Träume des Anteils: dann
+            // ist der Zustand unbekannt.
+            let jobs = ctx
+                .service::<Arc<JobStore>>()
+                .filter(|jobs| scope.is_none_or(|scope| scope.owns_ledger(jobs)))
+                .cloned();
+            let mut output = run_status(
                 &store,
                 &caller.viewer,
                 &settings,
                 jobs.as_deref(),
                 Timestamp::now(),
-            )
+            )?;
+            // Der Zustand hält die Fehlermeldung des letzten Laufs wörtlich.
+            output.text = project_memory::redact_text(ctx, output.text);
+            if let Some(serde_json::Value::String(error)) = output
+                .data
+                .as_mut()
+                .and_then(|data| data.pointer_mut("/status/last_run/error"))
+            {
+                *error = project_memory::redact_text(ctx, std::mem::take(error));
+            }
+            if scope.is_some_and(|scope| scope.is_isolated()) {
+                output.text.push_str(
+                    "Isoliertes Projekt: geträumt wird hier nur von Hand mit /dream run.\n",
+                );
+            }
+            Ok(output)
         }
         Some("review") => {
             let learn = || crate::learn::learn_store(ctx);
             let skills = || crate::learn::skill_store(ctx);
+            let decides = parsed
+                .rest()
+                .get(1)
+                .is_some_and(|verb| verb == "accept" || verb == "reject");
+            let scope = if decides {
+                project_memory::resolve_learnable(ctx)?
+            } else {
+                project_memory::resolve(ctx)?
+            };
             let env = DreamReviewEnv {
                 author: caller_agent(ctx),
                 learn: &learn,
                 skills: &skills,
                 now: Timestamp::now(),
+                isolated: scope.is_some_and(|scope| scope.is_isolated()),
             };
             let reviewed = run_review_as(&store, &caller.viewer, parsed.rest(), &env)?;
             for (area, id) in &reviewed.touched {
@@ -425,6 +472,30 @@ fn show(
 // /dream run
 // ---------------------------------------------------------------------------
 
+/// Prüft vor dem Start, dass der Lauf nur in den Bestand dieser Sitzung
+/// schreibt.
+///
+/// # Fehler
+/// [`OpError::NotAvailable`], wenn nicht gelernt werden darf oder der Starter
+/// eines isolierten Projekts nicht nachweislich in dessen Anteil schreibt.
+fn check_run(ctx: &OpContext, launcher: &dyn DreamLauncher) -> Result<(), OpError> {
+    let Some(scope) = project_memory::resolve_learnable(ctx)? else {
+        return Ok(());
+    };
+    dream_allowed(&scope.home().memory, DreamTrigger::Manual)
+        .map_err(|error| OpError::NotAvailable(error.to_string()))?;
+    if let Some(layout) = scope.layout()
+        && launcher.knowledge_root().as_deref() != Some(layout.knowledge.as_path())
+    {
+        return Err(OpError::NotAvailable(
+            "der Traum-Starter dieser Sitzung schreibt nicht in das isolierte Projektgedächtnis"
+                .to_owned(),
+        ));
+    }
+    // Vor dem ersten Schreibzugriff des Laufs muss der Datensatz stehen.
+    scope.prepare_part()
+}
+
 /// `/dream run`: ein Lauf über den [`DreamLauncher`] des Kontexts.
 async fn run(ctx: &OpContext) -> Result<OpOutput, OpError> {
     let launcher = ctx
@@ -436,7 +507,8 @@ async fn run(ctx: &OpContext) -> Result<OpOutput, OpError> {
                     .to_owned(),
             )
         })?;
-    let outcome = launcher
+    check_run(ctx, &*launcher)?;
+    let mut outcome = launcher
         .launch(DreamTrigger::Manual)
         .await
         .map_err(|error| match error {
@@ -447,6 +519,9 @@ async fn run(ctx: &OpContext) -> Result<OpOutput, OpError> {
                 OpError::Execution(format!("Traumlauf fehlgeschlagen: {message}"))
             }
         })?;
+    for error in &mut outcome.maintenance.errors {
+        *error = project_memory::redact_text(ctx, std::mem::take(error));
+    }
     publish_knowledge(ctx, AREA_DREAM, Some(outcome.report_id.clone()));
     if outcome.maintenance.diary_rolled_up_days > 0 {
         publish_knowledge(ctx, AREA_DIARY, None);
@@ -698,6 +773,9 @@ pub struct DreamReviewEnv<'a> {
     pub skills: &'a dyn Fn() -> Result<Arc<SkillProposalStore>, OpError>,
     /// Entscheidungszeitpunkt.
     pub now: Timestamp,
+    /// Das Projekt hat ein isoliertes Gedächtnis: `agent_idea` zielt auf
+    /// gemeinsame Dateien und lässt sich dann nur ablehnen.
+    pub isolated: bool,
 }
 
 /// Berührte Wissensflächen `(fläche, id)` für `publish_knowledge`.
@@ -820,6 +898,9 @@ fn accept(
     date: &str,
     suggestion: &DreamSuggestion,
 ) -> Result<(String, Touched), OpError> {
+    if env.isolated && suggestion.kind == DreamSuggestionKind::AgentIdea {
+        return Err(refuse_isolated("Agentenprofil"));
+    }
     let source = format!("dream:{work_id}/{}", suggestion.id);
     match suggestion.kind {
         DreamSuggestionKind::Topic => {
@@ -1386,6 +1467,7 @@ mod tests {
         _temp: tempfile::TempDir,
         learn: Arc<LearnProposalStore>,
         skills: Arc<SkillProposalStore>,
+        isolated: bool,
     }
 
     impl Env {
@@ -1394,6 +1476,7 @@ mod tests {
             Ok(Self {
                 learn: Arc::new(LearnProposalStore::new(temp.path().join("learn/proposals"))),
                 skills: Arc::new(SkillProposalStore::new(temp.path().join("skills"))),
+                isolated: false,
                 _temp: temp,
             })
         }
@@ -1411,9 +1494,115 @@ mod tests {
                 skills: &skills,
                 now: jiff::Timestamp::from_second(1_758_720_000)
                     .map_err(|error| OpError::Execution(error.to_string()))?,
+                isolated: self.isolated,
             };
             run_review_as(store, &VisibilityScope::OperatorOnly, &toks(tokens), &env)
         }
+    }
+
+    #[tokio::test]
+    async fn an_isolated_project_refuses_agent_ideas_before_writing() -> TestResult {
+        let store = temporary_store("review-isolated")?;
+        let work = dreamed(&store).await?.work_id;
+        let env = Env {
+            isolated: true,
+            ..Env::new()?
+        };
+        let refused = env.review(&store, &[&work, "accept", "p5"]);
+        assert!(
+            matches!(refused, Err(OpError::InvalidArguments(_))),
+            "{refused:?}"
+        );
+        assert!(env.learn.list().map_err(ctx("learn list"))?.is_empty());
+        let data = read_report_data(&store, "2025-09-24", &work)
+            .map_err(ctx("sidecar"))?
+            .ok_or(TestError::Missing("sidecar"))?;
+        assert!(
+            data.suggestions
+                .iter()
+                .all(|suggestion| suggestion.status == DreamSuggestionStatus::Pending)
+        );
+        env.review(&store, &[&work, "reject", "p5"])
+            .map_err(ctx("reject agent idea"))?;
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    /// Starter, der nur zählt; `root` ist, was er über sein Ziel sagt.
+    struct CountingLauncher {
+        root: Option<std::path::PathBuf>,
+        launches: std::sync::atomic::AtomicUsize,
+    }
+
+    impl DreamLauncher for CountingLauncher {
+        fn launch(
+            &self,
+            _trigger: DreamTrigger,
+        ) -> DreamFuture<'_, Result<DreamRunOutcome, DreamRunError>> {
+            self.launches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Err(DreamRunError::Busy) })
+        }
+
+        fn knowledge_root(&self) -> Option<std::path::PathBuf> {
+            self.root.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_isolated_run_needs_a_launcher_for_its_own_store() -> TestResult {
+        use crate::project_memory::fixture::{IsolatedProject, Reads};
+
+        let project = IsolatedProject::new(Reads::default())?;
+        let shared = harw_home::knowledge_dir(&project.profile_dir());
+        let own = project.layout()?.knowledge;
+        for (root, launches) in [(None, 0), (Some(shared), 0), (Some(own), 1)] {
+            let launcher = Arc::new(CountingLauncher {
+                root,
+                launches: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let mut services = project.services();
+            services.insert(Arc::clone(&launcher) as Arc<dyn DreamLauncher>);
+            let op = crate::knowledge_test_support::op_context(services)?;
+            let result = super::run(&op).await;
+            assert_eq!(
+                launcher.launches.load(std::sync::atomic::Ordering::SeqCst),
+                launches
+            );
+            let refused = matches!(result, Err(OpError::NotAvailable(_)));
+            assert_eq!(refused, launches == 0, "{result:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_isolated_status_hides_the_part_in_the_last_error() -> TestResult {
+        use crate::project_memory::fixture::{IsolatedProject, Reads};
+        use harw_knowledge::dream::{DreamRunStatus, update_scheduler_state};
+
+        let project = IsolatedProject::new(Reads::default())?;
+        let shared = harw_home::knowledge_dir(&project.profile_dir());
+        let mut services = project.services();
+        services.insert(Arc::new(KnowledgeStore::new(&shared)));
+        let op = crate::knowledge_test_support::op_context(services)?;
+        let own = crate::knowledge_common::knowledge_store(&op).map_err(ctx("part store"))?;
+        update_scheduler_state(&own, |state| {
+            state.last_run_at = Some(jiff::Timestamp::UNIX_EPOCH);
+            state.last_work_id = Some("work-1".to_owned());
+            state.last_status = Some(DreamRunStatus::Failed);
+            state.last_error = Some(format!("knowledge lock busy: {}", own.root().display()));
+        })
+        .map_err(ctx("write state"))?;
+        let args = DreamArgs {
+            tokens: toks(&["status"]),
+        };
+        let output = super::dream(&op, args).await.map_err(ctx("status"))?;
+        let data = output.data.ok_or(TestError::Missing("status data"))?;
+        for shown in [output.text, data.to_string()] {
+            assert!(shown.contains("knowledge lock busy"), "{shown}");
+            assert!(!shown.contains(project.part()?.as_str()), "{shown}");
+        }
+        Ok(())
     }
 
     #[tokio::test]

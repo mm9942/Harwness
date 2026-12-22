@@ -18,6 +18,22 @@
 //! Markdown-Datei passt (Altbestand, abgebrochener Append). Das Markdown
 //! bleibt die kanonische, indexierte Quelle.
 //!
+//! # Herkunft
+//! Ist der Speicher an eine Herkunft gebunden
+//! ([`KnowledgeStore::with_write_origin`]), trägt jeder neue Eintrag sie als
+//! Metadatenzeile `<!-- harw-origin: <label> -->` direkt unter seinem Kopf und
+//! als Feld `origin` der JSON-Zeile. Solche Zeilen im Eintragstext werden vor
+//! dem Schreiben entfernt; ein Eintrag ohne gültige Zeile hat eine unbekannte
+//! Herkunft, nie eine allgemeine. Die Datei selbst trägt kein Label. Die
+//! gewöhnlichen Lesewege lassen die Metadatenzeilen weg, die
+//! `*_from_origins`-Varianten filtern je Eintrag.
+//!
+//! Zeilen im Text eines Eintrags mit bekannter Herkunft, die wie ein
+//! Eintragskopf oder eine Rollup-Tagesüberschrift aussehen, werden um ein
+//! Leerzeichen eingerückt, damit sein Text beisammenbleibt. Einträge ohne
+//! Label bleiben bytegleich; aus ihrem Text kann daher in einem gefilterten
+//! Rollup ein Datum als Tagesüberschrift erscheinen, aber kein weiterer Text.
+//!
 //! # Concurrency
 //! [`append`] und [`gc`] serialisieren ihre Read-Modify-Write-Zyklen über
 //! [`crate::lock::KnowledgeLock`] auf der Tages- bzw. Rollup-Datei —
@@ -32,10 +48,12 @@ use std::path::{Path, PathBuf};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::artifact::{ArtifactId, ArtifactKind, Frontmatter, KnowledgeArtifact};
+use crate::artifact::{
+    ArtifactId, ArtifactKind, Frontmatter, KnowledgeArtifact, KnowledgeOrigin, OriginFilter,
+};
 use crate::error::KnowledgeResult;
 use crate::lock::KnowledgeLock;
-use crate::store::{KnowledgeStore, parse_frontmatter};
+use crate::store::{KnowledgeStore, hide_unverifiable_origin, parse_frontmatter};
 use crate::visibility::{AgentId, VisibilityScope};
 
 /// Why a diary entry was appended rather than edited in place.
@@ -86,6 +104,9 @@ pub struct DiaryRecord {
     pub trigger: DiaryTrigger,
     /// Eintragstext.
     pub text: String,
+    /// Herkunft; unbekannt, wenn die Zeile kein gültiges Label trägt.
+    #[serde(default, skip_serializing_if = "KnowledgeOrigin::is_unknown")]
+    pub origin: KnowledgeOrigin,
 }
 
 /// Ein Diary-Tag in strukturierter Form ([`read_day_entries`]).
@@ -117,13 +138,233 @@ pub struct DiaryEntry {
 impl DiaryEntry {
     #[must_use]
     pub fn render(&self) -> String {
-        format!(
-            "### {} — {}\n\n{}\n",
-            self.recorded_at.strftime("%H:%M:%S"),
-            self.trigger.label(),
-            self.body
+        render_entry(
+            self.recorded_at,
+            self.trigger,
+            &KnowledgeOrigin::Unknown,
+            &self.body,
         )
     }
+}
+
+/// Rendert einen Eintragsabschnitt; nur eine bekannte Herkunft erzeugt eine
+/// Metadatenzeile.
+fn render_entry(
+    recorded_at: Timestamp,
+    trigger: DiaryTrigger,
+    origin: &KnowledgeOrigin,
+    body: &str,
+) -> String {
+    let metadata = origin
+        .label()
+        .map(|label| format!("{ORIGIN_LINE_PREFIX}{label}{ORIGIN_LINE_SUFFIX}\n\n"))
+        .unwrap_or_default();
+    format!(
+        "### {} — {}\n\n{metadata}{body}\n",
+        recorded_at.strftime("%H:%M:%S"),
+        trigger.label(),
+    )
+}
+
+/// Anfang und Ende der Metadatenzeile mit der Herkunft eines Eintrags.
+const ORIGIN_LINE_PREFIX: &str = "<!-- harw-origin: ";
+const ORIGIN_LINE_SUFFIX: &str = " -->";
+
+/// Reservierter Zeilenanfang: solche Zeilen schreibt nur dieses Modul.
+const ORIGIN_LINE_RESERVED: &str = "<!-- harw-origin:";
+
+/// `true`, wenn eine Zeile mit dem reservierten Anfang beginnt.
+fn is_reserved_line(line: &str) -> bool {
+    line.trim_start().starts_with(ORIGIN_LINE_RESERVED)
+}
+
+/// Entfernt alle reservierten Zeilen aus einem Eintragstext, damit sein
+/// Verfasser keine Herkunft vortäuschen kann — auch nicht hinter einem
+/// nachgeahmten Eintragskopf. Alle übrigen Bytes bleiben gleich.
+fn strip_reserved_lines(body: &str) -> String {
+    body.split_inclusive('\n')
+        .filter(|line| !is_reserved_line(line))
+        .collect()
+}
+
+/// Inhalt einer mit `split_inclusive('\n')` gewonnenen Zeile ohne Zeilenende.
+fn line_content(raw: &str) -> &str {
+    raw.lines().next().unwrap_or_default()
+}
+
+/// Zerlegt einen `### HH:MM:SS — <trigger>`-Kopf in Zeit und Auslöser.
+fn entry_header(line: &str) -> Option<(&str, &str)> {
+    line.strip_prefix("### ")
+        .and_then(|rest| rest.split_once(" — "))
+}
+
+/// Rückt Zeilen eines Eintragstexts, die [`split_sections`] oder
+/// [`retain_origins`] als Gliederung läsen, um ein Leerzeichen ein. Markdown
+/// zeigt sie weiter als Überschrift, der Text behält aber seine Herkunft.
+fn indent_structure_lines(body: &str) -> String {
+    let mut text = String::with_capacity(body.len());
+    for raw in body.split_inclusive('\n') {
+        let line = line_content(raw);
+        if entry_header(line).is_some() || is_rollup_day_heading(line) {
+            text.push(' ');
+        }
+        text.push_str(raw);
+    }
+    text
+}
+
+/// Sucht die Metadatenzeile in den Zeilen nach einem Eintragskopf.
+///
+/// Nur die erste nicht leere Zeile zählt. Liefert ihre Position und die
+/// Herkunft; eine reservierte, aber ungültige Zeile gilt als Metadaten mit
+/// unbekannter Herkunft.
+fn origin_line(lines: &[&str]) -> Option<(usize, KnowledgeOrigin)> {
+    let (position, line) = lines
+        .iter()
+        .map(|raw| line_content(raw))
+        .enumerate()
+        .find(|(_, line)| !line.trim().is_empty())?;
+    is_reserved_line(line).then(|| {
+        let origin = line
+            .strip_prefix(ORIGIN_LINE_PREFIX)
+            .and_then(|rest| rest.strip_suffix(ORIGIN_LINE_SUFFIX))
+            .map(KnowledgeOrigin::from_label)
+            .unwrap_or_default();
+        (position, origin)
+    })
+}
+
+/// Ein Abschnitt eines Diary-Bodys: ein Eintrag oder der Text vor dem ersten
+/// Eintragskopf.
+#[derive(Default)]
+struct DiarySection<'a> {
+    /// Zeit und Auslöser; `None` nur für den Text vor dem ersten Kopf.
+    header: Option<(&'a str, &'a str)>,
+    /// Herkunft des Eintrags.
+    origin: KnowledgeOrigin,
+    /// Zeilen samt Zeilenende, einschließlich Kopf, ohne Metadatenzeile und
+    /// ohne die eine Leerzeile, die zu ihr gehört.
+    lines: Vec<&'a str>,
+}
+
+/// Zerlegt einen rohen Diary-Body in seine Abschnitte.
+fn split_sections(body: &str) -> Vec<DiarySection<'_>> {
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let mut sections = Vec::new();
+    let mut current = DiarySection::default();
+    let mut index = 0;
+    while let Some(&raw) = lines.get(index) {
+        index += 1;
+        let Some(header) = entry_header(line_content(raw)) else {
+            current.lines.push(raw);
+            continue;
+        };
+        let mut section = DiarySection {
+            header: Some(header),
+            origin: KnowledgeOrigin::Unknown,
+            lines: vec![raw],
+        };
+        if let Some((offset, origin)) = origin_line(&lines[index..]) {
+            section.origin = origin;
+            section
+                .lines
+                .extend_from_slice(&lines[index..index + offset]);
+            index += offset + 1;
+            if lines.get(index).is_some_and(|raw| raw.trim().is_empty()) {
+                index += 1;
+            }
+        }
+        sections.push(std::mem::replace(&mut current, section));
+    }
+    sections.push(current);
+    sections
+}
+
+/// Entfernt die Metadatenzeilen aus einem Diary-Body; das Ergebnis entspricht
+/// dem eines Tages mit Einträgen ohne Label.
+pub(crate) fn without_origin_lines(body: String) -> String {
+    if !body.contains(ORIGIN_LINE_RESERVED) {
+        return body;
+    }
+    split_sections(&body)
+        .into_iter()
+        .flat_map(|section| section.lines)
+        .collect()
+}
+
+/// `true` für die `## <YYYY-MM-DD>`-Zwischenüberschrift eines Rollups.
+fn is_rollup_day_heading(line: &str) -> bool {
+    line.strip_prefix("## ")
+        .is_some_and(|rest| is_day_key(rest.trim_end()))
+}
+
+/// Beschränkt eine roh gelesene Tages- oder Rollup-Datei auf die Einträge,
+/// deren Herkunft `filter` zulässt.
+///
+/// # Beschreibung
+/// Text außerhalb eines Eintrags hat eine unbekannte Herkunft. Das Datum eines
+/// Rollup-Tages erscheint nur zusammen mit einer sichtbaren Zeile dieses Tages.
+/// `entry_count` wird auf die sichtbaren Einträge gesetzt; Tags und Links der
+/// Datei entfallen, wenn unbekannte Herkunft nicht erlaubt ist.
+///
+/// # Rückgabe
+/// `None`, wenn nichts sichtbar bleibt.
+pub(crate) fn retain_origins(
+    mut artifact: KnowledgeArtifact,
+    filter: &OriginFilter,
+) -> Option<KnowledgeArtifact> {
+    // Nur Tagesdateien tragen `date`; dort ist `## <Datum>` gewöhnlicher Text.
+    let rollup = !artifact.frontmatter.extra.contains_key(DATE_KEY);
+    let mut body = String::with_capacity(artifact.body.len());
+    let mut kept_entries = 0u64;
+    let mut kept_text = false;
+    // Zurückgehaltene Tagesüberschrift samt direkt folgender Leerzeilen.
+    let mut held_heading = String::new();
+    let mut after_heading = false;
+    for section in split_sections(&artifact.body) {
+        let mut allowed = filter.allows(&section.origin);
+        if allowed && section.header.is_some() {
+            kept_entries += 1;
+        }
+        for raw in section.lines {
+            if rollup && is_rollup_day_heading(line_content(raw)) {
+                held_heading.clear();
+                held_heading.push_str(raw);
+                after_heading = true;
+                // Bis zum nächsten Kopf gehört der Text zu keinem Eintrag.
+                allowed = filter.unknown;
+                continue;
+            }
+            let blank = raw.trim().is_empty();
+            if blank && after_heading {
+                held_heading.push_str(raw);
+                continue;
+            }
+            after_heading = false;
+            if !allowed {
+                continue;
+            }
+            if !blank {
+                body.push_str(&held_heading);
+                held_heading.clear();
+                kept_text = true;
+            }
+            body.push_str(raw);
+        }
+    }
+    if !kept_text {
+        return None;
+    }
+    artifact.body = body;
+    artifact.frontmatter.extra.insert(
+        ENTRY_COUNT_KEY.to_owned(),
+        serde_json::Value::from(kept_entries),
+    );
+    if !filter.unknown {
+        artifact.frontmatter.tags.clear();
+        artifact.frontmatter.links.clear();
+    }
+    Some(artifact)
 }
 
 /// Standard-Aufbewahrungsfenster für Diary-Tagesdateien in Tagen (§3.3).
@@ -176,6 +417,11 @@ fn entry_count(frontmatter: &Frontmatter) -> u64 {
 /// [`crate::store::KnowledgeStore::write_artifact`], also über denselben
 /// atomaren Temp-Write-plus-Rename wie jede andere Surface.
 ///
+/// Der Eintrag erhält die Herkunft, an die `store` gebunden ist
+/// ([`KnowledgeStore::write_origin`]); nachgeahmte Metadatenzeilen im Text
+/// werden entfernt. Bei bekannter Herkunft werden zudem Zeilen eingerückt, die
+/// wie ein Eintragskopf oder eine Rollup-Tagesüberschrift aussehen.
+///
 /// # Argumente
 /// - `store` (`&KnowledgeStore`): der Wissensspeicher, unter dem
 ///   `diary/<agent-id>/<YYYY-MM-DD>.md` liegt.
@@ -183,7 +429,7 @@ fn entry_count(frontmatter: &Frontmatter) -> u64 {
 ///
 /// # Rückgabe
 /// Das vollständige, nach dem Anhängen persistierte [`KnowledgeArtifact`] der
-/// Tagesdatei.
+/// Tagesdatei, wie [`read_day`] ohne Metadatenzeilen.
 ///
 /// # Fehler
 /// - [`crate::error::KnowledgeError::Io`]\: Lese-/Schreib-/Rename-Fehler,
@@ -217,10 +463,16 @@ pub fn append(store: &KnowledgeStore, entry: &DiaryEntry) -> KnowledgeResult<Kno
     let date = day_key(entry.recorded_at);
     let path = store.diary_path(&entry.agent_id, &date);
     let id = diary_artifact_id(&entry.agent_id, &date);
+    let origin = store.write_origin();
+    let mut text = strip_reserved_lines(&entry.body);
+    if !origin.is_unknown() {
+        text = indent_structure_lines(&text);
+    }
     let _lock = KnowledgeLock::for_target(&path)?;
 
     let mut artifact = if path.is_file() {
-        store.read_artifact(&path, id, ArtifactKind::DiaryEntry)?
+        // Roh gelesen: sonst gingen die Labels früherer Einträge verloren.
+        store.read_artifact_raw(&path, id, ArtifactKind::DiaryEntry)?
     } else {
         let frontmatter = Frontmatter::new(
             entry.agent_id.clone(),
@@ -231,7 +483,18 @@ pub fn append(store: &KnowledgeStore, entry: &DiaryEntry) -> KnowledgeResult<Kno
     };
 
     let next_count = entry_count(&artifact.frontmatter) + 1;
-    artifact.body.push_str(&entry.render());
+    let labelled = !origin.is_unknown() || artifact.body.contains(ORIGIN_LINE_RESERVED);
+    if labelled && !artifact.body.is_empty() && !artifact.body.ends_with('\n') {
+        // Von Hand gekürzte Datei: der neue Kopf muss eine eigene Zeile sein,
+        // sonst zählte der Eintrag zur Herkunft des vorigen.
+        artifact.body.push('\n');
+    }
+    artifact.body.push_str(&render_entry(
+        entry.recorded_at,
+        entry.trigger,
+        origin,
+        &text,
+    ));
     artifact.body.push('\n');
     artifact.frontmatter.touch(entry.recorded_at);
     artifact.frontmatter.extra.insert(
@@ -256,9 +519,11 @@ pub fn append(store: &KnowledgeStore, entry: &DiaryEntry) -> KnowledgeResult<Kno
         &DiaryRecord {
             recorded_at: entry.recorded_at,
             trigger: entry.trigger,
-            text: entry.body.clone(),
+            text,
+            origin: origin.clone(),
         },
     )?;
+    artifact.body = without_origin_lines(artifact.body);
     Ok(artifact)
 }
 
@@ -296,7 +561,7 @@ pub fn read_day_entries(
     agent_id: &AgentId,
     date: &str,
 ) -> KnowledgeResult<Option<DiaryDay>> {
-    let Some(artifact) = read_day(store, agent_id, date)? else {
+    let Some(artifact) = read_day_raw(store, agent_id, date)? else {
         return Ok(None);
     };
     let expected = entry_count(&artifact.frontmatter);
@@ -315,6 +580,32 @@ pub fn read_day_entries(
     }))
 }
 
+/// Wie [`read_day_entries`], aber nur mit Einträgen, deren Herkunft `filter`
+/// zulässt.
+///
+/// # Rückgabe
+/// `None`, wenn es den Tag nicht gibt oder kein Eintrag sichtbar ist; beides
+/// ist nicht unterscheidbar. Eine nicht lesbare Frontmatter zählt ebenso,
+/// solange unbekannte Herkunft nicht erlaubt ist.
+///
+/// # Fehler
+/// Sonst wie [`read_day_entries`].
+pub fn read_day_entries_from_origins(
+    store: &KnowledgeStore,
+    agent_id: &AgentId,
+    date: &str,
+    filter: &OriginFilter,
+) -> KnowledgeResult<Option<DiaryDay>> {
+    let day = hide_unverifiable_origin(read_day_entries(store, agent_id, date), filter)?;
+    if filter.is_unrestricted() {
+        return Ok(day);
+    }
+    Ok(day.and_then(|mut day| {
+        day.entries.retain(|entry| filter.allows(&entry.origin));
+        (!day.entries.is_empty()).then_some(day)
+    }))
+}
+
 /// Liest alle Zeilen einer `.jsonl`-Seitendatei; `None` bei fehlender Datei
 /// oder irgendeiner ungültigen Zeile (dann gilt das Markdown).
 fn read_records(path: &Path) -> Option<Vec<DiaryRecord>> {
@@ -326,45 +617,38 @@ fn read_records(path: &Path) -> Option<Vec<DiaryRecord>> {
         .collect()
 }
 
-/// Zerlegt einen Tages-Body in `### HH:MM:SS — <trigger>`-Einträge.
+/// Zerlegt einen rohen Tages-Body in `### HH:MM:SS — <trigger>`-Einträge.
 fn parse_markdown_entries(date: &str, artifact: &KnowledgeArtifact) -> Vec<DiaryRecord> {
-    let mut entries: Vec<DiaryRecord> = Vec::new();
-    for line in artifact.body.lines() {
-        let header = line
-            .strip_prefix("### ")
-            .and_then(|rest| rest.split_once(" — "));
-        match header {
-            Some((time, trigger)) => {
-                let recorded_at = format!("{date}T{}Z", time.trim())
-                    .parse::<Timestamp>()
-                    .unwrap_or(artifact.frontmatter.created_at);
-                entries.push(DiaryRecord {
-                    recorded_at,
-                    trigger: DiaryTrigger::from_label(trigger).unwrap_or(DiaryTrigger::Manual),
-                    text: String::new(),
-                });
-            }
-            None => {
-                if let Some(entry) = entries.last_mut()
-                    && (!entry.text.is_empty() || !line.trim().is_empty())
-                {
-                    entry.text.push_str(line);
-                    entry.text.push('\n');
+    split_sections(&artifact.body)
+        .into_iter()
+        .filter_map(|section| {
+            let (time, trigger) = section.header?;
+            let recorded_at = format!("{date}T{}Z", time.trim())
+                .parse::<Timestamp>()
+                .unwrap_or(artifact.frontmatter.created_at);
+            let mut text = String::new();
+            for raw in section.lines.into_iter().skip(1) {
+                let line = line_content(raw);
+                if !text.is_empty() || !line.trim().is_empty() {
+                    text.push_str(line);
+                    text.push('\n');
                 }
             }
-        }
-    }
-    for entry in &mut entries {
-        let trimmed = entry.text.trim_end().to_owned();
-        entry.text = trimmed;
-    }
-    entries
+            Some(DiaryRecord {
+                recorded_at,
+                trigger: DiaryTrigger::from_label(trigger).unwrap_or(DiaryTrigger::Manual),
+                text: text.trim_end().to_owned(),
+                origin: section.origin,
+            })
+        })
+        .collect()
 }
 
 /// Liest die Tagesdatei eines Agenten, falls vorhanden.
 ///
 /// # Beschreibung
-/// Reiner Lesezugriff über [`crate::store::KnowledgeStore::read_artifact`];
+/// Reiner Lesezugriff mit demselben Ergebnis wie
+/// [`crate::store::KnowledgeStore::read_artifact`] (ohne Metadatenzeilen);
 /// erzeugt oder verändert nichts. Ein noch nicht begonnener Diary-Tag ist ein
 /// gültiger, erwarteter Zustand und wird daher als `Ok(None)` gemeldet, nicht
 /// als Fehler.
@@ -400,12 +684,26 @@ pub fn read_day(
     agent_id: &AgentId,
     date: &str,
 ) -> KnowledgeResult<Option<KnowledgeArtifact>> {
+    let day = read_day_raw(store, agent_id, date)?;
+    Ok(day.map(|mut artifact| {
+        artifact.body = without_origin_lines(artifact.body);
+        artifact
+    }))
+}
+
+/// [`read_day`] mit dem Body, wie er gespeichert ist, einschließlich der
+/// Metadatenzeilen.
+fn read_day_raw(
+    store: &KnowledgeStore,
+    agent_id: &AgentId,
+    date: &str,
+) -> KnowledgeResult<Option<KnowledgeArtifact>> {
     let path = store.diary_path(agent_id, date);
     if !path.is_file() {
         return Ok(None);
     }
     let id = diary_artifact_id(agent_id, date);
-    Ok(Some(store.read_artifact(
+    Ok(Some(store.read_artifact_raw(
         &path,
         id,
         ArtifactKind::DiaryEntry,
@@ -828,6 +1126,44 @@ pub fn read_range(
     from: &str,
     to: &str,
 ) -> KnowledgeResult<Vec<DiaryDay>> {
+    let mut days = Vec::new();
+    for date in days_in_range(store, agent_id, from, to)? {
+        if let Some(day) = read_day_entries(store, agent_id, &date)? {
+            days.push(day);
+        }
+    }
+    Ok(days)
+}
+
+/// Wie [`read_range`], aber je Tag über [`read_day_entries_from_origins`];
+/// Tage ohne sichtbaren Eintrag fehlen.
+///
+/// # Fehler
+/// - `InvalidInput` wie [`read_range`].
+/// - wie [`read_day_entries_from_origins`].
+pub fn read_range_from_origins(
+    store: &KnowledgeStore,
+    agent_id: &AgentId,
+    from: &str,
+    to: &str,
+    filter: &OriginFilter,
+) -> KnowledgeResult<Vec<DiaryDay>> {
+    let mut days = Vec::new();
+    for date in days_in_range(store, agent_id, from, to)? {
+        if let Some(day) = read_day_entries_from_origins(store, agent_id, &date, filter)? {
+            days.push(day);
+        }
+    }
+    Ok(days)
+}
+
+/// Prüft die Grenzen und liefert die vorhandenen Tage in `from..=to`.
+fn days_in_range(
+    store: &KnowledgeStore,
+    agent_id: &AgentId,
+    from: &str,
+    to: &str,
+) -> KnowledgeResult<Vec<String>> {
     for bound in [from, to] {
         if !is_day_key(bound) {
             return Err(invalid_input(format!(
@@ -835,15 +1171,8 @@ pub fn read_range(
             )));
         }
     }
-    let mut days = Vec::new();
-    for date in list_days(store, agent_id)? {
-        if date.as_str() < from || date.as_str() > to {
-            continue;
-        }
-        if let Some(day) = read_day_entries(store, agent_id, &date)? {
-            days.push(day);
-        }
-    }
+    let mut days = list_days(store, agent_id)?;
+    days.retain(|date| date.as_str() >= from && date.as_str() <= to);
     Ok(days)
 }
 
@@ -900,6 +1229,7 @@ pub fn maintain(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifact::{OriginProjectId, OriginProjects};
     use crate::test_support::{TestError, TestResult};
 
     fn temporary_root(label: &str) -> TestResult<PathBuf> {
@@ -1012,6 +1342,7 @@ mod tests {
                 recorded_at: at,
                 trigger: DiaryTrigger::Compaction,
                 text: tricky.to_owned(),
+                origin: KnowledgeOrigin::Unknown,
             }]
         );
         let line = std::fs::read_to_string(store.diary_log_path(&agent, &day_key(at)))?;
@@ -1326,6 +1657,372 @@ mod tests {
             vec![a.clone(), AgentId::new("b")]
         );
         std::fs::remove_dir_all(root).map_err(crate::test_support::ctx("remove temporary root"))?;
+        Ok(())
+    }
+
+    const GENERAL_LINE: &str = "<!-- harw-origin: project:none -->";
+
+    fn project_id() -> TestResult<OriginProjectId> {
+        OriginProjectId::parse(&"a".repeat(32)).ok_or(TestError::Missing("project id"))
+    }
+
+    fn only_general() -> OriginFilter {
+        OriginFilter {
+            general: true,
+            ..OriginFilter::default()
+        }
+    }
+
+    fn only_project() -> TestResult<OriginFilter> {
+        Ok(OriginFilter {
+            projects: OriginProjects::Only([project_id()?].into()),
+            ..OriginFilter::default()
+        })
+    }
+
+    fn entries_of(store: &KnowledgeStore, agent: &AgentId, date: &str) -> TestResult<DiaryDay> {
+        read_day_entries(store, agent, date)?.ok_or(TestError::Missing("day exists"))
+    }
+
+    #[test]
+    fn test_entry_origin_is_readable_from_side_file_and_markdown() -> TestResult {
+        let root = temporary_root("harw-knowledge-diary-origin")?;
+        let plain = KnowledgeStore::new(&root);
+        let general = plain.clone().with_write_origin(KnowledgeOrigin::General);
+        let project = KnowledgeOrigin::Project(project_id()?);
+        let in_project = plain.clone().with_write_origin(project.clone());
+        let agent = AgentId::new("agent-1");
+        let at = Timestamp::from_second(1_700_000_000)?;
+        let date = day_key(at);
+        append(&general, &entry(&agent, at, DiaryTrigger::Manual, "Eins."))?;
+        let returned = append(
+            &in_project,
+            &entry(&agent, at, DiaryTrigger::Compaction, "Zwei.\n\nMehr."),
+        )?;
+
+        let raw = std::fs::read_to_string(plain.diary_path(&agent, &date))?;
+        assert!(raw.contains(&format!("manual\n\n{GENERAL_LINE}\n\nEins.\n")));
+        let (frontmatter, _) = parse_frontmatter(&raw)?;
+        assert!(frontmatter.origin().is_unknown());
+
+        // Ohne Metadatenzeilen, wie ein Tag ohne Labels.
+        let day = read_day(&plain, &agent, &date)?.ok_or(TestError::Missing("day exists"))?;
+        let unlabelled = [
+            entry(&agent, at, DiaryTrigger::Manual, "Eins.").render(),
+            entry(&agent, at, DiaryTrigger::Compaction, "Zwei.\n\nMehr.").render(),
+        ];
+        assert_eq!(day.body, format!("{}\n{}\n", unlabelled[0], unlabelled[1]));
+        assert_eq!(returned.body, day.body);
+
+        let structured = entries_of(&plain, &agent, &date)?;
+        assert!(structured.structured);
+        std::fs::remove_file(plain.diary_log_path(&agent, &date))?;
+        let parsed = entries_of(&plain, &agent, &date)?;
+        assert!(!parsed.structured);
+        assert_eq!(parsed.entries, structured.entries);
+        assert_eq!(parsed.entries[0].origin, KnowledgeOrigin::General);
+        assert_eq!(parsed.entries[1].origin, project);
+        assert_eq!(parsed.entries[1].text, "Zwei.\n\nMehr.");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_unbound_append_writes_no_origin() -> TestResult {
+        let root = temporary_root("harw-knowledge-diary-origin-unbound")?;
+        let store = KnowledgeStore::new(&root);
+        let agent = AgentId::new("agent-1");
+        let at = Timestamp::from_second(1_700_000_000)?;
+        let plain = entry(&agent, at, DiaryTrigger::Manual, "Eins.");
+        append(&store, &plain)?;
+        let raw = std::fs::read_to_string(store.diary_path(&agent, &day_key(at)))?;
+        assert!(raw.ends_with(&format!("---\n{}\n", plain.render())));
+        let line = std::fs::read_to_string(store.diary_log_path(&agent, &day_key(at)))?;
+        assert!(!line.contains("origin"), "{line}");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_mixed_day_is_filtered_per_entry() -> TestResult {
+        let root = temporary_root("harw-knowledge-diary-origin-mixed")?;
+        let plain = KnowledgeStore::new(&root);
+        let general = plain.clone().with_write_origin(KnowledgeOrigin::General);
+        let in_project = plain
+            .clone()
+            .with_write_origin(KnowledgeOrigin::Project(project_id()?));
+        let agent = AgentId::new("agent-1");
+        let at = Timestamp::from_second(1_700_000_000)?;
+        let date = day_key(at);
+        append(&general, &entry(&agent, at, DiaryTrigger::Manual, "Offen."))?;
+        append(
+            &in_project,
+            &entry(&agent, at, DiaryTrigger::Manual, "Geheim."),
+        )?;
+
+        let day = read_day_entries_from_origins(&plain, &agent, &date, &only_project()?)?
+            .ok_or(TestError::Missing("visible day"))?;
+        assert_eq!(day.entries.len(), 1);
+        assert_eq!(day.entries[0].text, "Geheim.");
+        let unknown = OriginFilter {
+            unknown: true,
+            ..OriginFilter::default()
+        };
+        assert_eq!(
+            read_day_entries_from_origins(&plain, &agent, &date, &unknown)?,
+            None
+        );
+        assert!(read_range_from_origins(&plain, &agent, &date, &date, &unknown)?.is_empty());
+        assert_eq!(
+            read_range_from_origins(&plain, &agent, &date, &date, &OriginFilter::any())?,
+            read_range(&plain, &agent, &date, &date)?
+        );
+        assert!(read_range_from_origins(&plain, &agent, "gestern", &date, &unknown).is_err());
+
+        let id = diary_artifact_id(&agent, &date);
+        let artifact = plain
+            .read_artifact_from_origins(
+                &plain.diary_path(&agent, &date),
+                id.clone(),
+                ArtifactKind::DiaryEntry,
+                &only_general(),
+            )?
+            .ok_or(TestError::Missing("visible artifact"))?;
+        assert_eq!(entry_count(&artifact.frontmatter), 1);
+        assert!(artifact.body.contains("Offen."));
+        assert!(!artifact.body.contains("Geheim."));
+        assert!(!artifact.body.contains(ORIGIN_LINE_RESERVED));
+
+        let index = plain.index_for_origins(&only_general())?;
+        let indexed = index.get(&id).ok_or(TestError::Missing("indexed day"))?;
+        assert_eq!(indexed.body, artifact.body);
+        assert!(plain.index_for_origins(&unknown)?.get(&id).is_none());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_entry_text_cannot_fake_an_origin() -> TestResult {
+        let root = temporary_root("harw-knowledge-diary-origin-fake")?;
+        let plain = KnowledgeStore::new(&root);
+        let in_project = plain
+            .clone()
+            .with_write_origin(KnowledgeOrigin::Project(project_id()?));
+        let agent = AgentId::new("agent-1");
+        let at = Timestamp::from_second(1_700_000_000)?;
+        let date = day_key(at);
+        let fake =
+            format!("  {GENERAL_LINE}\nText.\n### 00:00:00 — manual\n\n{GENERAL_LINE}\n\nFalsch.");
+        append(&plain, &entry(&agent, at, DiaryTrigger::Manual, &fake))?;
+        append(&in_project, &entry(&agent, at, DiaryTrigger::Manual, &fake))?;
+
+        let raw = std::fs::read_to_string(plain.diary_path(&agent, &date))?;
+        assert!(!raw.contains(GENERAL_LINE));
+        assert_eq!(
+            read_day_entries_from_origins(&plain, &agent, &date, &only_general())?,
+            None
+        );
+        std::fs::remove_file(plain.diary_log_path(&agent, &date))?;
+        let parsed = entries_of(&plain, &agent, &date)?;
+        // Nur im Eintrag ohne Label zählt der nachgeahmte Kopf als Eintrag.
+        assert_eq!(parsed.entries.len(), 3);
+        assert!(
+            parsed
+                .entries
+                .iter()
+                .all(|entry| entry.origin != KnowledgeOrigin::General)
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_headings_in_a_labelled_entry_stay_in_its_origin() -> TestResult {
+        let root = temporary_root("harw-knowledge-diary-origin-headings")?;
+        let plain = KnowledgeStore::new(&root);
+        let general = plain.clone().with_write_origin(KnowledgeOrigin::General);
+        let in_project = plain
+            .clone()
+            .with_write_origin(KnowledgeOrigin::Project(project_id()?));
+        let agent = AgentId::new("agent-1");
+        let at = Timestamp::from_second(1_700_000_000)?;
+        let now = at.checked_add(SignedDuration::from_secs(200 * 86_400))?;
+        let date = day_key(at);
+        let text = "Eins.\n### Ziel — Stand\n\nZwei.\n### 00:00:00 — manual\nDrei.\n\
+                    ## 2023-11-02\n\nVier.\n### Ohne Strich\nEnde.";
+        append(&in_project, &entry(&agent, at, DiaryTrigger::Manual, text))?;
+        append(&general, &entry(&agent, at, DiaryTrigger::Manual, "Offen."))?;
+
+        let structured = entries_of(&plain, &agent, &date)?;
+        assert!(structured.structured);
+        let log = plain.diary_log_path(&agent, &date);
+        let lines = std::fs::read_to_string(&log)?;
+        std::fs::remove_file(&log)?;
+        let parsed = entries_of(&plain, &agent, &date)?;
+        assert!(!parsed.structured);
+        assert_eq!(parsed.entries, structured.entries);
+        assert_eq!(parsed.entries.len(), 2);
+        assert!(parsed.entries[0].text.contains("\n ### Ziel — Stand\n"));
+        assert!(parsed.entries[0].text.contains("\n### Ohne Strich\n"));
+        std::fs::write(&log, lines)?;
+
+        let unknown = OriginFilter {
+            unknown: true,
+            ..OriginFilter::default()
+        };
+        let check = |path: &Path, id: &ArtifactId| -> TestResult {
+            let read = |filter: &OriginFilter| {
+                plain.read_artifact_from_origins(path, id.clone(), ArtifactKind::DiaryEntry, filter)
+            };
+            assert!(read(&unknown)?.is_none());
+            let own = read(&only_project()?)?.ok_or(TestError::Missing("own entry"))?;
+            assert_eq!(entry_count(&own.frontmatter), 1);
+            for part in ["Eins.", "Zwei.", "Drei.", "Vier.", "Ende."] {
+                assert!(own.body.contains(part), "{part}");
+            }
+            let open = read(&only_general())?.ok_or(TestError::Missing("open entry"))?;
+            assert_eq!(entry_count(&open.frontmatter), 1);
+            assert!(open.body.contains("Offen."));
+            assert!(!open.body.contains("2023-11-02"));
+            Ok(())
+        };
+        check(
+            &plain.diary_path(&agent, &date),
+            &diary_artifact_id(&agent, &date),
+        )?;
+
+        gc(&plain, &agent, now, DEFAULT_DIARY_RETENTION_DAYS)?;
+        let month = &date[..MONTH_PREFIX_LEN];
+        let rollup = plain.diary_rollup_path(&agent, month);
+        let id = diary_artifact_id(&agent, &format!("rollup/{month}"));
+        check(&rollup, &id)?;
+        let open = plain
+            .read_artifact_from_origins(&rollup, id, ArtifactKind::DiaryEntry, &only_general())?
+            .ok_or(TestError::Missing("open rollup"))?;
+        assert!(open.body.contains(&format!("## {date}\n\n### ")));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_only_an_exact_line_below_the_header_is_a_label() {
+        let origin_of = |body: &str| {
+            split_sections(body)
+                .into_iter()
+                .filter(|section| section.header.is_some())
+                .map(|section| section.origin)
+                .collect::<Vec<_>>()
+        };
+        let header = "### 00:00:00 — manual";
+        assert_eq!(
+            origin_of(&format!("{header}\n\n{GENERAL_LINE}\n\nx\n")),
+            [KnowledgeOrigin::General]
+        );
+        for body in [
+            format!("{header}\n\nx\n{GENERAL_LINE}\n"),
+            format!("{header}\n\n {GENERAL_LINE}\n\nx\n"),
+            format!("{header}\n\n<!-- harw-origin: general -->\n\nx\n"),
+            format!("{GENERAL_LINE}\n{header}\n\nx\n"),
+        ] {
+            assert_eq!(origin_of(&body), [KnowledgeOrigin::Unknown], "{body}");
+        }
+    }
+
+    #[test]
+    fn test_entries_written_before_labels_stay_unknown() -> TestResult {
+        let root = temporary_root("harw-knowledge-diary-origin-old")?;
+        let plain = KnowledgeStore::new(&root);
+        let general = plain.clone().with_write_origin(KnowledgeOrigin::General);
+        let agent = AgentId::new("agent-1");
+        let at = Timestamp::from_second(1_700_000_000)?;
+        let date = day_key(at);
+        append(&plain, &entry(&agent, at, DiaryTrigger::Manual, "Alt."))?;
+        // Von Hand gekürztes Dateiende.
+        let path = plain.diary_path(&agent, &date);
+        let raw = std::fs::read_to_string(&path)?;
+        std::fs::write(&path, raw.trim_end())?;
+        append(&general, &entry(&agent, at, DiaryTrigger::Manual, "Neu."))?;
+
+        let origins = [KnowledgeOrigin::Unknown, KnowledgeOrigin::General];
+        let structured = entries_of(&plain, &agent, &date)?;
+        assert!(structured.structured);
+        std::fs::remove_file(plain.diary_log_path(&agent, &date))?;
+        for day in [structured, entries_of(&plain, &agent, &date)?] {
+            assert_eq!(day.entries.len(), 2);
+            for (entry, origin) in day.entries.iter().zip(&origins) {
+                assert_eq!(&entry.origin, origin);
+            }
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_rollup_keeps_labels_and_hides_whole_days() -> TestResult {
+        let root = temporary_root("harw-knowledge-diary-origin-rollup")?;
+        let plain = KnowledgeStore::new(&root);
+        let general = plain.clone().with_write_origin(KnowledgeOrigin::General);
+        let in_project = plain
+            .clone()
+            .with_write_origin(KnowledgeOrigin::Project(project_id()?));
+        let agent = AgentId::new("agent-1");
+        // 2023-11-14 bis 2023-11-16.
+        let open = Timestamp::from_second(1_700_000_000)?;
+        let hidden = open.checked_add(SignedDuration::from_secs(86_400))?;
+        let last = hidden.checked_add(SignedDuration::from_secs(86_400))?;
+        let now = open.checked_add(SignedDuration::from_secs(200 * 86_400))?;
+        append(
+            &general,
+            &entry(&agent, open, DiaryTrigger::Manual, "Offen."),
+        )?;
+        append(
+            &in_project,
+            &entry(&agent, hidden, DiaryTrigger::Manual, "Geheim."),
+        )?;
+        append(
+            &general,
+            &entry(&agent, last, DiaryTrigger::Manual, "Schluss."),
+        )?;
+        gc(&in_project, &agent, now, DEFAULT_DIARY_RETENTION_DAYS)?;
+
+        let month = &day_key(open)[..MONTH_PREFIX_LEN];
+        let path = plain.diary_rollup_path(&agent, month);
+        let (frontmatter, _) = parse_frontmatter(&std::fs::read_to_string(&path)?)?;
+        assert!(frontmatter.origin().is_unknown());
+        let id = diary_artifact_id(&agent, &format!("rollup/{month}"));
+        let read = |filter: &OriginFilter| {
+            plain.read_artifact_from_origins(&path, id.clone(), ArtifactKind::DiaryEntry, filter)
+        };
+        let visible = read(&only_general())?.ok_or(TestError::Missing("visible rollup"))?;
+        assert_eq!(entry_count(&visible.frontmatter), 2);
+        assert!(visible.body.contains("Offen."));
+        assert!(visible.body.contains("Schluss."));
+        assert!(
+            visible
+                .body
+                .contains(&format!("## {}\n\n### ", day_key(last)))
+        );
+        assert!(!visible.body.contains("Geheim."));
+        assert!(!visible.body.contains(&day_key(hidden)));
+        let own = read(&only_project()?)?.ok_or(TestError::Missing("own rollup"))?;
+        assert!(own.body.contains(&format!("## {}", day_key(hidden))));
+        assert!(!own.body.contains(&day_key(open)));
+        assert!(!own.body.contains(&day_key(last)));
+        assert!(read(&OriginFilter::default())?.is_none());
+        assert!(plain.index_for_origins(&only_general())?.get(&id).is_some());
+
+        let log = std::fs::read_to_string(plain.diary_rollup_log_path(&agent, month))?;
+        assert!(log.contains("\"origin\":\"project:none\""), "{log}");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_legacy_side_file_line_has_an_unknown_origin() -> TestResult {
+        let line = r#"{"recorded_at":"2026-01-02T03:04:05Z","trigger":"manual","text":"Alt."}"#;
+        let record: DiaryRecord = serde_json::from_str(line)?;
+        assert!(record.origin.is_unknown());
+        assert_eq!(serde_json::to_string(&record)?, line);
         Ok(())
     }
 }

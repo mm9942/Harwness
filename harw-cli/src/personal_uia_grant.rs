@@ -1,15 +1,19 @@
 //! Local, explicitly confirmed Personal UIA device grants.
 
 use std::{
+    collections::BTreeMap,
     fs::File,
-    io,
+    io::{self, Read as _},
     num::NonZeroU64,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use harw_fsutil::{ensure_owned_directory, open_dir_at};
+use harw_fsutil::{
+    OpenMode, ensure_owned_directory, ensure_private_regular, open_beneath, open_dir_at,
+    read_dir_names, same_file_at,
+};
 use harw_node_listener::DeviceRegistry;
 use harw_protocol::uia::{
     AssistantCapability, AssistantInstanceId, AssistantInstanceRef, AssistantScope, CoordinatorRef,
@@ -18,17 +22,18 @@ use harw_session_host::membership::{UserMembershipResolver as _, VerifiedUserMem
 use harw_session_host::uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord};
 pub(crate) use harw_session_host::uia_grants::permits_personal_cycle as exact_delegate_capabilities;
 use harw_session_host::uia_grants::{
-    AssistantMembershipGate, PersonalUiaGrantState, PersonalUiaGrantStore,
+    AssistantMembershipGate, PersonalUiaGrantState, PersonalUiaGrantStore, UNTIL_REVOKED,
 };
 use harw_session_host::{AssistantGrantAuthority as _, HostError};
 use harw_types::{ContentDigest, DeviceId, PermissionTier};
-use jiff::{SignedDuration, Timestamp};
-use serde::Serialize;
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     admin::membership::Registry,
     cli::GlobalArgs,
     output::Printer,
+    personal_uia_lifecycle::retirement::MAX_NAMES,
     personal_uia_provision::{
         INVALID_CONFIRMATION, STORAGE_ERROR, STORE, local_coordinator, lock_current_remote,
         open_private,
@@ -37,11 +42,6 @@ use crate::{
     session_serve_remote::personal_uia::{StoreSlot, load_profile},
 };
 
-const MAX_GRANT_TTL: SignedDuration = SignedDuration::from_secs(24 * 60 * 60);
-// Grant rows, proofs and the installed gateway share the v1 timestamp
-// representation. Reserve its upper bound for explicitly reviewed owner chat.
-// The ordinary --expires-at path must never accept this value.
-const UNTIL_REVOKED: Timestamp = Timestamp::MAX;
 const DISCOVER: &[AssistantCapability] = &[AssistantCapability::Discover];
 const READ_CONVERSATION: &[AssistantCapability] = &[
     AssistantCapability::Discover,
@@ -69,14 +69,16 @@ enum Action<'a> {
         expires_at: Timestamp,
         capabilities: &'a [AssistantCapability],
     },
-    OwnerChatUntilRevoked,
+    OwnerUntilRevoked {
+        capabilities: &'a [AssistantCapability],
+    },
     Revoke,
 }
 
 impl<'a> Action<'a> {
     fn label(self) -> &'static str {
         match self {
-            Self::Grant { .. } | Self::OwnerChatUntilRevoked => "grant",
+            Self::Grant { .. } | Self::OwnerUntilRevoked { .. } => "grant",
             Self::Revoke => "revoke",
         }
     }
@@ -84,15 +86,16 @@ impl<'a> Action<'a> {
     fn expiry(self) -> Option<Timestamp> {
         match self {
             Self::Grant { expires_at, .. } => Some(expires_at),
-            Self::OwnerChatUntilRevoked => Some(UNTIL_REVOKED),
+            Self::OwnerUntilRevoked { .. } => Some(UNTIL_REVOKED),
             Self::Revoke => None,
         }
     }
 
     fn capabilities(self) -> &'a [AssistantCapability] {
         match self {
-            Self::Grant { capabilities, .. } => capabilities,
-            Self::OwnerChatUntilRevoked => SEND_MESSAGES,
+            Self::Grant { capabilities, .. } | Self::OwnerUntilRevoked { capabilities } => {
+                capabilities
+            }
             Self::Revoke => &[],
         }
     }
@@ -110,7 +113,7 @@ impl<'a> Action<'a> {
     fn check_lifetime(self, now: Timestamp) -> Result<(), HostError> {
         match self {
             Self::Grant { expires_at, .. } => check_expiry(now, expires_at),
-            Self::OwnerChatUntilRevoked | Self::Revoke => Ok(()),
+            Self::OwnerUntilRevoked { .. } | Self::Revoke => Ok(()),
         }
     }
 }
@@ -124,6 +127,7 @@ pub(crate) struct GrantPermissions {
     pub(crate) read_persona_revision: bool,
     pub(crate) configure: bool,
     pub(crate) manage_lifecycle: bool,
+    pub(crate) manage_devices: bool,
 }
 
 impl GrantPermissions {
@@ -144,6 +148,15 @@ impl GrantPermissions {
         }
         if self.manage_lifecycle {
             capabilities.push(AssistantCapability::ManageLifecycle);
+        }
+        if self.manage_devices {
+            if !self.read_conversation || !self.send_messages {
+                return Err(
+                    "--allow-manage-devices erfordert --read-conversation und --send-messages."
+                        .into(),
+                );
+            }
+            capabilities.push(AssistantCapability::ManageDevices);
         }
         Ok(capabilities)
     }
@@ -182,7 +195,8 @@ impl GrantPermissions {
     }
 }
 
-/// Preview or confirm a timed grant or an explicit Owner chat grant.
+/// Preview or confirm a timed grant, or a grant until revocation for an Owner
+/// device. Without an expiry the latter applies and needs the exact instance.
 pub(crate) fn grant(
     global: &GlobalArgs,
     device: &str,
@@ -193,20 +207,25 @@ pub(crate) fn grant(
     confirm: Option<&str>,
 ) -> Result<(), String> {
     let capabilities = permissions.capabilities()?;
-    let action = match (expires_at, until_revoked) {
-        (Some(value), false) => Action::Grant {
+    let action = match expires_at {
+        Some(_) if until_revoked => {
+            return Err("Wähle entweder --expires-at oder --until-revoked.".into());
+        }
+        Some(value) => Action::Grant {
             expires_at: value
                 .parse::<Timestamp>()
                 .map_err(|_| "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.")?,
             capabilities: &capabilities,
         },
-        (None, true) if instance.is_some() && capabilities == SEND_MESSAGES => {
-            Action::OwnerChatUntilRevoked
+        None if instance.is_some() => Action::OwnerUntilRevoked {
+            capabilities: &capabilities,
+        },
+        None => {
+            return Err(
+                "Eine Freigabe bis zum Widerruf erfordert die genaue Instanz mit --instance."
+                    .into(),
+            );
         }
-        _ => return Err(
-            "Wähle --expires-at oder --until-revoked für den reinen Chat mit einer genauen Instanz."
-                .into(),
-        ),
     };
     run(global, device, instance, action, confirm)
 }
@@ -247,6 +266,8 @@ pub(crate) fn export_reference(
                 && state.key_fingerprint == target.member.key_fingerprint
                 && state.membership_revision == target.member.issued_revision
                 && state.capabilities.contains(&AssistantCapability::Discover)
+                && require_permanent_owner(&target.remote_dir, &target.member, state.expires_at)
+                    .is_ok()
         })
         .ok_or("Für dieses Gerät ist keine aktuelle UIA-Ansicht freigegeben.")?;
     let records = harw_session_host::record::RecordStore::new(&target.remote_dir.join("host"));
@@ -316,6 +337,20 @@ fn run(
     } else {
         runtime.block_on(Target::open(&home, &device, instance))?
     };
+    if matches!(action, Action::Grant { .. }) {
+        // The rights of an Owner device have no end other than a revocation.
+        let tier = target
+            .with_current_catalog(|_, _| {
+                active_device(&target.remote_dir, &target.member).map(|row| row.tier)
+            })
+            .map_err(|error| error.to_string())?;
+        if tier == PermissionTier::Owner {
+            return Err(
+                "Owner-Geräte behalten ihre Freigabe bis zum Widerruf. Lass --expires-at weg."
+                    .into(),
+            );
+        }
+    }
     let current = target
         .store
         .administrative_state(&device)
@@ -363,6 +398,7 @@ fn run(
 }
 
 pub(crate) struct Target {
+    home: PathBuf,
     custody_home: Option<PathBuf>,
     profile_name: String,
     remote_dir: PathBuf,
@@ -489,6 +525,7 @@ impl Target {
         )
         .map_err(|_| STORAGE_ERROR)?;
         let target = Self {
+            home: home.to_path_buf(),
             custody_home: None,
             profile_name,
             remote_dir,
@@ -506,6 +543,11 @@ impl Target {
         };
         target.verify_layout().map_err(|error| error.to_string())?;
         Ok(target)
+    }
+
+    /// The Harw home this target was opened from.
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
     }
 
     pub(crate) fn profile_name(&self) -> &str {
@@ -526,6 +568,21 @@ impl Target {
 
     pub(crate) fn record(&self) -> &PersonalUiaRecord {
         &self.record
+    }
+
+    /// Every stored device grant of this assistant, also of devices which are
+    /// no longer enrolled. This takes no lock and changes nothing. One row that
+    /// cannot be read fails the whole listing.
+    pub(crate) fn device_grants(
+        &self,
+    ) -> Result<Vec<(DeviceId, PersonalUiaGrantState)>, HostError> {
+        stored_grants(&self.grants, &self.store)
+    }
+
+    /// Withdraw every device grant that is not revoked yet. The caller holds
+    /// the catalog of [`Self::with_current_catalog`] through the whole call.
+    pub(crate) fn withdraw_device_grants(&self) -> Result<(), HostError> {
+        withdraw_grants(&self.grants, &self.store)
     }
 
     pub(crate) fn directory_identity(&self) -> io::Result<(u64, u64)> {
@@ -564,6 +621,17 @@ impl Target {
         self.with_current_catalog(|catalog, record| {
             catalog.with_exact_records(&[record], || operation(&self.instance_state, record))
         })
+    }
+
+    /// Gate for a new job inside a commit which already holds the catalog lock
+    /// on this exact record, also when the host took that lock. It takes no
+    /// lock itself and refuses an unreadable state.
+    pub(crate) fn require_new_work(&self) -> Result<(), HostError> {
+        let catalog = PersonalUiaCatalog::from_directory(open_child(&self.state, "catalog")?)?;
+        if catalog.read(&self.record.instance)?.as_ref() != Some(&self.record) {
+            return Err(HostError::Revoked);
+        }
+        catalog.require_new_work(&self.record)
     }
 
     /// Verify the local profile and pinned instance while holding the current
@@ -620,7 +688,8 @@ impl Target {
     pub(crate) fn current_send_grant(&self) -> Result<PersonalUiaGrantState, HostError> {
         self.require_current_custody()?;
         self.record.require_active()?;
-        self.store
+        let grant = self
+            .store
             .administrative_state(&self.member.device)?
             .filter(|grant| {
                 !grant.revoked
@@ -635,7 +704,9 @@ impl Target {
                         .capabilities
                         .contains(&AssistantCapability::SendMessage)
             })
-            .ok_or(HostError::Revoked)
+            .ok_or(HostError::Revoked)?;
+        require_permanent_owner(&self.remote_dir, &self.member, grant.expires_at)?;
+        Ok(grant)
     }
 
     /// Sample the exact grant inside an ordered Target callback, before the
@@ -658,6 +729,7 @@ impl Target {
         grant: &PersonalUiaGrantState,
         publish: impl FnOnce() -> Result<T, HostError>,
     ) -> Result<T, HostError> {
+        require_permanent_owner(&self.remote_dir, &self.member, grant.expires_at)?;
         self.store.with_current_maintenance_recall_grant(
             &self.member,
             grant.revision,
@@ -735,6 +807,7 @@ impl Target {
         capability: AssistantCapability,
         effect: impl FnOnce() -> Result<T, HostError>,
     ) -> Result<T, HostError> {
+        require_permanent_owner(&self.remote_dir, &self.member, expires_at)?;
         self.record.require_active()?;
         let (instance, store) = self.store_at_epoch(epoch)?;
         let mut effect = Some(effect);
@@ -782,6 +855,7 @@ impl Target {
             .store
             .administrative_state(&self.member.device)?
             .ok_or(HostError::Revoked)?;
+        require_permanent_owner(&self.remote_dir, &self.member, grant.expires_at)?;
         let (instance, store) = self.store_at_epoch(epoch)?;
         let mut read = Some(read);
         let mut output = None;
@@ -828,25 +902,28 @@ impl Target {
         if !matches!(action, Action::Revoke) && !lifecycle_only {
             self.record.require_active()?;
         }
-        if action
-            .capabilities()
-            .contains(&AssistantCapability::ManageLifecycle)
-        {
-            if !self.explicit_instance || !matches!(action, Action::Grant { .. }) {
-                return Err(HostError::Revoked);
-            }
-            require_delegate_owner(&self.remote_dir, &self.member)?;
-        }
-        if matches!(action, Action::OwnerChatUntilRevoked) {
+        if matches!(action, Action::OwnerUntilRevoked { .. }) {
             if !self.explicit_instance {
                 return Err(HostError::Revoked);
             }
             if active_device(&self.remote_dir, &self.member)?.tier != PermissionTier::Owner {
                 return Err(HostError::Denied(
-                    "Die Freigabe erfordert ein aktives Owner-Gerät.".into(),
+                    "Ohne Ablaufzeitpunkt erfordert die Freigabe ein aktives Owner-Gerät. Gib für andere Geräte --expires-at an."
+                        .into(),
                 ));
             }
-        } else if action.delegation_scope().is_some() {
+        }
+        // The lifetime never replaces the requirements of a single right.
+        if action
+            .capabilities()
+            .contains(&AssistantCapability::ManageLifecycle)
+        {
+            if !self.explicit_instance {
+                return Err(HostError::Revoked);
+            }
+            require_delegate_owner(&self.remote_dir, &self.member)?;
+        }
+        if action.delegation_scope().is_some() {
             if !exact_delegate_capabilities(action.capabilities()) {
                 return Err(HostError::Revoked);
             }
@@ -858,6 +935,21 @@ impl Target {
         {
             if !self.explicit_instance || !self.record.is_active() {
                 return Err(HostError::Revoked);
+            }
+            require_delegate_owner(&self.remote_dir, &self.member)?;
+        }
+        if action
+            .capabilities()
+            .contains(&AssistantCapability::ManageDevices)
+        {
+            if !self.explicit_instance || !self.record.is_active() {
+                return Err(HostError::Revoked);
+            }
+            if !matches!(action, Action::OwnerUntilRevoked { .. }) {
+                return Err(HostError::Denied(
+                    "Die Geräteverwaltung gilt nur bis zum Widerruf und nur für Owner-Geräte."
+                        .into(),
+                ));
             }
             require_delegate_owner(&self.remote_dir, &self.member)?;
         }
@@ -962,7 +1054,7 @@ impl Target {
             lock_current_remote(&self.remote_dir, &self.remote).map_err(HostError::Storage)?;
         let catalog = self.verify_layout()?;
         match action {
-            Action::Grant { .. } | Action::OwnerChatUntilRevoked => {
+            Action::Grant { .. } | Action::OwnerUntilRevoked { .. } => {
                 let capabilities = action.capabilities();
                 let expires_at = action.expiry().ok_or(HostError::Revoked)?;
                 action.check_lifetime(Timestamp::now())?;
@@ -981,6 +1073,15 @@ impl Target {
                 records
                     .with_stable_epoch(epoch.get(), || {
                         catalog.with_exact_records(&[&self.record], || {
+                            if capabilities.contains(&AssistantCapability::ManageDevices) {
+                                return store.try_publish_devices_grant(
+                                    &self.member,
+                                    expected,
+                                    expires_at,
+                                    capabilities,
+                                    &self.record,
+                                );
+                            }
                             if capabilities.contains(&AssistantCapability::ManageLifecycle) {
                                 return store.try_publish_lifecycle_grant(
                                     &self.member,
@@ -1048,6 +1149,19 @@ pub(crate) fn active_device(
     Ok(row)
 }
 
+/// A grant until revocation belongs to an Owner device. It gives no access
+/// while the device has another tier. Timed grants keep their own checks.
+pub(crate) fn require_permanent_owner(
+    remote: &Path,
+    member: &VerifiedUserMembership,
+    expires_at: Timestamp,
+) -> Result<(), HostError> {
+    if expires_at == UNTIL_REVOKED && active_device(remote, member)?.tier != PermissionTier::Owner {
+        return Err(HostError::Revoked);
+    }
+    Ok(())
+}
+
 pub(crate) fn require_delegate_owner(
     remote: &Path,
     member: &VerifiedUserMembership,
@@ -1088,13 +1202,14 @@ fn review_token(
     Ok(ContentDigest::of(&bound))
 }
 
+/// Timed grants only. The owner chooses their end. Grant rows, proofs and the
+/// installed gateway share the v1 timestamp representation and reserve its
+/// upper bound `UNTIL_REVOKED` for a reviewed Owner device. The --expires-at
+/// path must never accept that value.
 fn check_expiry(now: Timestamp, expires_at: Timestamp) -> Result<(), HostError> {
-    if expires_at == UNTIL_REVOKED
-        || expires_at <= now
-        || expires_at.duration_since(now) > MAX_GRANT_TTL
-    {
+    if expires_at == UNTIL_REVOKED || expires_at <= now {
         return Err(HostError::Denied(
-            "Die Freigabe muss in der Zukunft und spätestens in 24 Stunden ablaufen.".into(),
+            "Die Freigabe muss in der Zukunft ablaufen.".into(),
         ));
     }
     Ok(())
@@ -1117,6 +1232,94 @@ fn directory_identity(directory: &File) -> io::Result<(u64, u64)> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
+/// Only the owner of a stored row. The store validates everything else.
+#[derive(Deserialize)]
+struct GrantOwner {
+    device: DeviceId,
+}
+
+/// Bounds the first look at a row. The store applies its own limit afterwards.
+const MAX_GRANT_BYTES: u64 = 8 * 1024;
+
+fn stored_grants(
+    directory: &File,
+    store: &PersonalUiaGrantStore,
+) -> Result<Vec<(DeviceId, PersonalUiaGrantState)>, HostError> {
+    Ok(grant_inventory(directory, store)?
+        .into_iter()
+        .map(|(device, state, _)| (device, state))
+        .collect())
+}
+
+/// Every stored grant with the time of its last write, or `None` when the
+/// file system does not know it. `store` must be a maintenance store of the
+/// same directory. This takes no lock and creates nothing.
+pub(crate) fn grant_inventory(
+    directory: &File,
+    store: &PersonalUiaGrantStore,
+) -> Result<Vec<(DeviceId, PersonalUiaGrantState, Option<Timestamp>)>, HostError> {
+    let unreadable = || HostError::Storage(STORAGE_ERROR.into());
+    let names = read_dir_names(directory.as_fd())?;
+    if names.len() > MAX_NAMES {
+        return Err(unreadable());
+    }
+    let mut files = 0;
+    let mut rows = BTreeMap::new();
+    for name in names {
+        let name = name.to_str().ok_or_else(unreadable)?;
+        if name == ".uia-grants.lock" || unfinished_grant(name) {
+            continue;
+        }
+        if !name.starts_with("grant-") || !name.ends_with(".json") {
+            return Err(unreadable());
+        }
+        files += 1;
+        let path = Path::new(name);
+        let file = open_beneath(directory.as_fd(), path, OpenMode::read_only())?;
+        ensure_private_regular(&file)?;
+        let mut bytes = Vec::new();
+        (&file).take(MAX_GRANT_BYTES + 1).read_to_end(&mut bytes)?;
+        let metadata = file.metadata()?;
+        if bytes.len() as u64 > MAX_GRANT_BYTES
+            || metadata.nlink() != 1
+            || !same_file_at(directory.as_fd(), path, &file)?
+        {
+            return Err(unreadable());
+        }
+        let GrantOwner { device } = serde_json::from_slice(&bytes).map_err(|_| unreadable())?;
+        let state = store
+            .administrative_state(&device)?
+            .ok_or_else(unreadable)?;
+        let changed_at = metadata
+            .modified()
+            .ok()
+            .and_then(|time| Timestamp::try_from(time).ok());
+        rows.insert(device.as_str().to_owned(), (device, state, changed_at));
+    }
+    // A second file for a device would be an unlisted grant.
+    if rows.len() != files {
+        return Err(unreadable());
+    }
+    Ok(rows.into_values().collect())
+}
+
+/// A temporary file of an interrupted atomic write. The store never reads it.
+fn unfinished_grant(name: &str) -> bool {
+    name.strip_prefix(".grant-")
+        .and_then(|name| name.strip_suffix(".tmp"))
+        .is_some_and(|name| name.contains(".json."))
+}
+
+fn withdraw_grants(directory: &File, store: &PersonalUiaGrantStore) -> Result<(), HostError> {
+    for (device, state) in stored_grants(directory, store)? {
+        if !state.revoked {
+            store.revoke(&device, state.revision)?;
+        }
+    }
+    directory.sync_all()?;
+    Ok(())
+}
+
 /// Shared projection for a reviewed change and the exact device inventory.
 /// A revocation has no proposed expiry and must not look like a new grant.
 #[derive(Serialize)]
@@ -1135,8 +1338,12 @@ impl GrantTerm {
         }
     }
 
+    fn is_until_revoked(&self) -> bool {
+        self.until_revoked.is_some()
+    }
+
     pub(crate) fn label(&self) -> Option<String> {
-        if self.until_revoked.is_some() {
+        if self.is_until_revoked() {
             Some("bis zum Widerruf".to_owned())
         } else {
             self.expires_at.map(|time| format!("Ablauf {time}"))
@@ -1190,6 +1397,10 @@ pub(crate) fn capability_labels(capabilities: &[AssistantCapability]) -> String 
         (
             AssistantCapability::ReadPersonaRevision,
             "Abruf des Anzeigenamens und der Persona-Revisionsnummer",
+        ),
+        (
+            AssistantCapability::ManageDevices,
+            "Geräte mit Zugriff auf diese Instanz auflisten und ihnen den Zugriff entziehen",
         ),
     ]
     .into_iter()
@@ -1261,12 +1472,36 @@ impl Report<'_> {
             .term
             .label()
             .map_or_else(String::new, |label| format!("\nGültigkeit: {label}"));
+        let permanent = if self.action == "grant" && self.term.is_until_revoked() {
+            // Without an approved menu the settings scope binds the fixed route
+            // or the followed policy and gives only a view of the model.
+            let view_only = self.reviewed_catalog.is_some_and(|record| {
+                record
+                    .profile_policy
+                    .as_ref()
+                    .is_none_or(|policy| policy.device_choices.is_none())
+            });
+            let model = if !self.capabilities.contains(&AssistantCapability::Configure) {
+                ""
+            } else if view_only {
+                "\nOhne bestätigte Modellauswahl zeigt das Recht zur Modellwahl nur das aktuelle Modell. Es bleibt beim Pausieren und Fortsetzen erhalten, bei einer Profilbindung auch nach einem Modellwechsel im Profil. Änderst du die feste Modellroute oder die Profilbindung oder bestätigst du eine Modellauswahl, ist eine neue Freigabe nötig."
+            } else {
+                "\nEine geänderte Modellauswahl am Server beendet nur das Recht zur Modellwahl. Dafür ist dann eine neue Freigabe nötig."
+            };
+            format!(
+                "\nAlle genannten Rechte bleiben gültig, bis du sie widerrufst. Sie ruhen, sobald das Gerät kein Owner-Gerät mehr ist, und enden mit seiner Mitgliedschaft.\nWiderruf: harw uia revoke-personal --device {} --instance {}, danach mit --confirm TOKEN bestätigen.{model}",
+                self.device.escape_default(),
+                self.instance_id.escape_default(),
+            )
+        } else {
+            String::new()
+        };
         let revision = self
             .grant_revision
             .or(self.expected_grant_revision)
             .map_or_else(|| "keine".to_owned(), |revision| revision.to_string());
         format!(
-            "Personal UIA · {action}\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {} (Mitgliedschaftsrevision {})\nFreigaberevision: {revision}{expiry}{previous}{catalog}\n{confirm}",
+            "Personal UIA · {action}\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {} (Mitgliedschaftsrevision {})\nFreigaberevision: {revision}{expiry}{permanent}{previous}{catalog}\n{confirm}",
             self.profile.escape_default(),
             self.node.escape_default(),
             self.instance_id.escape_default(),
@@ -1278,6 +1513,8 @@ impl Report<'_> {
 
 #[cfg(test)]
 mod tests {
+    use jiff::SignedDuration;
+
     use super::*;
     use crate::test_support::{TestResult, ctx};
 
@@ -1367,6 +1604,87 @@ mod tests {
                 model: ModelId::try_from_str("fixture-model").map_err(ctx("fixture model"))?,
             }),
         })
+    }
+
+    struct AnyMember;
+
+    impl AssistantMembershipGate for AnyMember {
+        fn with_current_member(
+            &self,
+            _member: &VerifiedUserMembership,
+            operation: &mut dyn FnMut() -> Result<(), HostError>,
+        ) -> Result<(), HostError> {
+            operation()
+        }
+    }
+
+    #[test]
+    fn retirement_lists_and_withdraws_grants_of_every_device() -> TestResult {
+        use harw_types::NodeId;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .map_err(ctx("grant directory"))?;
+        let record = review_catalog()?;
+        let open = || open_private(root.path()).map_err(ctx("open grants"));
+        let directory = open()?;
+        let store = PersonalUiaGrantStore::from_maintenance_directory(
+            open()?,
+            record.instance.clone(),
+            record.coordinator_node.clone(),
+            record.coordinator_key,
+            Arc::new(AnyMember),
+        )
+        .map_err(ctx("grant store"))?;
+        assert!(
+            stored_grants(&directory, &store)
+                .map_err(ctx("empty"))?
+                .is_empty()
+        );
+        let hour = Timestamp::now()
+            .checked_add(SignedDuration::from_secs(3600))
+            .map_err(ctx("expiry"))?;
+        // The listing never asks whether a device is still enrolled.
+        for (name, expiry) in [("lost-phone", hour), ("owner-laptop", UNTIL_REVOKED)] {
+            let member = VerifiedUserMembership {
+                user_id: record.instance.scope.user_id.clone(),
+                tenant: record.instance.scope.tenant.clone(),
+                device: DeviceId::try_from_str(name).map_err(ctx("device"))?,
+                node: NodeId::try_from_str(name).map_err(ctx("node"))?,
+                key_fingerprint: [7; 32],
+                issued_revision: 1,
+            };
+            store
+                .grant(&member, None, expiry, DISCOVER)
+                .map_err(ctx("grant"))?;
+        }
+        std::fs::write(root.path().join(".grant-a.json.1.2.3.tmp"), b"{").map_err(ctx("temp"))?;
+        let rows = stored_grants(&directory, &store).map_err(ctx("list"))?;
+        let listed: Vec<_> = rows
+            .iter()
+            .map(|(device, state)| (device.as_str(), state.expires_at, state.revoked))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("lost-phone", hour, false),
+                ("owner-laptop", UNTIL_REVOKED, false)
+            ]
+        );
+
+        for _ in 0..2 {
+            withdraw_grants(&directory, &store).map_err(ctx("withdraw"))?;
+            let rows = stored_grants(&directory, &store).map_err(ctx("read back"))?;
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|(_, state)| state.revoked));
+        }
+
+        std::fs::write(root.path().join("copy.json"), b"{}").map_err(ctx("stray"))?;
+        assert!(stored_grants(&directory, &store).is_err());
+        assert!(withdraw_grants(&directory, &store).is_err());
+        Ok(())
     }
 
     #[test]
@@ -1549,6 +1867,245 @@ mod tests {
     }
 
     #[test]
+    fn owner_grant_until_revoked_keeps_every_right_and_its_review() -> TestResult {
+        let expires_at = Timestamp::UNIX_EPOCH;
+        let mut valid = 0;
+        for bits in 0..=u8::MAX {
+            let permissions = GrantPermissions {
+                read_conversation: bits & 1 != 0,
+                send_messages: bits & 2 != 0,
+                observe_activity: bits & 4 != 0,
+                delegate_tasks: bits & 8 != 0,
+                read_persona_revision: bits & 16 != 0,
+                configure: bits & 32 != 0,
+                manage_lifecycle: bits & 64 != 0,
+                manage_devices: bits & 128 != 0,
+            };
+            let Ok(capabilities) = permissions.capabilities() else {
+                continue;
+            };
+            valid += 1;
+            let timed = Action::Grant {
+                expires_at,
+                capabilities: &capabilities,
+            };
+            let permanent = Action::OwnerUntilRevoked {
+                capabilities: &capabilities,
+            };
+            assert_eq!(permanent.label(), timed.label());
+            assert_eq!(permanent.capabilities(), timed.capabilities());
+            assert_eq!(permanent.delegation_scope(), timed.delegation_scope());
+            assert_eq!(
+                permanent.requires_catalog_review(),
+                timed.requires_catalog_review()
+            );
+            assert_eq!(permanent.expiry(), Some(UNTIL_REVOKED));
+            permanent
+                .check_lifetime(Timestamp::now())
+                .map_err(ctx("grant until revocation"))?;
+            assert!(timed.check_lifetime(Timestamp::now()).is_err());
+        }
+        // 6 read, send and observe sets, 2 of them with Configure, plus
+        // delegation with and without it. The 6 sets with chat rights can also
+        // manage devices. Each has two independent rights.
+        assert_eq!(valid, (6 + 2 + 2 + 6) * 4);
+        Ok(())
+    }
+
+    #[test]
+    fn device_management_is_the_last_right_and_needs_chat() -> TestResult {
+        let all = GrantPermissions {
+            read_conversation: true,
+            send_messages: true,
+            read_persona_revision: true,
+            configure: true,
+            manage_lifecycle: true,
+            manage_devices: true,
+            ..GrantPermissions::default()
+        };
+        let capabilities = all.capabilities().map_err(ctx("every right"))?;
+        assert_eq!(
+            capabilities.last(),
+            Some(&AssistantCapability::ManageDevices)
+        );
+        // Without the new right the reviewed order stays as it was.
+        let before = GrantPermissions {
+            manage_devices: false,
+            ..all
+        }
+        .capabilities()
+        .map_err(ctx("previous rights"))?;
+        assert_eq!(capabilities[..capabilities.len() - 1], before[..]);
+        assert!(capability_labels(&capabilities).contains("Zugriff entziehen"));
+        for incomplete in [
+            GrantPermissions {
+                send_messages: false,
+                configure: false,
+                ..all
+            },
+            GrantPermissions {
+                manage_devices: true,
+                ..GrantPermissions::default()
+            },
+        ] {
+            assert!(
+                incomplete
+                    .capabilities()
+                    .is_err_and(|error| error.contains("--allow-manage-devices"))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grant_until_revoked_works_only_while_the_device_is_an_owner() -> TestResult {
+        use harw_node_listener::DeviceRecord;
+        use harw_types::{NodeId, TenantId};
+
+        let member = VerifiedUserMembership {
+            user_id: "fixture".into(),
+            tenant: TenantId::try_from_str("fixture").map_err(ctx("tenant"))?,
+            device: DeviceId::try_from_str("phone").map_err(ctx("device"))?,
+            node: NodeId::try_from_str("phone-node").map_err(ctx("node"))?,
+            key_fingerprint: [1; 32],
+            issued_revision: 1,
+        };
+        let timed = Timestamp::now()
+            .checked_add(SignedDuration::from_secs(60))
+            .map_err(ctx("timed grant"))?;
+        let root = tempfile::tempdir().map_err(ctx("temporary registry"))?;
+        let registry = DeviceRegistry::new(root.path());
+        let check = |expires_at| require_permanent_owner(root.path(), &member, expires_at);
+        assert!(check(UNTIL_REVOKED).is_err());
+        registry
+            .enroll(&DeviceRecord {
+                node_id: member.node.clone(),
+                device: member.device.clone(),
+                tenant: member.tenant.clone(),
+                tier: PermissionTier::Owner,
+                revoked: false,
+                label: "fixture".into(),
+                approve_optin: false,
+            })
+            .map_err(ctx("enroll device"))?;
+        // Rights that need approve keep their own check.
+        check(UNTIL_REVOKED).map_err(ctx("owner without approve"))?;
+        assert!(require_delegate_owner(root.path(), &member).is_err());
+        registry
+            .set_tier(&member.device, PermissionTier::Maintainer)
+            .map_err(ctx("downgrade device"))?;
+        assert!(check(UNTIL_REVOKED).is_err());
+        check(timed).map_err(ctx("timed grant after downgrade"))?;
+        registry
+            .set_tier(&member.device, PermissionTier::Owner)
+            .map_err(ctx("restore device tier"))?;
+        check(UNTIL_REVOKED).map_err(ctx("restored owner"))?;
+        registry
+            .mark_revoked(&member.device)
+            .map_err(ctx("revoke device"))?;
+        assert!(check(UNTIL_REVOKED).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn permanent_preview_names_its_lifetime_and_the_exact_revocation() -> TestResult {
+        use harw_protocol::uia::AssistantModelChoice;
+        use harw_session_host::uia_catalog::{PersonalUiaDeviceChoices, PersonalUiaProfilePolicy};
+
+        let fixed = review_catalog()?;
+        let mut selectable = fixed.clone();
+        selectable.profile_policy = Some(PersonalUiaProfilePolicy {
+            owner_device: DeviceId::try_from_str("phone").map_err(ctx("owner device"))?,
+            membership_revision: 1,
+            destinations: [("fixture-provider".to_owned(), ContentDigest::of(b"node"))].into(),
+            device_choices: Some(PersonalUiaDeviceChoices {
+                approved_revision: NonZeroU64::MIN,
+                approved: vec![AssistantModelChoice {
+                    provider: "fixture-provider".to_owned(),
+                    model: "fixture-model".to_owned(),
+                    effort: None,
+                }],
+                selected: 0,
+            }),
+        });
+        let mut following = selectable.clone();
+        if let Some(policy) = &mut following.profile_policy {
+            policy.device_choices = None;
+        }
+        let timed = Timestamp::now()
+            .checked_add(SignedDuration::from_secs(60))
+            .map_err(ctx("timed grant"))?;
+        let text = |action: &'static str,
+                    expiry,
+                    capabilities: &[AssistantCapability],
+                    reviewed_catalog: Option<&PersonalUiaRecord>| {
+            Report {
+                version: 1,
+                state: "preview",
+                action,
+                profile: "profile",
+                node: "coordinator",
+                instance_id: "assistant",
+                device: "phone",
+                membership_revision: 1,
+                expected_grant_revision: Some(NonZeroU64::MIN),
+                previous_grant_revoked: Some(false),
+                grant_revision: None,
+                term: GrantTerm::new(expiry),
+                capabilities,
+                delegation_scope: None,
+                confirmation: Some("review-token"),
+                previous_capabilities: None,
+                reviewed_catalog,
+            }
+            .text()
+        };
+        let revocation = "harw uia revoke-personal --device phone --instance assistant";
+        let menu = "geänderte Modellauswahl";
+        let view_only = "Ohne bestätigte Modellauswahl";
+        let configure = GrantPermissions {
+            read_conversation: true,
+            send_messages: true,
+            configure: true,
+            ..GrantPermissions::default()
+        }
+        .capabilities()
+        .map_err(ctx("model choice"))?;
+
+        let chat = text("grant", Some(UNTIL_REVOKED), SEND_MESSAGES, None);
+        assert!(
+            chat.contains("Gültigkeit: bis zum Widerruf\nAlle genannten Rechte bleiben gültig")
+        );
+        assert!(chat.contains(revocation));
+        assert!(!chat.contains(menu));
+        assert!(!chat.contains(view_only));
+        let settings = text("grant", Some(UNTIL_REVOKED), &configure, Some(&selectable));
+        assert!(settings.contains(revocation));
+        assert!(settings.contains(menu));
+        assert!(!settings.contains(view_only));
+        for record in [&fixed, &following] {
+            let view = text("grant", Some(UNTIL_REVOKED), &configure, Some(record));
+            assert!(view.contains(revocation));
+            assert!(view.contains(view_only));
+            assert!(view.contains("Es bleibt beim Pausieren und Fortsetzen erhalten"));
+            assert!(!view.contains("nächsten Änderung der Konfiguration"));
+            assert!(!view.contains(menu));
+        }
+        for other in [
+            text("grant", Some(timed), &configure, Some(&fixed)),
+            text("grant", Some(timed), &configure, Some(&selectable)),
+            text("revoke", None, &[], None),
+        ] {
+            assert!(!other.contains("bis zum Widerruf"));
+            assert!(!other.contains("bis du sie widerrufst"));
+            assert!(!other.contains(revocation));
+            assert!(!other.contains(menu));
+            assert!(!other.contains(view_only));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn coordinator_grant_review_binds_exact_catalog_and_preserves_simple_reviews() -> TestResult {
         use AssistantCapability::{Discover, ObserveActivity};
 
@@ -1684,20 +2241,18 @@ mod tests {
     }
 
     #[test]
-    fn presentation_grant_expiry_is_explicit_and_bounded() -> TestResult {
+    fn presentation_grant_expiry_is_explicit_and_chosen_by_the_owner() -> TestResult {
         let now = "2026-12-13T10:00:00Z"
             .parse::<Timestamp>()
             .map_err(ctx("fixture timestamp"))?;
-        let limit = now
-            .checked_add(MAX_GRANT_TTL)
-            .map_err(ctx("fixture expiry"))?;
-        let past_limit = limit
-            .checked_add(SignedDuration::from_nanos(1))
-            .map_err(ctx("outside expiry limit"))?;
+        for hours in [1, 30 * 24] {
+            let later = now
+                .checked_add(SignedDuration::from_hours(hours))
+                .map_err(ctx("fixture expiry"))?;
+            assert!(check_expiry(now, later).is_ok());
+        }
         assert!(check_expiry(now, now).is_err());
-        assert!(check_expiry(now, limit).is_ok());
         assert!(check_expiry(now, UNTIL_REVOKED).is_err());
-        assert!(check_expiry(now, past_limit).is_err());
         assert!(check_expiry(now, Timestamp::UNIX_EPOCH).is_err());
         assert_eq!(DISCOVER, &[AssistantCapability::Discover]);
         assert_eq!(

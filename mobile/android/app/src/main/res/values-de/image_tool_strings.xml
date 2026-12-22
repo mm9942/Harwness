@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="image_tool_separate_note">Eigenes Werkzeug. Bilder im Chat gehen immer an das Chat-Modell.</string>
+    <string name="image_tool_gguf_mode_note">Direkt im Modellprompt: pro Nachricht so viele neue Bilder, wie in den Kontext des lokalen Modells passen. Beschreibung: lokale Einzelanalyse vor der Antwort. Gilt nur für lokale GGUF-Chats.</string>
+    <string name="image_tool_api_refused">Keine Beschreibung erhalten; kein automatischer Neuversand. Antwort des Anbieters: %1$s</string>
+</resources>

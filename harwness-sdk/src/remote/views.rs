@@ -198,7 +198,7 @@ impl RemoteHarwness {
         require_view(self.views.projects)?;
         let listing = Listing::Workspaces;
         let reply = self
-            .port
+            .port()
             .projects(ProjectsParams {
                 limit: Some(DEFAULT_PAGE_LIMIT),
                 cursor: listing.resume(&self.origin, cursor)?,
@@ -250,7 +250,7 @@ impl RemoteHarwness {
         require_view(self.views.projects)?;
         let listing = Listing::Sessions;
         let reply = self
-            .port
+            .port()
             .page(PageParams {
                 limit: Some(DEFAULT_PAGE_LIMIT),
                 cursor: listing.resume(&self.origin, cursor)?,
@@ -295,7 +295,7 @@ impl RemoteHarwness {
         }
         require_view(self.views.agents)?;
         let reply = self
-            .port
+            .port()
             .agents_list(AgentsListParams::default())
             .await
             .map_err(|error| call_error(&self.origin, error, session_error))?;

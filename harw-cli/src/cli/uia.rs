@@ -95,6 +95,9 @@ pub enum UiaAction {
     /// Prüft oder ändert den Betriebszustand einer persönlichen UIA.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     Lifecycle(crate::personal_uia_lifecycle::LifecycleArgs),
+    /// Zeigt oder ändert das gemeinsame Tagesbudget aller eigenen persönlichen UIAs.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Budget(crate::personal_uia_budget::BudgetArgs),
     /// Verwaltet persönliche Notizen, Erinnerungen und freigegebene Recherchen.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     Notebook(crate::personal_uia_workbench::NotebookArgs),
@@ -104,7 +107,7 @@ pub enum UiaAction {
     /// Verwaltet explizite, zeitlich begrenzte Freigaben einzelner Erinnerungen.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     Memory(crate::personal_uia_memory::MemoryArgs),
-    /// Verwaltet die ausdrückliche Persona-Offenlegung für dieses Gerät.
+    /// Verwaltet Persona, Revisionsverlauf und die ausdrückliche Offenlegung für dieses Gerät.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     Persona(crate::personal_uia_memory::PersonaArgs),
     /// Prüft und startet einen bestätigten Auftrag oder liest dessen Beleg erneut.
@@ -134,19 +137,18 @@ pub enum UiaAction {
         /// Exakte Personal-UIA-Instanz-ID bei mehreren Instanzen.
         #[arg(long)]
         instance: Option<String>,
-        /// Ende der Freigabe als RFC-3339-Zeitstempel, höchstens 24 Stunden ab jetzt.
+        /// Ende der Freigabe als RFC-3339-Zeitstempel für Geräte, die keine
+        /// Owner-Geräte sind. Die Dauer legt der Owner fest. Für ein Owner-Gerät gilt
+        /// die Freigabe ohne diese Angabe bis zum Widerruf.
         #[arg(
             long,
-            required_unless_present = "until_revoked",
+            required_unless_present_any = ["until_revoked", "instance"],
             conflicts_with = "until_revoked"
         )]
         expires_at: Option<String>,
-        /// Auswahl, Gesprächsverlauf und Senden für ein Owner-Gerät bis zum Widerruf.
-        #[arg(
-            long,
-            requires_all = ["instance", "read_conversation", "send_messages"],
-            conflicts_with_all = ["observe_activity", "delegate_tasks", "read_persona_revision", "configure", "manage_lifecycle"]
-        )]
+        /// Erteilt einem Owner-Gerät alle gewählten Rechte bis zum Widerruf. Das ist
+        /// die Vorgabe ohne --expires-at.
+        #[arg(long, requires = "instance")]
         until_revoked: bool,
         /// Schließt den lesenden Zugriff auf den Gesprächsverlauf ein.
         #[arg(long)]
@@ -170,8 +172,16 @@ pub enum UiaAction {
         #[arg(long, requires_all = ["instance", "read_conversation", "send_messages"])]
         configure: bool,
         /// Erlaubt einem Owner-Gerät mit approve das Pausieren und Fortsetzen dieser UIA.
-        #[arg(long, requires = "instance", conflicts_with = "until_revoked")]
+        #[arg(long, requires = "instance")]
         manage_lifecycle: bool,
+        /// Erlaubt einem Owner-Gerät mit approve, die Geräte dieser UIA aufzulisten und
+        /// anderen den Zugriff zu entziehen. Gilt bis zum Widerruf.
+        #[arg(
+            long,
+            requires_all = ["instance", "read_conversation", "send_messages"],
+            conflicts_with = "expires_at"
+        )]
+        allow_manage_devices: bool,
         #[arg(long)]
         confirm: Option<String>,
     },
@@ -227,6 +237,7 @@ impl UiaAction {
             | Self::Work { .. }
             | Self::Workbench { .. }
             | Self::Lifecycle(_)
+            | Self::Budget(_)
             | Self::Notebook(_)
             | Self::Outreach(_)
             | Self::Memory(_)
@@ -248,7 +259,7 @@ mod tests {
 
     use crate::{
         cli::Cli,
-        test_support::{TestResult, ctx},
+        test_support::{TestError, TestResult, ctx},
     };
 
     #[test]
@@ -353,49 +364,174 @@ mod tests {
     }
 
     #[test]
-    fn owner_chat_requires_one_explicit_lifetime_and_exact_chat_rights() -> TestResult {
+    fn persona_history_is_bounded_and_needs_no_page_arguments() -> TestResult {
+        let base = ["harw", "uia", "persona", "--device", "phone", "history"];
+        for (extra, expected) in [
+            (vec![], "History { before: None, limit: 10 }"),
+            (
+                vec!["--before", "3", "--limit", "50"],
+                "History { before: Some(3), limit: 50 }",
+            ),
+        ] {
+            let cli = Cli::try_parse_from(base.into_iter().chain(extra))
+                .map_err(ctx("persona history"))?;
+            let Some(crate::cli::Command::Uia {
+                action: super::UiaAction::Persona(args),
+            }) = cli.command
+            else {
+                return Err(TestError::Missing("Persona command"));
+            };
+            // The action stays private to the owning command module.
+            assert!(format!("{args:?}").contains(expected));
+        }
+        for invalid in [["--limit", "0"], ["--limit", "51"], ["--before", "0"]] {
+            assert!(Cli::try_parse_from(base.into_iter().chain(invalid)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn owner_grant_lasts_until_revoked_unless_an_expiry_is_given() -> TestResult {
         let base = ["harw", "uia", "grant-personal", "--device", "phone"];
-        let chat = [
-            "--instance",
-            "studio",
+        let exact = base.into_iter().chain(["--instance", "studio"]);
+        let indefinite = exact.clone().chain(["--until-revoked"]);
+
+        // Only an exact instance can go without an expiry.
+        assert!(Cli::try_parse_from(base).is_err());
+        assert!(Cli::try_parse_from(base.into_iter().chain(["--until-revoked"])).is_err());
+        assert!(
+            Cli::try_parse_from(
+                indefinite
+                    .clone()
+                    .chain(["--expires-at", "2027-01-01T10:00:00Z"])
+            )
+            .is_err()
+        );
+        let cli = Cli::try_parse_from(exact.clone()).map_err(ctx("default lifetime"))?;
+        assert!(matches!(
+            cli.command,
+            Some(crate::cli::Command::Uia {
+                action: super::UiaAction::GrantPersonal {
+                    expires_at: None,
+                    until_revoked: false,
+                    ..
+                }
+            })
+        ));
+
+        let all = [
             "--read-conversation",
             "--send-messages",
+            "--observe-activity",
+            "--delegate-tasks",
+            "--read-persona-revision",
+            "--configure",
+            "--manage-lifecycle",
+            "--allow-manage-devices",
         ];
-        let args = base.into_iter().chain(chat);
-        assert!(Cli::try_parse_from(args.clone()).is_err());
-        let complete = args.chain(["--until-revoked"]);
-        let cli = Cli::try_parse_from(complete.clone()).map_err(ctx("owner chat"))?;
+        let cli = Cli::try_parse_from(indefinite.clone().chain(all))
+            .map_err(ctx("every right until revoked"))?;
         assert!(matches!(
             cli.command,
             Some(crate::cli::Command::Uia {
                 action: super::UiaAction::GrantPersonal {
                     expires_at: None,
                     until_revoked: true,
+                    read_conversation: true,
+                    send_messages: true,
+                    observe_activity: true,
+                    delegate_tasks: true,
+                    read_persona_revision: true,
+                    configure: true,
+                    manage_lifecycle: true,
+                    allow_manage_devices: true,
                     ..
                 }
             })
         ));
-        assert!(
-            Cli::try_parse_from(
-                complete
-                    .clone()
-                    .chain(["--expires-at", "2027-01-01T10:00:00Z",])
-            )
-            .is_err()
-        );
-        for extra in [
-            "--observe-activity",
-            "--read-persona-revision",
-            "--delegate-tasks",
+        Cli::try_parse_from(indefinite.clone().chain(["--manage-lifecycle"]))
+            .map_err(ctx("lifecycle until revoked"))?;
+        for incomplete in [
+            &["--send-messages"][..],
+            &["--configure", "--read-conversation"],
+            &["--delegate-tasks", "--read-conversation", "--send-messages"],
         ] {
-            assert!(Cli::try_parse_from(complete.clone().chain([extra])).is_err());
+            for lifetime in [&["--until-revoked"][..], &[]] {
+                let args = exact.clone().chain(lifetime.iter().copied());
+                assert!(Cli::try_parse_from(args.chain(incomplete.iter().copied())).is_err());
+            }
         }
-        let indefinite = base.into_iter().chain(["--until-revoked"]);
-        for incomplete in [&chat[2..], &chat[..3], &chat[..2]] {
-            assert!(
-                Cli::try_parse_from(indefinite.clone().chain(incomplete.iter().copied())).is_err()
-            );
+        Ok(())
+    }
+
+    #[test]
+    fn device_management_needs_chat_rights_and_has_no_expiry() -> TestResult {
+        let base = [
+            "harw",
+            "uia",
+            "grant-personal",
+            "--device",
+            "phone",
+            "--allow-manage-devices",
+        ];
+        let required = [
+            &["--instance", "studio"][..],
+            &["--read-conversation"],
+            &["--send-messages"],
+        ];
+        let complete = base
+            .into_iter()
+            .chain(required.into_iter().flatten().copied());
+        for lifetime in [&["--until-revoked"][..], &[]] {
+            Cli::try_parse_from(complete.clone().chain(lifetime.iter().copied()))
+                .map_err(ctx("device management until revoked"))?;
         }
+        let expiry = ["--expires-at", "2027-01-01T10:00:00Z"];
+        assert!(Cli::try_parse_from(complete.chain(expiry)).is_err());
+        for missing in 0..required.len() {
+            let args = required
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| *index != missing)
+                .flat_map(|(_, flag)| flag.iter().copied());
+            assert!(Cli::try_parse_from(base.into_iter().chain(args)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_shared_budget_takes_limits_quotas_and_a_status_request() -> TestResult {
+        let base = ["harw", "uia", "budget", "--device", "phone"];
+        let set = base.into_iter().chain([
+            "set",
+            "--tokens",
+            "1000",
+            "--concurrency",
+            "2",
+            "--quota",
+            "studio:tokens=500",
+        ]);
+        let cli = Cli::try_parse_from(set.clone()).map_err(ctx("set the budget"))?;
+        assert!(matches!(
+            cli.command,
+            Some(crate::cli::Command::Uia {
+                action: super::UiaAction::Budget(_),
+            })
+        ));
+        for invalid in [
+            ["--quota", "studio"],
+            ["--quota", "studio:tokens=1,tokens=2"],
+            ["--cost-usd", "0.0000001"],
+        ] {
+            assert!(Cli::try_parse_from(set.clone().chain(invalid)).is_err());
+        }
+        let cli = Cli::try_parse_from(base.into_iter().chain(["status", "--json"]))
+            .map_err(ctx("budget status"))?;
+        assert!(cli.global.json);
+        assert!(matches!(
+            cli.command,
+            Some(crate::cli::Command::Uia { action }) if action.uses_own_configuration_flow()
+        ));
         Ok(())
     }
 

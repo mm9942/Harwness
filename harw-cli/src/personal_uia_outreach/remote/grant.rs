@@ -14,7 +14,10 @@ const DEVICES: usize = 32;
 pub(in crate::personal_uia_outreach) struct Args {
     /// Read timing metadata, allow stricter limits, or revoke remote controls.
     #[arg(long, value_enum)]
-    access: Access,
+    pub(super) access: Access,
+    /// Share the notice inbox instead of the contact controls. Off by default.
+    #[arg(long, conflicts_with = "allow_watch")]
+    pub(super) notices: bool,
     /// Allow a foreground unread indicator for this device's own canonical chat.
     #[arg(long)]
     allow_watch: bool,
@@ -25,7 +28,7 @@ pub(in crate::personal_uia_outreach) struct Args {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
-enum Access {
+pub(super) enum Access {
     Read,
     Restrict,
     Off,
@@ -92,6 +95,9 @@ pub(in crate::personal_uia_outreach) fn manage(
     target: &Target,
     args: &Args,
 ) -> Result<Value, HostError> {
+    if args.notices {
+        return notices::manage_notices(home, target, args);
+    }
     if args.allow_watch && args.access != Access::Restrict {
         return Err(HostError::Protocol(
             "--allow-watch erfordert --access restrict.".into(),
@@ -134,7 +140,7 @@ pub(in crate::personal_uia_outreach) fn manage(
             visit.current()?;
             let mut store = Transaction::<Outbox>::begin(dir, &record.instance)?;
             let revision = store.data.revision.checked_add(1).and_then(NonZeroU64::new).ok_or_else(invalid)?;
-            let binding = visit.binding()?;
+            let binding = visit.binding(RELEASE)?;
             let review = digest(&(
                 "harw.personal-uia.outreach.grant/v1", binding, revision, args.access,
                 args.allow_watch, "timing_only", "no_egress", "no_activation",
@@ -156,7 +162,7 @@ pub(in crate::personal_uia_outreach) fn manage(
                 store.data.advance()?;
                 store.save_guarded(now, grant.expires_at, || visit.current().is_ok())?;
             }
-            Ok(json!({
+            let report = json!({
                 "state": if applied {"applied"} else {"preview"},
                 "device": visit.member.device, "instance":record.instance.instance_id,
                 "access": args.access, "sharing_revision": revision,
@@ -166,12 +172,13 @@ pub(in crate::personal_uia_outreach) fn manage(
                 "watch_source": "this_device_foreground_unread", "watching":false,
                 "start_contact": false, "new_recipients":false, "push":false, "model_access":false,
                 "confirmation": (!applied).then_some(review),
-            }))
+            });
+            Ok(super::super::readable_term(report, grant.expires_at))
         })
     })
 }
 
-fn confirmed(args: &Args, expected: ContentDigest) -> Result<bool, HostError> {
+pub(super) fn confirmed(args: &Args, expected: ContentDigest) -> Result<bool, HostError> {
     match &args.confirm {
         None => Ok(false),
         Some(value) if value == &expected.to_string() => Ok(true),

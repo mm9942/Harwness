@@ -11,8 +11,13 @@
 //   SuggestedResponse, SecurityVerdict
 // - `harw-dod-rules/src/finding.rs`   → FindingKind, Verdict, Finding<S>
 //   (Raw | RuleChecked | Triaged)
-// - `harw-session-store/src/freeze.rs`→ Freeze, FreezeResolutionOutcome
+// - `harw-types/src/dod_audit.rs`     → DefenseAudit, DefenseAuditRow,
+//   DefenseAction, DefenseOutcome (Schutzverlauf)
 // - `harw-dod-warden/src/audit.rs`    → AuditEvent (Warden-Audit)
+// - `harw-ops/src/security.rs`        → SecurityPageInfo, SecurityStatus
+//   (gemeinsame Form der fünf Seiten)
+//
+// `null` heißt in jedem Feld „unbekannt“, nie `0`, `false` oder „keine“.
 //
 // # Vertrauensklasse (`TrustClass`) — noch nicht anschließbar
 // `harw-web` liefert (Stand dieses Knotens) keine `TrustClass` auf
@@ -58,7 +63,11 @@ export type EventKind =
       readonly severity: DriftSeverity;
       readonly detail: string;
     }
-  | { readonly kind: "sensor-degraded"; readonly sensor: string };
+  | { readonly kind: "sensor-degraded"; readonly sensor: string }
+  // Kein `harw_dod_signals::EventKind`: ein Zustandswechsel aus dem Verlauf
+  // des Sensorberichts (`harw_dod_client::health::SensorTransition`). Rohe
+  // Ereignisse exportiert der Sentinel nicht.
+  | { readonly kind: "sensor-state"; readonly sensor: string; readonly state: string };
 
 /** Ein sicherheitsrelevantes Ereignis (`harw_dod_signals::SecurityEvent`). */
 export interface SecurityEvent {
@@ -105,9 +114,11 @@ export type FindingVerdict = "confirmed" | "false-positive" | "needs-review";
 /** Gemeinsame Felder aller drei `Finding<S>`-Zustände. */
 interface FindingCommon {
   readonly ruleId: string;
-  readonly kind: FindingKind;
+  /** `null`: ältere Exportformen nennen die Art nicht. */
+  readonly kind: FindingKind | null;
   readonly severity: Severity;
-  readonly hardness: Hardness;
+  /** `null`: ältere Exportformen nennen die Nachweishärte nicht. */
+  readonly hardness: Hardness | null;
   /** Menschenlesbare Zusammenfassung — angreiferkontrolliert, über `DataBlock`. */
   readonly summary: string;
   readonly observedAt: string;
@@ -150,25 +161,45 @@ export interface SecurityVerdict {
   /** Freitext-Begründung — angreiferkontrolliert (vom Agenten formuliert), über `DataBlock`. */
   readonly rationale: string;
   readonly suggestedResponse: SuggestedResponse | null;
-  readonly issuedBy: string;
+  /** Bezeichner des Modells; `null`, wenn er nicht aufgezeichnet wurde. */
+  readonly issuedBy: string | null;
   readonly issuedAt: string;
 }
 
-/** Warum ein Freeze in den Endzustand überging (`FreezeResolutionOutcome`). */
-export type FreezeResolutionOutcome = "lifted" | "expired";
+/** Aufgezeichnete Schutzaktion (`harw_types::dod_audit::DefenseAction`). */
+export type FreezeAction =
+  | "freeze"
+  | "thaw"
+  | "isolate_network"
+  | "lift_isolation"
+  | "kill_process_tree";
+
+/** Aufgezeichnetes Ergebnis (`harw_types::dod_audit::DefenseOutcome`). */
+export type FreezeOutcome =
+  | "denied"
+  | "observed_frozen"
+  | "observed_thawed"
+  | "observed_isolated"
+  | "observed_isolation_lifted"
+  | "observed_processes_gone"
+  | "recorded_execution"
+  | "recorded_failure"
+  | "no_effect"
+  | "unresolved"
+  | "retired_unresolved";
 
 /**
- * Ein Freeze-Datensatz (`harw_session_store::freeze::Freeze`). Rein
- * anzeigend — diese Fläche friert nichts ein und hebt nichts auf (siehe
- * Auftrag, Abschnitt 2: der Durchsetzer ist `harw-warden`).
+ * Ein Eintrag des Schutzverlaufs (`harw_types::dod_audit::DefenseAuditRow`).
+ * Aufgezeichneter Verlauf, kein heutiger Zustand. Rein anzeigend — diese
+ * Fläche friert nichts ein und hebt nichts auf (siehe Auftrag, Abschnitt 2:
+ * der Durchsetzer ist `harw-warden`). Die betroffene cgroup nennt der
+ * redigierte Verlauf nicht.
  */
 export interface FreezeRecord {
-  readonly cgroup: string;
-  readonly finding: string;
-  readonly frozenAt: string;
-  readonly expiresAt: string | null;
-  readonly resolvedAt: string | null;
-  readonly resolutionOutcome: FreezeResolutionOutcome | null;
+  readonly recordDigest: string;
+  readonly issuedAt: string;
+  readonly action: FreezeAction;
+  readonly outcome: FreezeOutcome;
 }
 
 /** Ablehnungskategorie einer Warden-Anfrage (`harw_dod_warden_proto::Denial`). */
@@ -198,18 +229,70 @@ export interface SecurityGapNotice {
   readonly detectedAtIso: string;
 }
 
+/** Zustand des Sensorberichts, wie ihn jede Seite mitliefert. */
+export interface SecurityHealthStatus {
+  readonly state: "readable" | "missing" | "unreadable";
+  readonly writtenAt: string | null;
+  readonly stale: boolean | null;
+  readonly reported: number | null;
+  readonly degraded: number | null;
+  readonly missing: number | null;
+  /** Der Bericht nannte mehr Sensoren, als gelesen wurden. */
+  readonly truncated: boolean;
+}
+
+/** DoD-Status, den jede der fünf Seiten mitliefert. */
+export interface SecurityStatus {
+  readonly installed: boolean;
+  readonly warden: "enabled" | "disabled" | "unknown";
+  readonly health: SecurityHealthStatus;
+  readonly findings: {
+    readonly windowSecs: number;
+    readonly total: number | null;
+    /** `total` ist nur eine Untergrenze. */
+    readonly lowerBound: boolean;
+  };
+}
+
+/** Angaben einer Seite zu Quelle, Alter und Vollständigkeit. */
+export interface SecurityPageInfo {
+  /** Wann der Server den DoD-Stand gelesen hat. */
+  readonly observedAt: string;
+  /** Wann die Quelle geschrieben wurde, falls sie es nennt. */
+  readonly recordedAt: string | null;
+  readonly stale: boolean | null;
+  readonly verified: boolean;
+  readonly truncated: boolean;
+  readonly total: number | null;
+  readonly status: SecurityStatus;
+}
+
+/** Warum eine erreichbare Seite keine Daten hat. */
+export type SecurityUnavailableState = "missing" | "unreadable" | "unavailable";
+
 /**
  * Ergebnis eines Abrufversuchs für eine der Sicherheits-Datenquellen.
  *
- * Unterscheidet ausdrücklich drei Fälle, damit „keine Daten verfügbar" nie
+ * Unterscheidet ausdrücklich fünf Fälle, damit „keine Daten verfügbar" nie
  * mit „keine Befunde" verwechselt wird (siehe Auftrag, Abschnitt „Tests"):
- * - `route-missing`: `WEB_ROUTES` kennt die erwartete Operation (noch)
- *   nicht — es wurde nie eine Anfrage gestellt.
- * - `ok` mit `items: []`: die Operation wurde erfolgreich aufgerufen und
- *   hat eine leere Liste geliefert — es gibt tatsächlich keine Befunde.
- * - `error`: die Operation existiert, der Aufruf ist aber fehlgeschlagen.
+ * - `loading`: der Abruf läuft noch — es ist nichts bekannt.
+ * - `route-missing`: `WEB_ROUTES` kennt die erwartete Operation nicht — es
+ *   wurde nie eine Anfrage gestellt.
+ * - `error`: der Aufruf ist fehlgeschlagen oder die Antwort ist ungültig.
+ * - `unavailable`: der Server hat geantwortet, die Quelle fehlt aber, ist
+ *   nicht lesbar oder steht dort nicht bereit.
+ * - `ok`: die Quelle wurde gelesen. Auch `items: []` belegt nur dann, dass es
+ *   nichts gibt, wenn `page` eine vollständige, frische und geprüfte Quelle
+ *   ausweist (siehe `_components/SecurityListPanel.tsx`).
  */
 export type SecurityFetchResult<T> =
+  | { readonly status: "loading"; readonly operation: string }
   | { readonly status: "route-missing"; readonly operation: string }
-  | { readonly status: "ok"; readonly items: readonly T[] }
-  | { readonly status: "error"; readonly operation: string; readonly message: string };
+  | { readonly status: "error"; readonly operation: string; readonly message: string }
+  | {
+      readonly status: "unavailable";
+      readonly operation: string;
+      readonly state: SecurityUnavailableState;
+      readonly page: SecurityPageInfo;
+    }
+  | { readonly status: "ok"; readonly items: readonly T[]; readonly page: SecurityPageInfo };

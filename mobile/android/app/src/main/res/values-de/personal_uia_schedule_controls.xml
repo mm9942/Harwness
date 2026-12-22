@@ -17,6 +17,7 @@
     <string name="schedule_id">Neue Termin-ID</string>
     <string name="schedule_zone">Zeitzone · etwa Europe/Berlin</string>
     <string name="schedule_times_hint">JJJJ-MM-TT HH:mm in der gewählten Zeitzone verwenden. Der Ablauf muss nach der Erinnerung liegen, innerhalb von 366 Tagen und vor Ende der Freigabe am %1$s.</string>
+    <string name="schedule_times_hint_permanent">JJJJ-MM-TT HH:mm in der gewählten Zeitzone verwenden. Der Ablauf muss nach der Erinnerung und innerhalb von 366 Tagen liegen.</string>
     <string name="schedule_time_rule">ID und zwei zukünftige Zeitpunkte eingeben. Für doppelte oder übersprungene Stunden UTC wählen.</string>
     <string name="schedule_create">Erinnerung %1$s erstellen?</string>
     <string name="schedule_message">Genauer Erinnerungstext</string>

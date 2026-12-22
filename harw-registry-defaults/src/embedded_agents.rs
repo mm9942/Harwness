@@ -47,8 +47,8 @@
 //! Die Regel, nach der ein Pfad zu einem Definitionsnamen wird:
 //!
 //! - **Agentenrollen**: jede `.toml`-Datei irgendwo unter `agents/`, außer
-//!   unter `agents/family/`, `agents/families/` oder `agents/organization/`,
-//!   ist eine Rolle. Ihr Name ist das letzte Pfadsegment ohne `.toml` —
+//!   unter `agents/family/`, `agents/families/`, `agents/organization/`,
+//!   `agents/context-programs/` oder `agents/setup/`, ist eine Rolle. Ihr Name ist das letzte Pfadsegment ohne `.toml` —
 //!   die Verzeichnistiefe ist dabei beliebig: `agents/explorer.toml` definiert
 //!   `explorer` genauso, wie ein künftiges
 //!   `agents/roles/security-triage-1/security-triage-1.toml` die Rolle
@@ -68,6 +68,9 @@
 //!   erwartete Datei fest über ihren Pfad nachgeschlagen
 //!   ([`builtin_organization_toml`]) — eine Sammelregel wäre hier Overhead,
 //!   solange der Plan keine zweite Organisationsdatei kennt.
+//! - **Einrichtungshilfe**: `agents/setup/setup-help.toml` ist keine
+//!   startbare Rolle und wird nie eingesammelt; nur
+//!   [`builtin_setup_help_ir`] lädt sie, für den CLI-Bootstrap.
 //!
 //! Eine Datei, die nicht auf `.toml` endet oder deren Inhalt kein gültiges
 //! UTF-8 ist, wird von der Sammlung stillschweigend übersprungen (unter
@@ -211,6 +214,15 @@ pub const CHILD_ORCHESTRATOR_BASE_NAME: &str = "child-orchestrator-base";
 /// Alle eingebauten Basis-Layer, die selbst keine startbare Rolle sind.
 pub const BASE_DEFINITION_NAMES: &[&str] = &[WORKER_BASE_NAME, CHILD_ORCHESTRATOR_BASE_NAME];
 
+/// Der Name der Einrichtungshilfe (`agents/setup/setup-help.toml`).
+///
+/// Keine startbare Rolle: der Name steht weder in [`role_names::ALL`] noch in
+/// [`builtin_agent_toml`].
+pub const SETUP_HELP_NAME: &str = "setup-help";
+
+/// TOML-Quelltext der Einrichtungshilfe, an der Rollen-Sammlung vorbei.
+const SETUP_HELP_TOML: &str = include_str!("../agents/setup/setup-help.toml");
+
 // ─── Verzeichnis-Sammlung ────────────────────────────────────────────────
 
 /// Der eingebettete Wurzelbaum von `harw-registry-defaults/agents/`.
@@ -242,8 +254,17 @@ static MEMBERSHIP_TOML: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::
 /// Ein Kontextprogramm ist keine Rolle: es beschreibt, *was ein Agent sieht*,
 /// nicht *wer er ist*. Als Rolle eingesammelt würde es beim Auflösen als
 /// startbarer Agent behandelt.
-pub(crate) const NON_ROLE_ROOT_DIRS: &[&str] =
-    &["family", "families", "organization", "context-programs"];
+///
+/// `setup` trägt die Einrichtungshilfe des CLI-Bootstraps
+/// ([`builtin_setup_help_ir`]). Als Rolle eingesammelt wäre sie delegierbar;
+/// sie darf aber nur vor der ersten UIA-Auswahl laufen.
+pub(crate) const NON_ROLE_ROOT_DIRS: &[&str] = &[
+    "family",
+    "families",
+    "organization",
+    "context-programs",
+    "setup",
+];
 
 /// Root-Unterverzeichnisse, die als Families eingesammelt werden — `family`
 /// ist der heutige Name, `families` der für spätere Knoten vorgesehene
@@ -1062,6 +1083,49 @@ pub fn builtin_base_irs(
     builtin_irs(BASE_DEFINITION_NAMES, now)
 }
 
+/// Senkt die Einrichtungshilfe ([`SETUP_HELP_NAME`]) über IR v2.
+///
+/// # Beschreibung
+/// Löst `agents/setup/setup-help.toml` allein über `worker-base` auf. Das
+/// Ergebnis gehört nicht zu [`builtin_agent_irs`]; Konsument ist nur
+/// [`crate::setup_help::SetupHelpRole`].
+///
+/// # Argumente
+/// - `now` (`OffsetDateTime`): Zeitstempel der Auflösungsschritte im Trace.
+///
+/// # Errors
+/// - [`RegistryDefaultsError::AgentDefinition`]: die Basis fehlt oder die ID
+///   ist ungültig.
+/// - [`RegistryDefaultsError::AgentIr`]: Parsen oder Senken meldet
+///   Fehlerdiagnosen.
+pub fn builtin_setup_help_ir(now: OffsetDateTime) -> RegistryDefaultsResult<AgentIr> {
+    let ir_error = |diagnostics| RegistryDefaultsError::AgentIr {
+        name: SETUP_HELP_NAME.to_owned(),
+        diagnostics: Box::new(diagnostics),
+    };
+    require_worker_base(builtin_agent_toml())?;
+    let mut files: Vec<SourceFile> = builtin_agent_toml()
+        .iter()
+        .filter(|(name, _)| *name == WORKER_BASE_NAME)
+        .map(|(name, source)| {
+            SourceFile::new(
+                DefinitionLayer::BuiltIn,
+                format!("builtin/{name}.toml"),
+                *source,
+            )
+        })
+        .collect();
+    files.push(SourceFile::new(
+        DefinitionLayer::BuiltIn,
+        "builtin/setup/setup-help.toml",
+        SETUP_HELP_TOML,
+    ));
+    let id = DefinitionId::parse("harwness.agent.setup-help@1")
+        .map_err(|error| definition_error(SETUP_HELP_NAME, error))?;
+    let parsed = ParsedAgentSources::parse(LowerSources::new(&files)).map_err(ir_error)?;
+    parsed.compile(&id, now).map_err(ir_error)
+}
+
 /// Senkt die eingebauten Definitionen `names` über IR v2.
 fn builtin_irs(
     names: &[&str],
@@ -1805,12 +1869,17 @@ mod tests {
         );
         let family_dir = leaked_dir("family", vec![DirEntry::File(family_like)]);
 
+        // Ebenso `setup/`: die Einrichtungshilfe ist keine startbare Rolle.
+        let setup_help = File::new("setup/setup-help.toml", b"schema = \"harwness.agent/v1\"");
+        let setup_dir = leaked_dir("setup", vec![DirEntry::File(setup_help)]);
+
         let root = leaked_dir(
             "",
             vec![
                 DirEntry::Dir(roles_dir),
                 DirEntry::File(flat_role),
                 DirEntry::Dir(family_dir),
+                DirEntry::Dir(setup_dir),
             ],
         );
 
@@ -1826,6 +1895,24 @@ mod tests {
             !names.contains(&"should-not-be-a-role"),
             "agents/family/** gehört zur Family-Sammlung, nicht zu den Rollen"
         );
+        assert!(
+            !names.contains(&SETUP_HELP_NAME),
+            "agents/setup/** darf nie als startbare Rolle erscheinen"
+        );
+    }
+
+    #[test]
+    fn test_setup_help_is_loadable_but_not_a_startable_role() -> TestResult {
+        assert!(
+            !builtin_agent_toml()
+                .iter()
+                .any(|(name, _)| *name == SETUP_HELP_NAME)
+        );
+        assert!(!role_names::ALL.contains(&SETUP_HELP_NAME));
+        let ir = builtin_setup_help_ir(OffsetDateTime::now_utc())
+            .map_err(ctx("die Einrichtungshilfe muss sich senken lassen"))?;
+        assert_eq!(ir.specialization, SETUP_HELP_NAME);
+        Ok(())
     }
 
     #[test]
@@ -3822,8 +3909,8 @@ mod tests {
 
     /// Plan Punkt 1 / §15 („a clan leader must be a ChildOrchestrator“):
     /// jeder Clan der Default-Organisation wird von einem eingebauten
-    /// Child-Orchestrator geführt, den der Root-Orchestrator über seine
-    /// exakte Freigabeliste (`[spawn].child_orchestrators`) auch starten
+    /// Child-Orchestrator geführt, den der Root-Orchestrator über
+    /// `[spawn].child_orchestrators` (namentlich oder mit `"*"`) auch starten
     /// darf.
     #[test]
     fn test_every_clan_leader_is_a_child_orchestrator() -> TestResult {
@@ -3845,7 +3932,10 @@ mod tests {
                 clan.id
             );
             assert!(
-                granted.iter().any(|name| name == leader),
+                granted
+                    .iter()
+                    .any(|name| name == leader
+                        || name == harw_agent_dsl::ir_v2::ANY_CHILD_ORCHESTRATOR),
                 "Clan {}: root-orchestrator gibt {leader} nicht frei",
                 clan.id
             );
@@ -3858,6 +3948,7 @@ mod tests {
     /// `ChildOrchestrator`, darunter ausschließlich Worker (`max_depth = 1`,
     /// leere eigene Freigabeliste), ein ReturnEnvelope-Vertrag und ein
     /// Budget, das in keiner Dimension über dem des Root-Orchestrators liegt.
+    /// Der Root gibt mit `"*"` jeden Child-Orchestrator des Rosters frei.
     #[test]
     fn test_child_orchestrators_are_bounded_by_the_root_orchestrator() -> TestResult {
         let definitions = builtin()?;
@@ -3867,16 +3958,11 @@ mod tests {
         let root_budget = root.spawn_contract().budget().ok_or(TestError::Missing(
             "root-orchestrator braucht [spawn.budget]",
         ))?;
-        let mut granted: Vec<&str> = root
-            .spawn_contract()
-            .child_orchestrators()
-            .iter()
-            .map(String::as_str)
-            .collect();
-        granted.sort_unstable();
-        let mut expected: Vec<&str> = role_names::CHILD_ORCHESTRATORS.to_vec();
-        expected.sort_unstable();
-        assert_eq!(granted, expected, "exakte Freigabeliste des Roots");
+        assert_eq!(
+            root.spawn_contract().child_orchestrators(),
+            [harw_agent_dsl::ir_v2::ANY_CHILD_ORCHESTRATOR],
+            "Freigabe des Roots"
+        );
 
         for role in role_names::CHILD_ORCHESTRATORS {
             let ir = definitions
@@ -4077,8 +4163,10 @@ mod tests {
             // `uia-shell-worker`, Passwort nur im TUI-Fenster), ca. +870 Bytes.
             // Rückfragen: +Abschnitt „Rückfragen“ (Entscheidungen immer über
             // das Auswahlfenster `ask_user`), ca. +300 Bytes.
-            UIA_KNOWLEDGE.len() <= 5100,
-            "roles/uia.md: {} Bytes > 5100",
+            // Geltungsbereich: +Abschnitt „Arbeits-Turn oder Gespräch“
+            // (Arbeits-Regeln nur im Arbeits-Turn), ca. +580 Bytes.
+            UIA_KNOWLEDGE.len() <= 5800,
+            "roles/uia.md: {} Bytes > 5800",
             UIA_KNOWLEDGE.len()
         );
         // Runde 5, Teil P: Umfangsregel der `uia-worker`-Rollen; dazu der
@@ -4176,7 +4264,8 @@ mod tests {
         for phrase in [
             "`uia-writer`",
             "bis ca. 3 Dateien bzw. ein Modul",
-            "Mehrere Module, Umbau, unklarer Umfang → Root",
+            "auch mehrere Module oder Umbau → dessen Orchestrator",
+            "Mehrere Fachgebiete oder unklar →\n  Root-Orchestrator",
             "`plan submit`",
             "`plan step <id> done <beleg>`",
             "anhand\ndes Plans berichten",
@@ -4194,11 +4283,45 @@ mod tests {
         for phrase in [
             "## Rückfragen",
             "über `ask_user` ein",
-            "nie als Frage im Fließtext",
-            "ein `ask_user` mit mehreren\nFragen",
+            "nie als\nFrage im Fließtext",
+            "ein `ask_user` mit mehreren Fragen",
             "Nur ohne TUI als nummerierte Textfrage",
         ] {
             assert!(text.contains(phrase), "uia.md: fehlt „{phrase}“");
+        }
+    }
+
+    /// Gedächtnisprüfung, `ask_user`-Entscheidungen und Abschluss-
+    /// Zusammenfassung gelten nur im Arbeits-Turn, damit ein Gespräch in
+    /// `harw uia work` sie nicht auslöst. Freigabe- und Sicherheitsregeln
+    /// tragen diese Einschränkung nicht.
+    #[test]
+    fn test_uia_knowledge_scopes_work_rules_but_not_safety_rules() {
+        let text = UIA_KNOWLEDGE;
+        for phrase in [
+            "## Arbeits-Turn oder Gespräch",
+            "Arbeits-Turn: erst Projektgedächtnis prüfen",
+            "jede Entscheidung der Nutzerin im Arbeits-Turn\nholst du über `ask_user` ein",
+            "- Arbeits-Turn mit kurzer Zusammenfassung schließen",
+            "Freigaben in jedem Turn",
+            "Freigaben, Rechten, Sandbox und sudo, gelten in jedem Turn",
+        ] {
+            assert!(text.contains(phrase), "uia.md: fehlt „{phrase}“");
+        }
+        for heading in [
+            "## Delegation",
+            "## Rechte-Prüfung von Definitionen",
+            "## Was ich NICHT tue",
+            "## Sandbox & Host-Zugriff",
+            "## sudo / Root-Befehle",
+        ] {
+            let section = text
+                .split_once(heading)
+                .map(|(_, rest)| rest.split("\n## ").next().unwrap_or(rest));
+            assert!(
+                section.is_some_and(|body| !body.contains("Arbeits-Turn")),
+                "uia.md: „{heading}“ fehlt oder ist auf Arbeits-Turns begrenzt"
+            );
         }
     }
 

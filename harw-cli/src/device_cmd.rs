@@ -272,6 +272,10 @@ pub(crate) fn set_tier(
             "Gerät '{}' ist widerrufen; sein Tier wird nicht geändert.",
             clean(id.as_str())
         ),
+        TierChangeError::OwnerRole => format!(
+            "Gerät '{}' hat eine Owner-Rolle; sie hat kein Ende und wird hier nicht geändert.",
+            clean(id.as_str())
+        ),
         TierChangeError::Io(detail) => format!("Geräte-Registry nicht schreibbar: {detail}"),
     })?;
     Ok(SetTierOutcome {

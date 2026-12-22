@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use harwness_sdk::{AssignedIncident, AssignmentAdvice, DodPageCursor, DodSnapshot};
 
 use super::{HostedDod, Tab, clean};
+use crate::i18n::tr;
 
 pub(super) const LOCATE: &str = "Enter Recheck and locate this question in Inbox";
 
@@ -104,11 +105,17 @@ impl Guide {
 
     pub(super) fn body(&self, view: &DodSnapshot, index: usize) -> String {
         if !view.assignments_supported {
-            return "This read did not include assistant assignment support. The operator inbox is independent.".into();
+            return format!(
+                "This read did not include assistant assignment support. The operator inbox is independent.\n\n{}",
+                choose_hint()
+            );
         }
         let current: Vec<_> = view.current_assignments().collect();
         let Some(row) = current.get(index).copied() else {
-            return "No current assignment on this page. Press r to refresh.".into();
+            return format!(
+                "No current assignment on this page. Press r to refresh.\n\n{}",
+                choose_hint()
+            );
         };
         let linked = view.assigned_question(row).is_some();
         if linked {
@@ -242,7 +249,16 @@ fn describe(
         "Coordinator epoch {} · assignment revision {} · grant revision {}",
         row.coordinator_epoch, row.assignment_revision, row.grant_revision
     ));
+    lines.push(choose_hint().into());
     lines.join("\n")
+}
+
+/// This page only reads. The choice belongs to the owner's assistant view.
+fn choose_hint() -> &'static str {
+    tr(
+        "uia_defense.dod_hint",
+        "To choose which assistant watches this server, open /assistant and select Server protection.",
+    )
 }
 
 #[cfg(test)]

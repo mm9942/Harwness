@@ -7,7 +7,7 @@
 use std::{fmt, num::NonZeroU64};
 
 use harw_dod_client::is_uuid_v4;
-use harw_types::dod_audit::{DefenseAction, DefenseAuditRow, DefenseOutcome};
+use harw_types::dod_audit::DefenseAuditRow;
 use harw_types::{CgroupId, ContentDigest, WorkId};
 use time::OffsetDateTime;
 
@@ -264,11 +264,7 @@ pub fn project_containment<'a>(
             if row.record_digest != incident.incident.record_digest
                 || row.issued_unix < incident.observed_at.unix_timestamp()
                 || row.issued_unix > sample.observed_at.unix_timestamp()
-                || matches!(
-                    (row.action, row.outcome),
-                    (DefenseAction::Freeze, DefenseOutcome::ObservedThawed)
-                        | (DefenseAction::Thaw, DefenseOutcome::ObservedFrozen)
-                )
+                || !row.outcome.fits(row.action)
             {
                 return Err(ContradictoryEvidence);
             }

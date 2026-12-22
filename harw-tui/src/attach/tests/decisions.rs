@@ -29,7 +29,7 @@ fn visit<'a>(fake: &Arc<Fake>, out: &'a mut Vec<u8>) -> View<'a> {
         can_steer: true,
         can_approve: true,
         roster: ApprovalRoster::Ready,
-        pending: VecDeque::new(),
+        pending: PendingApprovalsV1::default(),
         notices: RecentNotices::new(),
         keys: harw_session_client::IdempotencyKeys::new("attach"),
         #[cfg(all(unix, feature = "onion-operator-command"))]
@@ -148,10 +148,13 @@ async fn conflicting_replay_and_expired_rows_cannot_issue_decisions() {
         Ok(false)
     ));
     assert!(matches!(view.on_input("/reject old").await, Ok(false)));
-    receive(&mut view, approval("late"));
-    if let Some(late) = view.pending.back_mut() {
-        late.timeout_at = jiff::Timestamp::UNIX_EPOCH;
-    }
+    assert!(view.pending.observe(
+        ApprovalRequest {
+            timeout_at: jiff::Timestamp::UNIX_EPOCH,
+            ..approval("late")
+        },
+        jiff::Timestamp::MIN,
+    ));
     assert!(matches!(view.on_input("/approve late").await, Ok(false)));
     assert!(fake.responds.lock().is_ok_and(|calls| calls.is_empty()));
     assert!(String::from_utf8_lossy(&out).contains("conflicting request"));

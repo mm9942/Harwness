@@ -92,6 +92,25 @@ pub enum MobilePersonalUiaOwnerCommand {
         due_at: String,
     },
     ConfirmSchedule,
+    SharedMemory,
+    OpenShared {
+        space: u32,
+    },
+    CreateShared {
+        space: String,
+    },
+    PreviewSharedGrant {
+        space: u32,
+        recipient: u32,
+        right: MobileSharedMemoryRight,
+        purpose: MobileSharedMemoryPurpose,
+        /// None lasts until the owner withdraws the grant.
+        days: Option<u16>,
+    },
+    ConfirmSharedGrant,
+    WithdrawShared {
+        grant: u32,
+    },
 }
 
 #[derive(uniffi::Record)]
@@ -218,6 +237,9 @@ pub struct MobileMemoryAccess {
     pub forget: bool,
     pub select: bool,
     pub revoke: bool,
+    /// This exact connection acknowledged memory shared between assistants.
+    #[uniffi(default = false)]
+    pub share: bool,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -244,6 +266,65 @@ pub struct MobileMemoryRow {
     pub read_revision: u64,
     pub inference_revision: Option<u64>,
     pub outreach_revision: Option<u64>,
+}
+
+/// Neither right implies the other.
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileSharedMemoryRight {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileSharedMemoryPurpose {
+    Conversation,
+    Lessons,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileSharedMemoryState {
+    Active,
+    Expired,
+    Paused,
+    Unavailable,
+    ModelChanged,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct MobileSharedMemorySpace {
+    pub space: String,
+    pub records: u32,
+    pub readers: u32,
+    pub writers: u32,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct MobileSharedMemoryRecipient {
+    pub instance: String,
+    pub active: bool,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct MobileSharedMemoryGrant {
+    pub instance: String,
+    pub right: MobileSharedMemoryRight,
+    pub purpose: MobileSharedMemoryPurpose,
+    pub revision: u64,
+    pub expires_at: Option<String>,
+    pub state: MobileSharedMemoryState,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct MobileSharedMemoryRecord {
+    pub fact: String,
+    pub revision: u64,
+    pub updated: String,
+    pub author: String,
+    pub purpose: MobileSharedMemoryPurpose,
 }
 
 #[derive(uniffi::Enum)]
@@ -329,6 +410,28 @@ pub enum MobilePersonalUiaOwnerResult {
         access: MobileMemoryAccess,
         row: MobileMemoryRow,
         text: String,
+    },
+    SharedMemory {
+        revision: u64,
+        spaces: Vec<MobileSharedMemorySpace>,
+        recipients: Vec<MobileSharedMemoryRecipient>,
+    },
+    SharedSpace {
+        space: MobileSharedMemorySpace,
+        grants: Vec<MobileSharedMemoryGrant>,
+        records: Vec<MobileSharedMemoryRecord>,
+    },
+    SharedPreview {
+        space: String,
+        instance: String,
+        right: MobileSharedMemoryRight,
+        purpose: MobileSharedMemoryPurpose,
+        expires_at: Option<String>,
+        provider: Option<String>,
+        model: Option<String>,
+        records: Vec<MobileSharedMemoryRecord>,
+        /// Revision of the grant that this one would replace.
+        replaces: Option<u64>,
     },
     Applied {
         revision: u64,

@@ -13,6 +13,8 @@ KillSignal=SIGQUIT
 TimeoutStopSec=15
 Restart=on-failure
 RestartSec=5
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=500
 
 [Install]
 WantedBy=default.target

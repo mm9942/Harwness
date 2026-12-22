@@ -65,9 +65,10 @@
 //! - **Strukturen:** höchstens so viele Einträge, wie ein Zustand an den
 //!   Höchstwerten hat (Stufe 2), je Eintrag seine feste Größe, sein Anteil
 //!   an den B-Baum-Knoten und je Zeichenkette eine Allokation. Überschlagen
-//!   für x86_64 mit 32 Bytes Mindestallokation: rund 150 MiB, gut 40 %
-//!   davon die 4 096 wartenden Aufträge mit je 64 Mitgliedern. Das ist
-//!   dieselbe Größenordnung, die ein Dispatcher an den Höchstwerten
+//!   für x86_64 mit 32 Bytes Mindestallokation: rund 240 MiB, gut ein Drittel
+//!   davon die 4 096 wartenden Aufträge mit je 64 Mitgliedern und ein
+//!   weiteres die zweiten Tabellen für Schlüssel und Cgroups mit Boot. Das
+//!   ist dieselbe Größenordnung, die ein Dispatcher an den Höchstwerten
 //!   ohnehin im Speicher hält.
 //! - **Bytes aus der Eingabe:** die Inhalte der gelesenen Zeichenketten
 //!   (unveränderte Stücke der Eingabe, Stufe 1), der Stapel, mit dem
@@ -85,7 +86,7 @@
 //!   Eintragsgrenze, ohne sie zu kopieren, und verwirft sie dann.
 //!
 //! Die Spitze liegt damit bei höchstens `3 × MAX_STATE_BYTES` (Eingabe und
-//! Bytes daraus, rund 726 MiB) plus den Strukturen (rund 150 MiB), also
+//! Bytes daraus, rund 726 MiB) plus den Strukturen (rund 240 MiB), also
 //! unter 1 GiB auch für eine feindliche Datei an allen Grenzen; ein
 //! gültiger Zustand an den Höchstwerten bleibt darunter (seine
 //! Zeichenketten haben feste, kurze Formen).
@@ -116,6 +117,11 @@
 //! | Breaker | [`BREAKER_MAX_PARTITIONS_LIMIT`] = 32 768 | 384 |
 //! | offene Rückfragen | [`crate::MAX_PENDING_ASKS`] = 256 | 1 024 |
 //! | `Starved`-Episoden | [`crate::MAX_STARVED_EPISODES`] = 256 | 64 |
+//!
+//! Bekannte Schlüssel und Cgroups stehen in je zwei Tabellen (ohne und mit
+//! Boot), Höchstwert und Schranke gelten für beide zusammen: `restore`
+//! vergleicht die Summe ihrer Längen. Beim Dekodieren hat jede der beiden
+//! diese Grenze für sich.
 //!
 //! Ergebnis: 253 583 360 Bytes (knapp 242 MiB). Die Höchstwerte der
 //! Konfiguration sind so gewählt, dass diese Summe eine echte Grenze bleibt
@@ -204,21 +210,21 @@ pub const BREAKER_MAX_PARTITIONS_LIMIT: usize = 32_768;
 pub(crate) const STATE_FIXED_BYTES: usize = 8_192;
 
 // Schranke eines wartenden Auftrags samt Komma (`QueueEntry` mit Priorität,
-// Nummer und `MAX_JOB_MEMBERS` Mitgliedern zu je höchstens 333 Bytes;
-// gerechnet 21 599).
+// Nummer und `MAX_JOB_MEMBERS` Mitgliedern zu je höchstens 385 Bytes;
+// gerechnet 24 927).
 pub(crate) const QUEUED_JOB_BYTES: usize = 25_600;
 
 // Schranke eines vergebenen Auftrags samt Komma (wie oben, mit
-// Vergabezeit statt Priorität; gerechnet 21 500).
+// Vergabezeit statt Priorität; gerechnet 24 828).
 pub(crate) const IN_FLIGHT_JOB_BYTES: usize = 25_600;
 
-// Schranke eines bekannten Schlüssels samt Komma (Schlüssel als
-// Objektname, Fingerprint mit Digest; gerechnet 244).
+// Schranke eines bekannten Schlüssels samt Komma (Fingerprint mit Digest;
+// gerechnet 244 mit dem Schlüssel als Objektname, 312 als Paar mit Boot).
 pub(crate) const KNOWN_KEY_BYTES: usize = 320;
 
 // Schranke einer Cgroup samt Komma (`MAX_ENTRIES_PER_CGROUP` wartende
 // Befunde zu je höchstens 199 Bytes und ein offener Vorfall; gerechnet
-// gut 6 700).
+// knapp 6 800, der Boot eingeschlossen).
 pub(crate) const TRACKED_CGROUP_BYTES: usize = 8_192;
 
 // Schranke eines Partitions-Eimers samt Komma (Partition mit längstem
@@ -238,7 +244,7 @@ pub(crate) const BUDGET_UID_PRIVILEGE_BYTES: usize = 64;
 pub(crate) const BREAKER_BYTES: usize = 384;
 
 // Schranke einer offenen Rückfrage samt Komma (vollständiger Befund;
-// gerechnet 788).
+// gerechnet 840).
 pub(crate) const PENDING_ASK_BYTES: usize = 1_024;
 
 // Schranke einer `Starved`-Episode samt Komma (gerechnet 56).
@@ -293,9 +299,9 @@ pub(crate) struct TableSizes {
     pub(crate) in_flight_jobs: usize,
     // Wartende Aufträge.
     pub(crate) queued_jobs: usize,
-    // Bekannte Schlüssel.
+    // Bekannte Schlüssel, mit und ohne Boot.
     pub(crate) known_keys: usize,
-    // Cgroups des Groupers.
+    // Cgroups des Groupers, mit und ohne Boot.
     pub(crate) tracked_cgroups: usize,
     // Partitions-Eimer des Budgets.
     pub(crate) budget_partitions: usize,

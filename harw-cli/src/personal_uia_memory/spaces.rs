@@ -1,6 +1,7 @@
 //! Explicit per-device mounts and single-destination mutations. Hosted,
 //! local and private profiles are disjoint sealed stores. Only a hosted
 //! profile is reachable from a gateway, and only by exact record selector.
+//! Memory for several assistants of the owner is a further store of its own.
 
 mod clients;
 pub(crate) use clients::install_memory;
@@ -13,6 +14,9 @@ mod recall;
 mod remote;
 #[cfg(feature = "onion-internal-probe")]
 pub(crate) use remote::MemorySource;
+mod shared;
+#[allow(unused_imports)] // Interface for shared lessons, which has no caller yet.
+pub(crate) use shared::{SharedAuthor, SharedRecord, shared_write};
 mod store;
 
 #[cfg(test)]
@@ -38,7 +42,7 @@ use crate::{
     personal_uia_provision::{INVALID_CONFIRMATION, STORAGE_ERROR},
 };
 
-use super::{MemoryRecord, observation_processor, valid_fact_name};
+use super::{MemoryRecord, observation_processor, valid_fact_name, with_term};
 use model::{Identity, Namespace, State, digest, unavailable};
 
 pub(crate) use recall::{SpaceSelection, with_outreach_fact};
@@ -83,6 +87,9 @@ enum Action {
     /// Einzelne Speicher auf getrennten, authentifizierten Internal-Diensten freigeben.
     #[command(subcommand)]
     Remote(remote::Command),
+    /// Gemeinsame Speicher für ausgewählte eigene Assistenten und deren Rechte.
+    #[command(subcommand)]
+    Shared(shared::Command),
     /// Aktives Profil, Speicherorte und Verfügbarkeit ohne Faktinhalte.
     Status,
     /// Lokale Prüfung einer einzelnen Revision und ihrer Herkunft.
@@ -137,9 +144,11 @@ enum Action {
     Grant {
         #[command(flatten)]
         scope: GrantScope,
-        /// Absoluter RFC-3339-Ablauf in höchstens 24 Stunden.
+        /// Absoluter RFC-3339-Ablauf. Im gehosteten Speicher gilt die Berechtigung ohne Angabe
+        /// bis zum Ende der aktuellen Gerätefreigabe. Lokale und private Speicher brauchen einen
+        /// Zeitpunkt innerhalb von 24 Stunden.
         #[arg(long)]
-        expires_at: String,
+        expires_at: Option<String>,
         #[arg(long)]
         allow_canonical_readership: bool,
         /// Nur für eine einzeln geprüfte, unbedenkliche Kontaktaufnahme.
@@ -225,6 +234,9 @@ struct Context<'a> {
     member: &'a VerifiedUserMembership,
     identity: Identity,
     send: Option<&'a PersonalUiaGrantState>,
+    /// Revision and expiry of the device grant that is live for this operation.
+    /// A grant without its own 24 hour limit works only with this revision.
+    device_grant: Option<(NonZeroU64, Timestamp)>,
     processor: Option<&'a str>,
     source_epoch: Option<NonZeroU64>,
     now: Timestamp,
@@ -233,6 +245,9 @@ struct Context<'a> {
 impl Action {
     fn readonly(&self) -> bool {
         if let Self::Remote(command) = self {
+            return command.readonly();
+        }
+        if let Self::Shared(command) = self {
             return command.readonly();
         }
         matches!(
@@ -252,6 +267,9 @@ impl Action {
         if let Self::Remote(command) = self {
             return command.cleanup();
         }
+        if let Self::Shared(command) = self {
+            return command.permitted_while_paused();
+        }
         matches!(
             self,
             Self::Status
@@ -267,6 +285,16 @@ impl Action {
         )
     }
 
+    /// Operations that can create or use a grant bound to the device grant.
+    /// Withdrawal, cleanup and status must work without any device grant.
+    fn uses_device_grant(&self) -> bool {
+        match self {
+            Self::Read(_) | Self::Search { .. } | Self::Write { .. } | Self::Grant { .. } => true,
+            Self::Remote(command) => !command.cleanup(),
+            _ => false,
+        }
+    }
+
     fn discloses(&self) -> bool {
         matches!(
             self,
@@ -279,6 +307,63 @@ impl Action {
             }
         )
     }
+}
+
+/// The only space operations of the guided setup. It cannot share a space,
+/// grant access to a record or read stdin.
+pub(crate) enum SetupSpace<'a> {
+    Status,
+    Create {
+        space: &'a str,
+    },
+    Select {
+        read: Vec<String>,
+        write: Option<String>,
+        expected_revision: u64,
+    },
+}
+
+/// Same checks, preview and confirmation as the native command. Starts its
+/// own runtime and must not be called on a thread which already drives one.
+pub(crate) fn setup_space(
+    home: &Path,
+    device: &str,
+    instance: &str,
+    operation: SetupSpace<'_>,
+    mutation: Option<&str>,
+    confirm: Option<&str>,
+) -> Result<Value, String> {
+    let action = match operation {
+        SetupSpace::Status => Action::Status,
+        SetupSpace::Create { space } => Action::Create {
+            space: space.to_owned(),
+            shared: false,
+        },
+        SetupSpace::Select {
+            read,
+            write,
+            expected_revision,
+        } => Action::Select {
+            read,
+            write,
+            expected_revision,
+        },
+    };
+    run(
+        &GlobalArgs {
+            home: Some(home.to_path_buf()),
+            ..GlobalArgs::default()
+        },
+        device,
+        Some(instance),
+        &SpaceArgs {
+            mode: Mode::Hosted,
+            mutation_id: mutation.map(str::to_owned),
+            confirm: confirm.map(str::to_owned),
+            action,
+        },
+        || Err(STORAGE_ERROR.into()),
+    )
 }
 
 pub(super) fn run(
@@ -308,6 +393,9 @@ pub(super) fn run(
     if args.mode != Mode::Hosted && matches!(args.action, Action::Clients(_)) {
         return Err("Für lokale und private Speicher gibt es keine Gerätefreigabe.".into());
     }
+    if args.mode != Mode::Hosted && matches!(args.action, Action::Shared(_)) {
+        return Err("Gemeinsame Speicher gibt es nur im gehosteten Modus.".into());
+    }
     if args.mode != Mode::Hosted && args.action.discloses() {
         return Err(
             "Lokale Speicher sind für das kanonische Gespräch und Hintergrundkontakt gesperrt."
@@ -330,6 +418,7 @@ pub(super) fn run(
     }
     // Never hold membership, grant, catalog or file locks while waiting for stdin.
     let body = if matches!(&args.action, Action::Remote(c) if c.input())
+        || matches!(&args.action, Action::Shared(c) if c.input())
         || matches!(
             args.action,
             Action::Write { .. } | Action::Ask(_) | Action::Search { .. }
@@ -403,6 +492,17 @@ pub(super) fn run(
         {
             return Err(HostError::Revoked);
         }
+        let device = if send.is_none() && args.action.uses_device_grant() {
+            live_device_grant(&target)?
+        } else {
+            None
+        };
+        let held = send.as_ref().or(device.as_ref());
+        // The shared store belongs to no assistant. The selected one only acts.
+        let shared = matches!(args.action, Action::Shared(_))
+            .then(|| shared::root(target.remote_dir()))
+            .transpose()?;
+        let directory = shared.as_ref().unwrap_or(directory);
         let apply = || {
             let route = send
                 .as_ref()
@@ -416,11 +516,15 @@ pub(super) fn run(
                 member,
                 identity: Identity::from_member(member),
                 send: send.as_ref(),
+                device_grant: held.map(|grant| (grant.revision, grant.expires_at)),
                 processor: route.as_deref(),
                 source_epoch,
                 now: Timestamp::now(),
             };
-            let namespace = Namespace::new(catalog, member, args.mode)?;
+            let namespace = match &shared {
+                Some(_) => Namespace::shared(catalog, member)?,
+                None => Namespace::new(catalog, member, args.mode)?,
+            };
             let confirmation_scope =
                 digest(&(target.profile_name(), target.directory_identity()?, catalog))?;
             let recheck = || {
@@ -432,6 +536,9 @@ pub(super) fn run(
                 #[cfg(feature = "onion-internal-probe")]
                 if remote_pins.as_ref().is_some_and(|pins| !pins.current()) {
                     return Err(HostError::Revoked);
+                }
+                if let Some(root) = &shared {
+                    shared::require_root(target.remote_dir(), root)?;
                 }
                 if let Some(expected) = &route {
                     if &observation_processor(&home, &target, catalog)? != expected {
@@ -449,7 +556,7 @@ pub(super) fn run(
                 recheck,
             )
         };
-        match &send {
+        match held {
             Some(current) if enroll => target.with_current_work_grant(
                 source_epoch.ok_or(HostError::Revoked)?,
                 current.revision,
@@ -468,6 +575,16 @@ pub(super) fn run(
         target.with_current_work_directory(|directory, catalog| work(directory, catalog, None))
     }
     .map_err(|error| error.to_string())
+}
+
+/// Sample the device grant for an operation that also works without one. The
+/// caller holds the policy, membership and catalog guards but no memory store.
+fn live_device_grant(target: &Target) -> Result<Option<PersonalUiaGrantState>, HostError> {
+    match target.current_send_grant() {
+        Ok(grant) => Ok(Some(grant)),
+        Err(HostError::Revoked) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn require_owner(remote: &Path, member: &VerifiedUserMembership) -> Result<(), HostError> {
@@ -509,6 +626,7 @@ fn execute(
                 state.search(context, body.ok_or_else(unavailable)?, *limit)?
             }
             Action::Sources => mounts::sources(context, namespace.mode)?,
+            Action::Shared(command) => state.view_shared(context, command)?,
             _ => state.read_command(context, &args.action)?,
         };
         store.current()?;
@@ -529,6 +647,17 @@ fn execute(
         &args.action,
         body.map(|text| ContentDigest::of(text.as_bytes())),
     ))?;
+    // Several assistants use one shared store. The same mutation of another
+    // one is a different request and never a replay.
+    let request = if matches!(args.action, Action::Shared(_)) {
+        digest(&(
+            "uia-shared-request/v1",
+            request,
+            &context.catalog.instance,
+        ))?
+    } else {
+        request
+    };
     if let Some(receipt) = state.receipts.get(&key) {
         if receipt.request != request
             || args
@@ -555,6 +684,18 @@ fn execute(
         Action::Clients(command) => state.review_projects(context, command)?,
         _ => Vec::new(),
     };
+    let recipient = match &args.action {
+        Action::Shared(command) => command.recipient(context)?,
+        _ => None,
+    };
+    // Preview and confirmation of a bound grant name the same device grant. A
+    // dated grant that has none keeps its token.
+    let bound = match &args.action {
+        Action::Grant { expires_at, .. } => {
+            mutations::space_expiry(context, namespace.mode, expires_at.as_deref())?.1
+        }
+        _ => None,
+    };
     let token = digest(&(
         "uia-space-review/v1",
         &mounted,
@@ -564,7 +705,10 @@ fn execute(
         state.revision,
         store.head(),
         context.processor,
-        context.send.map(|s| (s.revision, s.expires_at)),
+        context
+            .send
+            .map(|s| (s.revision, s.expires_at))
+            .or(context.device_grant.filter(|_| bound.is_some())),
     ))?
     .to_string();
     let token = if projects.is_empty() {
@@ -572,12 +716,23 @@ fn execute(
     } else {
         digest(&("uia-client-project-review/v1", token, &projects))?.to_string()
     };
+    // The owner approves this exact recipient and processor, or this author.
+    let token = match (&args.action, &recipient) {
+        (Action::Shared(_), Some(to)) => {
+            digest(&("uia-shared-review/v1", token, &to.record, &to.pin))?.to_string()
+        }
+        (Action::Shared(command), None) if command.input() => {
+            digest(&("uia-shared-review/v1", token, context.catalog))?.to_string()
+        }
+        _ => token,
+    };
     if args.confirm.as_ref().is_some_and(|value| value != &token) {
         return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
     }
     if !state.make_room(
         1 + projects.len(),
         matches!(&args.action, Action::Remote(c) if c.cleanup())
+            || matches!(&args.action, Action::Shared(c) if c.cleanup())
             || matches!(
                 args.action,
                 Action::Revoke(_)
@@ -599,6 +754,9 @@ fn execute(
     let outcome = match &args.action {
         Action::Clients(command) => {
             state.change_clients(context, command, next, confirmation_scope, &projects)?
+        }
+        Action::Shared(command) => {
+            state.change_shared(context, command, body, next, commit, recipient.as_ref())?
         }
         _ => state.apply(context, &args.action, body, next, commit, mounted.as_ref())?,
     };
@@ -637,6 +795,11 @@ fn execute(
         }
         if let (Action::Mount(mount), Some(pin)) = (&args.action, mounted)
             && mount.probe(context, namespace.mode)? != pin
+        {
+            return Err(HostError::Revoked);
+        }
+        if let Action::Shared(command) = &args.action
+            && command.recipient(context)? != recipient
         {
             return Err(HostError::Revoked);
         }

@@ -379,7 +379,8 @@ use harw_authority::SandboxSpec;
 use harw_catalog::AgentSuggestions;
 use harw_extension_api::contributors::ToolProvider;
 use harw_extension_api::{
-    AgentSpawnError, AgentSpawner, ExtensionRegistryBuilder, SpawnFuture, SpawnInput,
+    AgentSpawnError, AgentSpawner, ExtensionRegistryBuilder, MIXED_TASK_KIND, SelectionReason,
+    SelectionRecord, SpawnFuture, SpawnInput, TargetOrigin, UnsuitableTarget,
 };
 use harw_tools::{
     FunctionToolSpec, JsonSchema, ToolCall, ToolExecutionContext, ToolExecutor, ToolExecutorFuture,
@@ -6961,7 +6962,7 @@ async fn handoff_fills_spawn_instructions_and_offers_transfer_tools() -> TestRes
     assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
 
     // (1) Auftrag im SpawnInput.
-    let input = spawner
+    let mut input = spawner
         .captured
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -6971,6 +6972,14 @@ async fn handoff_fills_spawn_instructions_and_offers_transfer_tools() -> TestRes
         input.instructions.as_deref(),
         Some("finde den Fehler\n\nKontext:\nin lib.rs")
     );
+    // Der Datensatz der Auswahl steht neben den Argumenten.
+    let selection = input
+        .context
+        .as_object_mut()
+        .and_then(|context| context.remove("selection"))
+        .ok_or(TestError::Missing("Auswahl im Spawn-Kontext"))?;
+    assert_eq!(selection["agent"], serde_json::json!("worker"));
+    assert_eq!(selection["reason"], serde_json::json!("named"));
     assert_eq!(
         input.context,
         serde_json::json!({"task": "finde den Fehler", "context": "in lib.rs"})
@@ -7277,6 +7286,7 @@ fn catalog_entry(
         read_only,
         budget_tokens: Some(200_000),
         custom,
+        ..DelegationTargetInfo::default()
     }
 }
 
@@ -7312,16 +7322,51 @@ fn analysis_catalog() -> Vec<DelegationTargetInfo> {
 struct CatalogSpawner {
     child: SessionId,
     catalog: Vec<DelegationTargetInfo>,
+    /// Ziele, die gerade nicht starten können; sie fehlen in der Zielliste.
+    unsuitable: Mutex<Vec<UnsuitableTarget>>,
+    /// Ein eigenes beendetes Kind (ID, Rolle), das sich fortsetzen lässt.
+    resumable: Option<(SessionId, String)>,
     captured: Mutex<Option<(String, SpawnInput)>>,
+    notes: Mutex<Vec<(SessionId, ToolCallId, SelectionRecord)>>,
 }
 
 impl CatalogSpawner {
     fn new(catalog: Vec<DelegationTargetInfo>) -> Arc<Self> {
+        Self::with_finished_child(catalog, None)
+    }
+
+    fn with_finished_child(
+        catalog: Vec<DelegationTargetInfo>,
+        resumable: Option<(SessionId, String)>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             child: SessionId::new(),
             catalog,
+            unsuitable: Mutex::new(Vec::new()),
+            resumable,
             captured: Mutex::new(None),
+            notes: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Ab jetzt ist `name` mit diesem Grund ungeeignet.
+    fn block(&self, name: &str, reason: &str) {
+        self.unsuitable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(UnsuitableTarget {
+                name: name.to_owned(),
+                reason: reason.to_owned(),
+            });
+    }
+
+    fn take_notes(&self) -> Vec<(SessionId, ToolCallId, SelectionRecord)> {
+        std::mem::take(
+            &mut *self
+                .notes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     fn take(&self) -> Option<(String, SpawnInput)> {
@@ -7363,9 +7408,21 @@ impl AgentSpawner for CatalogSpawner {
     {
         let mut result = harw_extension_api::DelegationTargets {
             plan_mode,
+            unsuitable: self
+                .unsuitable
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
             ..harw_extension_api::DelegationTargets::default()
         };
         for target in &self.catalog {
+            if result
+                .unsuitable
+                .iter()
+                .any(|blocked| blocked.name == target.name)
+            {
+                continue;
+            }
             if crate::delegation_visibility::delegable_in_mode(plan_mode, target.read_only) {
                 result.targets.push(target.clone());
             } else {
@@ -7373,6 +7430,25 @@ impl AgentSpawner for CatalogSpawner {
             }
         }
         Ok(result)
+    }
+
+    fn note_selection(
+        &self,
+        parent: &SessionId,
+        handoff_call_id: &ToolCallId,
+        record: SelectionRecord,
+    ) {
+        self.notes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((parent.clone(), handoff_call_id.clone(), record));
+    }
+
+    fn resumable_child_role(&self, _caller: &SessionId, child_id: &str) -> Option<String> {
+        self.resumable
+            .as_ref()
+            .filter(|(child, _)| child.as_str() == child_id)
+            .map(|(_, role)| role.clone())
     }
 }
 
@@ -7671,8 +7747,8 @@ fn find_function<'a>(tools: &'a [ToolSpec], name: &str) -> TestResult<&'a Functi
         .ok_or_else(|| TestError::Unexpected(format!("Werkzeug {name} fehlt")))
 }
 
-/// Mehr als 8 Ziele: nur `agents.delegate` (Enum der Ziele, sortiert)
-/// plus `agents.catalog`, kein einziges `transfer_to_*`.
+/// Mehr als 8 Ziele: nur `agents.delegate` (Enum der Ziele, sortiert; Pflicht
+/// ist allein der Auftrag) plus `agents.catalog`, kein einziges `transfer_to_*`.
 #[test]
 fn more_than_eight_targets_switch_to_agents_delegate() -> TestResult {
     let session = make_session(
@@ -7706,10 +7782,7 @@ fn more_than_eight_targets_switch_to_agents_delegate() -> TestResult {
     for field in ["background", "wait"] {
         assert!(!properties.contains_key(field), "{field} must not exist");
     }
-    assert_eq!(
-        delegate.parameters.required,
-        Some(vec!["agent".to_owned(), "task".to_owned()])
-    );
+    assert_eq!(delegate.parameters.required, Some(vec!["task".to_owned()]));
 
     // Genau 8 Ziele: die Einzelwerkzeuge bleiben.
     let mut tools = Vec::new();
@@ -8137,8 +8210,10 @@ fn delegation_tool_schema_bytes_before_and_after() -> TestResult {
         root_builtin.len(),
         root_all.len()
     );
+    // `agents.delegate` nennt je Ziel den Zweck in einer Zeile; bei 52 Zielen
+    // sind das rund 6 KB, deshalb Faktor 2 statt 4.
     assert!(
-        root_after * 4 < root_before,
+        root_after * 2 < root_before,
         "der Root-Orchestrator muss deutlich schrumpfen: {root_before} → {root_after}"
     );
     assert!(
@@ -8148,6 +8223,663 @@ fn delegation_tool_schema_bytes_before_and_after() -> TestResult {
     assert!(
         child_after <= child_before + 1024,
         "Child-Orchestrator: {child_before} → {child_after}"
+    );
+    Ok(())
+}
+
+// ── Agentenauswahl: Schema, Rückverweisung, Datensatz ──
+
+/// Ein eingebautes Ziel mit Angaben zur Auswahl.
+fn selectable(
+    name: &str,
+    role: &str,
+    task_kinds: &[&str],
+    keywords: &[&str],
+) -> DelegationTargetInfo {
+    let owned = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
+    DelegationTargetInfo {
+        task_kinds: owned(task_kinds),
+        keywords: owned(keywords),
+        origin: TargetOrigin::BuiltIn,
+        ..catalog_entry(name, role, true, false, "Erledigt Aufträge seines Bereichs.")
+    }
+}
+
+/// Zwei Spezialisten, der allgemeine Orchestrator und ein Worker.
+fn selection_catalog() -> Vec<DelegationTargetInfo> {
+    vec![
+        selectable(
+            "coding-orchestrator",
+            "child-orchestrator",
+            &[" Coding ", "coding", ""],
+            &["rust", "modul", "tabelle"],
+        ),
+        selectable(
+            "research-orchestrator",
+            "child-orchestrator",
+            &["research"],
+            &["quellen", "modul", "tabelle"],
+        ),
+        DelegationTargetInfo {
+            generic: true,
+            ..selectable("root-orchestrator", "root-orchestrator", &[], &[])
+        },
+        selectable("uia-worker", "uia-worker", &["errand"], &[]),
+    ]
+}
+
+/// Fährt einen Turn mit genau einem Aufruf und liefert dessen ID und Ergebnis.
+async fn delegate_once(
+    spawner: &Arc<CatalogSpawner>,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> TestResult<(ToolCallId, ToolCallResult)> {
+    let mut session = catalog_session(Arc::clone(spawner))?;
+    let store = crate::state_store::InMemoryStateStore::new();
+    let id = ToolCallId::new();
+    let model = RecordingModel::new(vec![
+        response_with(vec![ToolCall {
+            id: id.clone(),
+            name: ToolName::new(tool),
+            arguments,
+        }]),
+        crate::model::ModelResponse::text("weiter"),
+    ]);
+    let outcome = run_turn(&mut session, &model, &store, TurnInput::user("delegiere"))
+        .await
+        .map_err(ctx("der Turn läuft weiter"))?;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    single_result(&session).map(|result| (id, result))
+}
+
+fn single_result(session: &AgentSession) -> TestResult<ToolCallResult> {
+    match tool_results(session).as_slice() {
+        [result] => Ok(result.clone()),
+        other => Err(TestError::Unexpected(format!("ein Ergebnis: {other:?}"))),
+    }
+}
+
+/// Der Fehlertext eines Aufrufs, der nichts gestartet und nichts gemeldet hat.
+fn refused(spawner: &CatalogSpawner, result: ToolCallResult) -> TestResult<String> {
+    let ToolCallResult::Error { message } = result else {
+        return Err(TestError::Unexpected(format!("{result:?}")));
+    };
+    assert!(spawner.take().is_none(), "kein Spawn: {message}");
+    assert!(spawner.take_notes().is_empty(), "kein Datensatz: {message}");
+    Ok(message)
+}
+
+/// Rolle, Eingabe und Datensatz eines gestarteten Kindes. Prüft, dass genau
+/// ein Datensatz unter der Aufruf-ID gemeldet wurde und derselbe im Ergebnis
+/// steht.
+fn started(
+    spawner: &CatalogSpawner,
+    id: &ToolCallId,
+    result: &ToolCallResult,
+) -> TestResult<(String, SpawnInput, SelectionRecord)> {
+    let (role, input) = spawner.take().ok_or_else(|| {
+        TestError::Unexpected(format!("der Spawner muss aufgerufen werden: {result:?}"))
+    })?;
+    let mut notes = spawner.take_notes();
+    let (Some((parent, noted, record)), true) = (notes.pop(), notes.is_empty()) else {
+        return Err(TestError::Unexpected("genau ein Datensatz".to_owned()));
+    };
+    assert_eq!(parent, input.parent_session_id);
+    assert_eq!(&noted, id);
+    assert_eq!(noted, input.handoff_call_id);
+    assert_eq!(record.agent, role);
+    let ToolCallResult::Success { value } = result else {
+        return Err(TestError::Unexpected(format!("{result:?}")));
+    };
+    assert_eq!(value["role"], serde_json::json!(role));
+    assert_eq!(value["selection"], serde_json::json!(record));
+    Ok((role, input, record))
+}
+
+/// Das Schema von `agents.delegate` hängt nicht von der Reihenfolge der Ziele
+/// ab und nennt Rollen, Aufgabenarten und je Ziel einen kurzen Zweck.
+#[test]
+fn agents_delegate_schema_is_stable_and_names_the_purposes() -> TestResult {
+    let mut infos = selection_catalog();
+    infos.push(DelegationTargetInfo {
+        description: Some("Sehr lange Beschreibung ".repeat(10)),
+        ..DelegationTargetInfo::named("uia-shell-worker".to_owned())
+    });
+    infos.push(DelegationTargetInfo::named("zz-plain".to_owned()));
+    let forward = agents_delegate_tool_spec(&infos.iter().collect::<Vec<_>>());
+    let backward = agents_delegate_tool_spec(&infos.iter().rev().collect::<Vec<_>>());
+    assert_eq!(serde_json::json!(forward), serde_json::json!(backward));
+
+    let ToolSpec::Function(function) = forward;
+    assert_eq!(function.parameters.required, Some(vec!["task".to_owned()]));
+    let properties = function
+        .parameters
+        .properties
+        .as_ref()
+        .ok_or(TestError::Missing("Properties"))?;
+    let values = |field: &str| -> Vec<&str> {
+        properties
+            .get(field)
+            .and_then(|property| property.enum_values.as_ref())
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect()
+    };
+    assert_eq!(values("role"), ["orchestrator", "worker"]);
+    assert_eq!(
+        values("task_kind"),
+        ["coding", "errand", MIXED_TASK_KIND, "research"]
+    );
+    assert!(properties.contains_key("user_named"));
+
+    let lines: Vec<&str> = function.description.lines().skip(1).collect();
+    assert_eq!(lines.len(), infos.len(), "{}", function.description);
+    assert_eq!(
+        lines.first().copied(),
+        Some("- coding-orchestrator: Erledigt Aufträge seines Bereichs.")
+    );
+    assert_eq!(lines.last().copied(), Some("- zz-plain"));
+    let shell = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("- uia-shell-worker: "))
+        .and_then(|line| line.strip_suffix(handoff_role_hint("uia-shell-worker")))
+        .ok_or(TestError::Missing("Zweck mit sudo-Hinweis"))?;
+    assert!(
+        shell.chars().count() <= HANDOFF_DESCRIPTION_CHARS,
+        "{shell}"
+    );
+    Ok(())
+}
+
+/// Nur der allgemeine Orchestrator braucht bei `transfer_to_*` die Felder, mit
+/// denen eine Rückverweisung beantwortet wird.
+#[test]
+fn only_the_generic_orchestrator_transfer_takes_selection_fields() -> TestResult {
+    let session = make_session(
+        StubToolProvider::with_names(&[]),
+        SessionActivation::new(ToolProfile::Minimal),
+    );
+    let mut catalog = selection_catalog();
+    // Ein allgemeiner Worker wird nie zurückverwiesen.
+    catalog.push(DelegationTargetInfo {
+        generic: true,
+        ..selectable("helper", "worker", &[], &[])
+    });
+    let mut tools = Vec::new();
+    append_handoff_tools(&session, &mut tools, &catalog);
+    for target in &catalog {
+        let tool = find_function(&tools, &format!("{HANDOFF_PREFIX}{}", target.name))?;
+        let properties = tool
+            .parameters
+            .properties
+            .as_ref()
+            .ok_or(TestError::Missing("Properties"))?;
+        for field in ["task_kind", "user_named"] {
+            assert_eq!(
+                properties.contains_key(field),
+                target.name == "root-orchestrator",
+                "{}: {field}",
+                target.name
+            );
+        }
+        assert!(!properties.contains_key("role"), "{}", target.name);
+        assert_eq!(tool.parameters.required, Some(vec!["task".to_owned()]));
+    }
+    Ok(())
+}
+
+/// Ohne `agent` startet das beste Ziel der Rolle; Meldung, Kontext und
+/// Ergebnis tragen denselben Datensatz.
+#[tokio::test]
+async fn an_omitted_agent_starts_the_specialist_of_the_role() -> TestResult {
+    let spawner = CatalogSpawner::new(selection_catalog());
+    let (id, result) = delegate_once(
+        &spawner,
+        AGENTS_DELEGATE_TOOL,
+        serde_json::json!({
+            "role": "orchestrator",
+            "task_kind": "coding",
+            "task": "das modul umbauen",
+        }),
+    )
+    .await?;
+    let (role, input, record) = started(&spawner, &id, &result)?;
+    assert_eq!(role, "coding-orchestrator");
+    assert_eq!(record.reason, SelectionReason::Ranked);
+    assert_eq!(record.task_kind.as_deref(), Some("coding"));
+    assert_eq!(input.instructions.as_deref(), Some("das modul umbauen"));
+    assert_eq!(
+        input.context,
+        serde_json::json!({ "task": "das modul umbauen", "selection": record })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_delegation_without_agent_and_role_is_refused_with_the_candidates() -> TestResult {
+    let spawner = CatalogSpawner::new(selection_catalog());
+    for arguments in [
+        serde_json::json!({ "task": "das modul umbauen" }),
+        serde_json::json!({ "task": "das modul umbauen", "agent": "  ", "role": "chef" }),
+    ] {
+        let (_, result) = delegate_once(&spawner, AGENTS_DELEGATE_TOOL, arguments).await?;
+        let message = refused(&spawner, result)?;
+        assert!(
+            message.starts_with(
+                "agents.delegate: `role` (orchestrator oder worker) oder `agent` angeben; \
+                 delegierbar sind: coding-orchestrator, research-orchestrator, \
+                 root-orchestrator, uia-worker"
+            ),
+            "{message}"
+        );
+    }
+    Ok(())
+}
+
+/// Gemischte Arbeit und ein Gleichstand verschiedener Aufgabenarten gehen an
+/// den allgemeinen Orchestrator.
+#[tokio::test]
+async fn mixed_and_undecided_tasks_go_to_the_generic_orchestrator() -> TestResult {
+    let spawner = CatalogSpawner::new(selection_catalog());
+    for arguments in [
+        serde_json::json!({
+            "role": "orchestrator", "task_kind": MIXED_TASK_KIND, "task": "rust modul umbauen",
+        }),
+        // „modul“ und „tabelle“ treffen beide Spezialisten gleich gut.
+        serde_json::json!({ "role": "orchestrator", "task": "modul mit tabelle" }),
+    ] {
+        let (id, result) = delegate_once(&spawner, AGENTS_DELEGATE_TOOL, arguments).await?;
+        let (role, _, record) = started(&spawner, &id, &result)?;
+        assert_eq!(role, "root-orchestrator");
+        assert_eq!(record.reason, SelectionReason::Generic);
+        assert_eq!(record.next.as_deref(), Some("coding-orchestrator"));
+    }
+    Ok(())
+}
+
+/// Ein genanntes, gerade ungeeignetes Ziel wird mit Grund abgelehnt und nie
+/// durch ein anderes ersetzt.
+#[tokio::test]
+async fn a_named_unsuitable_agent_is_refused_with_its_reason() -> TestResult {
+    let spawner = CatalogSpawner::new(selection_catalog());
+    spawner.block("coding-orchestrator", "shell.exec cannot be passed on");
+    let expected =
+        unsuitable_target_message("coding-orchestrator", "shell.exec cannot be passed on");
+    for (tool, arguments) in [
+        (
+            AGENTS_DELEGATE_TOOL,
+            serde_json::json!({
+                "agent": "coding-orchestrator", "role": "orchestrator", "task": "modul umbauen",
+            }),
+        ),
+        (
+            "transfer_to_coding-orchestrator",
+            serde_json::json!({ "task": "modul umbauen", "user_named": true }),
+        ),
+    ] {
+        let (_, result) = delegate_once(&spawner, tool, arguments).await?;
+        let message = refused(&spawner, result)?;
+        assert!(message.starts_with(&expected), "{tool}: {message}");
+    }
+    // Ohne Namen wählt die Rangfolge unter den übrigen; der Datensatz nennt das
+    // ausgelassene Ziel.
+    let (id, result) = delegate_once(
+        &spawner,
+        AGENTS_DELEGATE_TOOL,
+        serde_json::json!({ "role": "orchestrator", "task": "rust modul umbauen" }),
+    )
+    .await?;
+    let (role, _, record) = started(&spawner, &id, &result)?;
+    assert_eq!(role, "root-orchestrator");
+    assert_eq!(
+        record.unsuitable,
+        vec![UnsuitableTarget {
+            name: "coding-orchestrator".to_owned(),
+            reason: "shell.exec cannot be passed on".to_owned(),
+        }]
+    );
+    Ok(())
+}
+
+/// Der Marker einer Orchestrierungsgrenze bleibt am Anfang der Meldung.
+#[test]
+fn an_unsuitable_target_message_keeps_a_limit_marker_in_front() {
+    let limit = format!(
+        "{} max_root_orchestrators",
+        crate::background_children::ORCHESTRATION_LIMIT_MARKER
+    );
+    let message = unsuitable_target_message("root-orchestrator", &limit);
+    assert!(
+        crate::background_children::is_orchestration_limit_rejection(&message),
+        "{message}"
+    );
+    assert!(message.contains("root-orchestrator"), "{message}");
+    assert_eq!(
+        unsuitable_target_message("executor", "shell.exec cannot be passed on"),
+        "Ziel executor ist gerade ungeeignet: shell.exec cannot be passed on"
+    );
+}
+
+/// Ein aus Gewohnheit genannter allgemeiner Orchestrator startet nicht; die
+/// Antwort nennt den Spezialisten und beide Auswege, und beide wirken.
+#[tokio::test]
+async fn a_named_generic_orchestrator_is_sent_back_for_the_specialist() -> TestResult {
+    for (tool, start) in [
+        (AGENTS_DELEGATE_TOOL, "`agent = \"coding-orchestrator\"`"),
+        (
+            "transfer_to_root-orchestrator",
+            "`transfer_to_coding-orchestrator`",
+        ),
+    ] {
+        let spawner = CatalogSpawner::new(selection_catalog());
+        let arguments = |field: &str, value: serde_json::Value| {
+            let mut arguments = serde_json::json!({ "task": "rust modul umbauen" });
+            if tool == AGENTS_DELEGATE_TOOL {
+                arguments["agent"] = serde_json::json!("root-orchestrator");
+            }
+            arguments[field] = value;
+            arguments
+        };
+        // Ein Text statt eines Wahrheitswerts behauptet keine Nennung.
+        let habit = arguments("user_named", serde_json::json!("true"));
+        let (_, result) = delegate_once(&spawner, tool, habit).await?;
+        let message = refused(&spawner, result)?;
+        for part in [
+            "nichts gestartet",
+            "'root-orchestrator'",
+            "agent=coding-orchestrator origin=built-in reason=ranked",
+            start,
+            "task_kind = \"mixed\"",
+            "user_named = true",
+        ] {
+            assert!(message.contains(part), "{tool}: {part}: {message}");
+        }
+
+        for (field, value) in [
+            ("task_kind", serde_json::json!(MIXED_TASK_KIND)),
+            ("user_named", serde_json::json!(true)),
+        ] {
+            let (id, result) = delegate_once(&spawner, tool, arguments(field, value)).await?;
+            let (role, input, record) = started(&spawner, &id, &result)?;
+            assert_eq!(role, "root-orchestrator", "{tool}: {field}");
+            assert_eq!(record.reason, SelectionReason::Named);
+            assert!(input.context.get(field).is_none(), "{tool}: {field}");
+        }
+    }
+    Ok(())
+}
+
+/// `continue_from` ohne Namen setzt die Rolle des eigenen Kindes fort, ohne
+/// Rangfolge; eine unbestätigte ID umgeht nichts.
+#[tokio::test]
+async fn continue_from_keeps_the_role_of_the_own_finished_child() -> TestResult {
+    let finished = SessionId::new();
+    let spawner = CatalogSpawner::with_finished_child(
+        selection_catalog(),
+        Some((finished.clone(), "root-orchestrator".to_owned())),
+    );
+    // Auftrag und Rolle sprächen für andere Ziele.
+    for (tool, arguments) in [
+        (
+            AGENTS_DELEGATE_TOOL,
+            serde_json::json!({
+                "continue_from": finished.as_str(), "role": "worker", "task": "rust modul",
+            }),
+        ),
+        (
+            "transfer_to_root-orchestrator",
+            serde_json::json!({ "continue_from": finished.as_str(), "task": "rust modul" }),
+        ),
+    ] {
+        let (id, result) = delegate_once(&spawner, tool, arguments).await?;
+        let (role, input, record) = started(&spawner, &id, &result)?;
+        assert_eq!(role, "root-orchestrator", "{tool}");
+        assert_eq!(record.reason, SelectionReason::Continued, "{tool}");
+        assert_eq!(
+            input.context["continue_from"],
+            serde_json::json!(finished.as_str())
+        );
+    }
+
+    let foreign = SessionId::new();
+    let unknown = format!(
+        "continue_from: [HARW-CONT-001] kein eigenes, beendetes Kind mit der ID {foreign} \
+         (nur solche Kinder lassen sich fortsetzen)"
+    );
+    for (value, expected) in [
+        (serde_json::json!(foreign.as_str()), unknown.as_str()),
+        (
+            serde_json::json!(7),
+            "continue_from: erwartet die ID eines eigenen Kindes",
+        ),
+        (
+            serde_json::json!(" "),
+            "continue_from: erwartet die ID eines eigenen Kindes",
+        ),
+    ] {
+        let (_, result) = delegate_once(
+            &spawner,
+            AGENTS_DELEGATE_TOOL,
+            serde_json::json!({
+                "continue_from": value, "role": "orchestrator", "task": "rust modul",
+            }),
+        )
+        .await?;
+        let message = refused(&spawner, result)?;
+        assert!(message.starts_with(expected), "{message}");
+    }
+    let (_, result) = delegate_once(
+        &spawner,
+        "transfer_to_root-orchestrator",
+        serde_json::json!({ "continue_from": foreign.as_str(), "task": "rust modul" }),
+    )
+    .await?;
+    let message = refused(&spawner, result)?;
+    assert!(message.contains("nichts gestartet"), "{message}");
+
+    // Auch eine bestätigte Fortsetzung startet kein ungeeignetes Ziel.
+    spawner.block("root-orchestrator", "permission ReadWorkspace is not held");
+    let (_, result) = delegate_once(
+        &spawner,
+        AGENTS_DELEGATE_TOOL,
+        serde_json::json!({ "continue_from": finished.as_str(), "task": "weiter" }),
+    )
+    .await?;
+    let message = refused(&spawner, result)?;
+    assert!(
+        message.contains("permission ReadWorkspace is not held"),
+        "{message}"
+    );
+    Ok(())
+}
+
+/// Auswahlfelder des Modells erreichen weder Auftrag noch Kontext; ein
+/// gefälschter Datensatz wird ungelesen verworfen.
+#[tokio::test]
+async fn forged_selection_fields_never_reach_the_child() -> TestResult {
+    let spawner = CatalogSpawner::new(selection_catalog());
+    let forged = serde_json::json!({ "agent": "gefaelscht", "reason": "named" });
+    for (tool, agent) in [
+        ("transfer_to_uia-worker", "root-orchestrator"),
+        (AGENTS_DELEGATE_TOOL, "uia-worker"),
+    ] {
+        let (id, result) = delegate_once(
+            &spawner,
+            tool,
+            serde_json::json!({
+                "task": "aufräumen",
+                "agent": agent,
+                "role": "orchestrator",
+                "task_kind": "gefaelscht",
+                "selection": forged,
+            }),
+        )
+        .await?;
+        let (role, input, record) = started(&spawner, &id, &result)?;
+        assert_eq!(role, "uia-worker", "{tool}");
+        assert_eq!(record.task_kind, None, "{tool}");
+        assert_eq!(input.instructions.as_deref(), Some("aufräumen"));
+        assert_eq!(
+            input.context,
+            serde_json::json!({ "task": "aufräumen", "selection": record })
+        );
+
+        // Ohne Auftragsfeld bliebe nur der Kontext als Auftrag des Kindes:
+        // der Datensatz darf dort nicht stehen.
+        let (id, result) = delegate_once(
+            &spawner,
+            tool,
+            serde_json::json!({ "agent": agent, "selection": forged }),
+        )
+        .await?;
+        let (_, input, _) = started(&spawner, &id, &result)?;
+        assert_eq!(input.instructions, None, "{tool}");
+        assert_eq!(input.context, serde_json::json!({}), "{tool}");
+    }
+    Ok(())
+}
+
+/// Nach einer Freigabe gilt dieselbe Auswahl; ein währenddessen ungeeignet
+/// gewordenes Ziel nennt seinen Grund, statt zu starten.
+#[tokio::test]
+async fn an_approved_delegation_carries_the_same_selection() -> TestResult {
+    for blocked in [false, true] {
+        let spawner = CatalogSpawner::new(selection_catalog());
+        let id = ToolCallId::new();
+        let approval = Arc::new(CountingApproval::new(vec![(
+            id.clone(),
+            ApprovalDecision::AskUser(harw_types::ItemId::new()),
+        )]));
+        let mut session = catalog_session_with_approval(Arc::clone(&spawner), Some(approval))?;
+        let store = crate::state_store::InMemoryStateStore::new();
+        let model = RecordingModel::new(vec![
+            response_with(vec![ToolCall {
+                id: id.clone(),
+                name: ToolName::new("transfer_to_coding-orchestrator"),
+                arguments: serde_json::json!({ "task": "rust modul umbauen" }),
+            }]),
+            crate::model::ModelResponse::text("weiter"),
+        ]);
+        let outcome = run_turn(&mut session, &model, &store, TurnInput::user("delegiere"))
+            .await
+            .map_err(ctx("Pause für die Freigabe"))?;
+        assert!(matches!(outcome, TurnOutcome::AwaitingApproval { .. }));
+        assert!(spawner.take_notes().is_empty(), "vor der Freigabe nichts");
+        if blocked {
+            spawner.block("coding-orchestrator", "shell.exec cannot be passed on");
+        }
+        let actor = session
+            .pending_approval()
+            .ok_or(TestError::Missing("pending approval"))?
+            .actor
+            .clone();
+        let outcome = resume_after_approval(
+            &mut session,
+            &model,
+            &store,
+            actor,
+            ApprovalResolution::Approve,
+        )
+        .await
+        .map_err(ctx("freigegebene Delegation"))?;
+        assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+        let result = single_result(&session)?;
+        if blocked {
+            assert!(
+                refused(&spawner, result)?.starts_with(
+                    "Ziel coding-orchestrator ist gerade ungeeignet: shell.exec cannot be \
+                     passed on"
+                )
+            );
+            continue;
+        }
+        let (role, input, record) = started(&spawner, &id, &result)?;
+        assert_eq!(role, "coding-orchestrator");
+        assert_eq!(record.reason, SelectionReason::Named);
+        assert_eq!(input.context["selection"], serde_json::json!(record));
+    }
+    Ok(())
+}
+
+/// Der Katalog nennt Aufgabenarten, Herkunft und ungeeignete Ziele — aber kein
+/// Ziel, das die Aktivierung verbietet.
+#[test]
+fn the_catalog_lists_kinds_origin_and_unsuitable_targets() -> TestResult {
+    let spawner = CatalogSpawner::new(selection_catalog());
+    spawner.block("coding-orchestrator", "shell.exec cannot be passed on");
+    spawner.block("research-orchestrator", "web.fetch cannot be passed on");
+    let mut session = catalog_session(Arc::clone(&spawner))?;
+    session
+        .activation_mut()
+        .disable_tool(ToolName::new("transfer_to_coding-orchestrator"));
+    let targets = session_delegation_targets(&session, false)
+        .ok_or(TestError::Missing("Spawner"))?
+        .map_err(|error| TestError::Unexpected(error.to_string()))?;
+    let ToolCallResult::Success { value } =
+        agents_catalog_result(&targets, &serde_json::json!({ "role": "uia-worker" }))
+    else {
+        return Err(TestError::Unexpected("Katalog-Fehler".to_owned()));
+    };
+    assert_eq!(value["count"], serde_json::json!(1));
+    assert_eq!(value["agents"][0]["kinds"], serde_json::json!(["errand"]));
+    assert_eq!(value["agents"][0]["origin"], serde_json::json!("built-in"));
+    assert_eq!(value["agents"][0]["source"], serde_json::json!("built-in"));
+    assert_eq!(
+        value["unsuitable"],
+        serde_json::json!([{
+            "name": "research-orchestrator",
+            "reason": "web.fetch cannot be passed on",
+        }])
+    );
+    // Auch die Ablehnung verrät über das verbotene Ziel nichts.
+    let call = ToolCall {
+        id: ToolCallId::new(),
+        name: ToolName::new(AGENTS_DELEGATE_TOOL),
+        arguments: serde_json::json!({ "agent": "coding-orchestrator", "task": "x" }),
+    };
+    let (start, result) = delegation_step(&session, &call);
+    assert!(start.is_none());
+    let message = refused(&spawner, result.ok_or(TestError::Missing("Ablehnung"))?)?;
+    assert_eq!(message, "Delegation target is unavailable in this session");
+
+    let plain = harw_extension_api::DelegationTargets::default();
+    let ToolCallResult::Success { value } = agents_catalog_result(&plain, &serde_json::json!({}))
+    else {
+        return Err(TestError::Unexpected("Katalog-Fehler".to_owned()));
+    };
+    assert!(value.get("unsuitable").is_none());
+    Ok(())
+}
+
+/// Mehr als acht Ziele, aber kein Wort der Nachricht trifft eines: der
+/// Kontextblock empfiehlt nichts, statt die ersten Namen zu nennen.
+#[test]
+fn a_large_target_list_without_a_match_recommends_nothing() -> TestResult {
+    let mut catalog = selection_catalog();
+    for index in 0..6 {
+        catalog.push(selectable(&format!("reader-{index}"), "worker", &[], &[]));
+    }
+    let targets = harw_extension_api::DelegationTargets {
+        targets: catalog,
+        ..harw_extension_api::DelegationTargets::default()
+    };
+    let names = targets.names();
+    assert!(names.len() > crate::delegation_visibility::DELEGATE_TOOL_THRESHOLD);
+    let block = |message: &str| {
+        let offered = targets.offers(
+            &wanted_tags(message),
+            crate::delegation_visibility::DELEGATE_TOOL_THRESHOLD,
+        );
+        fragment_body(&names, &offered)
+    };
+    let body = block("Bitte koche Suppe")?;
+    assert!(!body.contains("Empfohlen"), "{body}");
+    assert!(body.contains(&names.join(", ")), "{body}");
+    let body = block("Bitte prüfe die Quellen")?;
+    assert!(
+        body.contains("Empfohlen für diese Aufgabe: research-orchestrator."),
+        "{body}"
     );
     Ok(())
 }
@@ -8604,6 +9336,288 @@ async fn durable_failure_notices_are_opt_in_and_never_store_provider_text() -> T
             assert!(matches!(durable.items(), [TurnItem::UserMessage(_)]));
         }
     }
+    Ok(())
+}
+
+/// Scripted model for refused images: answers turn requests from the script and
+/// records the messages a provider would send. A request without tools is a
+/// summary call of the compaction; it is neither recorded nor scripted.
+struct ImageRefusalModel {
+    script: Mutex<
+        std::collections::VecDeque<Result<crate::model::ModelResponse, crate::model::ModelError>>,
+    >,
+    requests: Mutex<Vec<Vec<crate::history::ModelMessage>>>,
+}
+
+impl ImageRefusalModel {
+    fn new(script: Vec<Result<crate::model::ModelResponse, crate::model::ModelError>>) -> Self {
+        Self {
+            script: Mutex::new(script.into_iter().collect()),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Per turn request: how many images its user messages carry.
+    fn sent_images(&self) -> Vec<usize> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .map(|message| match message {
+                        crate::history::ModelMessage::User { images, .. } => images.len(),
+                        _ => 0,
+                    })
+                    .sum::<usize>()
+            })
+            .collect()
+    }
+}
+
+impl ModelProvider for ImageRefusalModel {
+    fn respond<'a>(&'a self, request: ModelRequest) -> crate::model::ModelFuture<'a> {
+        if request.tools.is_empty() {
+            return Box::pin(async { Ok(crate::model::ModelResponse::text("summary")) });
+        }
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request.history.to_model_messages());
+        let next = self
+            .script
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or_else(|| Ok(crate::model::ModelResponse::text("done")));
+        Box::pin(async move { next })
+    }
+}
+
+/// Fails every write of an error item; otherwise an `InMemoryStateStore`.
+struct ErrorItemFailStore {
+    inner: crate::state_store::InMemoryStateStore,
+}
+
+impl StateStore for ErrorItemFailStore {
+    fn save_turn<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        item: &'a TurnItem,
+    ) -> harw_extension_api::ExtFuture<'a, crate::state_store::StateStoreResult<()>> {
+        if matches!(item, TurnItem::Error(_)) {
+            return Box::pin(async {
+                Err(crate::state_store::StateStoreError::PoisonedMutex {
+                    operation: "test_error_item",
+                })
+            });
+        }
+        self.inner.save_turn(sid, item)
+    }
+
+    fn load_history<'a>(
+        &'a self,
+        sid: &'a SessionId,
+    ) -> harw_extension_api::ExtFuture<
+        'a,
+        crate::state_store::StateStoreResult<crate::history::ConversationHistory>,
+    > {
+        self.inner.load_history(sid)
+    }
+}
+
+const PROVIDER_REASON: &str = "provider secret text";
+
+fn image_turn() -> TestResult<TurnInput> {
+    let media = harw_protocol::MediaRef::new(
+        harw_types::ContentDigest::of(b"refused image"),
+        harw_protocol::ImageFormat::Png,
+        10,
+        4,
+        4,
+    )
+    .map_err(|e| TestError::Unexpected(e.to_string()))?;
+    Ok(TurnInput::user("what is this?").with_images([media]))
+}
+
+fn image_session() -> AgentSession {
+    make_session(
+        StubToolProvider::with_names(&["lookup"]),
+        SessionActivation::new(ToolProfile::Full),
+    )
+}
+
+fn is_image_notice(item: &TurnItem) -> bool {
+    matches!(item, TurnItem::Error(error)
+        if error.message == crate::history::REJECTED_IMAGES_NOTICE && !error.retryable)
+}
+
+#[tokio::test]
+async fn refused_images_store_one_notice_and_do_not_block_the_next_message() -> TestResult {
+    let refusal = || {
+        Err(crate::model::ModelError::RequestFailed(
+            PROVIDER_REASON.to_owned(),
+        ))
+    };
+    let too_long = || {
+        Err(crate::model::ModelError::ContextLength {
+            message: PROVIDER_REASON.to_owned(),
+        })
+    };
+    // The context error may be tried once more after an emergency compaction.
+    for script in [vec![refusal()], vec![too_long(), too_long()]] {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let registry = ExtensionRegistryBuilder::default()
+            .tool_provider(StubToolProvider::with_names(&["lookup"]))
+            .build();
+        let mut session = AgentSession::new(AgentRole::Assistant, None, registry, tx)
+            .with_activation(SessionActivation::new(ToolProfile::Full));
+        let store = crate::state_store::InMemoryStateStore::new();
+        let single_attempt = script.len() == 1;
+        let refusing = ImageRefusalModel::new(script);
+        let result = run_turn(&mut session, &refusing, &store, image_turn()?).await;
+        let Err(CoreError::Model(error)) = result else {
+            return Err(TestError::Unexpected(format!("{result:?}")));
+        };
+        if single_attempt {
+            assert!(matches!(
+                &error,
+                crate::model::ModelError::RequestFailed(reason) if reason == PROVIDER_REASON
+            ));
+            assert_eq!(refusing.sent_images(), vec![1]);
+        } else {
+            assert!(matches!(
+                &error,
+                crate::model::ModelError::ContextLength { .. }
+            ));
+        }
+        assert!(matches!(
+            session.state(),
+            crate::session::SessionState::Idle
+        ));
+        // The live event keeps the provider's reason, the transcript does not.
+        assert!(drain_turn_events(&mut rx).iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnFailed { reason, .. } if reason.contains(PROVIDER_REASON)
+        )));
+        let durable = store
+            .load_history(session.id())
+            .await
+            .map_err(ctx("reload refused turn"))?;
+        let [TurnItem::UserMessage(_), stored] = durable.items() else {
+            return Err(TestError::Unexpected(format!("{:?}", durable.items())));
+        };
+        assert!(is_image_notice(stored), "{stored:?}");
+        assert!(!serde_json::to_string(session.history())?.contains(PROVIDER_REASON));
+
+        let answering = ImageRefusalModel::new(Vec::new());
+        let outcome = run_turn(
+            &mut session,
+            &answering,
+            &store,
+            TurnInput::user("then without the picture"),
+        )
+        .await
+        .map_err(ctx("the next message is answered"))?;
+        assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+        assert_eq!(answering.sent_images(), vec![0]);
+        let durable = store
+            .load_history(session.id())
+            .await
+            .map_err(ctx("reload answered turn"))?;
+        assert_eq!(
+            durable
+                .items()
+                .iter()
+                .filter(|item| is_image_notice(item))
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn images_stay_after_a_tool_round_and_after_a_timeout() -> TestResult {
+    let after_tool_round = vec![
+        Ok(response_with(vec![call(&ToolCallId::new(), "lookup")])),
+        Err(crate::model::ModelError::RequestFailed(
+            PROVIDER_REASON.to_owned(),
+        )),
+    ];
+    let timeout = vec![Err(crate::model::ModelError::Timeout {
+        message: "deadline exceeded".to_owned(),
+    })];
+    for script in [after_tool_round, timeout] {
+        let mut session = image_session();
+        let store = crate::state_store::InMemoryStateStore::new();
+        let failing = ImageRefusalModel::new(script);
+        let result = run_turn(&mut session, &failing, &store, image_turn()?).await;
+        assert!(matches!(result, Err(CoreError::Model(_))), "{result:?}");
+        assert!(!session.history().items().iter().any(is_image_notice));
+
+        let answering = ImageRefusalModel::new(Vec::new());
+        run_turn(
+            &mut session,
+            &answering,
+            &store,
+            TurnInput::user("try again"),
+        )
+        .await
+        .map_err(ctx("the next message is answered"))?;
+        assert_eq!(answering.sent_images(), vec![1]);
+        let durable = store
+            .load_history(session.id())
+            .await
+            .map_err(ctx("reload turns"))?;
+        assert!(!durable.items().iter().any(is_image_notice));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_message_without_images_stores_no_notice() -> TestResult {
+    let mut session = image_session();
+    let store = crate::state_store::InMemoryStateStore::new();
+    let model = ImageRefusalModel::new(vec![Err(crate::model::ModelError::RequestFailed(
+        PROVIDER_REASON.to_owned(),
+    ))]);
+    let result = run_turn(&mut session, &model, &store, TurnInput::user("hello")).await;
+    assert!(matches!(
+        result,
+        Err(CoreError::Model(crate::model::ModelError::RequestFailed(_)))
+    ));
+    let durable = store
+        .load_history(session.id())
+        .await
+        .map_err(ctx("reload failed turn"))?;
+    assert!(matches!(durable.items(), [TurnItem::UserMessage(_)]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_notice_write_does_not_hide_the_refusal() -> TestResult {
+    let mut session = image_session();
+    let store = ErrorItemFailStore {
+        inner: crate::state_store::InMemoryStateStore::new(),
+    };
+    let model = ImageRefusalModel::new(vec![Err(crate::model::ModelError::RequestFailed(
+        PROVIDER_REASON.to_owned(),
+    ))]);
+    let result = run_turn(&mut session, &model, &store, image_turn()?).await;
+    assert!(
+        matches!(
+            &result,
+            Err(CoreError::Model(crate::model::ModelError::RequestFailed(reason)))
+                if reason == PROVIDER_REASON
+        ),
+        "{result:?}"
+    );
+    assert!(matches!(
+        session.state(),
+        crate::session::SessionState::Idle
+    ));
     Ok(())
 }
 
@@ -10067,7 +11081,12 @@ fn large_target_lists_render_offers_without_hiding_delegate_names() -> TestResul
 
     // Darstellung, nicht Sichtbarkeit: das Werkzeugschema nennt weiter
     // jeden Namen, also bleibt jedes Ziel aufrufbar.
-    let ToolSpec::Function(function) = agents_delegate_tool_spec(&names);
+    let infos: Vec<DelegationTargetInfo> = names
+        .iter()
+        .map(|name| DelegationTargetInfo::named(name.clone()))
+        .collect();
+    let ToolSpec::Function(function) =
+        agents_delegate_tool_spec(&infos.iter().collect::<Vec<_>>());
     let enum_values = function
         .parameters
         .properties
@@ -10135,4 +11154,772 @@ fn wanted_tags_are_lowercase_and_capped() {
     let expected: BTreeSet<String> = ["plan", "test"].iter().map(|t| (*t).to_owned()).collect();
     assert_eq!(tags, expected);
     assert!(wanted_tags("").is_empty());
+}
+
+// ------------------------------------------------------------------
+// Verdichtung: richtiges Modell und Fenster, Abbruch, sofort verdichten
+// ------------------------------------------------------------------
+
+/// Ein aufgezeichneter Modellaufruf des [`CompactionProbe`].
+#[derive(Clone, Debug)]
+struct ProbeCall {
+    /// [`crate::model::is_compaction_call`] beim Betreten von `respond`.
+    summary: bool,
+    /// [`crate::model::current_session_id`] beim Betreten von `respond`.
+    session: Option<SessionId>,
+    tools: usize,
+    bytes: u64,
+    max_output_tokens: Option<u32>,
+}
+
+/// Modell-Double, das Zusammenfassungen allein an der Verdichtungs-Markierung
+/// erkennt. Sie bekommen eine kurze Antwort, oder hängen mit
+/// `block_summaries` endlos (`summary_started` feuert vorher). Alle anderen
+/// Aufrufe bedient das Skript (leer ⇒ Text „fertig").
+struct CompactionProbe {
+    script: Mutex<
+        std::collections::VecDeque<Result<crate::model::ModelResponse, crate::model::ModelError>>,
+    >,
+    calls: Mutex<Vec<ProbeCall>>,
+    limits: Option<crate::model::ActiveModelLimits>,
+    block_summaries: bool,
+    summary_started: tokio::sync::Notify,
+}
+
+impl CompactionProbe {
+    fn new(script: Vec<Result<crate::model::ModelResponse, crate::model::ModelError>>) -> Self {
+        Self {
+            script: Mutex::new(script.into_iter().collect()),
+            calls: Mutex::new(Vec::new()),
+            limits: None,
+            block_summaries: false,
+            summary_started: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn with_window(mut self, window_tokens: Option<u64>) -> Self {
+        self.limits = window_tokens.map(|window_tokens| crate::model::ActiveModelLimits {
+            window_tokens,
+            max_output_tokens: None,
+            thinking: false,
+        });
+        self
+    }
+
+    fn blocking_summaries(mut self) -> Self {
+        self.block_summaries = true;
+        self
+    }
+
+    fn calls(&self) -> Vec<ProbeCall> {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Prüft Reihenfolge und Art der Aufrufe (`true` = Zusammenfassung) und
+    /// dass jeder im Scope von `session` lief.
+    fn assert_calls(&self, session: &AgentSession, expected: &[bool], path: &str) {
+        let calls = self.calls();
+        assert_eq!(
+            calls.iter().map(|call| call.summary).collect::<Vec<_>>(),
+            expected,
+            "{path}: {calls:?}"
+        );
+        for call in &calls {
+            assert_eq!(call.session.as_ref(), Some(session.id()), "{path}");
+            assert_eq!(call.summary, call.tools == 0, "{path}: {call:?}");
+        }
+    }
+}
+
+impl ModelProvider for CompactionProbe {
+    fn respond<'a>(&'a self, request: ModelRequest) -> crate::model::ModelFuture<'a> {
+        let summary = crate::model::is_compaction_call();
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(ProbeCall {
+                summary,
+                session: crate::model::current_session_id(),
+                tools: request.tools.len(),
+                bytes: crate::context_budget::estimate_request_bytes(&request),
+                max_output_tokens: request.max_output_tokens,
+            });
+        if summary {
+            self.summary_started.notify_one();
+            if self.block_summaries {
+                return Box::pin(std::future::pending());
+            }
+            return Box::pin(async { Ok(crate::model::ModelResponse::text("Arbeitsstand")) });
+        }
+        let next = self
+            .script
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or_else(|| Ok(crate::model::ModelResponse::text("fertig")));
+        Box::pin(async move { next })
+    }
+
+    fn active_model_limits(&self, _session: &SessionId) -> Option<crate::model::ActiveModelLimits> {
+        self.limits
+    }
+}
+
+/// Zwölf ältere Turns mit je 20 KB Antworttext (rund 80 000 Tokens), die nur
+/// eine Zusammenfassung verkleinern kann.
+fn push_long_talk(history: &mut crate::history::ConversationHistory) {
+    for i in 0..12 {
+        history.push_user_text(format!("frage {i}"));
+        history.push_assistant_text(format!("antwort {i} {}", "x".repeat(20_000)), None);
+    }
+}
+
+fn talk_session(
+    policy: Option<crate::auto_compact::AutoCompactPolicy>,
+) -> TestResult<(AgentSession, mpsc::UnboundedReceiver<TurnEvent>)> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut session = make_session(
+        StubToolProvider::with_names(&["lookup"]),
+        SessionActivation::new(ToolProfile::Full),
+    )
+    .with_spawn_context(test_spawn_context()?)
+    .with_auto_compact(policy)
+    .with_turn_event_sink(tx);
+    push_long_talk(session.history_mut());
+    Ok((session, rx))
+}
+
+fn talk_policy() -> crate::auto_compact::AutoCompactPolicy {
+    crate::auto_compact::AutoCompactPolicy::for_context_window(200_000)
+}
+
+/// Meldet eine Prompt-Belegung über der Schwelle von [`talk_policy`].
+fn heavy(mut response: crate::model::ModelResponse) -> crate::model::ModelResponse {
+    response.usage.input_tokens = 190_000;
+    response
+}
+
+fn compactions(events: &[TurnEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, TurnEvent::CompactionApplied { .. }))
+        .count()
+}
+
+fn aborts(events: &[TurnEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, TurnEvent::TurnAborted { .. }))
+        .count()
+}
+
+#[tokio::test]
+async fn a_smaller_reported_window_compacts_before_the_first_send() -> TestResult {
+    let (mut session, _events) = talk_session(Some(talk_policy()))?;
+    let store = crate::state_store::InMemoryStateStore::new();
+    let model = CompactionProbe::new(Vec::new()).with_window(Some(16_384));
+
+    let outcome = run_turn(&mut session, &model, &store, TurnInput::user("weiter"))
+        .await
+        .map_err(ctx("der Turn läuft im kleinen Fenster durch"))?;
+
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    model.assert_calls(&session, &[true, false], "erster Turn");
+    let calls = model.calls();
+    assert_eq!(calls[0].max_output_tokens, Some(2_048));
+    assert_eq!(calls[1].max_output_tokens, Some(2_457));
+    assert!(calls[1].bytes < 3 * 16_384, "{calls:?}");
+    assert_eq!(
+        session
+            .auto_compact()
+            .map(crate::auto_compact::AutoCompactPolicy::context_window_tokens),
+        Some(16_384)
+    );
+    assert!(!session.pending_compaction());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_smaller_reported_window_also_compacts_after_an_approval() -> TestResult {
+    let (mut session, _events) = talk_session(Some(talk_policy()))?;
+    let store = crate::state_store::InMemoryStateStore::new();
+    let model = CompactionProbe::new(Vec::new()).with_window(Some(16_384));
+    let call_id = ToolCallId::new();
+    session.try_start_turn().map_err(ctx("test turn starts"))?;
+    session.history_mut().push_user_text("weiter");
+    session
+        .history_mut()
+        .push_tool_call(call_id.clone(), "lookup", serde_json::json!({}));
+    let actor = ApprovalActor::Operator {
+        id: "test-operator".to_owned(),
+    };
+    session
+        .begin_approval(
+            ToolCall {
+                id: call_id,
+                name: ToolName::new("lookup"),
+                arguments: serde_json::json!({}),
+            },
+            harw_types::ItemId::new(),
+            actor.clone(),
+            jiff::Timestamp::now(),
+        )
+        .map_err(ctx("pause for approval"))?;
+    session.set_active_turn_control(TurnControl::new());
+
+    let outcome = resume_after_approval(
+        &mut session,
+        &model,
+        &store,
+        actor,
+        ApprovalResolution::Approve,
+    )
+    .await
+    .map_err(ctx("der fortgesetzte Turn läuft durch"))?;
+
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    model.assert_calls(&session, &[true, false], "nach der Freigabe");
+    assert!(model.calls()[1].bytes < 3 * 16_384);
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_compaction_path_runs_in_the_session_scope_with_the_marker() -> TestResult {
+    let store = crate::state_store::InMemoryStateStore::new();
+
+    let (mut session, _events) = talk_session(Some(talk_policy()))?;
+    let model = CompactionProbe::new(Vec::new());
+    let usage = harw_types::TokenUsage {
+        input_tokens: 190_000,
+        ..harw_types::TokenUsage::default()
+    };
+    maybe_compact(&mut session, &model, &store, &usage, 0, false, &mut None).await;
+    model.assert_calls(&session, &[true], "regulär");
+
+    let (mut session, _events) = talk_session(Some(talk_policy()))?;
+    let model = CompactionProbe::new(Vec::new());
+    run_budget_compaction(
+        &mut session,
+        &model,
+        &store,
+        10_000,
+        0,
+        crate::auto_compact::CompactDecision::Emergency,
+    )
+    .await
+    .ok_or(TestError::Missing("Budget-Verdichtung"))?;
+    model.assert_calls(&session, &[true], "Budget");
+
+    let cases = [
+        (
+            "Turn-Start",
+            talk_policy().with_turn_start_target(Some(1_000)),
+            Vec::new(),
+            vec![true, false],
+        ),
+        (
+            "Kontextüberschreitung",
+            talk_policy(),
+            vec![Err(crate::model::ModelError::ContextLength {
+                message: "prompt is too long".to_owned(),
+            })],
+            vec![false, true, false],
+        ),
+        (
+            "nach dem Turn",
+            talk_policy(),
+            vec![Ok(heavy(crate::model::ModelResponse::text("fertig")))],
+            vec![false, true],
+        ),
+    ];
+    for (path, policy, script, expected) in cases {
+        let (mut session, mut events) = talk_session(Some(policy))?;
+        let model = CompactionProbe::new(script);
+        let outcome = run_turn(&mut session, &model, &store, TurnInput::user("weiter"))
+            .await
+            .map_err(ctx("der Turn läuft durch"))?;
+        assert!(
+            matches!(outcome, TurnOutcome::Completed),
+            "{path}: {outcome:?}"
+        );
+        model.assert_calls(&session, &expected, path);
+        assert_eq!(compactions(&drain_turn_events(&mut events)), 1, "{path}");
+    }
+    Ok(())
+}
+
+/// Startet einen Turn und bricht ihn ab, sobald eine Zusammenfassung läuft.
+async fn run_cancelled_in_summary(
+    session: &mut AgentSession,
+    model: &CompactionProbe,
+    store: &dyn StateStore,
+) -> TestResult<TurnOutcome> {
+    let control = TurnControl::new();
+    let cancel = control.cancel_token().clone();
+    let run = run_turn(
+        session,
+        model,
+        store,
+        TurnInput::user("weiter").with_control(control),
+    );
+    let canceller = async {
+        model.summary_started.notified().await;
+        cancel.cancel(CancelReason::User);
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(run, canceller)
+    })
+    .await
+    .map_err(ctx("der Abbruch muss die hängende Zusammenfassung beenden"))?;
+    outcome.map_err(ctx("ein Abbruch endet sauber, nicht als Err"))
+}
+
+#[tokio::test]
+async fn cancelling_a_compaction_ends_the_turn_with_an_unchanged_history() -> TestResult {
+    let cases = [
+        (
+            "Turn-Start",
+            talk_policy().with_turn_start_target(Some(1_000)),
+            None,
+            Vec::new(),
+            vec![true],
+        ),
+        (
+            "vor dem Senden",
+            talk_policy(),
+            Some(16_384),
+            Vec::new(),
+            vec![true],
+        ),
+        (
+            "zwischen den Runden",
+            talk_policy(),
+            None,
+            vec![Ok(heavy(distinct_lookup(0)))],
+            vec![false, true],
+        ),
+        (
+            "nach einem Kontextfehler",
+            talk_policy(),
+            None,
+            vec![Err(crate::model::ModelError::ContextLength {
+                message: "prompt is too long".to_owned(),
+            })],
+            vec![false, true],
+        ),
+        (
+            "nach einem Kontext-Stop-Grund",
+            talk_policy(),
+            None,
+            vec![Ok(crate::model::ModelResponse {
+                stop: crate::model::StopReason::ContextWindowExceeded,
+                ..crate::model::ModelResponse::text("verworfener Teiltext")
+            })],
+            vec![false, true],
+        ),
+    ];
+    for (path, policy, window, script, expected) in cases {
+        let (mut session, mut events) = talk_session(Some(policy))?;
+        let store = crate::state_store::InMemoryStateStore::new();
+        let before = session.history().items().to_vec();
+        let model = CompactionProbe::new(script)
+            .with_window(window)
+            .blocking_summaries();
+
+        let outcome = run_cancelled_in_summary(&mut session, &model, &store).await?;
+
+        assert!(
+            matches!(
+                outcome,
+                TurnOutcome::Cancelled {
+                    reason: CancelReason::User
+                }
+            ),
+            "{path}: {outcome:?}"
+        );
+        assert!(
+            matches!(session.state(), crate::session::SessionState::Idle),
+            "{path}"
+        );
+        model.assert_calls(&session, &expected, path);
+        let items = session.history().items();
+        assert!(items.len() > before.len(), "{path}");
+        assert_eq!(
+            serde_json::to_string(&items[..before.len()])?,
+            serde_json::to_string(&before)?,
+            "{path}: der ältere Verlauf bleibt unverändert"
+        );
+        assert!(
+            !serde_json::to_string(items)?.contains("verworfener Teiltext"),
+            "{path}"
+        );
+        // Nur die neuen Items wurden angehängt, kein Verlauf ersetzt.
+        let durable = store
+            .load_history(session.id())
+            .await
+            .map_err(ctx("reload cancelled turn"))?;
+        assert_eq!(
+            serde_json::to_string(durable.items())?,
+            serde_json::to_string(&items[before.len()..])?,
+            "{path}"
+        );
+        let events = drain_turn_events(&mut events);
+        assert_eq!(compactions(&events), 0, "{path}");
+        assert_eq!(aborts(&events), 1, "{path}");
+        assert_eq!(session.pending_compaction(), window.is_some(), "{path}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_the_trailing_compaction_keeps_the_turn_completed() -> TestResult {
+    let (mut session, mut events) = talk_session(Some(talk_policy()))?;
+    let store = crate::state_store::InMemoryStateStore::new();
+    let before = session.history().len();
+    let model = CompactionProbe::new(vec![Ok(heavy(crate::model::ModelResponse::text("fertig")))])
+        .blocking_summaries();
+
+    let outcome = run_cancelled_in_summary(&mut session, &model, &store).await?;
+
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    model.assert_calls(&session, &[false, true], "nach dem Turn");
+    assert_eq!(
+        session.history().len(),
+        before + 2,
+        "nur Frage und Antwort kommen hinzu"
+    );
+    let events = drain_turn_events(&mut events);
+    assert_eq!(aborts(&events), 0);
+    assert_eq!(compactions(&events), 0);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, TurnEvent::TurnCompleted { .. }))
+            .count(),
+        1
+    );
+    assert!(matches!(
+        session.state(),
+        crate::session::SessionState::Idle
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_live_assistant_item_carries_the_stored_id() -> TestResult {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut session = make_session(
+        StubToolProvider::with_names(&["lookup"]),
+        SessionActivation::new(ToolProfile::Full),
+    )
+    .with_spawn_context(test_spawn_context()?)
+    .with_turn_event_sink(tx);
+    let store = crate::state_store::InMemoryStateStore::new();
+    let model = ScriptedModel::new(vec![
+        crate::model::ModelResponse {
+            message: Some("ich sehe nach".to_owned()),
+            ..distinct_lookup(0)
+        },
+        crate::model::ModelResponse::text("gefunden"),
+    ]);
+    let outcome = run_turn(&mut session, &model, &store, TurnInput::user("such"))
+        .await
+        .map_err(ctx("der Turn läuft durch"))?;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+
+    let assistant = |item: &TurnItem| match item {
+        TurnItem::AssistantMessage(message) => Some((message.id.clone(), message.phase)),
+        _ => None,
+    };
+    let live: Vec<_> = drain_turn_events(&mut rx)
+        .iter()
+        .filter_map(|event| match event {
+            TurnEvent::ItemAdded { item, .. } => assistant(item),
+            _ => None,
+        })
+        .collect();
+    let durable = store
+        .load_history(session.id())
+        .await
+        .map_err(ctx("reload transcript"))?;
+    let stored: Vec<_> = durable.items().iter().filter_map(assistant).collect();
+    assert_eq!(live, stored);
+    assert_eq!(
+        live.iter().map(|(_, phase)| *phase).collect::<Vec<_>>(),
+        vec![
+            Some(harw_types::MessagePhase::Commentary),
+            Some(harw_types::MessagePhase::FinalAnswer),
+        ]
+    );
+    Ok(())
+}
+
+/// Store für [`compact_session_now`]: prüft beim Speichern, dass noch nichts
+/// gemeldet wurde, und kann das Speichern scheitern lassen.
+struct CompactNowStore {
+    inner: crate::state_store::InMemoryStateStore,
+    fail: bool,
+    events: Mutex<mpsc::UnboundedReceiver<TurnEvent>>,
+    observer: Arc<RecordingCompactionObserver>,
+    saves: AtomicUsize,
+    announced_early: AtomicBool,
+}
+
+impl CompactNowStore {
+    fn events(&self) -> Vec<TurnEvent> {
+        drain_turn_events(
+            &mut self
+                .events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn observed(&self) -> Option<crate::compaction::CompactionOutcome> {
+        self.observer
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl StateStore for CompactNowStore {
+    fn save_turn<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        item: &'a TurnItem,
+    ) -> harw_extension_api::ExtFuture<'a, crate::state_store::StateStoreResult<()>> {
+        self.inner.save_turn(sid, item)
+    }
+
+    fn load_history<'a>(
+        &'a self,
+        sid: &'a SessionId,
+    ) -> harw_extension_api::ExtFuture<
+        'a,
+        crate::state_store::StateStoreResult<crate::history::ConversationHistory>,
+    > {
+        self.inner.load_history(sid)
+    }
+
+    fn save_history<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        history: &'a crate::history::ConversationHistory,
+    ) -> harw_extension_api::ExtFuture<'a, crate::state_store::StateStoreResult<()>> {
+        self.saves.fetch_add(1, Ordering::SeqCst);
+        if !self.events().is_empty() || self.observed().is_some() {
+            self.announced_early.store(true, Ordering::SeqCst);
+        }
+        if self.fail {
+            return Box::pin(async {
+                Err(crate::state_store::StateStoreError::PoisonedMutex {
+                    operation: "test_save_history",
+                })
+            });
+        }
+        self.inner.save_history(sid, history)
+    }
+}
+
+/// Session mit langem Verlauf samt Store, der ihre Meldungen beobachtet.
+fn compact_now_setup(
+    policy: Option<crate::auto_compact::AutoCompactPolicy>,
+    fail: bool,
+) -> TestResult<(AgentSession, CompactNowStore)> {
+    let (session, events) = talk_session(policy)?;
+    let observer = RecordingCompactionObserver::new();
+    let session = session.with_compaction_observer(Some(observer.clone()));
+    Ok((
+        session,
+        CompactNowStore {
+            inner: crate::state_store::InMemoryStateStore::new(),
+            fail,
+            events: Mutex::new(events),
+            observer,
+            saves: AtomicUsize::new(0),
+            announced_early: AtomicBool::new(false),
+        },
+    ))
+}
+
+#[tokio::test]
+async fn compact_session_now_loads_compacts_saves_and_then_announces() -> TestResult {
+    // Mit Policy (auf das gemeldete Fenster skaliert) und ohne.
+    for policy in [Some(talk_policy()), None] {
+        let (mut session, store) = compact_now_setup(policy, false)?;
+        // Der Verlauf liegt nur im Store.
+        let stored = std::mem::take(session.history_mut());
+        store
+            .inner
+            .save_history(session.id(), &stored)
+            .await
+            .map_err(ctx("seed the stored transcript"))?;
+        let model = CompactionProbe::new(Vec::new()).with_window(Some(16_384));
+
+        let outcome = compact_session_now(&mut session, &model, &store, CancelToken::new())
+            .await
+            .map_err(ctx("manuelle Verdichtung"))?;
+
+        assert!(!outcome.no_op && outcome.summarized, "{outcome:?}");
+        assert!(outcome.tokens_after < outcome.tokens_before);
+        model.assert_calls(&session, &[true], "manuell");
+        assert_eq!(model.calls()[0].max_output_tokens, Some(2_048));
+        assert_eq!(session.auto_compact().is_some(), policy.is_some());
+        assert_eq!(store.saves.load(Ordering::SeqCst), 1);
+        assert!(
+            !store.announced_early.load(Ordering::SeqCst),
+            "Event und Observer kommen erst nach dem Speichern"
+        );
+        let saved = store
+            .load_history(session.id())
+            .await
+            .map_err(ctx("reload compacted transcript"))?;
+        assert_eq!(
+            serde_json::to_string(saved.items())?,
+            serde_json::to_string(session.history().items())?
+        );
+        let events = store.events();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [TurnEvent::CompactionApplied { turn_id: None, reason, items_before: 24, .. }]
+                    if reason == "manual"
+            ),
+            "{events:?}"
+        );
+        assert_eq!(store.observed(), Some(outcome));
+        assert!(matches!(
+            session.state(),
+            crate::session::SessionState::Idle
+        ));
+        assert!(!session.pending_compaction());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_session_now_leaves_a_tiny_history_alone() -> TestResult {
+    for policy in [Some(talk_policy()), None] {
+        let (mut session, store) = compact_now_setup(policy, false)?;
+        let mut tiny = crate::history::ConversationHistory::new();
+        tiny.push_user_text("hallo");
+        tiny.push_assistant_text("hi", None);
+        *session.history_mut() = tiny;
+        let model = CompactionProbe::new(Vec::new());
+
+        let outcome = compact_session_now(&mut session, &model, &store, CancelToken::new())
+            .await
+            .map_err(ctx("ein No-op ist kein Fehler"))?;
+
+        assert!(outcome.no_op, "{outcome:?}");
+        assert!(model.calls().is_empty(), "kein Modellaufruf");
+        assert_eq!(store.saves.load(Ordering::SeqCst), 0);
+        assert!(store.events().is_empty());
+        assert_eq!(session.history().len(), 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_session_now_is_refused_while_a_turn_is_open() -> TestResult {
+    for step in 0..3 {
+        let (mut session, store) = compact_now_setup(Some(talk_policy()), false)?;
+        session.try_start_turn().map_err(ctx("test turn starts"))?;
+        match step {
+            1 => session
+                .begin_approval(
+                    call(&ToolCallId::new(), "lookup"),
+                    harw_types::ItemId::new(),
+                    ApprovalActor::Operator {
+                        id: "test-operator".to_owned(),
+                    },
+                    jiff::Timestamp::now(),
+                )
+                .map_err(ctx("pause for approval"))?,
+            2 => session
+                .begin_handoff(SessionId::new(), ToolCallId::new(), "worker".to_owned())
+                .map_err(ctx("pause for a child"))?,
+            _ => {}
+        }
+        let state = session.state().clone();
+        let before = session.history().len();
+        let model = CompactionProbe::new(Vec::new());
+
+        let result = compact_session_now(&mut session, &model, &store, CancelToken::new()).await;
+
+        assert!(
+            matches!(result, Err(CoreError::TurnRejected(_))),
+            "{state}: {result:?}"
+        );
+        assert_eq!(session.state(), &state);
+        assert_eq!(session.history().len(), before);
+        assert!(model.calls().is_empty());
+        assert_eq!(store.saves.load(Ordering::SeqCst), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_session_now_can_be_cancelled_before_and_during_the_summary() -> TestResult {
+    for already_cancelled in [true, false] {
+        let (mut session, store) = compact_now_setup(Some(talk_policy()), false)?;
+        let before = serde_json::to_string(session.history().items())?;
+        let model = CompactionProbe::new(Vec::new()).blocking_summaries();
+        let cancel = CancelToken::new();
+        if already_cancelled {
+            cancel.cancel(CancelReason::User);
+        }
+
+        let run = compact_session_now(&mut session, &model, &store, cancel.clone());
+        let canceller = async {
+            if !already_cancelled {
+                model.summary_started.notified().await;
+                cancel.cancel(CancelReason::User);
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(run, canceller)
+        })
+        .await
+        .map_err(ctx("der Abbruch beendet die Verdichtung"))?;
+
+        assert!(
+            matches!(
+                result,
+                Err(CoreError::Model(crate::model::ModelError::Cancelled))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(model.calls().len(), usize::from(!already_cancelled));
+        assert_eq!(serde_json::to_string(session.history().items())?, before);
+        assert_eq!(store.saves.load(Ordering::SeqCst), 0);
+        assert!(store.events().is_empty());
+        assert_eq!(store.observed(), None);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_session_now_restores_the_history_when_saving_fails() -> TestResult {
+    let (mut session, store) = compact_now_setup(Some(talk_policy()), true)?;
+    let before = serde_json::to_string(session.history().items())?;
+    let model = CompactionProbe::new(Vec::new());
+
+    let result = compact_session_now(&mut session, &model, &store, CancelToken::new()).await;
+
+    assert!(
+        matches!(&result, Err(CoreError::TurnRejected(reason))
+            if reason.contains("compaction save")),
+        "{result:?}"
+    );
+    assert_eq!(store.saves.load(Ordering::SeqCst), 1);
+    assert_eq!(serde_json::to_string(session.history().items())?, before);
+    assert!(store.events().is_empty(), "kein Event ohne Speichern");
+    assert_eq!(store.observed(), None);
+    Ok(())
 }

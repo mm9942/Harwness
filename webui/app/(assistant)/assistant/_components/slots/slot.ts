@@ -1,0 +1,17 @@
+import type { ComponentType } from "react";
+
+import type { Message, Session } from "@/lib/assistant";
+import type { Run, State } from "../useAssistant";
+
+export type SlotProps = { session: Session; state: State; busy: boolean; run: Run };
+export type MessageProps = SlotProps & { message: Message };
+type Panel = { label: string; View: ComponentType<SlotProps> };
+
+// One mounted function. A slot fills only the places it needs. Nothing of it
+// is shown while the bridge does not offer the function.
+export type Slot = {
+  header?: ComponentType<SlotProps>;
+  message?: ComponentType<MessageProps>;
+  tab?: Panel;
+  section?: Panel;
+};

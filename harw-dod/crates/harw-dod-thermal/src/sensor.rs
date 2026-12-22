@@ -4,11 +4,17 @@
 //! Einheitenumrechnung, Zonenlabel und die Begründung, warum dieser Sensor
 //! `Sensor` von Hand statt über `#[derive(harw_macros::SensorSource)]`
 //! implementiert. Dieses Modul besitzt ausschließlich [`ThermalSensor`] und
-//! die private Lese-/Umrechnungslogik dahinter; kein `std::fs`-Aufruf steht
-//! in dieser Datei — jeder Zugriff läuft über `harw_dod_readfs`
-//! (`parse_i64`, `read_first_line`, `glob::glob`).
+//! die private Lese-/Umrechnungslogik dahinter; jeder Lesezugriff läuft über
+//! `harw_dod_readfs` (`parse_i64`, `read_first_line`, `glob::glob`).
+//!
+//! Eine bewusste Ausnahme: `root_entry_names` listet die Bereichswurzel
+//! selbst über `std::fs::read_dir` auf (nach `ReadScope::resolve`, ohne einen
+//! Eintrag zu öffnen). `glob::glob` überspringt ein unlesbares Verzeichnis
+//! still und verwirft Einträge außerhalb des Bereichs; ein leeres
+//! Glob-Ergebnis belegt deshalb nicht, dass es die Hardware nicht gibt.
 
 use std::borrow::Cow;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use harw_dod_cap::{Bound, Capability, ReadScope, SensorError, SensorHandle};
@@ -21,6 +27,11 @@ use jiff::Timestamp;
 /// volle Muster erst zur Laufzeit zusammengesetzt wird, statt fest verdrahtet
 /// zu sein).
 const ZONE_DIR_GLOB_SUFFIX: &str = "thermal_zone*";
+
+/// Fester Namensanfang jedes Zonenverzeichnisses, passend zu
+/// [`ZONE_DIR_GLOB_SUFFIX`]. Trägt kein Eintrag der vollständig gelisteten
+/// Bereichswurzel ihn, hat dieses Gerät keine Thermalzone.
+const ZONE_NAME_PREFIX: &[u8] = b"thermal_zone";
 
 /// Umrechnungsfaktor sysfs-Millidegree-Celsius → Grad Celsius (siehe
 /// `lib.rs`-Moduldoku, Abschnitt „Einheitenumrechnung").
@@ -165,8 +176,11 @@ impl Sensor for ThermalSensor {
     /// Liest alle sichtbaren Thermalzonen einmal aus.
     ///
     /// # Description
-    /// Ermittelt zuerst die Zonenverzeichnisse unterhalb der ersten
-    /// Bereichswurzel (`thermal_zone*`, siehe [`relative_pattern`] für die
+    /// Listet zuerst die Namen der ersten Bereichswurzel vollständig auf:
+    /// nur daraus folgt, ob dieses Gerät überhaupt eine Thermalzone hat (siehe
+    /// [`root_entry_names`]). Ermittelt danach die Zonenverzeichnisse (die
+    /// Reihenfolge verhindert, dass dazwischen erschienene Hardware als
+    /// abwesend gilt; `thermal_zone*`, siehe [`relative_pattern`] für die
     /// Begründung, warum das Muster zur Laufzeit gebaut wird statt fest
     /// verdrahtet zu sein). Für jede Zone: liest `temp` (Millidegree Celsius)
     /// und rechnet in Grad Celsius um (siehe `lib.rs`-Moduldoku, Abschnitt
@@ -182,12 +196,16 @@ impl Sensor for ThermalSensor {
     /// # Returns
     /// Ein `SensorReading` mit einem `HostSample` je sichtbarer Zone und
     /// keinen Events. Nie leer bei `Ok` — eine leere Zonenmenge ist
-    /// [`SensorError::SourceUnavailable`], kein leeres `Ok`.
+    /// [`SensorError::NotPresent`] oder [`SensorError::SourceUnavailable`],
+    /// kein leeres `Ok`.
     ///
     /// # Errors
-    /// - [`SensorError::SourceUnavailable`]: keine Zonenverzeichnisse
-    ///   sichtbar (leerer Bereich oder ein Host ohne Thermalzonen — aus
-    ///   Sensorsicht ununterscheidbar).
+    /// - [`SensorError::NotPresent`]: die Bereichswurzel wurde vollständig
+    ///   aufgelistet und enthält keine Thermalzone (typisch in einer
+    ///   virtuellen Maschine).
+    /// - [`SensorError::SourceUnavailable`]: die Bereichswurzel fehlt oder ist
+    ///   nicht auflistbar, oder es gibt Zonen, aber keine davon liegt im
+    ///   Lesebereich — kein Beleg für fehlende Hardware.
     /// - [`SensorError::MalformedSource`]: eine sichtbare Zone hat keine
     ///   `temp`-Datei, eine leere `temp`-Datei, oder einen nicht als `i64`
     ///   parsbaren Inhalt. Bricht den gesamten Abruf ab, statt die defekte
@@ -218,6 +236,14 @@ impl Sensor for ThermalSensor {
     /// ```
     fn poll(&self, now: Timestamp) -> Result<SensorReading, SensorError> {
         let scope = self.handle.scope();
+        // Erst die Namen, dann die Suche: eine dazwischen erschienene Zone
+        // wird dann beim nächsten Abruf gefunden, nie als abwesend gemeldet.
+        let has_zone = root_entry_names(scope)?
+            .iter()
+            .any(|name| name.as_encoded_bytes().starts_with(ZONE_NAME_PREFIX));
+        if !has_zone {
+            return Err(SensorError::NotPresent);
+        }
         let zones = zone_dirs(scope)?;
         if zones.is_empty() {
             return Err(SensorError::SourceUnavailable);
@@ -267,6 +293,25 @@ fn relative_pattern(root: &Path, suffix: &str) -> Option<String> {
     } else {
         Some(format!("{relative}/{suffix}"))
     }
+}
+
+// Listet die Eintragsnamen der ersten Bereichswurzel vollständig auf. Nur ein
+// `Ok` hiervon taugt als Beleg, dass ein Gerät fehlt: eine fehlende,
+// unlesbare oder nur teilweise lesbare Wurzel ist `SourceUnavailable`. Kein
+// Eintrag wird geöffnet oder verfolgt.
+fn root_entry_names(scope: &ReadScope) -> Result<Vec<OsString>, SensorError> {
+    let root = scope.roots().next().ok_or(SensorError::SourceUnavailable)?;
+    let dir = scope
+        .resolve(root)
+        .map_err(|_| SensorError::SourceUnavailable)?;
+    std::fs::read_dir(dir)
+        .map_err(|_| SensorError::SourceUnavailable)?
+        .map(|entry| {
+            entry
+                .map(|entry| entry.file_name())
+                .map_err(|_| SensorError::SourceUnavailable)
+        })
+        .collect()
 }
 
 // Findet alle Zonenverzeichnisse innerhalb der ersten Bereichswurzel von
@@ -371,10 +416,10 @@ fn map_readfs_err(err: ReadFsError) -> SensorError {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
-    use harw_dod_cap::{Capability, ReadScope, SensorError, SensorHandle};
-    use harw_dod_signals::Sensor;
+    use harw_dod_cap::{Bound, Capability, ReadScope, SensorError, SensorHandle};
+    use harw_dod_signals::{Sensor, SensorReading};
     use harw_types::SensorId;
     use jiff::Timestamp;
 
@@ -534,8 +579,131 @@ mod tests {
         Ok(())
     }
 
+    /// Legt eine Zone mit `temp`-Wert unter `root` an.
+    fn add_zone(root: &Path, name: &str, temp: &str) -> TestResult {
+        let zone = root.join(name);
+        std::fs::create_dir_all(&zone).map_err(ctx("Zonenverzeichnis"))?;
+        std::fs::write(zone.join("temp"), temp).map_err(ctx("temp schreiben"))
+    }
+
+    /// Ein Gerät wie eine virtuelle Maschine: das Verzeichnis ist lesbar und
+    /// enthält höchstens Kühlgeräte. Später ergänzte Hardware wird gefunden.
+    #[test]
+    fn test_readable_root_without_a_zone_is_not_present_until_hardware_appears() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let sensor = build_sensor(dir.path().to_path_buf());
+        assert!(matches!(
+            sensor.poll(Timestamp::UNIX_EPOCH),
+            Err(SensorError::NotPresent)
+        ));
+
+        for name in ["cooling_device0", "cooling_device1"] {
+            std::fs::create_dir(dir.path().join(name)).map_err(ctx("Kühlgerät"))?;
+        }
+        assert!(matches!(
+            sensor.poll(Timestamp::UNIX_EPOCH),
+            Err(SensorError::NotPresent)
+        ));
+
+        add_zone(dir.path(), "thermal_zone0", "45000\n")?;
+        let reading = sensor
+            .poll(Timestamp::UNIX_EPOCH)
+            .map_err(ctx("die ergänzte Zone muss lesbar sein"))?;
+        assert_eq!(reading.samples.len(), 1);
+        Ok(())
+    }
+
+    /// Eine fehlende Wurzel oder eine Datei an ihrer Stelle belegt nichts.
+    #[test]
+    fn test_missing_or_unlistable_root_stays_source_unavailable() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").map_err(ctx("Datei statt Verzeichnis"))?;
+        for root in [dir.path().join("missing"), file] {
+            assert!(matches!(
+                build_sensor(root).poll(Timestamp::UNIX_EPOCH),
+                Err(SensorError::SourceUnavailable)
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unreadable_root_is_not_evidence_of_absence() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let root = dir.path().join("thermal");
+        std::fs::create_dir(&root).map_err(ctx("Wurzel"))?;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000))
+            .map_err(ctx("Rechte entziehen"))?;
+        // Als root bleibt das Verzeichnis trotzdem lesbar.
+        let still_readable = std::fs::read_dir(&root).is_ok();
+        let result = build_sensor(root.clone()).poll(Timestamp::UNIX_EPOCH);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .map_err(ctx("Rechte zurückgeben"))?;
+        if !still_readable {
+            assert!(matches!(result, Err(SensorError::SourceUnavailable)));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_zone_pointing_outside_the_scope_stays_source_unavailable() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let class = dir.path().join("class");
+        std::fs::create_dir(&class).map_err(ctx("Klassenverzeichnis"))?;
+        add_zone(dir.path(), "outside", "45000\n")?;
+        std::os::unix::fs::symlink(dir.path().join("outside"), class.join("thermal_zone0"))
+            .map_err(ctx("Symlink nach außen"))?;
+        assert!(matches!(
+            build_sensor(class).poll(Timestamp::UNIX_EPOCH),
+            Err(SensorError::SourceUnavailable)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_zone_without_temp_stays_malformed_source() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        std::fs::create_dir(dir.path().join("thermal_zone0")).map_err(ctx("Zone"))?;
+        assert!(matches!(
+            build_sensor(dir.path().to_path_buf()).poll(Timestamp::UNIX_EPOCH),
+            Err(SensorError::MalformedSource)
+        ));
+        Ok(())
+    }
+
+    /// Hülle nur für `sensor_suite!`: deren Prüfung „Bereichsdichtheit"
+    /// verlangt auf einem leeren Verzeichnis `SourceUnavailable` und kennt
+    /// den belegten Fall `NotPresent` nicht. Alles andere bleibt
+    /// unverändert; `NotPresent` selbst prüfen die Tests oben.
+    #[derive(Debug)]
+    struct SuiteSensor(ThermalSensor);
+
+    impl From<SensorHandle<Bound>> for SuiteSensor {
+        fn from(handle: SensorHandle<Bound>) -> Self {
+            Self(ThermalSensor::from(handle))
+        }
+    }
+
+    impl Sensor for SuiteSensor {
+        fn handle(&self) -> &SensorHandle<Bound> {
+            self.0.handle()
+        }
+
+        fn poll(&self, now: Timestamp) -> Result<SensorReading, SensorError> {
+            match self.0.poll(now) {
+                Err(SensorError::NotPresent) => Err(SensorError::SourceUnavailable),
+                other => other,
+            }
+        }
+    }
+
     harw_dod_fixtures::sensor_suite! {
-        sensor: ThermalSensor,
+        sensor: SuiteSensor,
         capability: Capability::ReadSysfsThermal,
         max_cardinality: 16,
         fixtures: "fixtures",

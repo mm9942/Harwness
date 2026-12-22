@@ -44,4 +44,19 @@
     <string name="harw_onion_recovery_done">Onion route verified at generation %1$s.</string>
     <string name="harw_onion_role_import">Import Onion rollover role</string>
     <string name="harw_onion_role_requires_onion">This enrolled profile requires its managed Onion route.</string>
+    <string name="harw_onion_rotation_title">Onion address rotation</string>
+    <string name="harw_onion_rotation_generation">Last verified address generation: %1$s</string>
+    <string name="harw_onion_rotation_generation_unknown">Last verified address generation: unknown</string>
+    <string name="harw_onion_rotation_checking">Checking the saved address status …</string>
+    <string name="harw_onion_rotation_unknown">The saved address status could not be checked. Harw checks it again after the next connection attempt or when you reopen this screen.</string>
+    <string name="harw_onion_rotation_unmanaged">Not managed: this profile uses a fixed Onion address.</string>
+    <string name="harw_onion_rotation_current">Current: no address change is pending.</string>
+    <string name="harw_onion_rotation_pending">Address change pending. Harw completes it while connected.</string>
+    <string name="harw_onion_rotation_expired">The pending address change expired without a decision. Connect to check for a decision, or recover the Onion route with a file from your operator.</string>
+    <string name="harw_onion_rotation_committed">Address change done. The previous address is being phased out or still awaits the server’s confirmation.</string>
+    <string name="harw_onion_rotation_recovery">Recovery needed: the saved address state could not be verified, or a recovery is unfinished. Connect again or recover the Onion route with a file from your operator.</string>
+    <string name="harw_onion_rotation_channel">Onion address problems</string>
+    <string name="harw_onion_rotation_notice_title">Onion address needs attention</string>
+    <string name="harw_onion_rotation_notice_recovery">The saved address needs recovery. Open the connection settings in Harw.</string>
+    <string name="harw_onion_rotation_notice_expired">A pending address change expired. Open the connection settings in Harw.</string>
 </resources>

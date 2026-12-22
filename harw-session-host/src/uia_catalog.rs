@@ -32,6 +32,9 @@ pub use lifecycle::{LifecycleChange, PersonalUiaLifecycle, PersonalUiaState};
 mod settings;
 pub use settings::PersonalUiaDeviceChoices;
 
+mod work_intake;
+pub use work_intake::PersonalUiaWorkIntake;
+
 const VERSION: u8 = 1;
 const MAX_RECORD_BYTES: usize = 16 * 1024;
 const LOCK_NAME: &str = ".catalog.lock";

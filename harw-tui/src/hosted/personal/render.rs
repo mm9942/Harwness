@@ -1,6 +1,6 @@
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Wrap},
@@ -17,8 +17,54 @@ fn offset(value: usize) -> u16 {
     u16::try_from(value).unwrap_or(u16::MAX)
 }
 
+impl Screen {
+    /// Live line of the followed job. An expired status is never repeated.
+    fn job_line(&self) -> Option<String> {
+        Some(match self.activity.as_ref()? {
+            ActivityUpdate::Checking => {
+                tr("personal.job_reading", "Checking job status…").to_owned()
+            }
+            ActivityUpdate::Status { line, valid_until }
+                if std::time::Instant::now() < *valid_until =>
+            {
+                clean(line)
+            }
+            _ => tr("personal.job_offline", "Job status unavailable · F8 Review").to_owned(),
+        })
+    }
+
+    /// Fixed line under the pane header. It only repeats confirmed state:
+    /// outside a conversation page the followed job is not known here.
+    pub(super) fn activity_line(&self) -> Option<String> {
+        if self.waiting || self.assistant.is_none() {
+            return None;
+        }
+        let line = if let Some(job) = self.job_line() {
+            job
+        } else if !self.view.latest && self.view.submit_review.is_none() {
+            return None;
+        } else if !self.view.status.is_empty() {
+            clean(&self.view.status)
+        } else {
+            tr(
+                "commands.assistant.no_activity",
+                "No followed background job · F8 Activity",
+            )
+            .to_owned()
+        };
+        Some(line.replace('\n', " "))
+    }
+}
+
+#[cfg(test)]
 pub(super) fn draw(frame: &mut Frame<'_>, screen: &mut Screen) {
     let area = frame.area();
+    draw_in(frame, area, screen, false);
+}
+
+/// Draws only inside `area`. `embedded` adds the activity line and names the
+/// keys that close the pane instead of the program.
+pub(super) fn draw_in(frame: &mut Frame<'_>, area: Rect, screen: &mut Screen, embedded: bool) {
     let accent = Style::default()
         .fg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
@@ -43,10 +89,12 @@ pub(super) fn draw(frame: &mut Frame<'_>, screen: &mut Screen) {
     };
     let footer_height = if area.height >= 17 { 3 } else { 1 };
     let status_height = if screen.confirmation.is_some() { 3 } else { 2 };
+    // A very low pane keeps its rows for the conversation.
+    let strip_height = u16::from(embedded && area.height >= 12);
     let boxes = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),
+            Constraint::Length(2 + strip_height),
             Constraint::Min(1),
             Constraint::Length(status_height),
             Constraint::Length(input_height),
@@ -63,8 +111,26 @@ pub(super) fn draw(frame: &mut Frame<'_>, screen: &mut Screen) {
             Line::styled(title, accent),
             Line::styled(clean(&view.subtitle), muted),
         ]),
-        boxes[0],
+        Rect {
+            height: boxes[0].height.min(2),
+            ..boxes[0]
+        },
     );
+    let strip = if strip_height > 0 && boxes[0].height > 2 {
+        screen.activity_line()
+    } else {
+        None
+    };
+    if let Some(line) = &strip {
+        frame.render_widget(
+            Paragraph::new(line.as_str()).style(Style::default().fg(Color::Yellow)),
+            Rect {
+                y: boxes[0].y + 2,
+                height: 1,
+                ..boxes[0]
+            },
+        );
+    }
 
     let width = boxes[1].width.max(1);
     let mut lines = Vec::new();
@@ -126,6 +192,29 @@ pub(super) fn draw(frame: &mut Frame<'_>, screen: &mut Screen) {
     screen.reviewed_end =
         screen.confirmation.is_some() && screen.scroll == screen.maximum && visible > 0;
 
+    // Here Ctrl+Q closes the pane, not the program.
+    let pane_keys = tr(
+        "commands.assistant.compact",
+        "F1 Inbox · F2 Choose · F5 Chat · Ctrl+Q Close",
+    );
+    let shortcuts = if embedded && boxes[4].height == 1 {
+        pane_keys
+    } else if embedded {
+        tr(
+            "commands.assistant.shortcuts",
+            "F1 Inbox · F2 Choose · F3 Model · F4 Access · F5 Chat · F6 Older · F7 Receipt · F8 Job · F9 Persona · F10 Preview · F11 Pause · F12 Clear selection · Ctrl+E Setup · Ctrl+N Notebook · Ctrl+T Schedules · ↑↓ Select · PgUp/PgDn Scroll · Ctrl+Q Close pane",
+        )
+    } else if boxes[4].height == 1 {
+        tr(
+            "personal.compact",
+            "F1 Inbox · F2 Choose · F5 Chat · Ctrl+Q",
+        )
+    } else {
+        tr(
+            "personal.shortcuts",
+            "F1 Inbox · F2 Choose · F3 Model · F4 Access · F5 Chat · F6 Older · F7 Receipt · F8 Job · F9 Persona · F10 Preview · F11 Pause · F12 Clear selection · Ctrl+E Setup · Ctrl+N Notebook · Ctrl+T Schedules · ↑↓ Select · PgUp/PgDn Scroll · Ctrl+Q Quit",
+        )
+    };
     let notice = if screen.confirmation.is_some() {
         if screen.scroll == screen.maximum {
             tr("personal.confirm", "Y Confirm · Esc Cancel").to_owned()
@@ -140,20 +229,24 @@ pub(super) fn draw(frame: &mut Frame<'_>, screen: &mut Screen) {
             "Local path · ← → Type · Enter Draft · Esc Cancel",
         )
         .to_owned()
-    } else if let Some(update) = &screen.activity {
-        match update {
-            ActivityUpdate::Checking => {
-                tr("personal.job_reading", "Checking job status…").to_owned()
-            }
-            ActivityUpdate::Status { line, valid_until }
-                if std::time::Instant::now() < *valid_until =>
-            {
-                clean(line)
-            }
-            _ => tr("personal.job_offline", "Job status unavailable · F8 Review").to_owned(),
-        }
+    } else if strip.is_none()
+        && let Some(job) = screen.job_line()
+    {
+        job
     } else {
-        clean(&view.status)
+        let status = if embedded && screen.failed {
+            pane_keys.to_owned()
+        } else {
+            clean(&view.status)
+        };
+        // Do not print the same short text twice.
+        if (strip.as_ref() == Some(&status) || (embedded && status == shortcuts))
+            && crate::status_line::display_width(&status) <= usize::from(area.width)
+        {
+            String::new()
+        } else {
+            status
+        }
     };
     frame.render_widget(
         Paragraph::new(notice)
@@ -208,17 +301,6 @@ pub(super) fn draw(frame: &mut Frame<'_>, screen: &mut Screen) {
         content.extend(tail.map(|s| Line::raw(s.to_owned())));
         frame.render_widget(paragraph(content).scroll((offset(y), 0)), rect);
     }
-    let shortcuts = if boxes[4].height == 1 {
-        tr(
-            "personal.compact",
-            "F1 Inbox · F2 Choose · F5 Chat · Ctrl+Q",
-        )
-    } else {
-        tr(
-            "personal.shortcuts",
-            "F1 Inbox · F2 Choose · F3 Model · F4 Access · F5 Chat · F6 Older · F7 Receipt · F8 Job · F9 Persona · F10 Preview · F11 Pause · F12 Clear selection · Ctrl+E Setup · Ctrl+N Notebook · Ctrl+T Schedules · ↑↓ Select · PgUp/PgDn Scroll · Ctrl+Q Quit",
-        )
-    };
     frame.render_widget(
         Paragraph::new(shortcuts)
             .style(muted)

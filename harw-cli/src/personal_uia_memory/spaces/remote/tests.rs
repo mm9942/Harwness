@@ -278,5 +278,22 @@ fn only_shared_source_and_non_private_reader_can_activate_and_cli_rejects_partia
         ])
         .is_ok()
     );
+    // The recipient is a foreign host or processor, so an end stays mandatory.
+    for required in [
+        vec!["share", "--space", "shared", "--fact", "label"],
+        vec!["attach", "--alias", "palette"],
+        vec![
+            "ask",
+            "--sources",
+            "a",
+            "--provider-id",
+            "local-gguf",
+            "--model-id",
+            "model",
+        ],
+    ] {
+        assert!(parse(&required).is_err());
+        assert!(parse(&[required.as_slice(), &["--expires-at", expiry.as_str()]].concat()).is_ok());
+    }
     Ok(())
 }

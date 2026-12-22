@@ -1,19 +1,41 @@
 //! The terminal client. No terminal data crosses the session port.
+//!
+//! Every connection counts its age and traffic. A driver that calls
+//! [`TerminalConnection::renew_with`] owns the renewal:
+//!
+//! - At the soft limit [`TerminalRenewal::prepare`] opens and checks a second,
+//!   freshly authenticated socket while the old one stays in service.
+//! - [`TerminalConnection::hand_over`] then detaches on the old socket,
+//!   attaches the exact detached generation on the new one from the next
+//!   output offset, and only then drops the old socket. The host accepts one
+//!   writer at a time, so no other order works.
+//! - At the hard limit the connection ends with [`Disconnect::Renewal`]. A
+//!   pending operation is reported as unknown. Without an owner there is no
+//!   hard limit.
+//!
+//! Input, resize, open and close are never sent a second time, and output that
+//! was already received is not requested again. A host allows four terminal
+//! sockets per device. At that number it refuses the successor, and the old
+//! connection stays in service until its hard limit.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{SinkExt as _, StreamExt as _};
+use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
 use harw_node_transport::UpgradedIo;
 use harw_protocol::terminal::{
     MAX_TERMINAL_BLOCK_BYTES, MAX_TERMINAL_CONTROL_BYTES, TerminalBlock,
     TerminalClientControl as Client, TerminalServerControl as Server, TerminalVersion,
     next_block_offset,
 };
+use harw_session_ws::limits::{RenewalLimits, application_bytes};
 use harw_session_ws::{Message, WebSocketStream};
 use harw_types::NodeId;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{Instant, timeout_at};
+
+use crate::channel_manager::renewal::Renewal;
 
 pub use harw_protocol::terminal::{
     TerminalErrorCode as Refusal, TerminalHandle, TerminalLimits, TerminalProfileInfo,
@@ -21,10 +43,15 @@ pub use harw_protocol::terminal::{
 };
 
 mod cursor;
+mod renewal;
+
+pub use renewal::TerminalRenewal;
 
 const IMMEDIATE_INPUT_BYTES: usize = 512;
 const MAX_IN_FLIGHT_INPUT: usize = 16;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound for output that arrives between the detach request and its reply.
+const MAX_HELD_OUTPUT: usize = 8 * 1024 * 1024;
 
 /// The reason a terminal connection could no longer be driven.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -40,6 +67,8 @@ pub enum Disconnect {
     Denied,
     #[error("terminal service could not confirm the result")]
     Unavailable,
+    #[error("terminal connection reached its planned age or traffic limit")]
+    Renewal,
 }
 
 /// A local rejection, or an end to a terminal connection.
@@ -204,6 +233,12 @@ pub struct TerminalConnection<S = UpgradedIo> {
     attached: Option<Attachment>,
     pending: VecDeque<(Pending, Instant)>,
     partial_input_receipt: Option<PartialInputReceipt>,
+    /// Age since the handshake and traffic of both directions.
+    budget: Arc<Renewal>,
+    /// The hard limit applies only while a driver owns the renewal.
+    limited: bool,
+    /// Events received during a handover, returned before anything newer.
+    held: VecDeque<TerminalEvent>,
     #[cfg(feature = "onion")]
     route: Option<crate::ChannelLiveness>,
     #[cfg(feature = "onion")]
@@ -221,6 +256,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
         authenticated_node: NodeId,
         version: TerminalVersion,
     ) -> Result<Self, TerminalError> {
+        let budget = Arc::new(Renewal::new(RenewalLimits::DEFAULT));
         let message = encode(&Client::Hello {
             feature: version.feature().into(),
         })?;
@@ -246,6 +282,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
                             attached: None,
                             pending: VecDeque::new(),
                             partial_input_receipt: None,
+                            budget,
+                            limited: false,
+                            held: VecDeque::new(),
                             #[cfg(feature = "onion")]
                             route: None,
                             #[cfg(feature = "onion")]
@@ -560,6 +599,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
     /// cancelled while waiting, including by a local keyboard/resize event.
     /// A closed socket with a pending operation always reports an unknown outcome.
     pub async fn next_event(&mut self) -> Result<TerminalEvent, TerminalError> {
+        if let Some(event) = self.held.pop_front() {
+            return Ok(event);
+        }
+        self.receive().await
+    }
+
+    /// Reads from the socket only. It never sends, so it stays cancel-safe.
+    async fn receive(&mut self) -> Result<TerminalEvent, TerminalError> {
+        let budget = Arc::clone(&self.budget);
+        let limited = self.limited;
         loop {
             #[cfg(feature = "onion")]
             if self.route_retired() {
@@ -568,14 +617,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
             let Some(socket) = self.socket.as_mut() else {
                 return Err(self.end(self.disconnect_reason));
             };
-            let message = if let Some((_, deadline)) = self.pending.front() {
-                match timeout_at(*deadline, socket.next()).await {
-                    Ok(message) => message,
-                    Err(_) => return Err(self.end(Disconnect::Timeout)),
-                }
-            } else {
-                socket.next().await
+            let deadline = self.pending.front().map(|(_, deadline)| *deadline);
+            let read = tokio::select! {
+                biased;
+                () = async {
+                    if limited {
+                        budget.expired().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => Err(Disconnect::Renewal),
+                read = async {
+                    match deadline {
+                        Some(deadline) => timeout_at(deadline, socket.next())
+                            .await
+                            .map_err(|_| Disconnect::Timeout),
+                        None => Ok(socket.next().await),
+                    }
+                } => read,
             };
+            let message = match read {
+                Ok(message) => message,
+                Err(reason) => return Err(self.end(reason)),
+            };
+            if let Some(Ok(message)) = &message {
+                budget.record(application_bytes(message));
+            }
             #[cfg(feature = "onion")]
             if self.route_retired() {
                 return Err(self.end(Disconnect::Unavailable));
@@ -642,12 +709,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
         if self.route_retired() {
             return Err(self.end(Disconnect::Unavailable));
         }
+        // This message was not sent. Only earlier pending work is unknown.
+        if self.limited && self.budget.expired().now_or_never().is_some() {
+            return Err(self.end(Disconnect::Renewal));
+        }
         let mut socket = self
             .socket
             .take()
             .ok_or(TerminalError::Disconnected(self.disconnect_reason))?;
         let deadline = Instant::now() + REPLY_TIMEOUT;
         let write_deadline = self.pending.front().map_or(deadline, |(_, oldest)| *oldest);
+        self.budget.record(application_bytes(&message));
         self.pending.push_back((pending, deadline));
         // If a caller drops this future after the send starts, its socket is
         // dropped too. Reusing the sink could flush an ambiguous buffered frame.
@@ -849,6 +921,144 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
         };
         self.pending.pop_front();
         Ok(event)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> TerminalConnection<S> {
+    /// Makes the caller the owner of this attachment's renewal and applies the
+    /// hard limit from now on. `dial` opens a fresh connection to the same
+    /// pinned host with the ordinary authentication and grant checks. After an
+    /// attach to another terminal, call this again for the new attachment.
+    ///
+    /// # Errors
+    /// Nothing is attached, or the attached profile was not offered here.
+    pub fn renew_with<F, Fut, E>(&mut self, dial: F) -> Result<TerminalRenewal<S>, TerminalError>
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<TerminalConnection<S>, E>> + Send + 'static,
+        E: 'static,
+    {
+        let attachment = self.attachment()?;
+        let profile = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == attachment.profile)
+            .ok_or(TerminalError::Invalid)?;
+        let writer = renewal::Writer {
+            node: self.authenticated_node.clone(),
+            version: self.version,
+            max_block_bytes: self.limits.max_block_bytes,
+            profile: profile.clone(),
+            handle: attachment.handle.clone(),
+            request_id: attachment.request_id.clone(),
+        };
+        self.limited = true;
+        Ok(TerminalRenewal::new(dial, Arc::clone(&self.budget), writer))
+    }
+
+    /// Moves the attachment to the prepared successor. `Some` is the new
+    /// generation, and this value then drives the new socket. `None` means that
+    /// nothing moved: keep driving as before, because an operation is pending,
+    /// no successor is ready, or the terminal ended and `next_event` reports it.
+    /// Drop this connection after such a final `State` event, because the answer
+    /// to its detach may still be outstanding.
+    ///
+    /// Await it to its end, outside `select!`. Dropping it midway leaves the
+    /// outcome of the detach unknown. Hold new input until it returns; input,
+    /// resize, open and close are never repeated here. Output received during
+    /// the handover comes first from `next_event`, so none is lost or repeated.
+    ///
+    /// # Errors
+    /// This connection has ended. The terminal normally stays detached on its
+    /// host for its grace period, but the client has not confirmed that. Look
+    /// up its status on a fresh connection before attaching again.
+    pub async fn hand_over(
+        &mut self,
+        renewal: &mut TerminalRenewal<S>,
+    ) -> Result<Option<TerminalSnapshot>, TerminalError> {
+        let Some(attachment) = &self.attached else {
+            return Ok(None);
+        };
+        if !self.pending.is_empty() || self.socket.is_none() {
+            return Ok(None);
+        }
+        let mut offset = attachment.output;
+        let same_writer = attachment.handle == renewal.writer.handle;
+        let Some(mut next) = renewal.next.take() else {
+            return Ok(None);
+        };
+        // An idle successor has nothing to report. Anything it returns now
+        // means that its socket or route ended since the check.
+        if !same_writer || next.receive().now_or_never().is_some() {
+            renewal.budget.failed();
+            return Ok(None);
+        }
+
+        self.begin_detach().await?;
+        let mut held = 0_usize;
+        let detached = loop {
+            let event = self.receive().await?;
+            match event {
+                TerminalEvent::Output(ref block) => {
+                    held = held.saturating_add(block.bytes.len());
+                    offset = block.offset.saturating_add(block.bytes.len() as u64);
+                }
+                TerminalEvent::OutputGap { to, .. } => offset = to,
+                TerminalEvent::State(_) => {
+                    self.held.push_back(event);
+                    return Ok(None);
+                }
+                TerminalEvent::Detached(snapshot) => break snapshot,
+                // The host may already have released the writer.
+                TerminalEvent::Refused(_) => return Err(self.end(Disconnect::Unavailable)),
+                _ => return Err(self.end(Disconnect::Protocol)),
+            }
+            held = held.saturating_add(std::mem::size_of::<TerminalEvent>());
+            if held > MAX_HELD_OUTPUT {
+                return Err(self.end(Disconnect::Protocol));
+            }
+            self.held.push_back(event);
+        };
+        if is_final(detached.state) {
+            // The program ended before the detach. The host has then already
+            // discarded any output that was not sent.
+            if detached.output_end > offset {
+                self.held.push_back(TerminalEvent::OutputGap {
+                    from: offset,
+                    to: detached.output_end,
+                });
+            }
+            self.held.push_back(TerminalEvent::State(detached));
+            return Ok(None);
+        }
+
+        // Exactly one attempt. A lost reply leaves the new generation unknown.
+        let attached = match next.begin_attach(&detached.handle, offset).await {
+            Ok(()) => next.next_event().await,
+            Err(error) => Err(error),
+        };
+        let error = match attached {
+            Ok(TerminalEvent::Attached(snapshot)) if renewal.writer.opened(&snapshot) => {
+                next.limited = true;
+                next.held = std::mem::take(&mut self.held);
+                renewal.budget = Arc::clone(&next.budget);
+                renewal.writer.handle = snapshot.handle.clone();
+                // Only now the old socket is dropped.
+                *self = next;
+                return Ok(Some(snapshot));
+            }
+            Ok(TerminalEvent::Refused(code)) => {
+                self.end(Disconnect::Unavailable);
+                return Err(TerminalError::Refused(code));
+            }
+            Ok(_) => TerminalError::Disconnected(Disconnect::Protocol),
+            Err(error) => error,
+        };
+        self.end(match error {
+            TerminalError::Disconnected(reason) | TerminalError::OutcomeUnknown(reason) => reason,
+            _ => Disconnect::Protocol,
+        });
+        Err(error)
     }
 }
 

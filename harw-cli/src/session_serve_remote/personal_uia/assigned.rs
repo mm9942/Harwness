@@ -69,8 +69,8 @@ impl AssignedRead {
             return Ok(false);
         }
         let active = self.mount.active(host)?;
-        AssignedSource::admitted(&directory, member, |instance| {
-            if !active.contains(instance) || self.discover(instance, member)?.is_none() {
+        AssignedSource::admitted(&directory, member, &active, |instance| {
+            if self.discover(instance, member)?.is_none() {
                 return Ok(None);
             }
             self.catalog.read_for_coordinator(instance)

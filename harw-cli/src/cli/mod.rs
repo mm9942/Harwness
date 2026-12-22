@@ -426,19 +426,30 @@ pub enum Command {
         #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
         config_dir: Option<PathBuf>,
     },
-    /// Sucht nach einer neuen Version und installiert sie (Release, sonst aus den Quellen).
+    /// Sucht im gewählten Kanal nach einer neuen Version und installiert sie.
     ///
-    /// Mit `--check` wird nur geprüft; Exit-Code 10 heißt „neuere Release verfügbar“.
+    /// Der Kanal ist `stable` oder `beta`; `--channel` wechselt ihn dauerhaft.
+    /// Mit `--check` wird nur geprüft; Exit-Code 10 heißt „neuere Version verfügbar“.
+    /// `--rollback` holt die Programme vor dem letzten Update zurück.
     Update {
         /// Nur prüfen und Stand anzeigen, nichts installieren.
-        #[arg(long, conflicts_with_all = ["yes", "dismiss"])]
+        #[arg(long, conflicts_with_all = ["yes", "dismiss", "restart", "rollback"])]
         check: bool,
-        /// Ohne Rückfrage installieren.
+        /// Ohne Rückfrage installieren; startet allein keinen Dienst neu.
         #[arg(long, short = 'y', conflicts_with = "dismiss")]
         yes: bool,
         /// Den Start-Hinweis auf die bekannte neueste Version ausblenden.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["channel", "restart", "rollback"])]
         dismiss: bool,
+        /// Update-Kanal wählen und merken (mit `--check` nur einmalig abfragen).
+        #[arg(long, value_enum, value_name = "KANAL")]
+        channel: Option<crate::update_cmd::ChannelArg>,
+        /// Danach die harw-Dienste neu starten, die noch die alte Version benutzen.
+        #[arg(long)]
+        restart: bool,
+        /// Die Programme vor dem letzten Update als Satz zurückholen.
+        #[arg(long, conflicts_with = "channel")]
+        rollback: bool,
     },
     /// Tailscale: Zustand des eigenen Knotens (Zugang über `harw web --tailnet`).
     Tailscale {
@@ -596,11 +607,39 @@ pub enum SetupAction {
     /// Gibt den redigierten Einrichtungsstand als JSON aus.
     Status,
     /// Zeigt den geplanten Ablauf und die dafür erforderlichen Freigaben.
-    Plan(crate::setup_cmd::PlanArgs),
+    Plan(crate::setup_cmd::PlanCommand),
     /// Setzt die bestätigte Einrichtung am letzten belegten Schritt fort.
     Resume(crate::setup_cmd::ResumeArgs),
     /// Prüft den gespeicherten Stand gegen die lokalen Nachweise.
     Verify(crate::setup_cmd::VerifyArgs),
+    /// Legt für ein Ziel einen Einrichtungsplan an. Genehmigt und ändert keinen Schritt.
+    Start {
+        /// Umfang der gewünschten Einrichtung.
+        #[arg(long, value_enum)]
+        topology: crate::setup_cmd::Topology,
+    },
+    /// Zeigt den Fortschritt des Einrichtungsplans aus Belegen und lokaler Prüfung.
+    Progress {
+        /// Lesbare Tabelle mit denselben Kennungen statt JSON ausgeben.
+        #[arg(long)]
+        text: bool,
+    },
+    /// Nennt den nächsten offenen Schritt und den passenden Befehl.
+    Next,
+    /// Überspringt einen optionalen Schritt. Davon abhängige Schritte entfallen.
+    Skip {
+        /// Zu überspringender Schritt.
+        #[arg(long, value_enum)]
+        step: crate::setup_cmd::StepId,
+    },
+    /// Nimmt einen übersprungenen Schritt wieder in den Plan auf.
+    Unskip {
+        /// Wieder aufzunehmender Schritt.
+        #[arg(long, value_enum)]
+        step: crate::setup_cmd::StepId,
+    },
+    /// Beendet den Einrichtungsplan. Belege und bereits erfolgte Änderungen bleiben.
+    Cancel,
 }
 
 /// Aktionen des `harw tailscale`-Subcommands.

@@ -41,6 +41,13 @@
 //! [`SessionStoreError::LeaseHeld`] fehl, bevor irgendetwas geschrieben wird.
 //! Lock-Reihenfolge: Lease, dann Transcript-Lock. Lesen nimmt keine Lease.
 //!
+//! # Isolierte Teile
+//! Eine an einen Teil gebundene Session liegt unter `<root>/.isolated/<PartId>/`
+//! statt direkt in `root` (siehe [`crate::session_route`]). Jeder Aufruf löst
+//! den Ort neu auf; ein Schreibaufruf gibt das gefundene Verzeichnis an die
+//! Lease weiter. Eine nicht prüfbare Zuordnung ist ein Fehler, nie der
+//! gewöhnliche Ort.
+//!
 //! # Beispiel
 //! ```rust,no_run
 //! use harw_session_store::store::TailRepair;
@@ -67,13 +74,13 @@ use std::path::{Path, PathBuf};
 use fs4::FileExt;
 use harw_fsutil::OpenMode;
 use harw_types::{SessionId, ThreadRef};
-use tempfile::NamedTempFile;
 
 use crate::error::{SessionStoreError, SessionStoreResult};
 use crate::lease::{HolderKind, SessionLease};
 pub use crate::reader::MAX_RECORD_BYTES;
 use crate::reader::TranscriptReader;
 use crate::record::{RecordKind, SessionPurpose, TranscriptRecord};
+use crate::session_route::{shown_path, temp_file_in};
 
 /// A purpose marker is a tiny header; never scan text/history for classification.
 const SESSION_PURPOSE_READ_BYTES: u64 = 4096;
@@ -110,7 +117,7 @@ pub struct CatalogSessionOpening {
 }
 
 /// File extension used for every session transcript.
-const TRANSCRIPT_EXT: &str = "jsonl";
+pub(crate) const TRANSCRIPT_EXT: &str = "jsonl";
 
 /// Historical TUI session IDs persisted before transcript names were restricted.
 const LEGACY_TUI_ID_PREFIX: &str = "local-tui:";
@@ -191,15 +198,16 @@ impl TranscriptStore {
     }
 
     /// Besitz-Sperre für einen Schreibaufruf: das Handle dieses Prozesses,
-    /// sonst ein Short-Take mit [`Self::writer_kind`].
+    /// sonst ein Short-Take mit [`Self::writer_kind`]. `dir` ist das schon
+    /// aufgelöste Verzeichnis des Transcripts.
     ///
     /// # Errors
     /// [`SessionStoreError::LeaseHeld`], wenn ein anderer Prozess die Lease
     /// hält; sonst Fehler von [`SessionLease::acquire`].
-    fn writer_lease(&self, session_id: &SessionId) -> SessionStoreResult<SessionLease> {
-        match SessionLease::held_here(&self.root, session_id) {
+    fn writer_lease(&self, dir: &Path, session_id: &SessionId) -> SessionStoreResult<SessionLease> {
+        match SessionLease::held_in(dir, session_id) {
             Some(lease) => Ok(lease),
-            None => SessionLease::acquire(&self.root, session_id, self.writer_kind),
+            None => SessionLease::acquire_in(dir, session_id, self.writer_kind),
         }
     }
 
@@ -209,10 +217,14 @@ impl TranscriptStore {
         &self.root
     }
 
-    /// Derives the transcript file path for a session (`<root>/<id>.jsonl`).
+    /// Derives the transcript file path for a session: `<root>/<id>.jsonl`, or
+    /// `<root>/.isolated/<PartId>/<id>.jsonl` for a session bound to a part.
+    ///
+    /// # Errors
+    /// [`SessionStoreError::UnsafeTranscriptPath`] for an unsafe id, otherwise
+    /// as [`crate::session_route::session_part`].
     pub fn transcript_path(&self, session_id: &SessionId) -> SessionStoreResult<PathBuf> {
-        Ok(self
-            .root
+        Ok(crate::session_route::session_dir(&self.root, session_id)?
             .join(safe_session_component(session_id)?)
             .with_extension(TRANSCRIPT_EXT))
     }
@@ -304,7 +316,7 @@ impl TranscriptStore {
         let parent = transcript_parent(&path)?;
         std::fs::create_dir_all(parent).map_err(SessionStoreError::Io)?;
         // Lock-Reihenfolge: Lease vor Transcript-Lock; fällt nach dem Unlock.
-        let _lease = self.writer_lease(&record.session_id)?;
+        let _lease = self.writer_lease(parent, &record.session_id)?;
         let lock = lock_transcript(&path, &record.session_id)?;
 
         let write_result = (|| {
@@ -439,7 +451,7 @@ impl TranscriptStore {
             });
         }
         std::fs::create_dir_all(parent)?;
-        let _lease = self.writer_lease(session_id)?;
+        let _lease = self.writer_lease(parent, session_id)?;
         let lock = lock_transcript(&path, session_id)?;
         let written = (|| -> SessionStoreResult<()> {
             match std::fs::symlink_metadata(&path) {
@@ -500,7 +512,7 @@ impl TranscriptStore {
         }
         let parent = transcript_parent(&path)?;
         std::fs::create_dir_all(parent).map_err(SessionStoreError::Io)?;
-        let _lease = self.writer_lease(sid)?;
+        let _lease = self.writer_lease(parent, sid)?;
         let lock = lock_transcript(&path, sid)?;
         let write_result = (|| -> SessionStoreResult<()> {
             reject_symlink(&path, "transcript")?;
@@ -615,7 +627,7 @@ impl TranscriptStore {
             }
             Err(error) => return Err(SessionStoreError::Io(error)),
         }
-        let _lease = self.writer_lease(session_id)?;
+        let _lease = self.writer_lease(transcript_parent(&path)?, session_id)?;
         let lock = lock_transcript(&path, session_id)?;
         let repair_result = (|| -> SessionStoreResult<TailRepair> {
             reject_symlink(&path, "transcript")?;
@@ -670,13 +682,14 @@ impl TranscriptStore {
         }
         let parent = transcript_parent(&path)?;
         std::fs::create_dir_all(parent).map_err(SessionStoreError::Io)?;
-        let _lease = self.writer_lease(session_id)?;
+        let _lease = self.writer_lease(parent, session_id)?;
         let lock = lock_transcript(&path, session_id)?;
 
         let rewrite_result = (|| -> SessionStoreResult<()> {
             reject_symlink(&path, "transcript")?;
-            let mut temp = NamedTempFile::new_in(parent).map_err(SessionStoreError::Io)?;
-            temp.write_all(buf.as_bytes())
+            let mut temp = temp_file_in(parent).map_err(SessionStoreError::Io)?;
+            temp.as_file_mut()
+                .write_all(buf.as_bytes())
                 .map_err(SessionStoreError::Io)?;
             temp.as_file().sync_all().map_err(SessionStoreError::Io)?;
             temp.persist(&path)
@@ -693,6 +706,8 @@ impl TranscriptStore {
     /// (`SessionTranscripts` or `SessionCorruptBackups`); see
     /// [`crate::retention`]. Opt-in: nothing is deleted unless the class
     /// config says `enabled = true` and `mode` is `Apply`.
+    /// Isolated parts are not included; sweep each through its own
+    /// [`crate::session_route::part_sessions_root`].
     ///
     /// # Errors
     /// See [`crate::retention::retention_sweep`].
@@ -998,9 +1013,9 @@ fn repair_open_tail(file: &mut File, path: &Path) -> SessionStoreResult<TailRepa
     file.set_len(keep).map_err(SessionStoreError::Io)?;
     file.sync_all().map_err(SessionStoreError::Io)?;
     tracing::warn!(
-        path = %path.display(),
+        path = %shown_path(path),
         removed_bytes = removed_len,
-        quarantine = %quarantine.display(),
+        quarantine = %shown_path(&quarantine),
         "torn transcript tail repaired under exclusive lock"
     );
     Ok(TailRepair::Repaired {
@@ -1072,13 +1087,15 @@ pub fn persist_noclobber(path: &Path, bytes: &[u8]) -> SessionStoreResult<()> {
     let parent = path.parent().ok_or_else(|| {
         SessionStoreError::Io(std::io::Error::other("store file path has no parent"))
     })?;
-    let mut temp = NamedTempFile::new_in(parent).map_err(SessionStoreError::Io)?;
-    temp.write_all(bytes).map_err(SessionStoreError::Io)?;
+    let mut temp = temp_file_in(parent).map_err(SessionStoreError::Io)?;
+    temp.as_file_mut()
+        .write_all(bytes)
+        .map_err(SessionStoreError::Io)?;
     temp.as_file().sync_all().map_err(SessionStoreError::Io)?;
     temp.persist_noclobber(path).map_err(|error| {
         if error.error.kind() == std::io::ErrorKind::AlreadyExists {
             SessionStoreError::PersistTargetExists {
-                path: path.display().to_string(),
+                path: shown_path(path).to_string(),
             }
         } else {
             SessionStoreError::Io(error.error)
@@ -1101,7 +1118,7 @@ fn quarantine_bytes(path: &Path, bytes: &[u8]) -> SessionStoreResult<PathBuf> {
         }
     }
     Err(SessionStoreError::PersistTargetExists {
-        path: last_candidate.display().to_string(),
+        path: shown_path(&last_candidate).to_string(),
     })
 }
 
@@ -1145,7 +1162,7 @@ pub(crate) fn quarantine_file(path: &Path) -> SessionStoreResult<Option<PathBuf>
         }
     }
     Err(SessionStoreError::PersistTargetExists {
-        path: last_candidate.display().to_string(),
+        path: shown_path(&last_candidate).to_string(),
     })
 }
 
@@ -1225,7 +1242,7 @@ fn symlink_error(path: &Path, description: &str) -> SessionStoreError {
         std::io::ErrorKind::InvalidInput,
         format!(
             "{description} must not be a symbolic link: {}",
-            path.display()
+            shown_path(path)
         ),
     ))
 }

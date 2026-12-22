@@ -37,7 +37,8 @@
 //!
 //! # Der Degradationsautomat (Übersicht)
 //! Je Sensor ein [`health::SensorHealth`] — `Bound` (liefert), `Retrying`
-//! (vorübergehender Fehler) oder `Degraded` (aufgegeben, wird nicht mehr
+//! (vorübergehender Fehler), `NotPresent` (die Hardware gibt es auf diesem
+//! Gerät nicht, neutral) oder `Degraded` (aufgegeben, wird nicht mehr
 //! abgerufen). Siehe [`health`]-Moduldoku für das vollständige
 //! Zustandsdiagramm, die Begründung für „`Permanent` überspringt jeden
 //! Zwischenversuch" und die ausführlich begründete Entscheidung, dass es

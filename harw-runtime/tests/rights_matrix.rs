@@ -802,8 +802,9 @@ fn root_activation_matches_the_session_base_activation() -> TestResult {
         .map_err(ctx("Wurzelsitzung"))?;
 
     // Der Spawner wurde mit derselben Fläche registriert, die die Sitzung
-    // danach als Basis führt — sonst würde ein Kind gegen eine andere
-    // Aktivierung geschnitten als die, unter der die Wurzel läuft (W2A-02).
+    // danach als Basis führt. Ein Kind wird mit dem geschnitten, was die
+    // Wurzel weitergeben darf, und diese Menge beginnt bei dieser
+    // Aktivierung; eine andere ergäbe einen falschen Schnitt (W2A-02).
     let base = root.session.base_activation();
     assert_eq!(base.profile(), harw_core::ToolProfile::Minimal);
     Ok(())
@@ -1755,7 +1756,7 @@ fn bundled_skill_layer() -> TestResult<(TempDir, harw_config::ResolvedConfig)> {
 /// # Aufbau
 /// `harw_core::ManagedAgentSpawner` selbst hat keine öffentliche Methode, um
 /// das je Rolle registrierte Modell nachträglich zu inspizieren (es wird erst
-/// bei einem tatsächlichen Kind-Turn über `ChildRegistryFactory::model_for_task`
+/// bei einem tatsächlichen Kind-Turn über `ChildRegistryFactory::model_for_request`
 /// gezogen, `harw-core/src/child_controller.rs::run_child_with_approvals`).
 /// Dieser Test geht deshalb über [`RuntimeChildRegistryFactory`] direkt — **derselbe**
 /// Fabriktyp, den `harw-runtime/src/assembly.rs::build_spawner` als

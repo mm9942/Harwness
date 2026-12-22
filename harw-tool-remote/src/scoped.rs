@@ -272,8 +272,13 @@ impl ToolPort for ScopedToolClient {
             let request =
                 BoundToolCall::new(&self.state.listed.scope, params).map_err(invalid_catalog)?;
             let response = self.state.port.call_bound_tool(request).await;
-            if matches!(response, Err(PortError::Revoked)) {
+            if matches!(response, Err(PortError::Revoked | PortError::Transport(_))) {
                 self.state.retired.store(true, Ordering::Release);
+            }
+            // The channel ended with this call pending. Its outcome is unknown,
+            // which is not a revocation.
+            if matches!(response, Err(PortError::Transport(_))) {
+                return response;
             }
             self.state.require_current()?;
             let frame = response?;

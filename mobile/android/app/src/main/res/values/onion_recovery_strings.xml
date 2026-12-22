@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="harw_onion_recovery_scan">Scan recovery codes</string>
+    <string name="harw_onion_recovery_scan_title">Scan recovery codes</string>
+    <string name="harw_onion_recovery_scan_hint">Point the camera at the changing codes your operator shows. The order does not matter. Harw checks the signed history before it uses a new address.</string>
+    <string name="harw_onion_recovery_scan_progress">%1$s of %2$s codes</string>
+    <string name="harw_onion_recovery_scan_foreign">This code does not belong to this recovery. Codes already scanned are kept unless the count starts again.</string>
+    <string name="harw_onion_recovery_scan_unavailable">Camera access is unavailable. Go back and use a recovery file instead.</string>
+    <string name="harw_onion_recovery_service_fetch">Ask recovery service</string>
+    <string name="harw_onion_recovery_service_fetching">Asking the recovery service through Tor …</string>
+    <string name="harw_onion_recovery_service_empty">The recovery service has no address changes stored for this phone. The saved address was not changed.</string>
+    <string name="harw_onion_recovery_service_unusable">The recovery service sent nothing Harw can use for this phone. The saved address was not changed.</string>
+    <string name="harw_onion_recovery_service_add">Add recovery service</string>
+    <string name="harw_onion_recovery_service_replace">Replace recovery service</string>
+    <string name="harw_onion_recovery_service_review">Check recovery service</string>
+    <string name="harw_onion_recovery_service_compare">Compare these details with your operator through a second trusted channel. Harw only asks this service for signed address changes. It cannot choose a new address by itself.</string>
+    <string name="harw_onion_recovery_service_address">Address: %1$s</string>
+    <string name="harw_onion_recovery_service_node">Node ID: %1$s</string>
+    <string name="harw_onion_recovery_service_fingerprint">Key fingerprint: %1$s</string>
+    <string name="harw_onion_recovery_service_previous">Replaces the service with key fingerprint: %1$s</string>
+    <string name="harw_onion_recovery_service_save">Use this service</string>
+    <string name="harw_onion_recovery_service_saved">Recovery service saved.</string>
+    <string name="harw_onion_recovery_service_invalid">This file does not describe a separate recovery service for this server. Nothing was changed.</string>
+    <string name="harw_onion_recovery_service_failed">The recovery did not finish. The saved address was not changed.</string>
+</resources>

@@ -3,10 +3,12 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
-use harwness_sdk::{TerminalConnection, TerminalEvent, TerminalRefusal, TerminalSize};
+use harwness_sdk::{
+    TerminalConnection, TerminalEvent, TerminalRefusal, TerminalSize, TerminalSnapshot,
+};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -16,6 +18,7 @@ use super::{
     MobileTerminalStatus, Result, dimensions,
     screen::{MobileTerminalStyle, Projection, VtBuffer},
     status,
+    text::{MobileTerminalText, TextSlot},
     writer::WriterGate,
 };
 
@@ -265,7 +268,9 @@ fn screen_row_changes(
         .collect()
 }
 
+// The epoch, its gate and the lease change together under one lock.
 struct Focus {
+    epoch: u64,
     writer: WriterGate,
     lease: Option<u64>,
     cancelled: CancellationToken,
@@ -277,6 +282,22 @@ impl Focus {
         self.lease = None;
         self.cancelled.cancel();
     }
+
+    /// Ends the old lease and moves to the writer epoch of a renewed connection.
+    fn renew(&mut self, epoch: u64, replay_through: u64) -> Result<()> {
+        self.clear();
+        if !self.writer.renew(epoch, replay_through) {
+            return Err(Error::Unknown);
+        }
+        self.epoch = epoch;
+        Ok(())
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 struct Control {
@@ -284,7 +305,8 @@ struct Control {
     display_epoch: AtomicU64,
     stop: CancellationToken,
     focus: Mutex<Focus>,
-    epoch: u64,
+    // Always locked before the parser, never while holding it.
+    text: Mutex<TextSlot>,
 }
 
 impl Control {
@@ -302,9 +324,11 @@ impl Control {
     }
 
     fn focus(&self) -> MutexGuard<'_, Focus> {
-        self.focus
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.focus)
+    }
+
+    fn text(&self) -> MutexGuard<'_, TextSlot> {
+        locked(&self.text)
     }
 
     fn allowed(&self, lease: u64, epoch: u64) -> Option<CancellationToken> {
@@ -327,6 +351,8 @@ pub struct MobileTerminalWindow {
     frames: watch::Receiver<Arc<MobileTerminalFrame>>,
     input_limit: usize,
     resize_requests: AtomicU64,
+    // Weak, so the live text goes away with the worker.
+    parser: Weak<Mutex<VtBuffer>>,
 }
 
 enum Command {
@@ -596,6 +622,19 @@ enum Pending {
     Detach,
 }
 
+// Whether the renewed attachment continues exactly this window. The parser has
+// rendered output up to `rendered`; the rest still follows on the new socket.
+fn continues(current: &MobileTerminalStatus, next: &MobileTerminalStatus, rendered: u64) -> bool {
+    next.terminal_id == current.terminal_id
+        && next.request_id == current.request_id
+        && next.profile == current.profile
+        && next.phase == Phase::Attached
+        && next.writer_epoch > current.writer_epoch
+        && (next.rows, next.cols) == (current.rows, current.cols)
+        && next.input_offset >= current.input_offset
+        && rendered <= next.output_end
+}
+
 fn disconnect_notice(
     pending: &VecDeque<Pending>,
     sending_input: bool,
@@ -630,15 +669,18 @@ impl MobileTerminalWindow {
             source: source.clone(),
             display_epoch: AtomicU64::new(0),
             stop: CancellationToken::new(),
-            epoch: status.writer_epoch,
             focus: Mutex::new(Focus {
+                epoch: status.writer_epoch,
                 writer: WriterGate::new(status.writer_epoch, replay_through),
                 lease: None,
                 cancelled: CancellationToken::new(),
             }),
+            text: Mutex::new(TextSlot::default()),
         });
         let mut parser = VtBuffer::new(rows, cols, offset);
         let screen = Arc::new(parser.project());
+        let parser = Arc::new(Mutex::new(parser));
+        let text_parser = Arc::downgrade(&parser);
         let screen_scope = Arc::new(());
         let (commands, inbox) = mpsc::channel(COMMAND_CAPACITY);
         let (publisher, frames) = watch::channel(Arc::new(MobileTerminalFrame {
@@ -681,6 +723,7 @@ impl MobileTerminalWindow {
             frames,
             input_limit,
             resize_requests: AtomicU64::new(0),
+            parser: text_parser,
         }))
     }
 }
@@ -689,7 +732,7 @@ impl MobileTerminalWindow {
 impl MobileTerminalWindow {
     pub fn focus_writer(&self, epoch: u64) -> Option<u64> {
         let mut focus = self.control.focus();
-        if !self.control.live() || epoch != self.control.epoch {
+        if !self.control.live() || epoch != focus.epoch {
             return None;
         }
         focus.clear();
@@ -857,6 +900,7 @@ impl MobileTerminalWindow {
 
     pub fn stop_terminal(&self) {
         self.control.stop.cancel();
+        self.control.text().clear();
         self.control.focus().clear();
     }
 
@@ -869,6 +913,46 @@ impl MobileTerminalWindow {
     pub fn can_read_selection(&self, display_epoch: u64) -> bool {
         self.can_read_screen()
             && self.control.display_epoch.load(Ordering::Acquire) == display_epoch
+    }
+
+    /// Reads up to 64 rows of a frozen copy of all retained text, starting at
+    /// the absolute row `from_row`. Without `snapshot` the current text is
+    /// frozen and replaces the previous copy. With the `epoch` of a result
+    /// further pages of that same copy follow, whatever the terminal prints,
+    /// scrolls or resizes meanwhile. Absent once the terminal is closed or the
+    /// epoch is no longer held; an old epoch never starts a new copy.
+    pub fn terminal_text(
+        &self,
+        from_row: u32,
+        max_rows: u32,
+        snapshot: Option<u64>,
+    ) -> Option<MobileTerminalText> {
+        // Every close cancels `stop` before it empties the slot, so this check
+        // under the slot lock cannot leave text behind for a closed session.
+        let mut slot = self.control.text();
+        if !self.control.live() {
+            return None;
+        }
+        let epoch = match snapshot {
+            Some(epoch) => epoch,
+            None => {
+                let parser = self.parser.upgrade()?;
+                let (display_epoch, text) = {
+                    let mut parser = locked(&parser);
+                    (
+                        self.control.display_epoch.load(Ordering::Acquire),
+                        parser.freeze(),
+                    )
+                };
+                slot.replace(display_epoch, text)?
+            }
+        };
+        slot.page(epoch, from_row, max_rows)
+    }
+
+    /// Frees the frozen text if `epoch` is still the one held.
+    pub fn release_terminal_text(&self, epoch: u64) {
+        self.control.text().release(epoch);
     }
 
     pub async fn next_frame(self: Arc<Self>, after: u64) -> Option<Arc<MobileTerminalFrame>> {
@@ -886,6 +970,7 @@ impl MobileTerminalWindow {
 impl Drop for MobileTerminalWindow {
     fn drop(&mut self) {
         self.control.stop.cancel();
+        self.control.text().clear();
     }
 }
 
@@ -894,7 +979,7 @@ struct Worker {
     connection: TerminalConnection,
     inbox: mpsc::Receiver<Command>,
     publisher: watch::Sender<Arc<MobileTerminalFrame>>,
-    parser: VtBuffer,
+    parser: Arc<Mutex<VtBuffer>>,
     input_limit: usize,
     screen: Arc<Projection>,
     screen_scope: Arc<()>,
@@ -929,6 +1014,7 @@ impl Worker {
             }
         }
         self.control.stop.cancel();
+        self.control.text().clear();
         let mut focus = self.control.focus();
         focus.clear();
         focus.writer.retire();
@@ -943,7 +1029,43 @@ impl Worker {
         let mut prefer_event = false;
         let mut echo_before_write = None;
         render.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // The successor uses the same pinned dial. This window keeps its slot.
+        let source = Arc::clone(&self.control.source);
+        let mut renewal = self.connection.renew_with(move || {
+            let source = Arc::clone(&source);
+            async move { source.connected().await }
+        })?;
         loop {
+            if renewal.is_prepared() && self.pending.is_empty() {
+                // Show what has arrived. The move takes a few round trips.
+                if std::mem::take(&mut self.dirty) {
+                    self.publish(true);
+                }
+                frame_due = false;
+                // Never cancelled: an abandoned detach has an unknown outcome.
+                let moved = self.connection.hand_over(&mut renewal).await?;
+                if !self.control.live() {
+                    return Err(Error::Unknown);
+                }
+                if let Some(snapshot) = moved {
+                    self.renewed(&snapshot)?;
+                } else {
+                    // Nothing moved. If the terminal ended meanwhile, its last
+                    // output and final state are queued and precede any command.
+                    while let Some(event) = ready_after_receipt(self.control.retired(), async {
+                        self.connection.next_event().await.map_err(Error::from)
+                    })
+                    .await?
+                    {
+                        if self.handle_event(event, &mut render).await? {
+                            return Ok(());
+                        }
+                    }
+                }
+                render.reset();
+            }
+            // New input waits until the outstanding receipts allow the move.
+            let holding = renewal.is_prepared();
             if frame_due {
                 command_before_frame(&mut deferred, &mut self.inbox)?;
             }
@@ -962,9 +1084,16 @@ impl Worker {
             if let Some((lease, epoch)) = deferred.as_ref().and_then(Command::writer) {
                 deferred_focus = self.control.allowed(lease, epoch);
                 if deferred_focus.is_none()
-                    && let Some(Command::Resize { request, size, .. }) = deferred.take()
+                    && let Some(command) = deferred.take()
                 {
-                    self.resize_completed(request, size, None);
+                    let renewed = epoch != self.control.focus().epoch;
+                    if let Command::Resize { request, size, .. } = command {
+                        self.resize_completed(request, size, None);
+                    } else if renewed && command.follows_live_output() {
+                        // Accepted locally for the previous writer, never sent.
+                        self.notice = Some(MobileTerminalStreamIssue::InputRefused);
+                        self.dirty = true;
+                    }
                 }
             }
             let candidate = deferred.as_ref();
@@ -978,8 +1107,7 @@ impl Worker {
                     row,
                     col,
                     ..
-                }) => self
-                    .parser
+                }) => locked(&self.parser)
                     .scroll_input(*delta, *row, *col)
                     .map(|bytes| Command::Input {
                         lease: *lease,
@@ -1006,14 +1134,15 @@ impl Worker {
                 Some(Command::Paste { bytes, .. }) if !resizing => {
                     self.connection.can_send_immediate_input(paste_wire_len(
                         bytes.len(),
-                        self.parser.bracketed_paste(),
+                        locked(&self.parser).bracketed_paste(),
                     ))
                 }
                 _ => false,
             };
-            let ready = candidate.is_some_and(|command| {
-                command_is_ready(command, immediate, self.pending.is_empty(), frame_due)
-            });
+            let ready = !holding
+                && candidate.is_some_and(|command| {
+                    command_is_ready(command, immediate, self.pending.is_empty(), frame_due)
+                });
             if ready
                 && echo_before_write.is_some()
                 && !matches!(candidate, Some(Command::Scroll { .. } | Command::Detach))
@@ -1056,8 +1185,10 @@ impl Worker {
                 // A stale FIFO head must not hold up the next writer while an
                 // already submitted input or resize is waiting for its receipt.
                 () = deferred_focus_revoked(deferred_focus.as_ref()) => {},
+                // Stays pending while a successor waits for its handover.
+                () = renewal.prepare() => {},
                 ready = next_terminal_io(
-                    deferred.is_none().then_some(&mut self.inbox),
+                    (!holding && deferred.is_none()).then_some(&mut self.inbox),
                     async { next_event.await.map_err(Error::from) },
                     async {
                         if self.dirty {
@@ -1084,6 +1215,25 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// Continues this window as the next writer. The screen, its row diffs and
+    /// the rendered output offset stay; the rest of the output still follows.
+    fn renewed(&mut self, snapshot: &TerminalSnapshot) -> Result<()> {
+        let next = status(&self.status.node_id, &self.status.account, snapshot);
+        let rendered = locked(&self.parser).offset;
+        if !continues(&self.status, &next, rendered) {
+            return Err(Error::Unknown);
+        }
+        // The platform can only focus the published epoch once the gate moved.
+        self.control
+            .focus()
+            .renew(next.writer_epoch, next.output_end)?;
+        self.status.writer_epoch = next.writer_epoch;
+        self.status.input_offset = next.input_offset;
+        self.dirty = false;
+        self.publish(true);
+        Ok(())
     }
 
     async fn handle_event(
@@ -1145,9 +1295,8 @@ impl Worker {
             Command::CursorKey { .. } => Pending::Input(CURSOR_KEY_BYTES),
             Command::Paste { bytes, .. } => {
                 // The parser may change while this command waits for older inputs.
-                if let Err(notice) =
-                    frame_paste(bytes, self.parser.bracketed_paste(), self.input_limit)
-                {
+                let bracketed = locked(&self.parser).bracketed_paste();
+                if let Err(notice) = frame_paste(bytes, bracketed, self.input_limit) {
                     self.notice = Some(notice);
                     self.dirty = true;
                     return Ok(());
@@ -1165,7 +1314,7 @@ impl Worker {
                 }
             }
             Command::Scroll { delta, .. } => {
-                self.parser.scroll(*delta);
+                locked(&self.parser).scroll(*delta);
                 self.screen_dirty = true;
                 self.dirty = true;
                 return Ok(());
@@ -1187,7 +1336,7 @@ impl Worker {
                         self.connection.send_input(&bytes).await
                     }
                     Command::CursorKey { key, .. } => {
-                        let bytes = key.encode(self.parser.application_cursor());
+                        let bytes = key.encode(locked(&self.parser).application_cursor());
                         if immediate {
                             self.connection.send_immediate_input(&bytes).await
                         } else {
@@ -1207,10 +1356,13 @@ impl Worker {
             self.pending.push_back(pending);
             // Return to the live viewport on send. A later receipt must never
             // undo a newer scroll, and only PTY output can supply the echo.
-            if follow_live && !focus.is_cancelled() && self.parser.return_to_live() {
-                self.control.advance_display_epoch()?;
-                self.screen_dirty = true;
-                self.dirty = true;
+            if follow_live && !focus.is_cancelled() {
+                let mut parser = locked(&self.parser);
+                if parser.return_to_live() {
+                    self.control.advance_display_epoch()?;
+                    self.screen_dirty = true;
+                    self.dirty = true;
+                }
             }
         } else if let Pending::Resize { request, size } = pending {
             self.resize_completed(request, size, None);
@@ -1218,23 +1370,27 @@ impl Worker {
         Ok(())
     }
 
+    // The parser and the display epoch change under one guard, so a frozen
+    // text always carries the epoch it belongs to.
     fn update(&mut self, event: TerminalEvent) -> Result<bool> {
         match event {
             TerminalEvent::Output(block) => {
-                let was_alternate = self.parser.alternate_screen();
-                if !self.parser.push(block.offset, &block.bytes) {
+                let mut parser = locked(&self.parser);
+                let was_alternate = parser.alternate_screen();
+                if !parser.push(block.offset, &block.bytes) {
                     return Err(Error::Unknown);
                 }
-                if self.parser.alternate_screen() != was_alternate {
+                if parser.alternate_screen() != was_alternate {
                     // The previous view's mouse gestures or selection must not
                     // carry over into the new view, even at the same dimensions.
                     self.control.advance_display_epoch()?;
                 }
-                self.status.output_end = self.parser.offset;
+                self.status.output_end = parser.offset;
                 self.screen_dirty = true;
             }
             TerminalEvent::OutputGap { from, to } => {
-                if !self.parser.gap(from, to) {
+                let mut parser = locked(&self.parser);
+                if !parser.gap(from, to) {
                     return Err(Error::Unknown);
                 }
                 self.control.advance_display_epoch()?;
@@ -1254,8 +1410,11 @@ impl Worker {
                 if size != expected {
                     return Err(Error::Unknown);
                 }
-                self.parser.resize(size.rows, size.cols);
-                self.control.advance_display_epoch()?;
+                {
+                    let mut parser = locked(&self.parser);
+                    parser.resize(size.rows, size.cols);
+                    self.control.advance_display_epoch()?;
+                }
                 self.status.rows = size.rows;
                 self.status.cols = size.cols;
                 self.screen_dirty = true;
@@ -1342,7 +1501,7 @@ impl Worker {
 
     fn publish(&mut self, display: bool) {
         if display && std::mem::take(&mut self.screen_dirty) {
-            self.screen = Arc::new(self.parser.project());
+            self.screen = Arc::new(locked(&self.parser).project());
         }
         self.revision = self.revision.saturating_add(1);
         self.publisher.send_replace(Arc::new(MobileTerminalFrame {
@@ -1503,6 +1662,118 @@ mod tests {
         );
     }
 
+    fn attached_status() -> MobileTerminalStatus {
+        MobileTerminalStatus {
+            request_id: "request".into(),
+            node_id: "node".into(),
+            account: "account".into(),
+            profile: "profile".into(),
+            terminal_id: "terminal".into(),
+            writer_epoch: 1,
+            phase: Phase::Attached,
+            rows: 4,
+            cols: 12,
+            input_offset: 0,
+            output_start: 0,
+            output_end: 6,
+            exit_code: None,
+            signal: None,
+        }
+    }
+
+    #[test]
+    fn a_renewed_writer_ends_the_old_lease_and_moves_the_epoch_once() {
+        let mut focus = Focus {
+            epoch: 7,
+            writer: WriterGate::new(7, 0),
+            lease: None,
+            cancelled: CancellationToken::new(),
+        };
+        let old = focus.writer.focus(7).unwrap();
+        focus.lease = Some(old);
+        assert!(focus.writer.displayed(old, 7, 0));
+        let cancelled = focus.cancelled.clone();
+
+        assert_eq!(focus.renew(8, 40), Ok(()));
+        assert!(cancelled.is_cancelled());
+        assert_eq!(focus.lease, None);
+        assert_eq!(focus.epoch, 8);
+        assert_eq!(focus.writer.replay_through(), 40);
+        assert!(!focus.writer.permits(old, 7));
+        assert!(!focus.writer.permits(old, 8));
+
+        assert_eq!(focus.renew(8, 50), Err(Error::Unknown));
+        assert_eq!(focus.epoch, 8);
+        assert_eq!(focus.writer.replay_through(), 40);
+    }
+
+    #[test]
+    fn only_the_next_generation_of_the_same_terminal_continues_a_window() {
+        let current = MobileTerminalStatus {
+            input_offset: 3,
+            ..attached_status()
+        };
+        let next = MobileTerminalStatus {
+            writer_epoch: 2,
+            output_start: 4,
+            output_end: 9,
+            ..current.clone()
+        };
+        assert!(continues(&current, &next, 6));
+        assert!(continues(&current, &next, 9));
+        assert!(!continues(&current, &next, 10));
+
+        let changes: [fn(&mut MobileTerminalStatus); 9] = [
+            |next| next.terminal_id = "other".into(),
+            |next| next.request_id = "other".into(),
+            |next| next.profile = "other".into(),
+            |next| next.writer_epoch = 1,
+            |next| next.phase = Phase::Detached,
+            |next| next.phase = Phase::Unknown,
+            |next| next.rows = 5,
+            |next| next.cols = 13,
+            |next| next.input_offset = 2,
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut changed = next.clone();
+            change(&mut changed);
+            assert!(!continues(&current, &changed, 6), "change {index}");
+        }
+    }
+
+    #[test]
+    fn a_renewed_writer_keeps_the_screen_and_its_row_diffs() {
+        let mut parser = VtBuffer::new(4, 12, 0);
+        assert!(parser.push(0, b"before"));
+        let screen = Arc::new(parser.project());
+        let before = Arc::new(MobileTerminalFrame {
+            revision: 1,
+            screen_scope: Arc::new(()),
+            display_epoch: 0,
+            status: attached_status(),
+            screen: Some(screen.clone()),
+            notice: None,
+            partial_input: None,
+            resize_receipt: None,
+        });
+        let after = MobileTerminalFrame {
+            revision: 2,
+            screen_scope: before.screen_scope.clone(),
+            display_epoch: 0,
+            status: MobileTerminalStatus {
+                writer_epoch: 2,
+                ..before.status.clone()
+            },
+            screen: Some(screen),
+            notice: None,
+            partial_input: None,
+            resize_receipt: None,
+        };
+        let update = after.screen_update_since(Some(before)).unwrap();
+        assert!(!update.replace);
+        assert!(update.changed.is_empty());
+    }
+
     #[test]
     fn terminal_gap_replaces_screen_even_at_the_same_geometry() {
         let mut parser = VtBuffer::new(4, 12, 0);
@@ -1511,22 +1782,7 @@ mod tests {
             revision: 1,
             screen_scope: Arc::new(()),
             display_epoch: 0,
-            status: MobileTerminalStatus {
-                request_id: "request".into(),
-                node_id: "node".into(),
-                account: "account".into(),
-                profile: "profile".into(),
-                terminal_id: "terminal".into(),
-                writer_epoch: 1,
-                phase: Phase::Attached,
-                rows: 4,
-                cols: 12,
-                input_offset: 0,
-                output_start: 0,
-                output_end: 6,
-                exit_code: None,
-                signal: None,
-            },
+            status: attached_status(),
             screen: Some(Arc::new(parser.project())),
             notice: None,
             partial_input: None,

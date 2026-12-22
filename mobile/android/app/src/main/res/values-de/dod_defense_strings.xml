@@ -19,4 +19,10 @@
     <string name="dod_defense_no_effect">Keine Wirkung protokolliert</string>
     <string name="dod_defense_unresolved">Ausgang ungeklärt</string>
     <string name="dod_defense_retired_unresolved">Freigabe nicht mehr gültig · Ausgang ungeklärt</string>
+    <string name="dod_defense_isolate">Netz trennen</string>
+    <string name="dod_defense_lift">Netztrennung aufheben</string>
+    <string name="dod_defense_kill">Prozesse beenden</string>
+    <string name="dod_defense_observed_isolated">Netztrennung beobachtet</string>
+    <string name="dod_defense_observed_isolation_lifted">Keine Trennregeln mehr beobachtet</string>
+    <string name="dod_defense_observed_processes_gone">Keine Prozesse im Ziel beobachtet</string>
 </resources>

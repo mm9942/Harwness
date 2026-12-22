@@ -168,7 +168,9 @@ private fun MobileDodSnapshot.singleCoverageSensor(): DodCoverageTarget.Sensor? 
     if (!currentHealth(0L)) return null
     val inventory = dodSensorInventory(source, health, healthStale, sensorsTruncated, expectedSensors, sensors)
         ?: return null
-    val degraded = sensors.filter { it.state != "bound" || it.readings == null || it.errors == null }
+    val degraded = sensors.filter {
+        it.state != "not_present" && (it.state != "bound" || it.readings == null || it.errors == null)
+    }
     if (inventory.missing.size + degraded.size != 1) return null
     val row = degraded.singleOrNull()
     val id = row?.id ?: inventory.missing.single()

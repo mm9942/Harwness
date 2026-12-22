@@ -115,6 +115,10 @@ fn source() -> Snapshot {
         readings_reported: true,
         errors_reported: true,
         reason: Some("private".into()),
+        detail: Some(dod::SensorDetail {
+            capability: Some("private-capability".into()),
+            ..Default::default()
+        }),
     });
     let row = AssignedIncident {
         finding_id: ticket.finding_id.clone(),
@@ -145,6 +149,11 @@ fn source() -> Snapshot {
         sensor: Some("sensor".into()),
         record_digest: Some(row.record_digest.clone()),
         containment: None,
+        attribution: Some(dod::FindingAttribution {
+            uid: Some(1001),
+            process: None,
+            cgroup: None,
+        }),
     };
     view.findings.push(finding.clone());
     finding.id = make_id();
@@ -196,6 +205,7 @@ fn assignment_evidence_survives_without_action_or_sensor_detail() -> TestResult 
             "answer_scope",
             "unassigned.rule",
             "cgroup_kid",
+            "attribution",
         ] {
             assert!(!wire.contains(absent));
         }
@@ -243,6 +253,8 @@ fn assignment_evidence_survives_without_action_or_sensor_detail() -> TestResult 
         );
         assert_eq!(display.findings.len(), 1);
         assert!(display.findings[0].summary.is_empty());
+        assert!(display.findings[0].attribution.is_none());
+        assert!(display.sensors.iter().all(|row| row.detail.is_none()));
         assert_eq!(
             display.assignments[0].advice,
             AssignmentAdvice::AwaitingOwner

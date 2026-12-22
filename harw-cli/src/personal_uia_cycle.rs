@@ -25,8 +25,11 @@ use harw_protocol::uia::{
     MAX_ASSISTANT_OWNER_WORK_REFERENCE_BYTES,
 };
 use harw_session_host::{
-    HostError, PersonalUiaReceiptRequest, membership::VerifiedUserMembership,
-    read_persistent_uia_completed_receipt, record::RecordStore, uia_catalog::PersonalUiaRecord,
+    HostError, PersonalUiaReceiptRequest,
+    membership::VerifiedUserMembership,
+    read_persistent_uia_completed_receipt,
+    record::RecordStore,
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
 use harw_session_store::{
     ApprovalRecord, ApprovalStore, JobStore, SessionStoreError, TranscriptStore,
@@ -55,6 +58,7 @@ mod pending;
 
 const MAX_SPEC_BYTES: u64 = 128 * 1024;
 const DEVICE_APPROVAL_PREFIX: &str = "cycle-device-";
+const WORK_PAUSED: &str = "Neue Arbeit ist für diese Personal UIA pausiert.";
 
 #[derive(Args, Debug)]
 pub struct UiaCycleArgs {
@@ -295,6 +299,12 @@ fn run_json_with_launcher(
                                     preview["device"] = json!(target.member().device);
                                     preview["approval_digest"] = json!(review.schedule().approval);
                                 }
+                                // A preview stays readable. An unknown state is null and
+                                // refuses the later admission just like a pause.
+                                let paused = catalog.work_intake(record).ok().map(|now| now.paused);
+                                if paused != Some(false) {
+                                    preview["new_work_paused"] = json!(paused);
+                                }
                                 return Ok((preview, None));
                             };
                             revalidate_workspace(
@@ -317,6 +327,11 @@ fn run_json_with_launcher(
                                     Err(SessionStoreError::JobNotFound { .. }) => true,
                                     Err(error) => return Err(error.into()),
                                 };
+                                // Repeating the confirmation of an admitted job still
+                                // returns its status while new work is paused.
+                                if is_new {
+                                    require_new_work(catalog, record)?;
+                                }
                                 if prepare_for_device {
                                     if !is_new || triggers.get(&review.schedule().key)
                                         .map_err(as_host_error)?.is_some()
@@ -371,6 +386,12 @@ fn run_json_with_launcher(
         CycleCommand::Launch { trigger, work } => {
             let trigger = WorkId::try_from_str(trigger).map_err(|_| "Ungültige Trigger-ID.")?;
             let work = WorkId::try_from_str(work).map_err(|_| "Ungültige Work-ID.")?;
+            // An explicit start is new work. A running worker is not affected.
+            target
+                .with_current_catalog(|catalog, record| {
+                    catalog.with_exact_records(&[record], || require_new_work(catalog, record))
+                })
+                .map_err(|error| error.to_string())?;
             let state = launch_job(&home, &target, &jobs, &trigger, &work, true)
                 .map_err(|error| error.to_string())?;
             json!({"trigger_id": trigger, "work_id": work, "launch": state})
@@ -470,6 +491,18 @@ pub(crate) fn require_local_writer(target: &Target) -> Result<(), HostError> {
             "Personal-UIA-Arbeit benötigt ein eindeutig freigegebenes lokales Gateway-Zustandsverzeichnis.".into(),
         )),
     }
+}
+
+/// The caller holds the catalog lock over this exact record. An unreadable
+/// state refuses new work.
+fn require_new_work(
+    catalog: &PersonalUiaCatalog,
+    record: &PersonalUiaRecord,
+) -> Result<(), HostError> {
+    if catalog.work_intake(record)?.paused {
+        return Err(HostError::Denied(WORK_PAUSED.into()));
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve_workspace(
@@ -860,7 +893,173 @@ fn unavailable() -> HostError {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use clap::Parser as _;
+    use harw_protocol::uia::AssistantCapability;
+    use harw_session_store::JobListQuery;
+    use jiff::SignedDuration;
+
+    use super::{
+        integration_tests::{ORIGIN, cycle_spec, owner_fixture, write_completed_turn},
+        *,
+    };
+    use crate::cli::{Cli, Command, UiaAction};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn uia(home: &Path, action: &[&str]) -> Result<Value, String> {
+        let home = home.to_str().ok_or("fixture home is not UTF-8")?;
+        let arguments = ["harw", "--home", home, "uia"]
+            .into_iter()
+            .chain(action.iter().copied());
+        let cli = Cli::try_parse_from(arguments).map_err(|error| error.to_string())?;
+        match cli.command {
+            Some(Command::Uia {
+                action: UiaAction::CyclePersonal(args),
+            }) => run_json(&cli.global, args),
+            Some(Command::Uia {
+                action: UiaAction::Lifecycle(args),
+            }) => crate::personal_uia_lifecycle::run_json(&cli.global, args),
+            _ => Err("wrong fixture command".into()),
+        }
+    }
+
+    fn token(preview: &Value) -> TestResult<&str> {
+        assert_eq!(preview["state"], "preview");
+        preview["confirmation"]
+            .as_str()
+            .ok_or_else(|| "missing confirmation".into())
+    }
+
+    #[test]
+    fn paused_new_work_refuses_admission_and_keeps_admitted_work_visible() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let owner = owner_fixture(root.path())?;
+        let (home, record) = (owner.home.as_path(), &owner.record);
+        let name = record.instance.instance_id.as_str();
+        let records = RecordStore::new(&owner.remote.join("host"));
+        let epoch = NonZeroU64::new(records.next_epoch()?).ok_or("missing epoch")?;
+        let device = DeviceId::try_from_str(ORIGIN)?;
+        let target = owner
+            .authhub
+            .block_on(Target::open(home, &device, Some(name)))?;
+        let now = Timestamp::now();
+        let expiry = now.checked_add(SignedDuration::from_secs(3600))?;
+        target.apply_fixture_grant(
+            expiry,
+            &[
+                AssistantCapability::Discover,
+                AssistantCapability::ReadConversation,
+                AssistantCapability::SendMessage,
+                AssistantCapability::ObserveActivity,
+            ],
+        )?;
+        let source = write_completed_turn(
+            &target.instance_dir(),
+            record,
+            instance(record, epoch),
+            target.member(),
+        )?;
+        let document = root.path().join("receipt.json");
+        fs::write(&document, source.encode_document()?)?;
+        let workspace = root.path().join("workspace");
+        fs::create_dir(&workspace)?;
+        fs::write(workspace.join("README.md"), "# Fixture\n\n## Usage\n")?;
+        harw_home::trust::trust_project(home, &workspace)?;
+        let spec = cycle_spec(&workspace, now, expiry)?;
+        let trigger = spec["trigger_id"].as_str().ok_or("missing trigger")?;
+        let spec_path = root.path().join("cycle.json");
+        fs::write(&spec_path, serde_json::to_vec(&spec)?)?;
+
+        let document = document.to_str().ok_or("source")?;
+        let spec_file = spec_path.to_str().ok_or("spec")?;
+        let cycle = |action: &[&str]| {
+            let selected = ["cycle-personal", "--device", ORIGIN, "--instance", name];
+            uia(home, &[&selected[..], action].concat())
+        };
+        let submit = ["submit", "--source", document, "--spec", spec_file];
+        let lifecycle = |operation: &str, confirm: Option<&str>| {
+            let mut action = vec![
+                "lifecycle",
+                operation,
+                "--device",
+                ORIGIN,
+                "--instance",
+                name,
+            ];
+            if let Some(token) = confirm {
+                action.extend_from_slice(&["--confirm", token]);
+            }
+            uia(home, &action)
+        };
+        let change = |operation: &str| -> TestResult<Value> {
+            let preview = lifecycle(operation, None)?;
+            Ok(lifecycle(operation, Some(token(&preview)?))?)
+        };
+
+        let preview = cycle(&submit)?;
+        assert!(preview.get("new_work_paused").is_none());
+        let confirm = [&submit[..], &["--confirm", token(&preview)?]].concat();
+        let work = preview["work_id"].as_str().ok_or("missing WorkId")?;
+        let work_id = WorkId::try_from_str(work)?;
+
+        let first_pause = lifecycle("pause-work", None)?;
+        assert_eq!(first_pause["work_paused"], false);
+        assert_eq!(first_pause["work_revision"], 0);
+        assert_eq!(first_pause["next_work_revision"], 1);
+        assert!(lifecycle("resume-work", None).is_err());
+        let paused = lifecycle("pause-work", Some(token(&first_pause)?))?;
+        assert_eq!(paused["state"], "applied");
+        assert_eq!(paused["work_paused"], true);
+        assert_eq!(paused["work_revision"], 1);
+        assert_eq!(paused["revision"], json!(record.config_revision));
+        assert_eq!(paused["lifecycle"]["state"], "active");
+
+        // The refusal precedes every approval, binding, trigger and job write.
+        let held = cycle(&submit)?;
+        assert_eq!(held["new_work_paused"], true);
+        assert_eq!(held["confirmation"], preview["confirmation"]);
+        assert!(cycle(&confirm).unwrap_err().contains(WORK_PAUSED));
+        let jobs = JobStore::new(&owner.profile);
+        assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
+        let triggers = TriggerAdmissionStore::new(&target.instance_dir());
+        let key = trigger_key(record, WorkId::try_from_str(trigger)?)?;
+        assert!(triggers.get(&key)?.is_none());
+        assert!(execution::Prepared::read(&jobs, &work_id).is_err());
+        let request: TriggerCycleRequest =
+            serde_json::from_value(preview["review"]["request"].clone())?;
+        let approvals = ApprovalStore::new(&target.instance_dir());
+        assert!(
+            approvals
+                .payload(&request.approval.session, &request.approval.request)?
+                .is_none()
+        );
+
+        assert_eq!(change("resume-work")?["work_revision"], 2);
+        assert!(
+            lifecycle("pause-work", Some(token(&first_pause)?))
+                .unwrap_err()
+                .contains(INVALID_CONFIRMATION)
+        );
+        let admitted = cycle(&confirm)?;
+        assert_eq!(admitted["state"], "admitted");
+
+        // Admitted work remains observable, and its confirmation can be repeated.
+        assert_eq!(change("pause-work")?["work_revision"], 3);
+        assert_eq!(cycle(&confirm)?, admitted);
+        let selected = ["--trigger", trigger, "--work", work];
+        let recovered = cycle(&[&["recover"][..], &selected].concat())?;
+        assert_eq!(recovered["status"]["state"], "ready");
+        let exported = cycle(&[&["export"][..], &selected].concat())?;
+        assert_eq!(exported, admitted["activity"]);
+        let launch = [&["launch"][..], &selected].concat();
+        assert!(cycle(&launch).unwrap_err().contains(WORK_PAUSED));
+        change("resume-work")?;
+        assert_eq!(cycle(&launch)?["launch"], "not_requested");
+        assert_eq!(jobs.list(&JobListQuery::default())?.jobs.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn pending_recovery_approval_id_is_independent_of_the_session_approval_mode() {

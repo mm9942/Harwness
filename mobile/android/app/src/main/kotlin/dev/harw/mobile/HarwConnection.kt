@@ -8,12 +8,14 @@ import android.net.Network
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
+import androidx.annotation.StringRes
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
@@ -138,6 +140,8 @@ internal data class ManageState(
     /** `SystemClock.elapsedRealtime()` bei Empfang. */
     val stepUpReceivedAt: Long = 0L,
     val stepUpError: String? = null,
+    /** [stepUpError] reports a UIA model change whose confirmation was lost; it survives a disconnect. */
+    val uiaModelUnconfirmed: Boolean = false,
 )
 
 internal class UiaModelReview(
@@ -151,16 +155,15 @@ internal fun ManageState.canConfirm(stepUp: ManageStepUp, now: Long): Boolean =
     this.stepUp === stepUp && running == null &&
         stepUpRemainingMs(stepUp.validForMs.toLong(), stepUpReceivedAt, now) > 0L
 
-internal const val UIA_MODEL_UNCONFIRMED =
-    "Die Bestätigung des UIA-Modellwechsels fehlt. Bitte nach dem Verbinden die Auswahl im Katalog prüfen."
+/** Stable id, never displayed: `closeGate` replaces it by the localized text. */
+internal const val UIA_MODEL_UNCONFIRMED = "uia.model.unconfirmed"
 
 internal fun ManageState.disconnected(): ManageState {
     val interrupted = uiaModelReview != null && running == STEPUP_CONFIRM_RUNNING
-    return ManageState(stepUpError = UIA_MODEL_UNCONFIRMED.takeIf { interrupted || stepUpError == it })
+    val unconfirmed = interrupted || uiaModelUnconfirmed || stepUpError == UIA_MODEL_UNCONFIRMED
+    return ManageState(stepUpError = UIA_MODEL_UNCONFIRMED.takeIf { unconfirmed }, uiaModelUnconfirmed = unconfirmed)
 }
 
-internal const val STEPUP_OPEN_TEXT = "Erst den offenen Step-up abschließen."
-internal const val STEPUP_EXPIRED_TEXT = "Bestätigung abgelaufen."
 internal const val STEPUP_CONFIRM_RUNNING = "stepup.confirm"
 private const val UIA_CANCEL_RUNNING = "uia.stepup.cancel"
 
@@ -175,6 +178,7 @@ internal fun applyManageResult(manage: ManageState, line: String, result: Manage
             stepUp = challenge,
             stepUpReceivedAt = now,
             stepUpError = null,
+            uiaModelUnconfirmed = false,
         )
     } else {
         manage.copy(running = null, card = ManageCard(line, result), commandsError = null)
@@ -294,17 +298,15 @@ internal data class WorkspaceState(
         nextRetryAtMs = null,
     )
 
-    fun invalidated() = if (phase == ConnectionPhase.REVOKED) this else clearSessions().copy(
+    fun invalidated(detail: String? = null) = if (phase == ConnectionPhase.REVOKED) this else clearSessions().copy(
         phase = ConnectionPhase.REVOKED,
-        detail = if (workerProfile) {
-            "The selected Worker did not authorize this phone. Check its client enrollment and session policy on that Worker."
-        } else "The server stopped authorizing this connection. Check the server policy and connect again.",
+        detail = detail,
         workerProfileReviewed = false,
         attempt = 0u,
         nextRetryAtMs = null,
     )
 
-    fun forgetSetup(): WorkspaceState {
+    fun forgetSetup(detail: String? = null): WorkspaceState {
         val cleared = if (forgetRequired) this else clearSessions()
         return cleared.copy(
             profile = null,
@@ -313,7 +315,7 @@ internal data class WorkspaceState(
             routePreference = DefaultProfileRoutePreference,
             deviceNodeId = null,
             phase = ConnectionPhase.DISCONNECTED,
-            detail = "Removing saved phone setup.",
+            detail = detail,
             setupNotice = null,
             setupError = null,
             forgetRequired = true,
@@ -338,11 +340,14 @@ internal data class WorkspaceState(
         ownerStatusHubVerification = ownerStatusHubVerification.takeIf { route == ConnectionRoute.ONION },
     )
 
-    fun cleanupCheckFailed() = copy(
+    fun cleanupCheckFailed(error: String = CLEANUP_CHECK_FAILED) = copy(
         setupPending = false,
-        cleanupError = "Android could not check for a pending phone setup reset.",
+        cleanupError = error,
     )
 }
+
+/** Stable id, never displayed: `loadSavedSetup` passes the localized text. */
+internal const val CLEANUP_CHECK_FAILED = "cleanup.check.failed"
 
 internal data class SessionProfileReview(
     val catalog: SessionProfileCatalog,
@@ -443,8 +448,12 @@ internal fun ProjectSessionsState.applyChange(change: ProjectChange): ProjectSes
     is ProjectChange.Remove -> copy(rows = withoutSessionRow(rows, change.sessionId), error = null)
 }
 
+/** Kept only for the existing test; `submit` passes the localized text. */
+internal const val BUSY_DRAFT_TEXT = "Die Session ist gerade belegt."
+
 /** Maps a submit receipt to the draft outcome; BUSY keeps the draft so the user can retry later. */
-internal fun busyDraftMessage(detail: String?): String = detail?.takeUnless { it.isBlank() } ?: "Die Session ist gerade belegt."
+internal fun busyDraftMessage(detail: String?, fallback: String = BUSY_DRAFT_TEXT): String =
+    detail?.takeUnless { it.isBlank() } ?: fallback
 
 /** The transient mobile echo has not been assigned a durable host item ID. */
 internal fun isDurableRewriteItemId(id: String): Boolean =
@@ -618,6 +627,7 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     private val storageLock = SharedStorageLock
     private val personalUiaRecovery by lazy { PersonalUiaRecoveryStore(store, storageLock) }
+    private val assistantSettings by lazy { DeviceAssistantSettings(context) }
     val dodAnswers by lazy {
         DodAnswerStore(store, storageLock, scope, { dodAlertScope(state.value) }, ::answerDod)
     }
@@ -667,7 +677,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 withContext(Dispatchers.IO) { storageLock.withLock { store.hasPendingReset() } }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                change { it.cleanupCheckFailed() }
+                change { it.cleanupCheckFailed(statusText(R.string.connection_status_cleanup_check_failed)) }
                 return@launch
             }
             if (pending) {
@@ -694,7 +704,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                         profile = null,
                         profileCatalog = SessionProfileCatalog(),
                         workerProfileReviewed = false,
-                        setupError = "Saved profile: ${error.displayMessage()}",
+                        setupError = labelledError(statusText(R.string.connection_status_label_saved_profile), error),
                         hasSavedSetup = true,
                         setupPending = false,
                         cleanupError = null,
@@ -704,20 +714,20 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
     }
 
-    fun exportEnrollment(uri: Uri) = setup("Export enrollment") {
+    fun exportEnrollment(uri: Uri) = setup(statusText(R.string.connection_status_label_export_enrollment)) {
         val native = loadCore()
         withContext(Dispatchers.IO) {
             val document = native.exportEnrollmentJson()
             checkNotNull(context.contentResolver.openOutputStream(uri, "wt")) {
-                "The selected document is unavailable."
+                statusText(R.string.connection_status_document_unavailable)
             }.use { it.write(document.toByteArray(Charsets.UTF_8)) }
         }
-        change { it.copy(setupNotice = "Device enrollment saved.") }
+        change { it.copy(setupNotice = statusText(R.string.connection_status_enrollment_saved)) }
     }
 
-    fun importProfile(uri: Uri) = importProfileDocument("Import profile", allowOwnerStatusHub = true) {
+    fun importProfile(uri: Uri) = importProfileDocument(statusText(R.string.connection_status_label_import_profile), allowOwnerStatusHub = true) {
         checkNotNull(context.contentResolver.openInputStream(uri)) {
-            "The selected document is unavailable."
+            statusText(R.string.connection_status_document_unavailable)
         }.use(::readProfileDocument)
     }
 
@@ -814,7 +824,7 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     fun reviewOnionRollover(uri: Uri, onReviewed: (ReviewedOnionRollover) -> Unit) {
         val visit = onionRolloverVisit() ?: return
-        setup("Onion rollover") {
+        setup(statusText(R.string.connection_status_label_onion_rollover)) {
             val native = loadCore(requireSavedIdentity = true)
             val reviewed = withContext(Dispatchers.IO) {
                 val role = requireNotNull(context.contentResolver.openInputStream(uri)).use(::readOnionRolloverRole)
@@ -830,7 +840,7 @@ internal class HarwConnection(private val context: Context, private val localBac
     fun installOnionRollover(reviewed: ReviewedOnionRollover) {
         val visit = reviewed.visit
         if (onionRolloverVisit() != visit) return
-        setup("Onion rollover") {
+        setup(statusText(R.string.connection_status_label_onion_rollover)) {
             val native = loadCore(requireSavedIdentity = true)
             withContext(Dispatchers.IO) {
                 storageLock.withLock {
@@ -839,7 +849,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
             }
             if (matchesOnionRolloverVisit(visit)) change {
-                it.copy(routePreference = RoutePreference.ONION, setupNotice = "Onion rollover role enrolled.")
+                it.copy(routePreference = RoutePreference.ONION, setupNotice = statusText(R.string.connection_status_onion_role_enrolled))
             }
         }
     }
@@ -894,14 +904,14 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     fun importScannedProfile(scanned: ScannedProfile) {
-        importProfileDocument("Scan server profile") { scanned.documentJson }
+        importProfileDocument(statusText(R.string.connection_status_label_scan_profile)) { scanned.documentJson }
     }
 
-    fun showEnrollmentQr(onPreview: (Bitmap) -> Unit) = setup("Show enrollment QR") {
+    fun showEnrollmentQr(onPreview: (Bitmap) -> Unit) = setup(statusText(R.string.connection_status_label_show_enrollment_qr)) {
         val native = loadCore()
         val image = withContext(Dispatchers.IO) {
             val enrollment = native.enrollment()
-            check(enrollment.version == 1U) { "The enrollment version is not supported by QR setup." }
+            check(enrollment.version == 1U) { statusText(R.string.connection_status_enrollment_version_unsupported) }
             pairingQrImage(enrollmentQrText(enrollment.label, enrollment.nodeId, enrollment.publicKeyHex))
         }
         onPreview(image)
@@ -915,7 +925,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val current = state.value
         if (current.hasConnection || current.stopping || !current.canSetUp) return false
         setup(operation) {
-            applyProfileDocument(withContext(Dispatchers.IO) { read() }, "Profile imported.", allowOwnerStatusHub)
+            applyProfileDocument(withContext(Dispatchers.IO) { read() }, statusText(R.string.connection_status_profile_imported), allowOwnerStatusHub)
         }
         return true
     }
@@ -947,19 +957,19 @@ internal class HarwConnection(private val context: Context, private val localBac
     fun selectSessionProfile(review: SessionProfileReview, onSelected: (SessionProfileVisit) -> Unit): Boolean {
         val current = state.value
         if (localBackend || !current.canSetUp || current.stopping || current.profileCatalog != review.catalog) return false
-        setup("Select session source", onSuccess = {
+        setup(statusText(R.string.connection_status_label_select_source), onSuccess = {
             state.value.profileVisit()?.let(onSelected)
         }) {
             val before = review.catalog
             val row = review.row
             val profile = withContext(Dispatchers.IO) { parseRememberedProfile(row) }
-            check(profile == review.profile) { "The session profile changed. Review it again." }
+            check(profile == review.profile) { statusText(R.string.connection_status_profile_changed) }
             suspend fun verifyWorker() {
                 val expected = review.fleet
-                check(row.worker == expected?.binding) { "The reviewed Fleet binding changed." }
+                check(row.worker == expected?.binding) { statusText(R.string.connection_status_fleet_binding_changed) }
                 if (expected != null) {
-                    check(FleetRoleSession.reviewWorker(expected.proof.worker, profile) == expected) {
-                        "The coordinator or Worker adoption changed. Review it again."
+                    check(FleetRoleSession.reviewWorker(context, expected.proof.worker, profile) == expected) {
+                        statusText(R.string.connection_status_fleet_adoption_changed)
                     }
                 }
             }
@@ -981,7 +991,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
             }
             publishChangedSource(saved, retarget, vpn, workerReviewed = row.worker != null, error = failure)
-            change { it.copy(setupNotice = "Session source selected.") }
+            change { it.copy(setupNotice = statusText(R.string.connection_status_source_selected)) }
         }
         return true
     }
@@ -989,7 +999,7 @@ internal class HarwConnection(private val context: Context, private val localBac
     fun forgetSessionProfile(expected: SessionProfileCatalog, row: SavedSessionProfile) {
         val current = state.value
         if (localBackend || !current.canSetUp || current.stopping || current.profileCatalog != expected) return
-        setup("Forget session profile") {
+        setup(statusText(R.string.connection_status_label_forget_profile)) {
             val next = expected.forget(expected.activeId, row)
             val switching = expected.active == row
             val vpn = if (switching) HarwVpnService.captureChatRoute(state.value.selectedProfileVisit(), null) else null
@@ -997,7 +1007,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             val saved = persistProfileCatalog(expected, next)
             val retainedReview = saved.catalog.active == expected.active && state.value.workerProfileReviewed
             publishChangedSource(saved, switching, vpn, workerReviewed = retainedReview)
-            change { it.copy(setupNotice = "Saved session profile removed.") }
+            change { it.copy(setupNotice = statusText(R.string.connection_status_profile_removed)) }
         }
     }
 
@@ -1011,8 +1021,8 @@ internal class HarwConnection(private val context: Context, private val localBac
         return try {
             withContext(Dispatchers.IO) {
                 storageLock.withLock {
-                    check(!store.hasPendingReset()) { "Phone setup removal is pending." }
-                    check(store.readSessionProfiles() == expected) { "The selected session profile changed. Review it again." }
+                    check(!store.hasPendingReset()) { statusText(R.string.connection_status_setup_removal_pending) }
+                    check(store.readSessionProfiles() == expected) { statusText(R.string.connection_status_profile_changed) }
                     beforeWrite()
                     // Fence writes waiting on this same lock before replacing the selector.
                     if (expected.active != next.active) personalUiaRecovery.next()
@@ -1027,18 +1037,18 @@ internal class HarwConnection(private val context: Context, private val localBac
                     // from the same authoritative file before publishing or attempting a dial.
                     val actual = store.readSessionProfiles()
                     check(actual == next || (failure != null && actual == expected)) {
-                        "Android could not confirm the selected session profile."
+                        statusText(R.string.connection_status_profile_unconfirmed)
                     }
                     ProfileWrite(actual, actual.active?.let(::parseRememberedProfile), failure)
                 }
             }
         } catch (error: Exception) {
             if (error is CancellationException || error is StatusHubCheckpointPresent || error is StatusHubLinkChanged) throw error
-            change { it.copy(cleanupError = "Android could not verify the saved session source. Reload setup before connecting.") }
+            change { it.copy(cleanupError = statusText(R.string.connection_status_source_unverified)) }
             throw error
         }.also { saved ->
             if (saved.error != null) {
-                change { it.copy(cleanupError = "Android could not confirm a durable session source change. Reload setup before connecting.") }
+                change { it.copy(cleanupError = statusText(R.string.connection_status_source_not_durable)) }
             }
         }
     }
@@ -1090,7 +1100,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             else !vpn.commit(next.selectedProfileVisit(), next.profile)
         } else false
         val failure = error ?: if (routeChanged) IllegalStateException(
-            "The protected VPN route changed. Review the saved session source again.",
+            statusText(R.string.connection_status_vpn_route_changed),
         ) else null
         change {
             next.copy(
@@ -1139,9 +1149,9 @@ internal class HarwConnection(private val context: Context, private val localBac
      * Anmeldefelder samt Besitznachweis (Signatur über das Nonce) und öffnet danach die
      * Freigabeseite im Browser. Der private Schlüssel verlässt die App nie.
      */
-    fun startAdminEnrollment(input: String, openBrowser: (android.net.Uri) -> Unit) = setup("Admin-Einrichtung") {
+    fun startAdminEnrollment(input: String, openBrowser: (android.net.Uri) -> Unit) = setup(statusText(R.string.connection_status_label_admin_setup)) {
         val base = normalizeAdminUrl(input)
-            ?: error("Die Admin-Adresse muss mit https:// beginnen und darf keine Zugangsdaten enthalten.")
+            ?: error(statusText(R.string.connection_status_admin_address_invalid))
         val requestStartedAt = System.currentTimeMillis()
         val request = withContext(Dispatchers.IO) {
             val seed = storageLock.withLock {
@@ -1161,14 +1171,14 @@ internal class HarwConnection(private val context: Context, private val localBac
                 val remaining = if (reply.has("expires_in")) reply.optLong("expires_in", -1L)
                     else AdminServerTtlSeconds // Legacy gateways may omit the receipt lifetime.
                 check(remaining in 1..AdminServerTtlSeconds) {
-                    "Die Admin-Anfrage ist abgelaufen oder der Admin-Dienst hat eine ungültige Frist geliefert."
+                    statusText(R.string.connection_status_admin_request_expired)
                 }
                 AdminRequest(reply.getString("req"), reply.optString("fingerprint"), base, remaining)
             } finally {
                 seed.fill(0)
             }
         }
-        check(AdminRequestPattern.matches(request.id)) { "Der Admin-Dienst hat eine ungültige Anfrage-ID geliefert." }
+        check(AdminRequestPattern.matches(request.id)) { statusText(R.string.connection_status_admin_request_id_invalid) }
         val sameRequest = adminPrefs.getString(AdminPrefReq, null) == request.id &&
             adminPrefs.getString(AdminPrefBase, null) == request.base
         val originalStartedAt = if (sameRequest) adminPrefs.getLong(AdminPrefAt, requestStartedAt)
@@ -1184,7 +1194,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             .putString(AdminPrefBase, request.base)
             .apply()
         change {
-            it.copy(setupNotice = "Anfrage gesendet. Prüfcode ${request.fingerprint}: melde dich im Browser an und gib dieses Telefon frei.")
+            it.copy(setupNotice = statusText(R.string.connection_status_admin_request_sent, request.fingerprint))
         }
         withContext(Dispatchers.Main) { openBrowser(android.net.Uri.parse("${request.base}/enroll?req=${request.id}")) }
     }
@@ -1203,19 +1213,19 @@ internal class HarwConnection(private val context: Context, private val localBac
         if (req == null || data == null || pending == null || req != pending || !fresh ||
             !AdminRequestPattern.matches(req) || data.length > 20_000
         ) {
-            change { it.copy(setupError = "Der Einrichtungslink passt zu keiner offenen Anfrage dieses Telefons und wurde verworfen.") }
+            change { it.copy(setupError = statusText(R.string.connection_status_admin_link_rejected)) }
             return
         }
         val current = state.value
         if (current.hasConnection || current.stopping || !current.canSetUp) {
-            change { it.copy(setupError = "Trenne zuerst die bestehende Verbindung, bevor du ein neues Profil einrichtest.") }
+            change { it.copy(setupError = statusText(R.string.connection_status_disconnect_first)) }
             return
         }
-        setup("Admin-Profil") {
+        setup(statusText(R.string.connection_status_label_admin_profile)) {
             val document = withContext(Dispatchers.IO) {
                 String(android.util.Base64.decode(data, android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP), Charsets.UTF_8)
             }
-            applyProfileDocument(document, "Profil vom Admin-Dienst eingerichtet.")
+            applyProfileDocument(document, statusText(R.string.connection_status_admin_profile_installed))
             adminPrefs.edit().remove(AdminPrefReq).remove(AdminPrefAt).remove(AdminPrefDeadline).apply()
             onInstalled()
         }
@@ -1232,7 +1242,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             if (preference != RoutePreference.ONION) {
                 val native = loadCore(requireSavedIdentity = true)
                 check(!withContext(Dispatchers.IO) { onionRollover.mount(native, expectedProfile) }) {
-                    "This profile uses managed Onion rollover."
+                    statusText(R.string.connection_status_managed_rollover)
                 }
             }
             // Remove any retryable native intent carrying the previously consented
@@ -1288,11 +1298,11 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     fun reportCameraUnavailable() {
-        change { it.copy(setupError = "Camera access is needed to scan. You can import the profile file instead.") }
+        change { it.copy(setupError = statusText(R.string.connection_status_camera_needed)) }
     }
 
     fun reportServiceError(error: Exception) {
-        change { it.copy(setupError = "Start connection: ${error.displayMessage()}") }
+        change { it.copy(setupError = labelledError(statusText(R.string.connection_status_label_start_connection), error)) }
     }
 
     internal fun requiresProtectedChat(profile: ServerProfile): Boolean =
@@ -1314,7 +1324,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val profile = start.profile ?: return false
         if (start.stopping || !start.canSetUp) return start.hasConnection
         if (!start.profileReady) {
-            change { it.copy(setupError = "Review current Fleet Worker authority before connecting to this saved profile.") }
+            change { it.copy(setupError = statusText(R.string.connection_status_review_worker_first)) }
             return false
         }
         if (start.hasConnection && !force) return true
@@ -1453,7 +1463,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                     val uias = if (current.local) uniffi.harw_mobile_ffi.UiaStore(context.filesDir.path) else null
                     if (model != null) providers?.validateChatModel(model)
                     if (uiaId != null && uias?.listUias()?.none { it.id == uiaId } != false) {
-                        error("Dieses UIA-Profil ist nicht verfügbar.")
+                        error(statusText(R.string.connection_status_uia_profile_unavailable))
                     }
                     val supported = native.projectsSupported()
                     val created = if (existing != null && supported) {
@@ -1462,7 +1472,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                     } else {
                         native.createSessionOnLink(null, visit.link)
                     }
-                    if (existing != null && !supported) note = NoProjectsSupportText
+                    if (existing != null && !supported) note = statusText(R.string.connection_status_no_projects_support)
                     try {
                         if (model != null) {
                             if (providers != null) providers.setChatModel(created.sessionId, model)
@@ -1475,7 +1485,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                     } catch (error: Exception) {
                         if (error is CancellationException) throw error
                         configured = false
-                        note = "Chat-Konfiguration konnte nicht gesetzt werden. Nachricht nicht gesendet: ${error.displayMessage()}"
+                        note = statusText(R.string.connection_status_chat_config_failed, error.displayMessage())
                     }
                     created
                 }
@@ -1490,7 +1500,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                if (generation == gate.generation && state.value.overviewVisit() == visit) notice("Neuer Chat: ${error.displayMessage()}")
+                if (generation == gate.generation && state.value.overviewVisit() == visit) notice(labelledError(statusText(R.string.connection_status_label_new_chat), error))
             } finally {
                 if (gate.generation == generation) change { it.copy(creating = false) }
             }
@@ -1504,7 +1514,7 @@ internal class HarwConnection(private val context: Context, private val localBac
     fun createProject(name: String, result: (String?) -> Unit, opened: (String, String) -> Unit) {
         val slug = slugify(name)
         if (slug.isBlank()) {
-            result("Bitte einen Namen eingeben.")
+            result(statusText(R.string.connection_status_name_required))
             return
         }
         val generation = gate.generation
@@ -1512,11 +1522,11 @@ internal class HarwConnection(private val context: Context, private val localBac
         val current = state.value
         val visit = current.overviewVisit()
         if (generation == null || native == null || visit == null || !current.canCreate) {
-            result("Keine Verbindung oder keine Berechtigung zum Anlegen.")
+            result(statusText(R.string.connection_status_create_not_allowed))
             return
         }
         if (!current.projectsSupported) {
-            result(NoProjectsSupportText)
+            result(statusText(R.string.connection_status_no_projects_support))
             return
         }
         commands.launch {
@@ -1529,7 +1539,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                result("Projekt „$slug“ konnte nicht angelegt werden: ${error.displayMessage()}. $ServerCreatesNoProjectsText")
+                result(statusText(R.string.connection_status_project_create_failed, slug, error.displayMessage()))
             }
         }
     }
@@ -1662,7 +1672,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                         )
                     } catch (_: android.content.ActivityNotFoundException) {
-                        throw SiwcFailure("No web browser is available to sign in to ChatGPT.")
+                        throw SiwcFailure(statusText(R.string.connection_status_chatgpt_no_browser))
                     }
                 },
                 onVerifying = {
@@ -1700,7 +1710,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                     ),
                 )
             }
-            if (!status.linked) throw SiwcFailure("The server has not accepted this ChatGPT account.")
+            if (!status.linked) throw SiwcFailure(statusText(R.string.connection_status_chatgpt_not_accepted))
             ChatgptAccountState(linked = true, showPlanNotice = registration.subject == null)
         }
     }
@@ -1722,11 +1732,11 @@ internal class HarwConnection(private val context: Context, private val localBac
                     native.unlinkChatgptProvider(captured.profile)
                 } catch (error: MobileException.Session) {
                     if (error.detail != ChatgptUnlinkWarning) throw error
-                    warning = ChatgptUnlinkWarning
+                    warning = statusText(R.string.connection_status_chatgpt_unlink_warning)
                     native.chatgptProviderStatus(captured.profile)
                 }
             }
-            if (status.linked) throw SiwcFailure("The server still reports a linked ChatGPT account.")
+            if (status.linked) throw SiwcFailure(statusText(R.string.connection_status_chatgpt_still_linked))
             withContext(Dispatchers.IO) {
                 storageLock.withLock {
                     ensureChatgptTarget(captured)
@@ -1773,7 +1783,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             state.value.profile?.windowKey() == target.profile.windowKey()
 
     private fun ensureChatgptTarget(target: ChatgptTarget) {
-        if (!isChatgptTarget(target)) throw SiwcFailure("The authorization server selection changed. Start sign-in again.")
+        if (!isChatgptTarget(target)) throw SiwcFailure(statusText(R.string.connection_status_chatgpt_selection_changed))
     }
 
     private fun changeChatgpt(transform: (ChatgptAccountState) -> ChatgptAccountState) {
@@ -1922,7 +1932,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (generation == gate.generation) {
-                    changeManage { it.copy(commandsLoaded = true, commandsError = "Befehle laden: ${error.displayMessage()}") }
+                    changeManage { it.copy(commandsLoaded = true, commandsError = labelledError(statusText(R.string.connection_status_label_load_commands), error)) }
                 }
             }
         }
@@ -2025,7 +2035,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val generation = gate.generation ?: return
         val native = core ?: return
         if (state.value.manage.stepUp != null) {
-            changeManage { it.copy(commandsError = STEPUP_OPEN_TEXT) }
+            changeManage { it.copy(commandsError = statusText(R.string.connection_status_stepup_open)) }
             onDone(null)
             return
         }
@@ -2044,7 +2054,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 if (error is CancellationException) throw error
                 if (generation == gate.generation) {
                     changeManage {
-                        it.copy(running = null, commandsError = if (publishCard) "$line: ${error.displayMessage()}" else null)
+                        it.copy(running = null, commandsError = if (publishCard) labelledError(line, error) else null)
                     }
                     onDone(null)
                 }
@@ -2058,8 +2068,8 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     /** Setzt das Modell einer Cloud-Session (`session.set_model`, `<provider>/<modell>`); gilt ab der naechsten Nachricht. */
     fun setSessionModel(sessionId: String, model: String, onDone: (String?) -> Unit = {}) {
-        val generation = gate.generation ?: return onDone("Keine Verbindung")
-        val native = core ?: return onDone("Keine Verbindung")
+        val generation = gate.generation ?: return onDone(statusText(R.string.connection_status_not_connected))
+        val native = core ?: return onDone(statusText(R.string.connection_status_not_connected))
         scope.launch {
             try {
                 withContext(Dispatchers.IO) { native.setSessionModel(sessionId, model) }
@@ -2069,7 +2079,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                if (generation == gate.generation) onDone("Modellwechsel: ${error.displayMessage()}")
+                if (generation == gate.generation) onDone(labelledError(statusText(R.string.connection_status_label_change_model), error))
             }
         }
     }
@@ -2098,7 +2108,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (current()) changeManage {
-                    it.copy(catalogError = "Katalog laden: ${error.displayMessage()}", uiaModelAccess = null)
+                    it.copy(catalogError = labelledError(statusText(R.string.connection_status_label_load_catalog), error), uiaModelAccess = null)
                 }
             }
         }
@@ -2131,7 +2141,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (current()) changeManage {
-                    it.copy(running = null, modelError = "Prüfung der UIA-Auswahl fehlgeschlagen. ${error.displayMessage()}")
+                    it.copy(running = null, modelError = statusText(R.string.connection_status_uia_review_failed, error.displayMessage()))
                 }
             }
         }
@@ -2147,7 +2157,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (generation == gate.generation) {
-                    changeManage { it.copy(knownError = "Provider laden: ${error.displayMessage()}") }
+                    changeManage { it.copy(knownError = labelledError(statusText(R.string.connection_status_label_load_providers), error)) }
                 }
             }
         }
@@ -2163,7 +2173,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (generation == gate.generation) {
-                    changeManage { it.copy(configError = "Einstellungen laden: ${error.displayMessage()}") }
+                    changeManage { it.copy(configError = labelledError(statusText(R.string.connection_status_label_load_settings), error)) }
                 }
             }
         }
@@ -2173,7 +2183,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val generation = gate.generation ?: return
         val native = core ?: return
         if (state.value.manage.stepUp != null) {
-            changeManage { it.copy(configError = STEPUP_OPEN_TEXT) }
+            changeManage { it.copy(configError = statusText(R.string.connection_status_stepup_open)) }
             return
         }
         changeManage { it.copy(running = label, configError = null) }
@@ -2186,7 +2196,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (generation == gate.generation) {
-                    changeManage { it.copy(running = null, configError = "$label: ${error.displayMessage()}") }
+                    changeManage { it.copy(running = null, configError = labelledError(label, error)) }
                 }
             }
         }
@@ -2207,7 +2217,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val generation = gate.generation ?: return
         val native = core ?: return
         if (state.value.manage.stepUp != null) {
-            onDone(STEPUP_OPEN_TEXT)
+            onDone(statusText(R.string.connection_status_stepup_open))
             return
         }
         changeManage { it.copy(running = "provider.add", commandsError = null) }
@@ -2221,7 +2231,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                         null
                     }
                     val built = providerAddLine(request, handle)
-                        ?: throw IllegalArgumentException("Ungültige Provider-Angaben.")
+                        ?: throw IllegalArgumentException(statusText(R.string.connection_status_provider_input_invalid))
                     built to native.command(null, built, id)
                 }
                 if (generation == gate.generation) {
@@ -2247,7 +2257,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         if (review != null && review.source != cloudModelSource(state.value)) return
         fun current() = generation == gate.generation && core === native && state.value.manage.stepUp === stepUp &&
             (review == null || review.source == cloudModelSource(state.value))
-        changeManage { it.copy(running = STEPUP_CONFIRM_RUNNING, stepUpError = null) }
+        changeManage { it.copy(running = STEPUP_CONFIRM_RUNNING, stepUpError = null, uiaModelUnconfirmed = false) }
         scope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
@@ -2258,7 +2268,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 val saved = review != null && uiaModelSaved(result)
                 changeManage {
                     val done = it.copy(
-                        stepUp = null, running = null, stepUpError = null, uiaModelReview = null,
+                        stepUp = null, running = null, stepUpError = null, uiaModelUnconfirmed = false, uiaModelReview = null,
                         card = ManageCard(review?.line ?: stepUp.action, result),
                     )
                     if (saved) done.copy(catalog = null, uiaModelAccess = null) else done
@@ -2270,13 +2280,17 @@ internal class HarwConnection(private val context: Context, private val localBac
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (current()) changeManage {
+                    val unconfirmed = review != null && (error is MobileException.Transport ||
+                        error is MobileException.Disconnected || error is MobileException.Ambiguous)
                     val message = when {
                         review == null -> error.displayMessage()
-                        error is MobileException.Transport || error is MobileException.Disconnected ||
-                            error is MobileException.Ambiguous -> UIA_MODEL_UNCONFIRMED
-                        else -> "UIA-Modellwechsel nicht bestätigt. ${error.displayMessage()}"
+                        unconfirmed -> statusText(R.string.connection_status_uia_model_unconfirmed)
+                        else -> statusText(R.string.connection_status_uia_model_not_confirmed, error.displayMessage())
                     }
-                    it.copy(stepUp = null, running = null, uiaModelReview = null, stepUpError = message)
+                    it.copy(
+                        stepUp = null, running = null, uiaModelReview = null,
+                        stepUpError = message, uiaModelUnconfirmed = unconfirmed,
+                    )
                 }
             }
         }
@@ -2290,12 +2304,14 @@ internal class HarwConnection(private val context: Context, private val localBac
         val native = core
         val shown = when (reason) {
             null -> null
-            "expired" -> STEPUP_EXPIRED_TEXT
+            "expired" -> statusText(R.string.connection_status_stepup_expired)
             else -> reason
         }
         changeManage {
             val running = if (review != null && generation != null && native != null) UIA_CANCEL_RUNNING else it.running
-            it.copy(stepUp = null, uiaModelReview = null, stepUpError = shown, running = running)
+            it.copy(
+                stepUp = null, uiaModelReview = null, stepUpError = shown, uiaModelUnconfirmed = false, running = running,
+            )
         }
         if (generation == null || native == null) return
         scope.launch {
@@ -2307,7 +2323,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (reason == null && generation == gate.generation && state.value.manage.stepUp == null) {
-                    changeManage { it.copy(stepUpError = error.displayMessage()) }
+                    changeManage { it.copy(stepUpError = error.displayMessage(), uiaModelUnconfirmed = false) }
                 }
             } finally {
                 if (review != null && generation == gate.generation && state.value.manage.running == UIA_CANCEL_RUNNING) {
@@ -2319,12 +2335,12 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     fun noteStepUpError(stepUp: ManageStepUp, text: String) {
         changeManage {
-            if (it.stepUp === stepUp) it.copy(stepUpError = text) else it
+            if (it.stepUp === stepUp) it.copy(stepUpError = text, uiaModelUnconfirmed = false) else it
         }
     }
 
     fun clearStepUpError() {
-        changeManage { it.copy(stepUpError = null) }
+        changeManage { it.copy(stepUpError = null, uiaModelUnconfirmed = false) }
     }
 
     // ---- Projekte und Seiten (Paket A5) ----
@@ -2366,7 +2382,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (generation == gate.generation) {
-                    change { it.copy(projectsError = "Projekte laden: ${error.displayMessage()}") }
+                    change { it.copy(projectsError = labelledError(statusText(R.string.connection_status_label_load_projects), error)) }
                 }
             }
         }
@@ -2492,7 +2508,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (generation == gate.generation && state.value.overviewVisit() == visit) {
-                    val message = "Neue Session: ${error.displayMessage()}"
+                    val message = labelledError(statusText(R.string.connection_status_label_new_session), error)
                     if (state.value.projectView?.projectKey == projectKey) {
                         projectViewError(message)
                     } else {
@@ -2507,27 +2523,27 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     /** Takes over a profile session so it can be continued from the phone. */
     fun adoptSession(sessionId: String, done: (Boolean) -> Unit = {}) {
-        projectMutation("Session übernehmen", done) { native, link ->
+        projectMutation(statusText(R.string.connection_status_label_adopt_session), done) { native, link ->
             native.adoptSessionOnLink(sessionId, link)
             ProjectChange.None
         }
     }
 
     fun renameSession(sessionId: String, title: String) {
-        projectMutation("Umbenennen") { native, link ->
+        projectMutation(statusText(R.string.connection_status_label_rename)) { native, link ->
             ProjectChange.Replace(native.renameSessionOnLink(sessionId, title, link))
         }
     }
 
     fun archiveSession(sessionId: String) {
-        projectMutation("Archivieren") { native, link ->
+        projectMutation(statusText(R.string.connection_status_label_archive)) { native, link ->
             native.archiveSessionOnLink(sessionId, true, link)
             ProjectChange.Remove(sessionId)
         }
     }
 
     fun assignProject(sessionId: String, projectKey: String) {
-        projectMutation("Projekt zuweisen") { native, link ->
+        projectMutation(statusText(R.string.connection_status_label_assign_project)) { native, link ->
             native.setProjectOnLink(sessionId, projectKey, link)
             ProjectChange.Remove(sessionId)
         }
@@ -3004,6 +3020,82 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
     }
 
+    /** One directory read with the choice stored for this server profile; null if the list
+     * is unreadable. The caller closes the result. */
+    suspend fun cloudUiaRows(expected: PersonalUiaSource): CloudUiaRows? {
+        if (!personalUiaSourceCurrent(expected)) return null
+        val server = state.value.cloudUiaScope() ?: return null
+        val choices = try {
+            discoverPersonalUias(expected)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        if (choices == null) return null
+        var delivered = false
+        try {
+            var stored = withContext(Dispatchers.IO) { assistantSettings.cloudChoice(server) }
+            if (stored == null) {
+                val earlier = migratedCloudUia(expected, choices)
+                if (earlier != null) {
+                    stored = withContext(Dispatchers.IO) {
+                        if (personalUiaSourceCurrent(expected)) {
+                            assistantSettings.adoptCloudChoice(server, earlier.instanceId)
+                        }
+                        // Another window may have stored its own choice first.
+                        assistantSettings.cloudChoice(server)
+                    }
+                }
+            }
+            if (!personalUiaSourceCurrent(expected)) return null
+            val chosen = chosenCloudUia(choices, server, stored) { it.instanceId }
+            return CloudUiaRows(choices, chosen, stored != null).also { delivered = true }
+        } finally {
+            if (!delivered) choices.forEach { it.selection.close() }
+        }
+    }
+
+    /** The selection made before this setting existed. Only reads the recovery record. */
+    private suspend fun migratedCloudUia(
+        expected: PersonalUiaSource,
+        choices: List<MobilePersonalUiaChoice>,
+    ): MobilePersonalUiaChoice? {
+        // An older record must not override a newer selection.
+        personalUiaSelections.value.selected?.let { selected ->
+            return earlierCloudUia(choices) { selected.reference.sameInstance(it.selection) }
+        }
+        val native = core ?: return null
+        val owner = state.value.personalUiaReceiptScope()?.recoveryOwner() ?: return null
+        val saved = personalUiaRecovery.read(owner, personalUiaRecovery.current()) ?: return null
+        val recorded = try {
+            if (core !== native || !personalUiaSourceCurrent(expected)) return null
+            native.personalUiaRecoveryInstanceId(expected.profile, saved.native)
+        } finally {
+            saved.clear()
+        }
+        if (recorded == null) return null
+        return earlierCloudUia(choices) { it.instanceId == recorded }
+    }
+
+    /** Stores the choice for this server profile only. Opens no visit and grants nothing. */
+    suspend fun chooseCloudUia(expected: PersonalUiaSource, choice: MobilePersonalUiaChoice): Boolean {
+        if (!personalUiaSourceCurrent(expected)) return false
+        val server = state.value.cloudUiaScope() ?: return false
+        // Compare before suspending: the page may release its rows meanwhile.
+        val kept = personalUiaSelections.value.selected?.takeIf { it.reference.sameInstance(choice.selection) }?.slot
+        val instanceId = choice.instanceId
+        // Leaving the page must not separate the stored choice from the shown name.
+        return withContext(NonCancellable) {
+            val stored = withContext(Dispatchers.IO) {
+                personalUiaSourceCurrent(expected) && assistantSettings.setCloudChoice(server, instanceId)
+            }
+            val selected = personalUiaSelections.value.selected
+            if (stored && selected != null && selected.slot !== kept) clearPersonalUiaNames()
+            stored
+        }
+    }
+
     suspend fun openPersonalUiaVisit(
         expected: PersonalUiaSource,
         choice: MobilePersonalUiaChoice,
@@ -3407,7 +3499,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 done(false)
-                if (generation == gate.generation && state.value.overviewVisit() == visit) projectViewError("$label: ${error.displayMessage()}")
+                if (generation == gate.generation && state.value.overviewVisit() == visit) projectViewError(labelledError(label, error))
             }
         }
     }
@@ -3443,6 +3535,7 @@ internal class HarwConnection(private val context: Context, private val localBac
     /** A single explicit empty work session, never dispatched to a Cloud core. */
     suspend fun createLocalUiaWorkSession(
         expectedGeneration: Long,
+        uiaId: String? = null,
         stillAuthorized: () -> Boolean,
     ): LocalUiaWorkCreate {
         val native = core ?: return LocalUiaWorkCreate.Unavailable
@@ -3452,12 +3545,21 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
         change { it.copy(creating = true) }
         try {
-            val created = withContext(Dispatchers.IO) { native.createSession(LocalUiaWorkTitle) }
+            val work = withContext(Dispatchers.IO) {
+                createWorkSessionOnce({ native.createSession(LocalUiaWorkTitle) }) { session ->
+                    if (uiaId != null) uniffi.harw_mobile_ffi.UiaStore(context.filesDir.path).use {
+                        it.setSessionUia(session.sessionId, uiaId)
+                    }
+                }
+            }
+            val created = work.session
             if (!current() || !stillAuthorized()) return LocalUiaWorkCreate.Unconfirmed
             change { state ->
                 state.copy(sessions = listOf(created) + state.sessions.filterNot { it.sessionId == created.sessionId })
             }
             refreshSessions()
+            // The session stays visible, but it does not run with the chosen UIA.
+            if (!work.assigned) return LocalUiaWorkCreate.Unconfirmed
             return LocalUiaWorkCreate.Created(
                 LocalUiaWorkLink(
                     created.sessionId, expectedGeneration, LocalUiaWorkTitle,
@@ -3545,7 +3647,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (generation == gate.generation && state.value.overviewVisit() == visit) {
-                    change { it.copy(listError = "Create session: ${error.displayMessage()}") }
+                    change { it.copy(listError = labelledError(statusText(R.string.connection_status_label_new_session), error)) }
                 }
             } finally {
                 if (gate.generation == generation) change { it.copy(creating = false) }
@@ -3710,8 +3812,8 @@ internal class HarwConnection(private val context: Context, private val localBac
         if (generation != gate.generation || current.generation != generation || !current.online ||
             current.windows[sourceId]?.generation != generation
         ) throw MobileException.Disconnected()
-        if (!current.canCreate) throw IllegalStateException("Diese Verbindung darf keine neuen Chats anlegen.")
-        if (current.creating) throw IllegalStateException("Ein neuer Chat wird bereits angelegt.")
+        if (!current.canCreate) throw IllegalStateException(statusText(R.string.connection_status_create_chat_denied))
+        if (current.creating) throw IllegalStateException(statusText(R.string.connection_status_chat_being_created))
         change { it.copy(creating = true, listError = null) }
         try {
             val child = withContext(Dispatchers.IO) {
@@ -3720,7 +3822,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             val after = state.value
             if (child.sessionId == sourceId || child.sessionId.isBlank() || core !== native ||
                 gate.generation != generation || after.profile != current.profile
-            ) throw IllegalStateException("Der neue Chat konnte auf dieser Verbindung nicht bestätigt werden.")
+            ) throw IllegalStateException(statusText(R.string.connection_status_fork_unconfirmed))
             change { state -> state.copy(sessions = listOf(child) +
                 state.sessions.filterNot { it.sessionId == child.sessionId }) }
             refreshSessions()
@@ -3758,7 +3860,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                if (generation == gate.generation && state.value.overviewVisit() == visit) failed("Fork: ${error.displayMessage()}")
+                if (generation == gate.generation && state.value.overviewVisit() == visit) failed(labelledError(statusText(R.string.connection_status_label_fork), error))
             } finally {
                 if (gate.generation == generation) change { it.copy(creating = false) }
             }
@@ -3853,11 +3955,11 @@ internal class HarwConnection(private val context: Context, private val localBac
                 SubmitOutcome.ACCEPTED -> receipt.replacementItemId
                     ?.takeIf { attempt.rewindBefore != null && isDurableRewriteItemId(it) }
                     ?.let { DraftResult.ExactAccepted(it) } ?: DraftResult.Accepted
-                SubmitOutcome.STALE -> DraftResult.Rejected("The session changed. Review the latest messages before sending again.")
-                SubmitOutcome.QUEUE_FULL -> DraftResult.Rejected(receipt.detail ?: "The server's queue is full.")
-                SubmitOutcome.DENIED -> DraftResult.Rejected(receipt.detail ?: "The server refused this prompt.")
-                SubmitOutcome.BUSY -> DraftResult.Rejected(busyDraftMessage(receipt.detail))
-                SubmitOutcome.IN_FLIGHT -> DraftResult.Rejected(receipt.detail ?: "Check the transcript before retrying this prompt.", ambiguous = true)
+                SubmitOutcome.STALE -> DraftResult.Rejected(statusText(R.string.connection_status_draft_stale))
+                SubmitOutcome.QUEUE_FULL -> DraftResult.Rejected(receipt.detail ?: statusText(R.string.connection_status_draft_queue_full))
+                SubmitOutcome.DENIED -> DraftResult.Rejected(receipt.detail ?: statusText(R.string.connection_status_draft_denied))
+                SubmitOutcome.BUSY -> DraftResult.Rejected(busyDraftMessage(receipt.detail, statusText(R.string.connection_status_session_busy)))
+                SubmitOutcome.IN_FLIGHT -> DraftResult.Rejected(receipt.detail ?: statusText(R.string.connection_status_draft_in_flight), ambiguous = true)
             }
             result(outcome)
         }
@@ -3876,7 +3978,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val native = core ?: return uniffi.harw_mobile_ffi.MobileMediaPreview.Offline
         val generation = expectedGeneration ?: return uniffi.harw_mobile_ffi.MobileMediaPreview.Offline
         val rewrite = expectedRewrite ?: return uniffi.harw_mobile_ffi.MobileMediaPreview.Offline
-        if (index >= 50u || expectedMedia.isEmpty() || !isDurableRewriteItemId(itemId)) {
+        if (expectedMedia.isEmpty() || !isDurableRewriteItemId(itemId)) {
             return uniffi.harw_mobile_ffi.MobileMediaPreview.Unreadable
         }
         fun stillAttached(): Boolean {
@@ -4099,11 +4201,17 @@ internal class HarwConnection(private val context: Context, private val localBac
         return withContext(Dispatchers.IO) { native.supportsImages() }
     }
 
-    /** Stoppt einen Kind-Agenten (`/agent stop <id>`); `onDone(null)` bei Erfolg, sonst ein deutscher Fehlertext. */
+    /** Upload progress of the images of one message; `null` while none is being uploaded. */
+    suspend fun promptImageProgress(clientMessageId: String): uniffi.harw_mobile_ffi.PromptImageProgress? {
+        val native = core ?: return null
+        return withContext(Dispatchers.IO) { native.promptImageProgress(clientMessageId) }
+    }
+
+    /** Stoppt einen Kind-Agenten (`/agent stop <id>`); `onDone(null)` bei Erfolg, sonst ein lokalisierter Fehlertext. */
     fun stopAgent(sessionId: String, agentId: String, onDone: (String?) -> Unit) =
         stopTarget(onDone) { it.stopAgent(sessionId, agentId, newMsgId()) }
 
-    /** Bricht einen Hintergrund-Job ab (`/jobs stop <id>`); `onDone(null)` bei Erfolg, sonst ein deutscher Fehlertext. */
+    /** Bricht einen Hintergrund-Job ab (`/jobs stop <id>`); `onDone(null)` bei Erfolg, sonst ein lokalisierter Fehlertext. */
     fun cancelJob(sessionId: String, workId: String, onDone: (String?) -> Unit) =
         stopTarget(onDone) { it.cancelJob(sessionId, workId, newMsgId()) }
 
@@ -4138,7 +4246,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val generation = gate.generation
         val native = core
         if (generation == null || native == null) {
-            onDone("Nicht verbunden.")
+            onDone(statusText(R.string.connection_status_not_connected))
             return
         }
         scope.launch {
@@ -4146,7 +4254,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 val result = withContext(Dispatchers.IO) { call(native) }
                 when {
                     result.ok && result.effect != ManageEffect.REFUSED -> null
-                    else -> result.text.ifBlank { "Der Host hat die Anfrage abgelehnt." }
+                    else -> result.text.ifBlank { statusText(R.string.connection_status_host_refused) }
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
@@ -4494,7 +4602,12 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
         clearSessionActions()
         clearArchiveAccess()
-        change { it.invalidated() }
+        change {
+            it.invalidated(statusText(
+                if (it.workerProfile) R.string.connection_status_worker_not_authorized
+                else R.string.connection_status_server_not_authorized,
+            ))
+        }
     }
 
     private fun beginForgetSetup() {
@@ -4508,7 +4621,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         clearSessionActions()
         clearArchiveAccess()
         setupJob?.cancel()
-        change { it.forgetSetup() }
+        change { it.forgetSetup(statusText(R.string.connection_status_removing_setup)) }
         purgeSetup()
     }
 
@@ -4560,7 +4673,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                     it.copy(
                         forgetting = false,
                         detail = null,
-                        cleanupError = "Android could not finish removing the saved phone setup.",
+                        cleanupError = statusText(R.string.connection_status_setup_removal_failed),
                     )
                 }
             } else {
@@ -4569,7 +4682,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                         hasSavedSetup = false,
                         forgetting = false,
                         forgetRequired = false,
-                        detail = "Saved phone setup was removed.",
+                        detail = statusText(R.string.connection_status_setup_removed),
                     )
                 }
             }
@@ -4589,16 +4702,19 @@ internal class HarwConnection(private val context: Context, private val localBac
         accountJob?.cancel()
         // Capabilities, drafts and pending device approvals belong to the closed link.
         change {
+            val manage = it.manage.disconnected()
             it.copy(
                 generation = null, pendingActions = emptySet(), chatgpt = ChatgptAccountState(),
-                manage = it.manage.disconnected(),
+                manage = if (manage.uiaModelUnconfirmed) {
+                    manage.copy(stepUpError = statusText(R.string.connection_status_uia_model_unconfirmed))
+                } else manage,
             )
         }
     }
 
     internal suspend fun fleetCore(): MobileCore {
         check(!localBackend && !state.value.forgetting && !state.value.forgetRequired) {
-            "The phone's Fleet Owner identity is unavailable."
+            statusText(R.string.connection_status_fleet_identity_unavailable)
         }
         return loadCore(requireSavedIdentity = true)
     }
@@ -4607,7 +4723,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         if (requireSavedIdentity) withContext(Dispatchers.IO) {
             storageLock.withLock {
                 check(store.hasSavedIdentity() && !store.hasPendingReset()) {
-                    "Enroll this phone through Connection settings before using Fleet."
+                    statusText(R.string.connection_status_enroll_first)
                 }
             }
         }
@@ -4652,7 +4768,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 succeeded = true
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                change { it.copy(setupError = "$label: ${error.displayMessage()}") }
+                change { it.copy(setupError = labelledError(label, error)) }
             } finally {
                 change { it.copy(setupPending = false) }
             }
@@ -4663,6 +4779,15 @@ internal class HarwConnection(private val context: Context, private val localBac
     private fun windowError(id: String, error: String?) {
         change { it.copy(windows = it.windows + (id to (it.windows[id] ?: WindowState()).copy(error = error))) }
     }
+
+    /** Status texts follow the app's own language choice, which the application context does not carry. */
+    private fun statusText(@StringRes id: Int, vararg args: Any): String =
+        context.harwDisplayContext().getString(id, *args)
+
+    private fun labelledError(label: String, error: Throwable): String =
+        statusText(R.string.connection_status_labelled_error, label, error.displayMessage())
+
+    private fun Throwable.displayMessage(): String = displayMessageIn(context.harwDisplayContext())
 
     private inline fun change(transform: (WorkspaceState) -> WorkspaceState) {
         val before = mutableState.value
@@ -4701,6 +4826,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         const val AdminPrefBase = "base_url"
         const val LogTag = "HarwConnection"
         const val RoutePrefsName = "harw_connection"
+        // Matches the native core's detail exactly; the displayed warning is a resource.
         const val ChatgptUnlinkWarning = "The server removed its local ChatGPT link. Revocation at OpenAI was not confirmed. Review the agent in ChatGPT Settings."
     }
 }
@@ -4708,10 +4834,10 @@ internal class HarwConnection(private val context: Context, private val localBac
 internal fun displayedForkFailure(context: Context, error: Throwable): String = when (error) {
     is MobileException.Disconnected, is MobileException.Ambiguous, is MobileException.Transport ->
         context.getString(R.string.chat_fork_disconnected)
-    else -> error.displayMessage()
+    else -> error.displayMessageIn(context)
 }
 
-private fun Throwable.displayMessage(): String = when (this) {
+private fun Throwable.displayMessageIn(display: Context): String = when (this) {
     is MobileException.InvalidIdentity -> detail
     is MobileException.InvalidProfile -> detail
     is MobileException.Connect -> detail
@@ -4721,7 +4847,8 @@ private fun Throwable.displayMessage(): String = when (this) {
     is MobileException.Transport -> detail
     is MobileException.Ambiguous -> detail
     is MobileException.Internal -> detail
-    is MobileException.Disconnected -> "The connection was lost."
-    is MobileException.Revoked -> "The server stopped authorizing this connection."
-    else -> localizedMessage ?: "The operation failed."
+    is MobileException.Disconnected -> display.getString(R.string.connection_status_connection_lost)
+    is MobileException.Revoked -> display.getString(R.string.connection_status_authorization_stopped)
+    is AdminServiceException -> display.getString(textRes, *args)
+    else -> localizedMessage ?: display.getString(R.string.connection_status_operation_failed)
 }

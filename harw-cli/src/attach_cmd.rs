@@ -27,6 +27,23 @@ use crate::cli::AttachArgs;
 
 pub(crate) mod hosted;
 
+/// Dial options of the line client. `RemotePort` answers `hello` with the
+/// dial-time grant, so the attachment features are requested here.
+fn line_options() -> ConnectOptions {
+    use harw_protocol::session_wire::features;
+    let mut options = ConnectOptions::new("harw attach").with_background_results();
+    options.features.extend(
+        [
+            features::SESSION_FILES_V1,
+            features::IMAGES,
+            features::STAGED_IMAGES_V1,
+            features::MEDIA,
+        ]
+        .map(str::to_owned),
+    );
+    options
+}
+
 const MANAGED_ROLE_DIRECTORY: &str = "onion-rollover-clients";
 
 #[cfg(all(unix, not(all(target_os = "linux", feature = "onion"))))]
@@ -356,15 +373,21 @@ pub(crate) fn run_embedded_client(args: &AttachArgs, home: PathBuf) -> Result<()
                     source, args.session.clone(), harw_tui::TuiClientSources::default(),
                 ).await.map_err(|error| error.to_string());
             }
-            let options = ConnectOptions::new("harw attach").with_background_results();
-            let port: Arc<dyn SessionPort> = Arc::new(
-                source.connect_port(options).await.map_err(|error| error.to_string())?,
-            );
+            let options = line_options();
+            let (port, reconnect) = source.open_line(options).await.map_err(|error| error.to_string())?;
             let session = match &args.session {
                 Some(query) => Some(resolve_session(port.as_ref(), query).await.map_err(|error| error.to_string())?),
                 None => None,
             };
-            run_attach(port, session).await.map_err(|error| error.to_string())
+            harw_tui::attach::run_attach_with_sources(
+                port,
+                session,
+                Some(reconnect),
+                #[cfg(feature = "onion-dod-client")]
+                None,
+                #[cfg(feature = "onion-operator-command-client")]
+                None,
+            ).await.map_err(|error| error.to_string())
         };
         tokio::select! {
             biased;
@@ -436,6 +459,10 @@ fn run_target(
             let home = crate::home::resolve_home(home_override)?;
             let source = Arc::new(hosted::PinnedSource::load(home.clone(), target).await?);
             let sources = harw_tui::TuiClientSources::default();
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            let sources = sources.with_assistant(Arc::new(
+                hosted::personal::AssistantSources::new(home.clone()),
+            ));
             #[cfg(all(unix, feature = "onion-terminal-client"))]
             let sources = {
                 let terminals = crate::terminal_cmd::WorkspaceSources::new(home.clone());
@@ -454,18 +481,20 @@ fn run_target(
                 .await
                 .map_err(|error| error.to_string());
         }
-        let options = ConnectOptions::new("harw attach").with_background_results();
-        #[cfg(all(target_os = "linux", feature = "onion"))]
-        if let Target::Node { alias, .. } = &target {
-            let home = crate::home::resolve_home(home_override.clone())?;
-            let profile = harw_home::active_profile_name(&home);
-            let state = crate::session_serve_remote::remote_state_dir_for_profile(&home, &profile)?;
-            if hosted::rollover_present(&state, alias)? {
-                require_onion_client_target(&target)?;
-                let source = Arc::new(hosted::PinnedSource::load(home.clone(), target).await?);
-                return run_managed_line_attach(source, home, args.session.as_deref(), options)
-                    .await;
+        let options = line_options();
+        if matches!(&target, Target::Node { .. }) {
+            let home = crate::home::resolve_home(home_override)?;
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            if let Target::Node { alias, .. } = &target {
+                let profile = harw_home::active_profile_name(&home);
+                let state =
+                    crate::session_serve_remote::remote_state_dir_for_profile(&home, &profile)?;
+                if hosted::rollover_present(&state, alias)? {
+                    require_onion_client_target(&target)?;
+                }
             }
+            let source = Arc::new(hosted::PinnedSource::load(home.clone(), target).await?);
+            return run_line_attach(source, home, args.session.as_deref(), options).await;
         }
         #[cfg(all(unix, feature = "onion-operator-command-client"))]
         let command_home = crate::home::resolve_home(home_override.clone()).ok();
@@ -489,21 +518,18 @@ fn run_target(
     })
 }
 
-#[cfg(all(target_os = "linux", feature = "onion"))]
-async fn run_managed_line_attach(
+/// Attaches the line client to a pinned node and keeps it attached across
+/// planned connection renewals and signed route changes.
+async fn run_line_attach(
     source: Arc<hosted::PinnedSource>,
     home: PathBuf,
     query: Option<&str>,
     options: ConnectOptions,
 ) -> Result<(), String> {
-    use harw_tui::attach::{AttachReconnect, run_attach_with_sources};
-
-    let (port, generation) = source
-        .connect_managed_line_visit(options.clone(), None)
+    let (port, reconnect) = source
+        .open_line(options)
         .await
-        .map_err(|error| error.to_string())?
-        .ok_or("The enrolled Onion connection was unavailable")?;
-    let port: Arc<dyn SessionPort> = Arc::new(port);
+        .map_err(|error| error.to_string())?;
     let session = match query {
         Some(query) => Some(
             resolve_session(port.as_ref(), query)
@@ -512,31 +538,22 @@ async fn run_managed_line_attach(
         ),
         None => None,
     };
-    #[cfg(feature = "onion-operator-command-client")]
-    let commands = Arc::new(
-        crate::operator_command_cmd::WorkspaceSources::new(home).with_hosted(source.clone()),
-    );
-    #[cfg(not(feature = "onion-operator-command-client"))]
+    #[cfg(all(unix, feature = "onion-operator-command-client"))]
+    let commands = {
+        let commands = crate::operator_command_cmd::WorkspaceSources::new(home);
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        let commands = commands.with_hosted(source.clone());
+        Arc::new(commands)
+    };
+    #[cfg(not(all(unix, feature = "onion-operator-command-client")))]
     let _ = home;
-    let reconnect = AttachReconnect::new(generation, move |previous| {
-        let source = source.clone();
-        let options = options.clone();
-        Box::pin(async move {
-            use harw_tui::attach::AttachError;
-            let successor = source
-                .connect_managed_line_visit(options, Some(previous))
-                .await
-                .map_err(AttachError::from)?;
-            Ok(successor
-                .map(|(port, generation)| (Arc::new(port) as Arc<dyn SessionPort>, generation)))
-        })
-    });
-    run_attach_with_sources(
+    harw_tui::attach::run_attach_with_sources(
         port,
         session,
         Some(reconnect),
+        #[cfg(feature = "onion-dod-client")]
         None, // The interactive hosted view owns DoD terminal input.
-        #[cfg(feature = "onion-operator-command-client")]
+        #[cfg(all(unix, feature = "onion-operator-command-client"))]
         Some(commands),
     )
     .await
@@ -643,6 +660,8 @@ async fn connect_node_target(
 #[derive(Clone)]
 pub(crate) struct NodeCustodyConfig {
     pub(crate) node: NodeId,
+    /// Minimum transport class the operator requires for outgoing connections.
+    pub(crate) required_transport: Option<harw_node_transport::TransportClass>,
     infrastructure: harw_config::InfrastructureSection,
 }
 
@@ -657,17 +676,24 @@ impl NodeCustodyConfig {
             .as_deref()
             .ok_or_else(|| "[session_listener] node_id fehlt für den lokalen Client".to_owned())
             .and_then(|id| NodeId::try_from_str(id).map_err(|e| format!("lokale node_id: {e}")))?;
+        let required_transport = config
+            .harness
+            .session_listener
+            .required_client_transport
+            .map(crate::session_listener::transport_class);
         let infrastructure = config
             .infrastructure
             .ok_or_else(|| "[infrastructure] AuthHub fehlt".to_owned())?;
         Ok(Self {
             node,
+            required_transport,
             infrastructure,
         })
     }
 
     pub(crate) fn same_custody(&self, other: &Self) -> bool {
         self.node == other.node
+            && self.required_transport == other.required_transport
             && self.infrastructure.auth_socket == other.infrastructure.auth_socket
             && self.infrastructure.token_file == other.infrastructure.token_file
     }
@@ -697,7 +723,15 @@ impl NodeCustodyConfig {
 pub(crate) async fn load_enrolled_node_custody(
     home: &Path,
     profile: &str,
-) -> Result<(NodeId, Vec<u8>, Arc<crate::session_listener::HubSign>), String> {
+) -> Result<
+    (
+        NodeId,
+        Vec<u8>,
+        Arc<crate::session_listener::HubSign>,
+        Option<harw_node_transport::TransportClass>,
+    ),
+    String,
+> {
     let custody = NodeCustodyConfig::load(home, profile)?;
     let client = custody.authhub()?;
     let public_key = custody.public_key(&client).await?;
@@ -705,11 +739,12 @@ pub(crate) async fn load_enrolled_node_custody(
         custody.node,
         public_key,
         Arc::new(crate::session_listener::HubSign(client)),
+        custody.required_transport,
     ))
 }
 
 pub(crate) async fn load_node_identity(home: &Path, profile: &str) -> Result<LocalNode, String> {
-    let (node, public_key, custody) = load_enrolled_node_custody(home, profile).await?;
+    let (node, public_key, custody, required) = load_enrolled_node_custody(home, profile).await?;
     let signer = AuthHubNodeSigner::new(custody, &node)
         .and_then(|signer| signer.with_self_check(public_key.clone()))
         .map_err(|e| format!("node signer: {e}"))?;
@@ -720,7 +755,8 @@ pub(crate) async fn load_node_identity(home: &Path, profile: &str) -> Result<Loc
             key_ref: format!("harw.node-identity/{}", node.as_str()),
         },
         Arc::new(signer),
-    ))
+    )
+    .with_required_transport(required))
 }
 
 /// Load a separately provisioned AuthHub agent key from trusted profile
@@ -740,7 +776,14 @@ pub(crate) async fn load_agent_identity_for_profile(
         .infrastructure
         .as_ref()
         .ok_or_else(|| "[infrastructure] AuthHub fehlt".to_owned())?;
-    authhub_node_identity(infrastructure, node, Some(fingerprint)).await
+    let required = config
+        .harness
+        .session_listener
+        .required_client_transport
+        .map(crate::session_listener::transport_class);
+    authhub_node_identity(infrastructure, node, Some(fingerprint))
+        .await
+        .map(|local| local.with_required_transport(required))
 }
 
 async fn authhub_node_identity(

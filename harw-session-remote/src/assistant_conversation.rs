@@ -2,19 +2,22 @@
 
 use std::num::{NonZeroU16, NonZeroU64};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use harw_protocol::PortError;
 use harw_protocol::channel::{
     ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_OBSERVATION_FEATURE,
-    ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_SUBMIT_FEATURE,
+    ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_SUBMIT_CANCEL_FEATURE, ASSISTANT_SUBMIT_FEATURE,
 };
-use harw_protocol::methods::METHOD_ASSISTANT_SUBMIT;
+use harw_protocol::methods::{METHOD_ASSISTANT_SUBMIT, METHOD_ASSISTANT_SUBMIT_CANCEL};
 use harw_protocol::session_wire::ClientCaps;
 use harw_protocol::uia::{
-    AssistantInstanceRef, AssistantSubmitProof, AssistantSubmitReply, AssistantSubmitRequest,
+    AssistantInstanceRef, AssistantSubmitCancelReply, AssistantSubmitCancelRequest,
+    AssistantSubmitProof, AssistantSubmitReply, AssistantSubmitRequest,
 };
 use harw_types::{ContentDigest, SessionId};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::{
@@ -25,8 +28,19 @@ use crate::{
 
 pub use harw_protocol::uia::{AssistantSubmitOutcome, MAX_ASSISTANT_SUBMIT_TEXT_BYTES};
 
+mod v2;
+pub use v2::{
+    AssistantConversationV2Connection, AssistantConversationV2Page, AssistantHistoryV2Cursor,
+    AssistantHistoryV2Part, AssistantHistoryV2PartCursor, AssistantSubmitV2Intent,
+    AssistantTurnOptions,
+};
+
 const PROOF_TTL: Duration = Duration::from_secs(5 * 60);
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(4 * 60);
+/// Above the server's own wait for the end of a stopped turn.
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+/// The stop reply and the ended submit arrive in either order.
+const STOP_REPLY_WAIT: Duration = Duration::from_secs(2);
 pub(crate) const SUBMIT_CAPS: ClientCaps = ClientCaps {
     observe: true,
     steer: true,
@@ -76,6 +90,75 @@ impl AssistantSubmitIntent {
 impl Drop for AssistantSubmitIntent {
     fn drop(&mut self) {
         self.receipt.purge_if_unsent();
+    }
+}
+
+/// The user's stop for one submission, shared between its sender and any other
+/// task. Use a new one for every submission.
+#[derive(Clone)]
+pub struct AssistantSubmitStop(Arc<StopState>);
+
+struct StopState {
+    requested: watch::Sender<bool>,
+    outcome: watch::Sender<Option<bool>>,
+}
+
+impl Default for AssistantSubmitStop {
+    fn default() -> Self {
+        Self(Arc::new(StopState {
+            requested: watch::Sender::new(false),
+            outcome: watch::Sender::new(None),
+        }))
+    }
+}
+
+impl AssistantSubmitStop {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask for the stop. Repeating it has no further effect.
+    pub fn request(&self) {
+        self.0.requested.send_replace(true);
+    }
+
+    /// Wait for the settled result. True means that no reply was committed;
+    /// false claims nothing about the turn.
+    pub async fn outcome(&self) -> bool {
+        let mut outcome = self.0.outcome.subscribe();
+        let settled = outcome.wait_for(Option::is_some).await;
+        matches!(&settled, Ok(stopped) if **stopped == Some(true))
+    }
+
+    fn is_requested(&self) -> bool {
+        *self.0.requested.borrow()
+    }
+
+    async fn requested(&self) {
+        let mut requested = self.0.requested.subscribe();
+        // The sender lives in `self`, so the channel cannot close here.
+        let _ = requested.wait_for(|asked| *asked).await;
+    }
+
+    /// The first result wins.
+    fn settle(&self, stopped: bool) {
+        self.0.outcome.send_if_modified(|outcome| {
+            let open = outcome.is_none();
+            if open {
+                *outcome = Some(stopped);
+            }
+            open
+        });
+    }
+}
+
+/// Settles an unanswered stop as false on every way out of a submission.
+struct SettleStop<'a>(&'a AssistantSubmitStop);
+
+impl Drop for SettleStop<'_> {
+    fn drop(&mut self) {
+        self.0.settle(false);
     }
 }
 
@@ -150,6 +233,13 @@ impl AssistantConversationConnection {
     pub fn can_submit(&self) -> bool {
         self.proof.as_ref().is_some_and(LatestHistory::live)
             && self.history.channel().require_live().is_ok()
+    }
+
+    /// Whether this live carrier can stop a running submission.
+    #[must_use]
+    pub fn can_stop_submit(&self) -> bool {
+        let channel = self.history.channel();
+        channel.has_feature(ASSISTANT_SUBMIT_CANCEL_FEATURE) && channel.require_live().is_ok()
     }
 
     /// Read one page. Only the newest page can grant a fresh one-use proof;
@@ -297,6 +387,20 @@ impl AssistantConversationConnection {
         intent: AssistantSubmitIntent,
         cancellation: &ConnectCancellation,
     ) -> Result<AssistantSubmitOutcome, AssistantSubmissionError> {
+        self.submit_prepared_with_stop(intent, &AssistantSubmitStop::new(), cancellation)
+            .await
+    }
+
+    /// Like [`Self::submit_prepared`], with a stop that another task can
+    /// request. A stop before the write sends nothing and keeps the proof. A
+    /// later one is sent once and never ends or repeats the submission itself.
+    pub async fn submit_prepared_with_stop(
+        &mut self,
+        intent: AssistantSubmitIntent,
+        stop: &AssistantSubmitStop,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantSubmitOutcome, AssistantSubmissionError> {
+        let _settle = SettleStop(stop);
         let channel = self.history.channel();
         if cancellation.is_cancelled() || channel.require_target(&intent.instance).is_err() {
             return Err(AssistantSubmissionError::Unavailable);
@@ -308,6 +412,10 @@ impl AssistantConversationConnection {
         }) {
             return Err(AssistantSubmissionError::HistoryRequired);
         }
+        if stop.is_requested() {
+            stop.settle(true);
+            return Err(AssistantSubmissionError::Unavailable);
+        }
         if !intent.receipt.begin_attempt() {
             return Err(AssistantSubmissionError::Unavailable);
         }
@@ -317,12 +425,42 @@ impl AssistantConversationConnection {
             channel,
             valid_reply: false,
         };
-        let result: Result<AssistantSubmitReply, PortError> = tokio::select! {
-            biased;
-            () = intent.receipt.retired() => return Ok(AssistantSubmitOutcome::RefreshRequired),
-            reply = channel.call_assistant_with_timeout(
-                &intent.instance, METHOD_ASSISTANT_SUBMIT, &intent.request, SUBMIT_TIMEOUT, cancellation,
-            ) => reply,
+        let submit = channel.call_assistant_with_timeout(
+            &intent.instance,
+            METHOD_ASSISTANT_SUBMIT,
+            &intent.request,
+            SUBMIT_TIMEOUT,
+            cancellation,
+        );
+        let stop_sent = AtomicBool::new(false);
+        let stop_request = AssistantSubmitCancelRequest {
+            instance_id: intent.request.instance_id.clone(),
+            config_revision: intent.request.config_revision,
+            request_id: intent.request.request_id.clone(),
+        };
+        let stopping = stop_submission(
+            channel,
+            &intent.instance,
+            stop_request,
+            stop,
+            &stop_sent,
+            cancellation,
+        );
+        tokio::pin!(submit, stopping);
+        let mut stop_answered = false;
+        // The submission is polled first, so its frame is queued before a stop.
+        let result: Result<AssistantSubmitReply, PortError> = loop {
+            tokio::select! {
+                biased;
+                () = intent.receipt.retired() => {
+                    return Ok(AssistantSubmitOutcome::RefreshRequired);
+                }
+                reply = &mut submit => break reply,
+                stopped = &mut stopping, if !stop_answered => {
+                    stop_answered = true;
+                    stop.settle(stopped);
+                }
+            }
         };
         let reply = match result {
             Ok(reply) => reply,
@@ -354,6 +492,13 @@ impl AssistantConversationConnection {
             return Ok(AssistantSubmitOutcome::RefreshRequired);
         }
         attempt.valid_reply = true;
+        if matches!(reply.outcome, AssistantSubmitOutcome::RefreshRequired)
+            && !stop_answered
+            && stop_sent.load(Ordering::Acquire)
+        {
+            let stopped = tokio::time::timeout(STOP_REPLY_WAIT, &mut stopping).await;
+            stop.settle(stopped.unwrap_or(false));
+        }
         Ok(reply.outcome)
     }
 
@@ -368,6 +513,33 @@ impl AssistantConversationConnection {
         let intent = self.prepare_submit(expected, config_revision, text)?;
         self.submit_prepared(intent, cancellation).await
     }
+}
+
+/// Wait for the user's stop and send it at most once. True only for a valid
+/// reply that confirms it. A failure leaves the submission alone.
+async fn stop_submission(
+    channel: &crate::AssistantPresentationConnection,
+    instance: &AssistantInstanceRef,
+    request: AssistantSubmitCancelRequest,
+    stop: &AssistantSubmitStop,
+    sent: &AtomicBool,
+    cancellation: &ConnectCancellation,
+) -> bool {
+    stop.requested().await;
+    if !channel.has_feature(ASSISTANT_SUBMIT_CANCEL_FEATURE) {
+        return false;
+    }
+    sent.store(true, Ordering::Release);
+    let reply: Result<AssistantSubmitCancelReply, PortError> = channel
+        .call_assistant_with_timeout(
+            instance,
+            METHOD_ASSISTANT_SUBMIT_CANCEL,
+            &request,
+            STOP_TIMEOUT,
+            cancellation,
+        )
+        .await;
+    reply.is_ok_and(|reply| reply.validate_for(&request).is_ok() && reply.stopped)
 }
 
 struct SubmissionAttempt<'a> {
@@ -392,13 +564,17 @@ pub(crate) fn connect_options() -> ConnectOptions {
         ASSISTANT_SUBMIT_FEATURE.into(),
         ASSISTANT_HISTORY_PART_FEATURE.into(),
         ASSISTANT_HISTORY_OBSERVATION_FEATURE.into(),
+        ASSISTANT_SUBMIT_CANCEL_FEATURE.into(),
     ];
+    // Only the stop runs beside a submission.
+    options.limits.max_in_flight = 2;
     options
 }
 
 #[cfg(test)]
 mod tests {
     use futures_util::{SinkExt, StreamExt};
+    use harw_protocol::RequestEnvelope;
     use harw_protocol::methods::{METHOD_ASSISTANT_HISTORY, METHOD_SESSION_HELLO};
     use harw_protocol::session_wire::{HelloAck, HelloParams, SESSION_WIRE_MINOR};
     use harw_protocol::uia::{
@@ -472,6 +648,7 @@ mod tests {
                     ASSISTANT_SUBMIT_FEATURE,
                     ASSISTANT_HISTORY_PART_FEATURE,
                     ASSISTANT_HISTORY_OBSERVATION_FEATURE,
+                    ASSISTANT_SUBMIT_CANCEL_FEATURE,
                 ]
             );
             assert_eq!(params.requested_caps, Some(SUBMIT_CAPS));
@@ -760,6 +937,340 @@ mod tests {
         );
         finish.send(()).map_err(|_| "server fixture ended")?;
         peer.await??;
+        Ok(())
+    }
+
+    #[test]
+    fn stop_extends_every_known_acknowledgement_only_at_its_end() -> TestResult {
+        use crate::assistant_presentation::negotiated;
+
+        let options = connect_options();
+        assert_eq!(options.limits.max_in_flight, 2);
+        let [base @ .., last] = options.features.as_slice() else {
+            return Err("missing conversation offer".into());
+        };
+        assert_eq!(last, ASSISTANT_SUBMIT_CANCEL_FEATURE);
+        let ack = |features: Vec<String>| HelloAck {
+            wire_minor: SESSION_WIRE_MINOR,
+            features,
+            host_epoch: 1,
+            granted: SUBMIT_CAPS,
+        };
+        for known in 2..=4 {
+            let mut features = base[..known].to_vec();
+            assert!(negotiated(&ack(features.clone()), &options));
+            features.push(ASSISTANT_SUBMIT_CANCEL_FEATURE.into());
+            assert!(negotiated(&ack(features.clone()), &options));
+            features.push(ASSISTANT_SUBMIT_CANCEL_FEATURE.into());
+            assert!(!negotiated(&ack(features), &options));
+        }
+        for wrong in [
+            vec![ASSISTANT_HISTORY_FEATURE, ASSISTANT_SUBMIT_CANCEL_FEATURE],
+            vec![
+                ASSISTANT_HISTORY_FEATURE,
+                ASSISTANT_SUBMIT_CANCEL_FEATURE,
+                ASSISTANT_SUBMIT_FEATURE,
+            ],
+            vec![
+                ASSISTANT_HISTORY_FEATURE,
+                ASSISTANT_SUBMIT_FEATURE,
+                ASSISTANT_SUBMIT_CANCEL_FEATURE,
+                ASSISTANT_HISTORY_PART_FEATURE,
+            ],
+        ] {
+            let wrong = wrong.into_iter().map(str::to_owned).collect();
+            assert!(!negotiated(&ack(wrong), &options));
+        }
+
+        let mut without = options.clone();
+        without.features.pop();
+        assert!(negotiated(&ack(without.features.clone()), &without));
+        assert!(!negotiated(&ack(options.features.clone()), &without));
+        Ok(())
+    }
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+    type Peer = WebSocketStream<tokio::io::DuplexStream>;
+
+    async fn receive(server: &mut Peer, method: &str) -> TestResult<RequestEnvelope> {
+        let raw = server.next().await.ok_or("missing request")??;
+        let Inbound::Request(request) = decode(raw, &WsLimits::default())? else {
+            return Err("expected request".into());
+        };
+        assert_eq!(request.method, method);
+        Ok(request)
+    }
+
+    async fn answer(server: &mut Peer, id: String, value: impl serde::Serialize) -> TestResult {
+        let reply = ok_response(id, serde_json::to_value(value)?);
+        server.send(encode_response(&reply)?).await?;
+        Ok(())
+    }
+
+    async fn answer_history(server: &mut Peer) -> TestResult {
+        let request = receive(server, METHOD_ASSISTANT_HISTORY).await?;
+        let page = WireHistoryPage {
+            instance: selection()?,
+            config_revision: NonZeroU64::MIN,
+            messages: Vec::new(),
+            next: None,
+            submit_proof: Some(AssistantSubmitProof::from_opaque_digest(ContentDigest::of(
+                b"proof",
+            ))),
+        };
+        answer(server, request.id, page).await
+    }
+
+    /// A negotiated conversation with a reviewed newest page, and its peer.
+    async fn reviewed(
+        acknowledge_stop: bool,
+    ) -> TestResult<(AssistantConversationConnection, Peer)> {
+        let expected = selection()?;
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let node = expected.coordinator.node.clone();
+        let options = connect_options();
+        let greet = async {
+            let hello = receive(&mut server, METHOD_SESSION_HELLO).await?;
+            let mut features = vec![
+                ASSISTANT_HISTORY_FEATURE.to_owned(),
+                ASSISTANT_SUBMIT_FEATURE.to_owned(),
+            ];
+            if acknowledge_stop {
+                features.push(ASSISTANT_SUBMIT_CANCEL_FEATURE.to_owned());
+            }
+            let ack = HelloAck {
+                wire_minor: SESSION_WIRE_MINOR,
+                features,
+                host_epoch: 1,
+                granted: SUBMIT_CAPS,
+            };
+            answer(&mut server, hello.id, ack).await
+        };
+        let (remote, greeted) = tokio::join!(
+            crate::conn::start(ws, &options, Some(node.clone()), false),
+            greet
+        );
+        greeted?;
+        let remote = remote?;
+        assert!(crate::assistant_presentation::negotiated_connection(
+            &remote, &options
+        ));
+        let channel = crate::AssistantPresentationConnection::new(
+            remote,
+            node,
+            [2; 32],
+            crate::assistant_submit_receipt::AssistantReceiptSource::fixture(),
+        );
+        let mut conversation =
+            AssistantConversationConnection::new(AssistantHistoryConnection::new(channel));
+        assert_eq!(conversation.can_stop_submit(), acknowledge_stop);
+        review(&mut conversation, &mut server).await?;
+        Ok((conversation, server))
+    }
+
+    async fn review(
+        conversation: &mut AssistantConversationConnection,
+        server: &mut Peer,
+    ) -> TestResult {
+        let expected = selection()?;
+        let cancellation = ConnectCancellation::new();
+        let (page, answered) = tokio::join!(
+            conversation.history(
+                &expected,
+                NonZeroU64::MIN,
+                None,
+                NonZeroU16::MIN,
+                &cancellation
+            ),
+            answer_history(server)
+        );
+        answered?;
+        assert!(page?.can_submit);
+        Ok(())
+    }
+
+    async fn answer_submit(
+        server: &mut Peer,
+        request: RequestEnvelope,
+        completed: bool,
+    ) -> TestResult {
+        let submit: AssistantSubmitRequest = serde_json::from_value(request.params)?;
+        let outcome = if completed {
+            AssistantSubmitOutcome::Completed {
+                user_message: ItemId::from_str("message-user"),
+                assistant_message: ItemId::from_str("message-assistant"),
+            }
+        } else {
+            AssistantSubmitOutcome::RefreshRequired
+        };
+        let reply = AssistantSubmitReply {
+            request_id: submit.request_id,
+            outcome,
+        };
+        answer(server, request.id, reply).await
+    }
+
+    #[tokio::test]
+    async fn stop_before_the_write_sends_nothing_and_keeps_the_proof() -> TestResult {
+        let (mut conversation, mut server) = reviewed(true).await?;
+        let expected = selection()?;
+        let cancellation = ConnectCancellation::new();
+        let intent = conversation.prepare_submit(&expected, NonZeroU64::MIN, "Hello")?;
+        let receipt = intent.receipt_handle();
+        let stop = AssistantSubmitStop::new();
+        stop.request();
+        stop.request();
+        assert!(matches!(
+            conversation
+                .submit_prepared_with_stop(intent, &stop, &cancellation)
+                .await,
+            Err(AssistantSubmissionError::Unavailable)
+        ));
+        assert!(stop.outcome().await);
+        assert!(!receipt.is_recoverable());
+        assert!(conversation.can_submit());
+
+        // The next frame on the wire is the next submission.
+        let intent = conversation.prepare_submit(&expected, NonZeroU64::MIN, "Hello")?;
+        let (outcome, answered) =
+            tokio::join!(conversation.submit_prepared(intent, &cancellation), async {
+                let request = receive(&mut server, METHOD_ASSISTANT_SUBMIT).await?;
+                answer_submit(&mut server, request, true).await
+            });
+        answered?;
+        assert!(matches!(outcome?, AssistantSubmitOutcome::Completed { .. }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exact_stop_follows_its_submission_in_either_reply_order() -> TestResult {
+        for stop_first in [true, false] {
+            let (mut conversation, mut server) = reviewed(true).await?;
+            let cancellation = ConnectCancellation::new();
+            let intent = conversation.prepare_submit(&selection()?, NonZeroU64::MIN, "Hello")?;
+            let stop = AssistantSubmitStop::new();
+            let (outcome, stopped, answered) = tokio::join!(
+                conversation.submit_prepared_with_stop(intent, &stop, &cancellation),
+                stop.outcome(),
+                async {
+                    let submit = receive(&mut server, METHOD_ASSISTANT_SUBMIT).await?;
+                    stop.request();
+                    let cancel = receive(&mut server, METHOD_ASSISTANT_SUBMIT_CANCEL).await?;
+                    let exact: AssistantSubmitCancelRequest =
+                        serde_json::from_value(cancel.params)?;
+                    let sent: AssistantSubmitRequest =
+                        serde_json::from_value(submit.params.clone())?;
+                    assert_eq!(exact.request_id, sent.request_id);
+                    assert_eq!(exact.config_revision, sent.config_revision);
+                    assert!(exact.instance_id == sent.instance_id);
+                    let reply = AssistantSubmitCancelReply {
+                        request_id: exact.request_id,
+                        stopped: true,
+                    };
+                    if stop_first {
+                        answer(&mut server, cancel.id, reply).await?;
+                        answer_submit(&mut server, submit, false).await
+                    } else {
+                        answer_submit(&mut server, submit, false).await?;
+                        answer(&mut server, cancel.id, reply).await
+                    }
+                }
+            );
+            answered?;
+            assert!(matches!(outcome?, AssistantSubmitOutcome::RefreshRequired));
+            assert!(stopped);
+            // The carrier stays usable for the next message.
+            review(&mut conversation, &mut server).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refused_stop_leaves_the_submission_running() -> TestResult {
+        let (mut conversation, mut server) = reviewed(true).await?;
+        let cancellation = ConnectCancellation::new();
+        let intent = conversation.prepare_submit(&selection()?, NonZeroU64::MIN, "Hello")?;
+        let stop = AssistantSubmitStop::new();
+        let (outcome, answered) = tokio::join!(
+            conversation.submit_prepared_with_stop(intent, &stop, &cancellation),
+            async {
+                let submit = receive(&mut server, METHOD_ASSISTANT_SUBMIT).await?;
+                stop.request();
+                let cancel = receive(&mut server, METHOD_ASSISTANT_SUBMIT_CANCEL).await?;
+                let busy = harw_session_ws::codec::error_response(
+                    cancel.id,
+                    harw_protocol::session_wire::error_codes::BUSY,
+                    "busy",
+                );
+                server.send(encode_response(&busy)?).await?;
+                assert!(!stop.outcome().await);
+                answer_submit(&mut server, submit, true).await
+            }
+        );
+        answered?;
+        assert!(matches!(outcome?, AssistantSubmitOutcome::Completed { .. }));
+        assert!(!stop.outcome().await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completed_reply_outruns_a_stop() -> TestResult {
+        let (mut conversation, mut server) = reviewed(true).await?;
+        let cancellation = ConnectCancellation::new();
+        let intent = conversation.prepare_submit(&selection()?, NonZeroU64::MIN, "Hello")?;
+        let stop = AssistantSubmitStop::new();
+        let (outcome, answered) = tokio::join!(
+            conversation.submit_prepared_with_stop(intent, &stop, &cancellation),
+            async {
+                let submit = receive(&mut server, METHOD_ASSISTANT_SUBMIT).await?;
+                stop.request();
+                let _ = receive(&mut server, METHOD_ASSISTANT_SUBMIT_CANCEL).await?;
+                answer_submit(&mut server, submit, true).await
+            }
+        );
+        answered?;
+        assert!(matches!(outcome?, AssistantSubmitOutcome::Completed { .. }));
+        assert!(!stop.outcome().await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn older_server_never_receives_a_stop() -> TestResult {
+        let (mut conversation, mut server) = reviewed(false).await?;
+        let cancellation = ConnectCancellation::new();
+        let intent = conversation.prepare_submit(&selection()?, NonZeroU64::MIN, "Hello")?;
+        let stop = AssistantSubmitStop::new();
+        let (outcome, answered) = tokio::join!(
+            conversation.submit_prepared_with_stop(intent, &stop, &cancellation),
+            async {
+                let submit = receive(&mut server, METHOD_ASSISTANT_SUBMIT).await?;
+                stop.request();
+                assert!(!stop.outcome().await);
+                answer_submit(&mut server, submit, true).await
+            }
+        );
+        answered?;
+        assert!(matches!(outcome?, AssistantSubmitOutcome::Completed { .. }));
+        // The next frame is the history read, not a late stop.
+        review(&mut conversation, &mut server).await
+    }
+
+    #[tokio::test]
+    async fn dropped_submission_settles_its_stop() -> TestResult {
+        let (mut conversation, mut server) = reviewed(true).await?;
+        let cancellation = ConnectCancellation::new();
+        let intent = conversation.prepare_submit(&selection()?, NonZeroU64::MIN, "Hello")?;
+        let stop = AssistantSubmitStop::new();
+        tokio::select! {
+            _ = conversation.submit_prepared_with_stop(intent, &stop, &cancellation) => {
+                return Err("submit must stay pending".into());
+            }
+            request = receive(&mut server, METHOD_ASSISTANT_SUBMIT) => { request?; }
+        }
+        assert!(!stop.outcome().await);
+        assert!(!conversation.can_stop_submit());
         Ok(())
     }
 }

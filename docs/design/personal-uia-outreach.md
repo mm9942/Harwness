@@ -10,19 +10,20 @@ In `harw uia memory --device "$DEVICE" --instance "$INSTANCE" spaces` den gehost
 
 ```sh
 harw uia memory --device "$DEVICE" --instance "$INSTANCE" spaces grant \
-  --mutation-id sketch-read --right read --space ideas --fact sketch \
-  --expires-at "$UNTIL"
+  --mutation-id sketch-read --right read --space ideas --fact sketch
 harw uia memory --device "$DEVICE" --instance "$INSTANCE" spaces grant \
   --mutation-id sketch-background --right outreach --space ideas --fact sketch \
-  --expires-at "$UNTIL" --allow-background --allow-canonical-readership
+  --allow-background --allow-canonical-readership
 ```
 
-Die separate Kontaktregel wird mit derselben Geräte- und Instanzbindung angelegt. `$UNTIL` ist ein absoluter RFC-3339-Zeitpunkt innerhalb der nächsten 24 Stunden, spätestens beim Ablauf der ersten benötigten Berechtigung. Der Beispielname `sketch` steht für ein selbst geprüftes, unverfängliches Thema. Persönliche Informationen über Dritte, vertrauliche Arbeitsdaten und sensible Themen gehören hier nicht hinein.
+Beide Freigaben gelten bis zum Ende der aktuellen Gerätefreigabe. `--expires-at` ist optional und legt ein früheres Ende fest.
+
+Die separate Kontaktregel wird mit derselben Geräte- und Instanzbindung angelegt. Ohne `--expires-at` gilt sie bis zum Widerruf, längstens bis die Gerätefreigabe oder die erste benötigte Quellfreigabe endet. Mit `--expires-at` lässt sich ein früheres Ende festlegen. Ein Zeitpunkt nach dieser Grenze wird abgelehnt. Für einen Kontakt ohne Enddatum müssen auch die Freigaben `read` und `outreach` des Fakts und die einzelne Persona-Freigabe für `converse` ohne `--expires-at` erteilt sein. Die dauerhafte Persona-Freigabe für alle Nachrichten ersetzt die einzelne nicht. Eine bestehende Regel mit Datum behält ihr Datum. Der Beispielname `sketch` steht für ein selbst geprüftes, unverfängliches Thema. Persönliche Informationen über Dritte, vertrauliche Arbeitsdaten und sensible Themen gehören hier nicht hinein.
 
 ```sh
 harw uia outreach --device "$DEVICE" --instance "$INSTANCE" enable \
   --space ideas --fact sketch --time-zone Europe/Berlin \
-  --quiet-from 22:00 --quiet-until 08:00 --expires-at "$UNTIL" \
+  --quiet-from 22:00 --quiet-until 08:00 \
   --low-risk --allow-canonical-readership
 ```
 
@@ -41,7 +42,7 @@ Alle folgenden Aktionen stehen nach `harw uia outreach --device "$DEVICE" --inst
 | `withdraw --occurrence "$ID"` | Einen noch offenen Anlass zurückziehen |
 | `off` | Optionale Gespräche abschalten und offene Anlässe verwerfen |
 | `inbox --kind openings` | Die im persönlichen Chat veröffentlichten Fragen abrufen |
-| `inbox --kind reminders` | Getrennt bestellte Erinnerungen auf dem berechtigten Gerät abrufen |
+| `inbox --kind reminders` | Getrennt bestellte Erinnerungen auf dem berechtigten Gerät abrufen, einschließlich gespeicherter Recherche- und Einrichtungsergebnisse |
 | `ack --kind openings --event "$EVENT" --read` | Den Empfang auf diesem Gerät und das Lesen für den Nutzer bestätigen |
 | `why --event "$EVENT"` | Anlass und Revisionen anzeigen. Der Themenname erfordert weiter die ursprüngliche Berechtigung |
 
@@ -57,11 +58,32 @@ harw uia outreach --device "$DEVICE" --instance "$INSTANCE" share --access restr
 harw uia outreach --device "$DEVICE" --instance "$INSTANCE" share --access off
 ```
 
-`read` gibt den Schalter, die Pause, die Ruhezeiten, Zeitzonen und Ablaufzeiten offener Anlässe frei. Jedes Gerät sieht eigene zufällig abgeleitete Kennungen. Thema, Gedächtnisquelle und Nachrichteninhalt bleiben außerhalb der Ansicht. `restrict` erlaubt zusätzlich, eine vorhandene Ruhezeit zu verlängern, einen Anlass zurückzuziehen, bis zu 24 Stunden zu pausieren oder Gespräche abzuschalten. Eine Zeitänderung während eines Entwurfs verwirft dessen Ergebnis. Nur der lokale Owner kann Gespräche wieder aktivieren oder weitere Quellen zulassen.
+`read` gibt den Schalter, die Pause, die Ruhezeiten, Zeitzonen und Ablaufzeiten offener Anlässe frei. Die Fernansicht zeigt einen Ablauf höchstens 24 Stunden im Voraus, auch bei einer Regel ohne Enddatum. Die gespeicherte Regel bleibt davon unberührt. Jedes Gerät sieht eigene zufällig abgeleitete Kennungen. Thema, Gedächtnisquelle und Nachrichteninhalt bleiben außerhalb der Ansicht. `restrict` erlaubt zusätzlich, eine vorhandene Ruhezeit zu verlängern, einen Anlass zurückzuziehen, bis zu 24 Stunden zu pausieren oder Gespräche abzuschalten. Eine Zeitänderung während eines Entwurfs verwirft dessen Ergebnis. Nur der lokale Owner kann Gespräche wieder aktivieren oder weitere Quellen zulassen.
 
 Mit `--allow-watch` kann das Gerät im Vordergrund die Zahl ungelesener Beiträge des ausgewählten persönlichen Chats einblenden. Die Anzeige benötigt eine aktuelle Freigabe und einen separaten berechtigten Abruf des Posteingangs derselben Instanz. Die Wahl gilt nur auf diesem Gerät und lässt sich wieder ausschalten. Sie setzt keine Lesemarkierung und startet weder einen Hintergrunddienst noch einen Modellaufruf. Eine neue Gerätefreigabe setzt die Wahl zurück.
 
 Auf dem Client zeigt `harw uia chat --host "$HOST" --instance "$INSTANCE" outreach inspect` den Stand. Eine Änderung benötigt die aktuelle Revision, eine Vorschau und eine ausdrückliche Bestätigung innerhalb von höchstens 90 Sekunden. Nach einem Konflikt, Verbindungsabbruch oder abgelaufenen Bestätigungscode zuerst den aktuellen Stand erneut abrufen. Eine neue Koordinatorepoche oder geänderte Geräteberechtigung macht die Freigabe ungültig. `share --access off` entzieht die Fernsteuerung. Der eigenständige Befehl `off` schaltet die Gespräche ab.
+
+## Hinweise auf allen eigenen Geräten
+
+Die Hinweisliste enthält bestellte Erinnerungen, Rechercheergebnisse, Ergebnisse der Einrichtungsprüfung (unter der Art für Überwachung) und veröffentlichte Gesprächseröffnungen aller Geräte des Owners, die neuesten zuerst. Sie ist anfangs ausgeschaltet und von der Kontaktfreigabe (`share --access ...` ohne `--notices`) getrennt. Keine der beiden Freigaben schließt die andere ein.
+
+Die Freigabe erfolgt je Owner-Gerät lokal auf dem Koordinator. Jeder Befehl zeigt zuerst eine Vorschau und wirkt erst mit `--confirm "$CONFIRMATION"`. Mit `--notices` wird `restrict` abgelehnt. Die Freigabe gilt bis zum Ende der aktuellen Gerätefreigabe. Eine neue Gerätefreigabe erfordert eine neue Freigabe der Hinweise.
+
+```sh
+harw uia outreach --device "$DEVICE" --instance "$INSTANCE" share --notices --access read
+harw uia outreach --device "$DEVICE" --instance "$INSTANCE" share --notices --access off
+```
+
+Auf dem Client zeigt der erste Befehl die neuesten Hinweise, mit `--unread` nur ungelesene. Der zweite lädt die nächste Seite und der dritte markiert genau einen Hinweis als gelesen.
+
+```sh
+harw uia chat --host "$HOST" --instance "$INSTANCE" notices [--unread]
+harw uia chat --host "$HOST" --instance "$INSTANCE" notices --after "$NEXT" --review "$REVIEW"
+harw uia chat --host "$HOST" --instance "$INSTANCE" notice-ack --id "$ID" --revision "$REVISION" --review "$REVIEW"
+```
+
+Die Lesemarkierung gilt für alle Geräte des Owners und verschiebt nicht den Lesestand des Chats. Ist das Gerät oder die Gerätefreigabe, die einen Hinweis geschrieben hat, nicht mehr berechtigt, erscheint er ohne Text und Quelle. Die Zahl ungelesener Hinweise kann unbekannt sein. Das ist nicht dasselbe wie null. Die Hinweise werden nur beim Abruf geladen. Dabei gibt es weder eine Push-Nachricht noch einen Modellaufruf.
 
 ## Grenzen und Wiederanlauf
 

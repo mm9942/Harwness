@@ -11,6 +11,91 @@ pub struct MobileDodSensor {
     pub readings: Option<u64>,
     pub errors: Option<u64>,
     pub reason: Option<String>,
+    /// None when the connected host does not report it.
+    #[uniffi(default = None)]
+    pub detail: Option<MobileDodSensorDetail>,
+}
+
+/// One change of a sensor's health at the Sentinel.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodSensorTransition {
+    pub at_unix: i64,
+    pub state: String,
+    pub reason: Option<String>,
+}
+
+/// What the Sentinel knows about a sensor. None in any field is unknown,
+/// never zero or "no". Family and provenance are stable keys, not UI text.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodSensorDetail {
+    pub family: Option<String>,
+    pub capability: Option<String>,
+    pub configured: Option<bool>,
+    pub provenance: Option<String>,
+    pub last_poll_unix: Option<i64>,
+    pub dropped: Option<u64>,
+    /// Newest health changes, oldest first. Not a sampled time series.
+    pub history: Option<Vec<MobileDodSensorTransition>>,
+}
+
+impl From<dod::SensorDetail> for MobileDodSensorDetail {
+    fn from(detail: dod::SensorDetail) -> Self {
+        Self {
+            family: detail.family.map(|family| sensor_family(family).into()),
+            capability: detail.capability,
+            configured: detail.configured,
+            provenance: detail
+                .provenance
+                .map(|source| sensor_provenance(source).into()),
+            last_poll_unix: detail.last_poll_unix,
+            dropped: detail.dropped,
+            history: detail.history.map(|rows| {
+                rows.into_iter()
+                    .map(|row| MobileDodSensorTransition {
+                        at_unix: row.at_unix,
+                        state: sensor_state(row.state).into(),
+                        reason: row.reason,
+                    })
+                    .collect()
+            }),
+        }
+    }
+}
+
+/// Server-verified attribution of a finding at its observation. None in a
+/// field is an explicit unknown. A uid of zero is root.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodFindingAttribution {
+    pub uid: Option<u32>,
+    pub pid: Option<u32>,
+    pub command: Option<String>,
+    pub cgroup_kid: Option<u64>,
+    /// Commitment to boot, scope and kernel id. The path is not disclosed.
+    pub cgroup_digest: Option<String>,
+    /// Process start in nanoseconds since boot. None is unknown.
+    #[uniffi(default = None)]
+    pub start_boottime_ns: Option<u64>,
+}
+
+impl From<dod::FindingAttribution> for MobileDodFindingAttribution {
+    fn from(known: dod::FindingAttribution) -> Self {
+        let (pid, command, start_boottime_ns) =
+            known.process.map_or((None, None, None), |process| {
+                (Some(process.pid), process.comm, process.start_boottime_ns)
+            });
+        let (cgroup_kid, cgroup_digest) = known
+            .cgroup
+            .map(|cgroup| (cgroup.kernel_id, cgroup.target_digest))
+            .unzip();
+        Self {
+            uid: known.uid,
+            pid,
+            command,
+            cgroup_kid,
+            cgroup_digest,
+            start_boottime_ns,
+        }
+    }
 }
 
 /// Read-only, independently timed observations. Missing rule or freezer
@@ -63,6 +148,10 @@ pub struct MobileDodFinding {
     pub record_digest: Option<String>,
     #[uniffi(default = None)]
     pub containment: Option<MobileDodContainment>,
+    /// None when the host did not check it, for example on an older or
+    /// unverified source. Present with empty fields when it is unknown.
+    #[uniffi(default = None)]
+    pub attribution: Option<MobileDodFindingAttribution>,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -432,6 +521,9 @@ pub enum MobileDodDefenseAuditState {
 pub enum MobileDodDefenseAction {
     Freeze,
     Thaw,
+    IsolateNetwork,
+    LiftIsolation,
+    KillProcessTree,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -459,6 +551,9 @@ pub enum MobileDodDefenseOutcome {
     NoEffect,
     Unresolved,
     RetiredUnresolved,
+    ObservedIsolated,
+    ObservedIsolationLifted,
+    ObservedProcessesGone,
 }
 
 impl From<harw_types::dod_audit::DefenseOutcome> for MobileDodDefenseOutcome {
@@ -473,6 +568,9 @@ impl From<harw_types::dod_audit::DefenseOutcome> for MobileDodDefenseOutcome {
             Outcome::NoEffect => Self::NoEffect,
             Outcome::Unresolved => Self::Unresolved,
             Outcome::RetiredUnresolved => Self::RetiredUnresolved,
+            Outcome::ObservedIsolated => Self::ObservedIsolated,
+            Outcome::ObservedIsolationLifted => Self::ObservedIsolationLifted,
+            Outcome::ObservedProcessesGone => Self::ObservedProcessesGone,
         }
     }
 }
@@ -608,6 +706,11 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
                         action: match row.action {
                             DefenseAction::Freeze => MobileDodDefenseAction::Freeze,
                             DefenseAction::Thaw => MobileDodDefenseAction::Thaw,
+                            DefenseAction::IsolateNetwork => MobileDodDefenseAction::IsolateNetwork,
+                            DefenseAction::LiftIsolation => MobileDodDefenseAction::LiftIsolation,
+                            DefenseAction::KillProcessTree => {
+                                MobileDodDefenseAction::KillProcessTree
+                            }
                         },
                         outcome: row.outcome.into(),
                     })
@@ -640,17 +743,12 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
                 .into_iter()
                 .map(|row| MobileDodSensor {
                     id: row.id,
-                    state: match row.state {
-                        dod::SensorState::Bound => "bound",
-                        dod::SensorState::Retrying => "retrying",
-                        dod::SensorState::Degraded => "degraded",
-                        dod::SensorState::Unknown => "unknown",
-                    }
-                    .into(),
+                    state: sensor_state(row.state).into(),
                     last_ok_unix: row.last_ok_unix,
                     readings: row.readings_reported.then_some(row.readings),
                     errors: row.errors_reported.then_some(row.errors),
                     reason: row.reason,
+                    detail: row.detail.map(Into::into),
                 })
                 .collect(),
             probes: value.probes.map(|row| MobileDodProbeCounters {
@@ -737,6 +835,45 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
     }
 }
 
+fn sensor_state(state: dod::SensorState) -> &'static str {
+    match state {
+        dod::SensorState::Bound => "bound",
+        dod::SensorState::Retrying => "retrying",
+        dod::SensorState::Degraded => "degraded",
+        dod::SensorState::NotPresent => "not_present",
+        dod::SensorState::Unknown => "unknown",
+    }
+}
+
+fn sensor_family(family: dod::SensorFamily) -> &'static str {
+    match family {
+        dod::SensorFamily::Cpu => "cpu",
+        dod::SensorFamily::Memory => "memory",
+        dod::SensorFamily::Thermal => "thermal",
+        dod::SensorFamily::Gpu => "gpu",
+        dod::SensorFamily::BlockIo => "block_io",
+        dod::SensorFamily::ProcessCgroup => "process_cgroup",
+        dod::SensorFamily::Network => "network",
+        dod::SensorFamily::Integrity => "integrity",
+        dod::SensorFamily::Container => "container",
+        dod::SensorFamily::Advisory => "advisory",
+        dod::SensorFamily::Probe => "probe",
+        dod::SensorFamily::Sandbox => "sandbox",
+        dod::SensorFamily::Unknown => "unknown",
+    }
+}
+
+fn sensor_provenance(source: dod::SensorProvenance) -> &'static str {
+    match source {
+        dod::SensorProvenance::Procfs => "procfs",
+        dod::SensorProvenance::Sysfs => "sysfs",
+        dod::SensorProvenance::Cgroupfs => "cgroupfs",
+        dod::SensorProvenance::LocalFiles => "local_files",
+        dod::SensorProvenance::ProbeIpc => "probe_ipc",
+        dod::SensorProvenance::Unknown => "unknown",
+    }
+}
+
 fn coverage_state(state: dod::CoverageState) -> &'static str {
     match state {
         dod::CoverageState::Available => "available",
@@ -780,6 +917,7 @@ fn finding(row: dod::FindingRow) -> MobileDodFinding {
         sensor: row.sensor,
         record_digest: row.record_digest,
         containment: row.containment.map(Into::into),
+        attribution: row.attribution.map(Into::into),
     }
 }
 
@@ -962,6 +1100,107 @@ mod tests {
         assert_eq!(projected.network_observed_unix, Some(51));
         assert_eq!(projected.network_ingress, Some(false));
         assert_eq!(projected.network_egress, None);
+    }
+
+    #[test]
+    fn sensor_detail_and_attribution_keep_unknown_apart_from_zero() {
+        let sensor = |id: &str, detail: serde_json::Value| {
+            serde_json::json!({
+                "id": id, "state": "bound", "last_ok_unix": null,
+                "readings": 0, "errors": 0, "reason": null, "detail": detail,
+            })
+        };
+        let finding = |id: &str, attribution: serde_json::Value| {
+            serde_json::json!({
+                "id": id, "rule": "exec", "severity": "high", "observed_unix": 5,
+                "summary": "", "instance": null, "sequence": null,
+                "attribution": attribution,
+            })
+        };
+        let known = sensor(
+            "blockio-0",
+            serde_json::json!({
+                "family": "block_io", "capability": "read-sysfs-block",
+                "configured": true, "provenance": "sysfs", "last_poll_unix": 18,
+                "dropped": 0, "history": [{"at_unix": 3, "state": "bound"}],
+            }),
+        );
+        let future = sensor("next", serde_json::json!({"family": "future"}));
+        let attributed = finding(
+            "known",
+            serde_json::json!({
+                "uid": 0, "process": {"pid": 42, "comm": "curl", "start_boottime_ns": 7},
+                "cgroup": {"kernel_id": 77, "target_digest": "ab".repeat(32)},
+            }),
+        );
+        let unknown = finding(
+            "unknown",
+            serde_json::json!({"uid": null, "process": null, "cgroup": null}),
+        );
+        let wire = serde_json::json!({
+            "as_of_unix": 20, "source": "system", "installed": true,
+            "warden": "unknown", "health": "readable", "health_written_unix": 19,
+            "health_stale": false, "probes": null,
+            "sensors": [known, future, sensor("legacy", serde_json::Value::Null)],
+            "findings_state": "readable", "findings_complete": true,
+            "findings": [attributed, unknown, finding("legacy", serde_json::Value::Null)],
+        });
+        let wire = serde_json::from_value::<dod::Snapshot>(wire).unwrap();
+        let view = MobileDodSnapshot::from(wire);
+        let detail = view.sensors[0].detail.as_ref().unwrap();
+        assert_eq!(detail.family.as_deref(), Some("block_io"));
+        assert_eq!(detail.capability.as_deref(), Some("read-sysfs-block"));
+        assert_eq!(detail.configured, Some(true));
+        assert_eq!(detail.provenance.as_deref(), Some("sysfs"));
+        assert_eq!(detail.last_poll_unix, Some(18));
+        assert_eq!(detail.dropped, Some(0));
+        assert_eq!(
+            detail.history,
+            Some(vec![MobileDodSensorTransition {
+                at_unix: 3,
+                state: "bound".into(),
+                reason: None,
+            }])
+        );
+        let next = view.sensors[1].detail.as_ref().unwrap();
+        assert_eq!(next.family.as_deref(), Some("unknown"));
+        assert_eq!(next.dropped, None);
+        assert_eq!(next.history, None);
+        assert_eq!(view.sensors[2].detail, None);
+        assert_eq!(
+            view.findings[0].attribution,
+            Some(MobileDodFindingAttribution {
+                uid: Some(0),
+                pid: Some(42),
+                command: Some("curl".into()),
+                cgroup_kid: Some(77),
+                cgroup_digest: Some("ab".repeat(32)),
+                start_boottime_ns: Some(7),
+            })
+        );
+        assert_eq!(
+            view.findings[1].attribution,
+            Some(MobileDodFindingAttribution {
+                uid: None,
+                pid: None,
+                command: None,
+                cgroup_kid: None,
+                cgroup_digest: None,
+                start_boottime_ns: None,
+            })
+        );
+        assert_eq!(view.findings[2].attribution, None);
+    }
+
+    /// The app words the neutral line itself, so state, family and reason
+    /// arrive as stable keys. A newer state still reads as unknown.
+    #[test]
+    fn missing_hardware_reaches_the_app_as_its_own_state() {
+        let state = |value: &str| {
+            sensor_state(serde_json::from_value(serde_json::json!(value)).unwrap())
+        };
+        assert_eq!(state("not_present"), "not_present");
+        assert_eq!(state("hibernating"), "unknown");
     }
 
     #[test]

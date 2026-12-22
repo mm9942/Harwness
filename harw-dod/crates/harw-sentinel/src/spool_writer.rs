@@ -17,8 +17,8 @@
 //! der ein eigener Thread ([`WRITER_THREAD_NAME`]) schreibt. Ist die
 //! Warteschlange voll, wird der Record **verworfen**, gezählt
 //! (`dropped_total`) und `health.json` meldet den Spool als `degraded`
-//! (`queue_overflow`); der Befund selbst wird trotzdem exportiert und
-//! geloggt, nur ohne `record_digest`.
+//! (`queue_overflow`); der Befund selbst wird trotzdem exportiert, nur ohne
+//! `record_digest`.
 //!
 //! # Ablage und Rechte
 //! Der Spool liegt unter `<home>/`[`SPOOL_DIR_NAME`] — im Betrieb im
@@ -55,7 +55,9 @@
 //! # Journal
 //! Auf `warn` stehen nur Gründe ([`SpoolFailure::label`]), nie Pfade oder
 //! Inhalte; die Fehlermeldung mit Pfad steht auf `debug`. Eine anhaltende
-//! Störung wird einmal gewarnt, Wiederholungen gehen auf `debug`.
+//! Störung wird einmal gewarnt, danach höchstens stündlich mit ihrer Anzahl
+//! ([`crate::log_gate`]). Quittungen einzelner Records und die Aufbewahrung
+//! stehen nur auf `debug`.
 //!
 //! # Nebenläufigkeit
 //! [`SpoolWriter`] lebt im Sammelthread (in `crate::findings::RuleCycle`);
@@ -80,11 +82,11 @@
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use harw_dod_rules::finding::FindingRecord;
 use harw_dod_sentinel::spool::{
@@ -92,6 +94,8 @@ use harw_dod_sentinel::spool::{
     SpoolId, SpoolLimits, SpoolResult, SweepReport,
 };
 use jiff::Timestamp;
+
+use crate::log_gate::{LogGate, LogStep};
 
 /// Name des Spool-Verzeichnisses unter `--home`.
 pub const SPOOL_DIR_NAME: &str = "spool";
@@ -359,8 +363,8 @@ pub struct SpoolStats {
     last_put_failed: AtomicBool,
     // `SpoolFailure::code` des jüngsten Grundes, `0` = keiner.
     last_failure: AtomicU8,
-    // Die Warteschlange lief zuletzt über (begrenzt die Warnung).
-    overflowing: AtomicBool,
+    // Begrenzt die Zeilen über eine volle Warteschlange.
+    overflow_log: Mutex<LogGate>,
     // Ein Sweep-Anstoß liegt in der Warteschlange.
     sweep_pending: AtomicBool,
 }
@@ -451,48 +455,61 @@ impl SpoolStats {
         self.last_failure.store(failure.code(), Ordering::Relaxed);
     }
 
-    // Verbucht das Ergebnis eines `put`; liefert, ob der Schreiber jetzt
-    // gestört ist (begrenzt die Warnung auf den Übergang).
-    fn record_put(&self, outcome: &SpoolResult<SpoolId>, was_failing: bool) -> bool {
+    // Führt `with` am Tor der Überlaufzeilen aus; eine vergiftete Sperre wird
+    // übernommen.
+    fn overflow_gate<T>(&self, with: impl FnOnce(&mut LogGate) -> T) -> T {
+        let mut log = self
+            .overflow_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        with(&mut log)
+    }
+
+    // Verbucht das Ergebnis eines `put`; `log` begrenzt nur die Zeilen.
+    fn record_put(&self, outcome: &SpoolResult<SpoolId>, log: &mut LogGate) {
         match outcome {
             Ok(_) => {
                 bump(&self.written, 1);
                 self.last_put_failed.store(false, Ordering::Relaxed);
-                if was_failing {
-                    tracing::info!("finding spool writes recovered");
+                if let Some(unlogged) = log.recovered() {
+                    tracing::info!(unlogged, "finding spool writes recovered");
                 }
-                false
             }
             Err(error) => {
                 let failure = SpoolFailure::of_error(error);
                 self.note_failure(failure);
                 self.last_put_failed.store(true, Ordering::Relaxed);
-                if was_failing {
-                    tracing::debug!(
-                        reason = failure.label(),
-                        error = %error,
-                        "finding spool write still failing"
-                    );
-                } else {
+                let step = log.hit(Instant::now());
+                if step != LogStep::Quiet {
                     tracing::warn!(
                         reason = failure.label(),
-                        "finding spool write failed; the finding is still exported and logged"
+                        occurrences = step.occurrences(),
+                        "finding spool write failed; the finding is still exported"
                     );
-                    tracing::debug!(error = %error, "finding spool write failure detail");
                 }
-                true
+                tracing::debug!(
+                    reason = failure.label(),
+                    error = %error,
+                    "finding spool write failure detail"
+                );
             }
         }
     }
 
-    // Verbucht das Ergebnis eines Aufbewahrungs-Sweeps.
-    fn record_sweep(&self, outcome: &SpoolResult<Option<SweepReport>>) {
+    // Verbucht das Ergebnis eines Aufbewahrungs-Sweeps; `log` begrenzt nur
+    // die Zeilen.
+    fn record_sweep(&self, outcome: &SpoolResult<Option<SweepReport>>, log: &mut LogGate) {
         match outcome {
             Ok(Some(report)) => {
+                if let Some(unlogged) = log.recovered() {
+                    tracing::info!(unlogged, "finding spool retention sweeps recovered");
+                }
                 let removed = count_u64(report.removed);
                 bump(&self.removed, removed);
                 if removed > 0 {
-                    tracing::info!(
+                    // Bis zu einmal je Minute; `removed_total` steht in
+                    // `health.json`.
+                    tracing::debug!(
                         removed,
                         kept = report.kept,
                         "finding spool retention removed aged records"
@@ -508,10 +525,14 @@ impl SpoolStats {
             }
             Ok(None) => {}
             Err(error) => {
-                tracing::warn!(
-                    reason = "retention_failed",
-                    "finding spool retention sweep failed; retried on a later cycle"
-                );
+                let step = log.hit(Instant::now());
+                if step != LogStep::Quiet {
+                    tracing::warn!(
+                        reason = "retention_failed",
+                        occurrences = step.occurrences(),
+                        "finding spool retention sweep failed; retried on a later cycle"
+                    );
+                }
                 tracing::debug!(error = %error, "finding spool retention failure detail");
             }
         }
@@ -699,14 +720,15 @@ impl SpoolWriter {
         match sender.try_send(SpoolMessage::Put(Box::new(record))) {
             Ok(()) => {
                 bump(&self.stats.enqueued, 1);
-                if self.stats.overflowing.swap(false, Ordering::Relaxed) {
-                    tracing::info!("finding spool queue drains again");
+                if let Some(unlogged) = self.stats.overflow_gate(LogGate::recovered) {
+                    tracing::info!(unlogged, "finding spool queue drains again");
                 }
                 true
             }
             Err(TrySendError::Full(_)) => {
                 self.stats.note_failure(SpoolFailure::QueueOverflow);
-                if self.stats.overflowing.swap(true, Ordering::Relaxed) {
+                let step = self.stats.overflow_gate(|log| log.hit(Instant::now()));
+                if step == LogStep::Quiet {
                     tracing::debug!(
                         reason = SpoolFailure::QueueOverflow.label(),
                         "finding spool record dropped"
@@ -715,6 +737,7 @@ impl SpoolWriter {
                     tracing::warn!(
                         reason = SpoolFailure::QueueOverflow.label(),
                         capacity = QUEUE_CAPACITY,
+                        occurrences = step.occurrences(),
                         "finding spool queue full; records are dropped and counted"
                     );
                 }
@@ -865,14 +888,15 @@ fn run_worker(
     stats: &SpoolStats,
     publish_escalator_receipts: bool,
 ) {
-    let mut failing = false;
+    let mut put_log = LogGate::new();
+    let mut sweep_log = LogGate::new();
     while let Ok(message) = receiver.recv() {
         match message {
             SpoolMessage::Put(record) => {
                 let outcome = spool.put(&record);
-                failing = stats.record_put(&outcome, failing);
+                stats.record_put(&outcome, &mut put_log);
                 if publish_escalator_receipts && let Ok(id) = outcome {
-                    tracing::info!(
+                    tracing::debug!(
                         finding_id = %record.finding_id().as_str(),
                         record_digest = %id.digest(),
                         spool_id = %id,
@@ -882,7 +906,7 @@ fn run_worker(
             }
             SpoolMessage::Sweep(now) => {
                 stats.sweep_pending.store(false, Ordering::Release);
-                stats.record_sweep(&spool.maybe_sweep(None, now));
+                stats.record_sweep(&spool.maybe_sweep(None, now), &mut sweep_log);
             }
         }
     }

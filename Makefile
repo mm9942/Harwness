@@ -32,14 +32,14 @@ PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 
 .PHONY: release-apk help clippy-tests clippy tests fmt check build install uninstall service gates \
-	dod-build dod-install dod-enable dod-uninstall release release-publish site site-check
+	dod-build dod-install dod-enable dod-uninstall release release-publish publish-cli-update site site-check
 
 .DEFAULT_GOAL := help
 
 ## List available targets with a short description (default goal).
 help:
 	@echo "HARW — available targets:"
-	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z0-9_-]+:.*?## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z0-9_-]+:.*?## / {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 	@echo ""
 	@echo "Variables: CARGO, PREFIX, BINDIR (default $(HOME)/.local/bin), HARW_FEATURES (Linux default: linux-product)"
 
@@ -78,12 +78,14 @@ comma := ,
 space := $() $()
 features = $(strip $(subst $(comma),$(space),$(1)))
 feature_flags = $(if $(1),--features $(subst $(space),$(comma),$(addprefix harw-cli/,$(1))))
-has_terminal = $(filter linux-product onion-terminal,$(1))
-has_command = $(filter linux-product onion-operator-command onion-fleet-process,$(1))
+# Make cannot see that linux-agent-channels contains linux-product.
+has_terminal = $(filter linux-product linux-agent-channels onion-terminal,$(1))
+has_command = $(filter linux-product linux-agent-channels onion-operator-command onion-fleet-process,$(1))
 launchers = $(if $(call has_terminal,$(1)),harw-terminal-launcher) $(if $(call has_command,$(1)),harw-operator-command-launcher)
 linux_packages = $(LINUX_HELPER_PACKAGES) $(if $(strip $(call launchers,$(1))),harw-terminal)
 linux_custom_layout = linux-custom$(if $(call has_terminal,$(1)),-terminal)$(if $(call has_command,$(1)),-command)
-linux_release_layout = $(if $(1),$(if $(filter-out linux-product,$(1)),$(call linux_custom_layout,$(1)),linux-product),linux-minimal)
+linux_product_layout = $(if $(filter-out linux-product,$(1)),$(call linux_custom_layout,$(1)),linux-product)
+linux_release_layout = $(if $(1),$(if $(filter-out linux-agent-channels,$(1)),$(call linux_product_layout,$(1)),linux-agent-channels),linux-minimal)
 
 # Preserve explicitly empty HARW_FEATURES and RELEASE_FEATURES.
 HARW_FEATURES ?= $(if $(HOST_IS_LINUX),linux-product)
@@ -159,6 +161,12 @@ release: ## Build and package a release tarball + SHA256SUMS into $(DIST)/ (RELE
 release-publish: ## Refuse unverified publication; use the guarded Release workflow
 	@echo "Publication disabled here: use Release workflow_dispatch with publish=true and exact-commit CI evidence." >&2
 	@exit 1
+
+# Channel of publish-cli-update; stable must be named explicitly.
+CHANNEL ?= beta
+
+publish-cli-update: ## Publish the $(DIST) archives of RELEASE_TAG to the CLI update channel (CHANNEL=beta|stable, NOTES; builds nothing)
+	python3 -I scripts/publish-cli-update --channel "$(CHANNEL)" $(if $(NOTES),--notes="$(NOTES)") "$(RELEASE_TAG)" "$(DIST)"
 
 uninstall: ## Remove harw and its helpers from BINDIR, plus the regenerable agent-build cache
 	rm -f $(addprefix $(BINDIR)/,harw $(LINUX_HELPERS) $(call launchers,linux-product) harw-agent-runner)

@@ -29,15 +29,22 @@ use crate::owner_placement_listener::{
 use crate::owner_report::{json_len, read_json, request_len};
 
 #[cfg(feature = "hub-owner-onion")]
+pub use harw_protocol::onion_rollover::hub_observer::genesis_status::GENESIS_OWNER_PROOF_PATH;
+#[cfg(feature = "hub-owner-onion")]
 pub use harw_protocol::onion_rollover::hub_observer::managed_status::MANAGED_OWNER_PROOF_PATH;
 pub use harw_protocol::owner_placement::OWNER_PROOF_PATH;
 #[cfg(feature = "hub-owner-onion")]
 pub const MANAGED_OWNER_PRESIGN_PATH: &str = "/v1/hub/managed-owner-placement-presign";
+#[cfg(feature = "hub-owner-onion")]
+pub const GENESIS_OWNER_PRESIGN_PATH: &str = "/v1/hub/genesis-owner-placement-presign";
 
 pub const OWNER_PRESIGN_PATH: &str = "/v1/hub/owner-placement-presign";
 #[cfg(feature = "hub-owner-onion")]
 pub(crate) const MANAGED_PROOF_LIMIT: usize =
     crate::owner_process_proof::managed_status::MAX_MANAGED_STATUS_TRANSCRIPT_BYTES * 4 + 512;
+#[cfg(feature = "hub-owner-onion")]
+pub(crate) const GENESIS_PROOF_LIMIT: usize =
+    crate::owner_process_proof::genesis_status::MAX_GENESIS_STATUS_TRANSCRIPT_BYTES * 4 + 512;
 pub(crate) const PROOF_LIMIT: usize = 8192;
 pub(crate) const PRESIGN_LIMIT: usize = 256;
 pub(crate) const POLICY_LIMIT: usize = 4096;
@@ -85,6 +92,16 @@ pub struct OwnerPresignPolicy {
 pub struct ManagedPresignReply {
     pub policy: OwnerPresignPolicy,
     pub stamp: harw_protocol::onion_rollover::hub_observer::managed_status::ManagedStatusStamp,
+}
+
+/// Own field name, so neither lane decodes the reply of the other.
+#[cfg(feature = "hub-owner-onion")]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenesisPresignReply {
+    pub policy: OwnerPresignPolicy,
+    pub genesis_stamp:
+        harw_protocol::onion_rollover::hub_observer::genesis_status::GenesisStatusStamp,
 }
 
 pub(crate) fn transcript_digest(bytes: &[u8]) -> [u8; 32] {
@@ -436,6 +453,22 @@ impl OwnerPlacementProofLink for FixedProofLink {
             presign,
         )
     }
+
+    #[cfg(feature = "hub-owner-onion")]
+    fn sign_genesis_observe<'a>(
+        &'a mut self,
+        transcript: &'a [u8],
+        reservation: [u8; 32],
+        presign: [u8; 32],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, HubIngressError>> + Send + 'a>> {
+        self.sign_at(
+            GENESIS_OWNER_PROOF_PATH,
+            GENESIS_PROOF_LIMIT,
+            transcript,
+            reservation,
+            presign,
+        )
+    }
 }
 
 impl FixedProofLink {
@@ -579,6 +612,10 @@ where
 
 static SIGN_HTTP_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 
+#[cfg(all(feature = "hub-owner-onion", feature = "hub-owner-process-custody"))]
+mod genesis_owner;
+#[cfg(all(feature = "hub-owner-onion", feature = "hub-owner-process-custody"))]
+pub use genesis_owner::LocalGenesisOwnerStatusPolicy;
 #[cfg(all(feature = "hub-owner-onion", feature = "hub-owner-process-custody"))]
 mod managed_owner;
 #[cfg(all(feature = "hub-owner-onion", feature = "hub-owner-process-custody"))]

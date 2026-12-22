@@ -40,6 +40,9 @@ The [21 December check](01-integration.md#source-recheck-on-21-december) found t
 The selected #178 tip contains exact #177 and entered #180 in signed merge `34724298`. The four plan documents are present at `ebd104fe`. Merge `e4ad06ee` integrated the full #179 head using base `530c0bda`. The three-way preview identified 185 conflicting paths (110 content, 75 add/add). Full Git diffs of the source PR ranges count 392 / 178 / 156 paths and 66 direct overlaps. The path-overlap measure uses the PR bases. The conflict measure uses the actual merge base and includes divergent #179 ancestry.
 
 ## Plan compartments
+- [26-owner-approvals.md](26-owner-approvals.md): device access requests answered from an owner phone, the TUI or one short command.
+- [25-agent-selection.md](25-agent-selection.md): automatic choice of the best defined agent per role and strict inheritance of rights.
+- [24-project-memory.md](24-project-memory.md): optional isolated memory for new projects, its read settings and the release to other projects.
 - [23-adaptive-defense-and-isolated-incident-analysis.md](23-adaptive-defense-and-isolated-incident-analysis.md): live containment, evidence custody, isolated incident analysis and a separate future verified shield lifecycle.
 - [21-unified-endpoint-control-and-diagnostics.md](21-unified-endpoint-control-and-diagnostics.md): bidirectional authorized endpoint management, mobile remote diagnostics, independent capture/subscription leases and UIA incident investigation.
 - [22-assigned-uia-dod-and-decision-learning.md](22-assigned-uia-dod-and-decision-learning.md): optional DoD assistant assignment, incident orientation, decision preferences and independent authority.

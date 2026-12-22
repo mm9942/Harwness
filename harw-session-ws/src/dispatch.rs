@@ -25,15 +25,18 @@ use std::sync::Arc;
 
 use harw_protocol::agent_tools::{self, AgentToolPort, BoundToolCall};
 use harw_protocol::channel::{
-    ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_CYCLE_START_FEATURE, ASSISTANT_DISCOVERY_FEATURE,
+    ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_ATTACHMENT_CAPABILITY_FEATURE,
+    ASSISTANT_ATTACHMENT_PUT_FEATURE, ASSISTANT_ATTACHMENT_READ_FEATURE,
+    ASSISTANT_CYCLE_START_FEATURE, ASSISTANT_DISCOVERY_FEATURE,
     ASSISTANT_HISTORICAL_RECEIPT_FEATURE, ASSISTANT_HISTORY_FEATURE,
-    ASSISTANT_HISTORY_OBSERVATION_FEATURE, ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_INBOX_FEATURE,
-    ASSISTANT_LIFECYCLE_FEATURE, ASSISTANT_PERMISSIONS_FEATURE, ASSISTANT_PERSONA_REVISION_FEATURE,
+    ASSISTANT_HISTORY_OBSERVATION_FEATURE, ASSISTANT_HISTORY_PART_FEATURE,
+    ASSISTANT_HISTORY_V2_FEATURE, ASSISTANT_INBOX_FEATURE, ASSISTANT_LIFECYCLE_FEATURE,
+    ASSISTANT_PERMISSIONS_FEATURE, ASSISTANT_PERSONA_REVISION_FEATURE,
     ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SETTINGS_FEATURE, ASSISTANT_SETUP_FEATURE,
-    ASSISTANT_SUBMIT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
-    ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE, ASSISTANT_WORKBENCH_FEATURE,
-    AssistantPresentationRequest, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
-    MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES,
+    ASSISTANT_SUBMIT_CANCEL_FEATURE, ASSISTANT_SUBMIT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
+    ASSISTANT_SUBMIT_V2_FEATURE, ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE,
+    ASSISTANT_WORKBENCH_FEATURE, AssistantPresentationRequest,
+    MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES, MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES,
 };
 use harw_protocol::methods::{
     GATEWAY_ADMIN_METHODS, GATEWAY_READ_METHODS, METHOD_APPROVAL_RESP,
@@ -55,8 +58,9 @@ use harw_protocol::methods::{
     METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_HISTORY_PART, METHOD_ASSISTANT_INBOX,
     METHOD_ASSISTANT_JOB_STATUS, METHOD_ASSISTANT_LIFECYCLE, METHOD_ASSISTANT_PERMISSIONS,
     METHOD_ASSISTANT_PERSONA_REVISION, METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SETTINGS,
-    METHOD_ASSISTANT_SETUP, METHOD_ASSISTANT_SUBMIT, METHOD_ASSISTANT_SUBMIT_STATUS,
-    METHOD_ASSISTANT_WORK_DRIVER_STATUS, METHOD_ASSISTANT_WORKBENCH,
+    METHOD_ASSISTANT_SETUP, METHOD_ASSISTANT_SUBMIT, METHOD_ASSISTANT_SUBMIT_CANCEL,
+    METHOD_ASSISTANT_SUBMIT_STATUS, METHOD_ASSISTANT_WORK_DRIVER_STATUS,
+    METHOD_ASSISTANT_WORKBENCH,
 };
 use harw_protocol::methods::{
     METHOD_CATALOG_GET, METHOD_COMMAND_RUN, METHOD_COMMANDS_LIST, METHOD_CONFIG_GET,
@@ -96,7 +100,8 @@ use harw_protocol::uia::{
     AssistantPermissionsRequest, AssistantPersonaRevisionReply, AssistantPersonaRevisionRequest,
     AssistantPlanningReply, AssistantPlanningRequest, AssistantPresentationSnapshot,
     AssistantSchedulingReply, AssistantSchedulingRequest, AssistantSettingsReply,
-    AssistantSettingsRequest, AssistantSetupReply, AssistantSetupRequest, AssistantSubmitOutcome,
+    AssistantSettingsRequest, AssistantSetupReply, AssistantSetupRequest,
+    AssistantSubmitCancelReply, AssistantSubmitCancelRequest, AssistantSubmitOutcome,
     AssistantSubmitReply, AssistantSubmitRequest, AssistantSubmitStatusReply,
     AssistantSubmitStatusRequest, AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest,
     AssistantWorkbenchReply, AssistantWorkbenchRequest, DiscoveryPage, DiscoveryRequest,
@@ -113,6 +118,7 @@ use serde_json::Value;
 use crate::codec::{error_response, ok_response};
 use crate::response_guard::{PrivateResponse, PrivateResponseGuard};
 
+mod assistant_v2;
 mod cycle;
 mod endpoint;
 mod inbox;
@@ -166,6 +172,22 @@ pub struct Ports {
     pub agent_tools: Option<Arc<dyn AgentToolPort>>,
     pub assistant_presentation: Option<Arc<AssistantCarrier>>,
     pub dod_carrier: Option<Arc<dyn Fn(CarrierDecisionGate) + Send + Sync>>,
+}
+
+/// Optional operations that a port without them reports as unavailable.
+macro_rules! optional_operations {
+    ($($available:ident, $operation:ident: $request:ident => $reply:ident;)+) => {$(
+        fn $available(&self) -> bool {
+            false
+        }
+
+        fn $operation(
+            &self,
+            _request: harw_protocol::uia::$request,
+        ) -> harw_protocol::PortFuture<'_, PrivateResponse<harw_protocol::uia::$reply>> {
+            Box::pin(async { Err(PortError::NotFound) })
+        }
+    )+};
 }
 
 /// Application operations on an authenticated dedicated Assistant carrier.
@@ -400,6 +422,81 @@ pub trait AssistantPresentationPort: Send + Sync {
         Box::pin(async { Err(PortError::NotFound) })
     }
 
+    // One independent query or edit of each further review kind.
+    optional_operations! {
+        persona_editor_available, persona_editor:
+            AssistantPersonaEditorRequest => AssistantPersonaEditorReply;
+        learning_control_available, learning_control:
+            AssistantLearningControlRequest => AssistantLearningControlReply;
+        chat_settings_available, chat_settings:
+            AssistantChatSettingsRequest => AssistantChatSettingsReply;
+        threads_available, threads: AssistantThreadsRequest => AssistantThreadsReply;
+        intents_available, intents: AssistantIntentsRequest => AssistantIntentsReply;
+        capabilities_available, capabilities:
+            AssistantCapabilitiesRequest => AssistantCapabilitiesReply;
+        provisioning_available, provisioning:
+            AssistantProvisioningRequest => AssistantProvisioningReply;
+        notices_available, notices: AssistantNoticesRequest => AssistantNoticesReply;
+        approvals_available, approvals: AssistantApprovalsRequest => AssistantApprovalsReply;
+        work_list_available, work_list: AssistantWorkListRequest => AssistantWorkListReply;
+        work_control_available, work_control:
+            AssistantWorkControlRequest => AssistantWorkControlReply;
+        watches_available, watches: AssistantWatchesRequest => AssistantWatchesReply;
+        contact_available, contact: AssistantContactRequest => AssistantContactReply;
+        policy_available, policy: AssistantPolicyRequest => AssistantPolicyReply;
+        devices_available, devices: AssistantDevicesRequest => AssistantDevicesReply;
+        notebook2_available, notebook2: AssistantNotebook2Request => AssistantNotebook2Reply;
+        automation_available, automation: AssistantAutomationRequest => AssistantAutomationReply;
+        topics_available, topics: AssistantTopicsRequest => AssistantTopicsReply;
+        result_decision_available, result_decision:
+            AssistantResultDecisionRequest => AssistantResultDecisionReply;
+        cooperation_available, cooperation:
+            AssistantCooperationRequest => AssistantCooperationReply;
+        defense_available, defense: AssistantDefenseRequest => AssistantDefenseReply;
+        session_control_available, session_control:
+            AssistantSessionRequest => AssistantSessionReply;
+    }
+
+    // The live view on its own carrier, and the files of a conversation. None
+    // of them opens a turn.
+    optional_operations! {
+        turn_live_available, turn_live: AssistantLiveRequest => AssistantLiveReply;
+        attachment_put_available, attachment_put:
+            AssistantAttachmentPutRequest => AssistantAttachmentPutReply;
+        attachment_read_available, attachment_read:
+            AssistantAttachmentReadRequest => AssistantAttachmentReadReply;
+        attachment_capability_available, attachment_capability:
+            AssistantAttachmentCapabilityRequest => AssistantAttachmentCapabilityReply;
+    }
+
+    /// Second history version, with the thread, purposes and files.
+    fn history_v2_available(&self) -> bool {
+        false
+    }
+
+    fn history_v2(
+        &self,
+        _request: harw_protocol::uia::AssistantHistoryV2Request,
+        _include_submit_proof: bool,
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<harw_protocol::uia::AssistantHistoryV2Page>>
+    {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+
+    /// Second submit version. Its stop is the unchanged `submit_cancel`.
+    fn submit_v2_available(&self) -> bool {
+        false
+    }
+
+    /// An error promises that no turn was started. Every uncertain outcome is
+    /// `RefreshRequired`.
+    fn submit_v2(
+        &self,
+        _request: harw_protocol::uia::AssistantSubmitV2Request,
+    ) -> harw_protocol::PortFuture<'_, AssistantSubmissionV2Response> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+
     /// One guarded read of an exact personal UIA on a dedicated carrier.
     fn persona_revision_available(&self) -> bool {
         false
@@ -464,6 +561,18 @@ pub trait AssistantPresentationPort: Send + Sync {
     ) -> harw_protocol::PortFuture<'_, AssistantSubmissionResponse> {
         Box::pin(async { Err(PortError::NotFound) })
     }
+
+    /// Stop the exact submission running on this same connection.
+    fn submit_cancel_available(&self) -> bool {
+        false
+    }
+
+    fn submit_cancel(
+        &self,
+        _request: AssistantSubmitCancelRequest,
+    ) -> harw_protocol::PortFuture<'_, AssistantSubmitCancelReply> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
 }
 
 /// Result of an Assistant submit operation with delivery custody.
@@ -474,6 +583,12 @@ pub enum AssistantSubmissionResponse {
         guard: PrivateResponseGuard,
     },
     RefreshRequired,
+}
+
+/// Result of a second-version submit. Only `RefreshRequired` has no guard.
+pub struct AssistantSubmissionV2Response {
+    pub outcome: harw_protocol::uia::AssistantSubmitV2Outcome,
+    pub guard: Option<PrivateResponseGuard>,
 }
 
 #[doc(hidden)]
@@ -489,12 +604,16 @@ pub struct AssistantCarrier {
     workbench_read: std::sync::OnceLock<()>,
     review_used: std::sync::OnceLock<()>,
     settings_used: std::sync::OnceLock<()>,
+    /// Lets only a stop run beside another request on a visit with cancel, the
+    /// second conversation version or the live view.
+    exclusive: tokio::sync::Mutex<()>,
     bind_gate: Option<Arc<CarrierBinder>>,
 }
 
 #[derive(Clone, Copy, Default)]
 struct AssistantFeatures {
     endpoint: bool,
+    endpoint_v2: bool,
     session_context: bool,
     presentation: bool,
     discovery: bool,
@@ -516,6 +635,39 @@ struct AssistantFeatures {
     lifecycle: bool,
     cycle_start: bool,
     submit: bool,
+    submit_cancel: bool,
+    history_v2: bool,
+    submit_v2: bool,
+    turn_live: bool,
+    attachment_put: bool,
+    attachment_read: bool,
+    attachment_capability: bool,
+}
+
+impl AssistantFeatures {
+    /// Any part of the second conversation version, without the live view.
+    const fn conversation_v2(self) -> bool {
+        self.history_v2
+            || self.submit_v2
+            || self.attachment_put
+            || self.attachment_read
+            || self.attachment_capability
+    }
+
+    /// Operations that need the send right of this carrier.
+    const fn sends(self) -> bool {
+        self.submit || self.submit_v2 || self.attachment_put || self.attachment_capability
+    }
+
+    /// Whether a conversation hello negotiated anything at all.
+    const fn any_conversation(self) -> bool {
+        self.presentation
+            || self.history
+            || self.submit_status
+            || self.job_status
+            || self.work_driver_status
+            || self.conversation_v2()
+    }
 }
 
 pub(crate) type CarrierBinder = dyn Fn(CarrierDecisionGate) + Send + Sync;
@@ -627,6 +779,7 @@ impl Ports {
                 workbench_read: std::sync::OnceLock::new(),
                 review_used: std::sync::OnceLock::new(),
                 settings_used: std::sync::OnceLock::new(),
+                exclusive: tokio::sync::Mutex::new(()),
                 bind_gate,
             })),
             ..Self::session_only(session)
@@ -803,6 +956,25 @@ async fn dispatch_assistant(
     } = request;
     let rejected = |id, code, message| Dispatched::Response(error_response(id, code, message));
     let negotiated = carrier.features.get().copied().unwrap_or_default();
+    // These visits admit two requests at once so that a stop can pass. Every
+    // other pair still runs one after the other.
+    let stop = method == METHOD_ASSISTANT_SUBMIT_CANCEL
+        || (negotiated.turn_live && assistant_v2::is_live_control(&method, &params));
+    let one_by_one =
+        negotiated.submit_cancel || negotiated.turn_live || negotiated.conversation_v2();
+    let _exclusive = if one_by_one && !stop {
+        match carrier.exclusive.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                return Dispatched::Response(port_error(
+                    id,
+                    &PortError::Busy("Assistant request already running".into()),
+                ));
+            }
+        }
+    } else {
+        None
+    };
     // A scoped review visit admits exactly one attempt. A foreign method,
     // a malformed request or a second hello spends it as well.
     if negotiated.review.is_some() {
@@ -823,6 +995,9 @@ async fn dispatch_assistant(
                 }
                 if !carrier.reader.presentation_available() {
                     return Err(PortError::NotFound);
+                }
+                if assistant_v2::offered(&params) {
+                    return assistant_v2::hello(session, carrier, params).await;
                 }
                 if settings::offered(&params) {
                     return settings::hello(session, carrier, params).await;
@@ -868,17 +1043,28 @@ async fn dispatch_assistant(
                 }
                 let history =
                     requested(ASSISTANT_HISTORY_FEATURE) && carrier.reader.history_available();
-                let history_part = history
+                // The second version is optional beside the first, so one hello
+                // serves old and new hosts. Unavailable parts stay unanswered.
+                let bound = carrier.bind_gate.is_some();
+                let steer = params
+                    .requested_caps
+                    .is_some_and(|caps| caps.observe && caps.steer);
+                let history_v2 = bound
+                    && requested(ASSISTANT_HISTORY_V2_FEATURE)
+                    && carrier.reader.history_v2_available();
+                let history_part = (history || history_v2)
                     && requested(ASSISTANT_HISTORY_PART_FEATURE)
                     && carrier.reader.history_part_available();
                 let mut features = AssistantFeatures {
                     endpoint: false,
+                    endpoint_v2: false,
                     session_context: false,
                     presentation: requested(ASSISTANT_PRESENTATION_FEATURE),
                     discovery: discovery && carrier.reader.discovery_available(),
                     history,
                     history_part,
-                    history_observation: history_part
+                    history_observation: history
+                        && history_part
                         && requested(ASSISTANT_HISTORY_OBSERVATION_FEATURE)
                         && carrier.reader.observed_history_available(),
                     submit_status: requested(ASSISTANT_SUBMIT_STATUS_FEATURE)
@@ -900,24 +1086,39 @@ async fn dispatch_assistant(
                     lifecycle: false,
                     historical_receipt: false,
                     submit: false,
+                    submit_cancel: false,
+                    history_v2,
+                    submit_v2: history_v2
+                        && steer
+                        && requested(ASSISTANT_SUBMIT_V2_FEATURE)
+                        && carrier.reader.submit_v2_available(),
+                    turn_live: false,
+                    attachment_put: bound
+                        && steer
+                        && requested(ASSISTANT_ATTACHMENT_PUT_FEATURE)
+                        && carrier.reader.attachment_put_available(),
+                    attachment_read: bound
+                        && requested(ASSISTANT_ATTACHMENT_READ_FEATURE)
+                        && carrier.reader.attachment_read_available(),
+                    attachment_capability: bound
+                        && steer
+                        && requested(ASSISTANT_ATTACHMENT_CAPABILITY_FEATURE)
+                        && carrier.reader.attachment_capability_available(),
                 };
-                if (!features.presentation
-                    && !features.history
-                    && !features.submit_status
-                    && !features.job_status
-                    && !features.work_driver_status)
+                if !features.any_conversation()
                     || params.requested_caps.is_some_and(|caps| !caps.observe)
                 {
                     return Err(PortError::Denied("Assistant feature unavailable".into()));
                 }
                 features.submit = features.history
                     && requested(ASSISTANT_SUBMIT_FEATURE)
-                    && params
-                        .requested_caps
-                        .is_some_and(|caps| caps.observe && caps.steer)
-                    && carrier.bind_gate.is_some()
+                    && steer
+                    && bound
                     && carrier.reader.submit_available();
-                params.requested_caps = Some(if features.submit {
+                features.submit_cancel = (features.submit || features.submit_v2)
+                    && requested(ASSISTANT_SUBMIT_CANCEL_FEATURE)
+                    && carrier.reader.submit_cancel_available();
+                params.requested_caps = Some(if features.sends() {
                     ASSISTANT_SUBMIT_CAPS
                 } else {
                     ClientCaps::OBSERVE
@@ -928,11 +1129,21 @@ async fn dispatch_assistant(
                 params.features.clear();
                 let mut ack = session.hello(params).await?;
                 if ack.granted != ClientCaps::OBSERVE
-                    && !(features.submit && ack.granted == ASSISTANT_SUBMIT_CAPS)
+                    && !(features.sends() && ack.granted == ASSISTANT_SUBMIT_CAPS)
                 {
                     return Err(PortError::Denied("Assistant channel unavailable".into()));
                 }
-                features.submit &= ack.granted == ASSISTANT_SUBMIT_CAPS;
+                if ack.granted != ASSISTANT_SUBMIT_CAPS {
+                    features.submit = false;
+                    features.submit_v2 = false;
+                    features.attachment_put = false;
+                    features.attachment_capability = false;
+                    features.submit_cancel = false;
+                    // A visit that offered only sending has nothing left.
+                    if !features.any_conversation() {
+                        return Err(PortError::Denied("Assistant channel unavailable".into()));
+                    }
+                }
                 carrier
                     .features
                     .set(features)
@@ -957,6 +1168,16 @@ async fn dispatch_assistant(
                         features.history_observation,
                         ASSISTANT_HISTORY_OBSERVATION_FEATURE,
                     ),
+                    (features.history_v2, ASSISTANT_HISTORY_V2_FEATURE),
+                    (features.submit_v2, ASSISTANT_SUBMIT_V2_FEATURE),
+                    (features.attachment_put, ASSISTANT_ATTACHMENT_PUT_FEATURE),
+                    (features.attachment_read, ASSISTANT_ATTACHMENT_READ_FEATURE),
+                    (
+                        features.attachment_capability,
+                        ASSISTANT_ATTACHMENT_CAPABILITY_FEATURE,
+                    ),
+                    // Clients compare the exact order. This stays the last entry.
+                    (features.submit_cancel, ASSISTANT_SUBMIT_CANCEL_FEATURE),
                 ]
                 .into_iter()
                 .filter(|(enabled, _)| *enabled)
@@ -1033,13 +1254,16 @@ async fn dispatch_assistant(
                     if snapshot.instance.key.instance_id != requested {
                         return Err(PortError::NotFound);
                     }
-                    let history_current = negotiated.history && carrier.reader.history_available();
+                    let history_current = (negotiated.history
+                        && carrier.reader.history_available())
+                        || (negotiated.history_v2 && carrier.reader.history_v2_available());
                     let can_read = history_current
                         && snapshot
                             .capabilities
                             .contains(&AssistantCapability::ReadConversation);
-                    let can_submit =
-                        negotiated.submit && can_read && carrier.reader.submit_available();
+                    let submit_current = (negotiated.submit && carrier.reader.submit_available())
+                        || (negotiated.submit_v2 && carrier.reader.submit_v2_available());
+                    let can_submit = can_read && submit_current;
                     snapshot.capabilities.retain(|capability| {
                         *capability == AssistantCapability::Discover
                             || (can_read && *capability == AssistantCapability::ReadConversation)
@@ -1137,9 +1361,9 @@ async fn dispatch_assistant(
         }
         METHOD_ASSISTANT_HISTORY_PART
             if granted.observe
-                && negotiated.history
                 && negotiated.history_part
-                && carrier.reader.history_available()
+                && ((negotiated.history && carrier.reader.history_available())
+                    || (negotiated.history_v2 && carrier.reader.history_v2_available()))
                 && carrier.reader.history_part_available() =>
         {
             let Ok(request) = serde_json::from_value::<AssistantHistoryPartRequest>(params) else {
@@ -1342,6 +1566,63 @@ async fn dispatch_assistant(
                 Err(error) => Dispatched::Response(port_error(id, &error)),
             }
         }
+        METHOD_ASSISTANT_SUBMIT_CANCEL
+            if granted == ASSISTANT_SUBMIT_CAPS
+                && negotiated.submit_cancel
+                && carrier.reader.submit_cancel_available() =>
+        {
+            let request = serde_json::from_value::<AssistantSubmitCancelRequest>(params)
+                .ok()
+                .filter(|request| request.validate().is_ok());
+            let Some(request) = request else {
+                return rejected(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid Assistant cancel request",
+                );
+            };
+            let reply = carrier
+                .reader
+                .submit_cancel(request.clone())
+                .await
+                .and_then(|reply| {
+                    reply.validate_for(&request).map_err(|_| {
+                        PortError::Protocol("invalid Assistant cancel reply".into())
+                    })?;
+                    Ok(reply)
+                });
+            Dispatched::Response(encode(id, reply))
+        }
+        harw_protocol::methods::METHOD_ASSISTANT_HISTORY_V2
+            if granted.observe && negotiated.history_v2 =>
+        {
+            assistant_v2::history(carrier, id, params, negotiated).await
+        }
+        harw_protocol::methods::METHOD_ASSISTANT_SUBMIT_V2
+            if granted == ASSISTANT_SUBMIT_CAPS && negotiated.submit_v2 =>
+        {
+            assistant_v2::submit(carrier, id, params).await
+        }
+        harw_protocol::methods::METHOD_ASSISTANT_TURN_LIVE
+            if granted.observe && negotiated.turn_live =>
+        {
+            assistant_v2::live(carrier, id, params, granted).await
+        }
+        harw_protocol::methods::METHOD_ASSISTANT_ATTACHMENT_PUT
+            if granted == ASSISTANT_SUBMIT_CAPS && negotiated.attachment_put =>
+        {
+            assistant_v2::attachment_put(carrier, id, params).await
+        }
+        harw_protocol::methods::METHOD_ASSISTANT_ATTACHMENT_READ
+            if granted.observe && negotiated.attachment_read =>
+        {
+            assistant_v2::attachment_read(carrier, id, params).await
+        }
+        harw_protocol::methods::METHOD_ASSISTANT_ATTACHMENT_CAPABILITY
+            if granted == ASSISTANT_SUBMIT_CAPS && negotiated.attachment_capability =>
+        {
+            assistant_v2::attachment_capability(carrier, id, params).await
+        }
         METHOD_ASSISTANT_CYCLE_PREVIEW
         | METHOD_ASSISTANT_CYCLE_START
         | harw_protocol::endpoint::METHOD
@@ -1356,6 +1637,34 @@ async fn dispatch_assistant(
         | harw_protocol::methods::METHOD_ASSISTANT_PLANNING
         | harw_protocol::methods::METHOD_ASSISTANT_OUTREACH
         | harw_protocol::methods::METHOD_ASSISTANT_SCHEDULING
+        | harw_protocol::methods::METHOD_ASSISTANT_SUBMIT_V2
+        | harw_protocol::methods::METHOD_ASSISTANT_HISTORY_V2
+        | harw_protocol::methods::METHOD_ASSISTANT_TURN_LIVE
+        | harw_protocol::methods::METHOD_ASSISTANT_ATTACHMENT_PUT
+        | harw_protocol::methods::METHOD_ASSISTANT_ATTACHMENT_READ
+        | harw_protocol::methods::METHOD_ASSISTANT_ATTACHMENT_CAPABILITY
+        | harw_protocol::methods::METHOD_ASSISTANT_PERSONA_EDITOR
+        | harw_protocol::methods::METHOD_ASSISTANT_LEARNING_CONTROL
+        | harw_protocol::methods::METHOD_ASSISTANT_CHAT_SETTINGS
+        | harw_protocol::methods::METHOD_ASSISTANT_THREADS
+        | harw_protocol::methods::METHOD_ASSISTANT_INTENTS
+        | harw_protocol::methods::METHOD_ASSISTANT_CAPABILITIES
+        | harw_protocol::methods::METHOD_ASSISTANT_PROVISIONING
+        | harw_protocol::methods::METHOD_ASSISTANT_NOTICES
+        | harw_protocol::methods::METHOD_ASSISTANT_APPROVALS
+        | harw_protocol::methods::METHOD_ASSISTANT_WORK_LIST
+        | harw_protocol::methods::METHOD_ASSISTANT_WORK_CONTROL
+        | harw_protocol::methods::METHOD_ASSISTANT_WATCHES
+        | harw_protocol::methods::METHOD_ASSISTANT_CONTACT
+        | harw_protocol::methods::METHOD_ASSISTANT_POLICY
+        | harw_protocol::methods::METHOD_ASSISTANT_DEVICES
+        | harw_protocol::methods::METHOD_ASSISTANT_NOTEBOOK
+        | harw_protocol::methods::METHOD_ASSISTANT_AUTOMATION
+        | harw_protocol::methods::METHOD_ASSISTANT_TOPICS
+        | harw_protocol::methods::METHOD_ASSISTANT_RESULT_DECISION
+        | harw_protocol::methods::METHOD_ASSISTANT_COOPERATION
+        | harw_protocol::methods::METHOD_ASSISTANT_DEFENSE
+        | harw_protocol::methods::METHOD_ASSISTANT_SESSION_CONTROL
         | METHOD_ASSISTANT_SETTINGS
         | METHOD_ASSISTANT_LIFECYCLE
         | METHOD_ASSISTANT_DISCOVERY
@@ -1363,6 +1672,7 @@ async fn dispatch_assistant(
         | METHOD_ASSISTANT_HISTORY
         | METHOD_ASSISTANT_HISTORY_PART
         | METHOD_ASSISTANT_SUBMIT
+        | METHOD_ASSISTANT_SUBMIT_CANCEL
         | METHOD_ASSISTANT_SUBMIT_STATUS
         | METHOD_ASSISTANT_JOB_STATUS
         | METHOD_ASSISTANT_WORK_DRIVER_STATUS => {
@@ -1431,6 +1741,7 @@ async fn dispatch_agent_tools(
     if method == METHOD_SESSION_HELLO {
         return match decode::<HelloParams>(&id, params) {
             Ok(params) if endpoint::offered(&params) => endpoint::unavailable(id),
+            Ok(params) if assistant_v2::offered(&params) => assistant_v2::unavailable(id),
             Ok(params) if cycle::offered(&params) => cycle::unavailable(id),
             Ok(params) if settings::offered(&params) => settings::unavailable(id),
             Ok(params) if inbox::offered(&params) => inbox::unavailable(id),
@@ -1600,6 +1911,7 @@ async fn dispatch_with_background_results(
                     error_response(id, error_codes::DENIED, "DoD wake registration unavailable")
                 }
                 Ok(params) if endpoint::offered(&params) => endpoint::unavailable(id),
+                Ok(params) if assistant_v2::offered(&params) => assistant_v2::unavailable(id),
                 Ok(params) if cycle::offered(&params) => cycle::unavailable(id),
                 Ok(params) if settings::offered(&params) => settings::unavailable(id),
                 Ok(params) if inbox::offered(&params) => inbox::unavailable(id),
@@ -1626,7 +1938,8 @@ async fn dispatch_with_background_results(
         | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SUBMIT_WITH_RECALL
         | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_MODELS
         | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SUBMIT_MODEL
-        | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SHARED => {
+        | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SHARED
+        | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_CANCEL => {
             dispatch_cloud_assistant(port, &method, id, params).await
         }
         METHOD_SESSION_LIST => {
@@ -2197,6 +2510,19 @@ async fn dispatch_cloud_assistant(
                 ),
             }
         }
+        harw_protocol::methods::METHOD_CLOUD_ASSISTANT_CANCEL => {
+            match serde_json::from_value::<harw_protocol::session_wire::CloudAssistantCancelV1>(
+                params,
+            ) {
+                Ok(params) => encode(id, port.cloud_assistant_cancel(params).await),
+                // Never echo the rejected selector.
+                Err(_) => error_response(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid Cloud Assistant cancel request",
+                ),
+            }
+        }
         _ => error_response(
             id,
             error_codes::METHOD_NOT_FOUND,
@@ -2545,6 +2871,12 @@ mod tests {
         fn set_effort(&self, _params: SetEffortParams) -> PortFuture<'_, ()> {
             self.answer("set_effort", ())
         }
+        fn cloud_assistant_cancel(
+            &self,
+            params: harw_protocol::session_wire::CloudAssistantCancelV1,
+        ) -> PortFuture<'_, bool> {
+            self.answer("cloud_assistant_cancel", params.shared)
+        }
     }
 
     fn status() -> GatewayStatus {
@@ -2862,6 +3194,39 @@ mod tests {
                 dispatch_ports(&selected, ClientCaps::OBSERVE, call(method, json!({}))).await,
             )?;
             assert_eq!(error_code(&reply), Some(error_codes::METHOD_NOT_FOUND));
+        }
+        // Known kinds without a negotiated feature are refused, not unknown.
+        let conversation = [
+            harw_protocol::methods::METHOD_ASSISTANT_SUBMIT_V2,
+            harw_protocol::methods::METHOD_ASSISTANT_HISTORY_V2,
+            harw_protocol::methods::METHOD_ASSISTANT_TURN_LIVE,
+            harw_protocol::methods::METHOD_ASSISTANT_ATTACHMENT_PUT,
+            harw_protocol::methods::METHOD_ASSISTANT_ATTACHMENT_READ,
+            harw_protocol::methods::METHOD_ASSISTANT_ATTACHMENT_CAPABILITY,
+        ];
+        let kinds = harw_protocol::channel::AssistantReview::ALL;
+        let reviews = kinds.map(|kind| kind.method());
+        for method in conversation.into_iter().chain(reviews) {
+            let reply = plain(
+                dispatch_ports(&selected, ClientCaps::OBSERVE, call(method, json!({}))).await,
+            )?;
+            assert_eq!(error_code(&reply), Some(error_codes::DENIED), "{method}");
+        }
+        // This reader has no review provider, so no kind can be negotiated.
+        for kind in kinds {
+            let fresh = Arc::new(FakePort::new(false)?);
+            let ports = Ports::assistant_with_carrier_gate(fresh.clone(), reader.clone(), |_| {});
+            let offer = call(
+                METHOD_SESSION_HELLO,
+                json!({
+                    "client_label": "fixture", "wire_minor": 1,
+                    "requested_caps": ASSISTANT_SUBMIT_CAPS,
+                    "features": [kind.feature()],
+                }),
+            );
+            let reply = plain(dispatch_ports(&ports, ClientCaps::NONE, offer).await)?;
+            assert_eq!(error_code(&reply), Some(error_codes::DENIED));
+            assert!(fresh.calls().is_empty());
         }
         assert_eq!(reader.calls.load(Ordering::Relaxed), 0);
         assert!(session.calls().is_empty());
@@ -3258,6 +3623,660 @@ mod tests {
             AssistantSubmitOutcome::RefreshRequired
         ));
         assert_eq!(reader.calls.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn assistant_cancel_alone_runs_beside_a_pending_submit() -> TestResult {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct Reader {
+            armed: AtomicBool,
+            started: Notify,
+            stop: Notify,
+        }
+
+        impl AssistantPresentationPort for Reader {
+            fn presentation(
+                &self,
+                _: AssistantInstanceId,
+            ) -> PortFuture<'_, AssistantPresentationSnapshot> {
+                Box::pin(async { Err(PortError::NotFound) })
+            }
+
+            fn history_available(&self) -> bool {
+                true
+            }
+
+            fn submit_available(&self) -> bool {
+                self.armed.load(Ordering::Acquire)
+            }
+
+            fn submit(
+                &self,
+                _: AssistantSubmitRequest,
+            ) -> PortFuture<'_, AssistantSubmissionResponse> {
+                Box::pin(async {
+                    self.started.notify_one();
+                    self.stop.notified().await;
+                    Ok(AssistantSubmissionResponse::RefreshRequired)
+                })
+            }
+
+            fn submit_cancel_available(&self) -> bool {
+                true
+            }
+
+            fn submit_cancel(
+                &self,
+                request: AssistantSubmitCancelRequest,
+            ) -> PortFuture<'_, AssistantSubmitCancelReply> {
+                Box::pin(async move {
+                    self.stop.notify_one();
+                    Ok(AssistantSubmitCancelReply {
+                        request_id: request.request_id,
+                        stopped: true,
+                    })
+                })
+            }
+        }
+
+        let reader = Arc::new(Reader::default());
+        let visit = || -> TestResult<Ports> {
+            Ok(Ports::assistant_with_carrier_gate(
+                Arc::new(FakePort::new(false)?),
+                reader.clone(),
+                |_| {},
+            ))
+        };
+        let hello = |features: &[&str]| {
+            request(
+                METHOD_SESSION_HELLO,
+                json!({
+                    "client_label": "fixture", "wire_minor": 1, "features": features,
+                    "requested_caps": ASSISTANT_SUBMIT_CAPS,
+                }),
+            )
+        };
+        let submit = || {
+            request(
+                METHOD_ASSISTANT_SUBMIT,
+                json!({
+                    "instance_id": "uia-1", "config_revision": 2, "request_id": "request-1",
+                    "proof": harw_types::ContentDigest::of(b"opaque proof"), "text": "hello",
+                }),
+            )
+        };
+        let cancel = |request_id: &str| {
+            request(
+                METHOD_ASSISTANT_SUBMIT_CANCEL,
+                json!({"instance_id": "uia-1", "config_revision": 2, "request_id": request_id}),
+            )
+        };
+        let greet = async |ports: &Ports, features: &[&str]| -> TestResult<HelloAck> {
+            let reply = plain(dispatch_ports(ports, ClientCaps::NONE, hello(features)).await)?;
+            ctx(
+                serde_json::from_value(reply.result.ok_or("missing hello")?),
+                "hello",
+            )
+        };
+
+        // Without a granted submit the cancel is never acknowledged.
+        let unarmed = visit()?;
+        let ack = greet(
+            &unarmed,
+            &[
+                ASSISTANT_SUBMIT_CANCEL_FEATURE,
+                ASSISTANT_HISTORY_FEATURE,
+                ASSISTANT_SUBMIT_FEATURE,
+            ],
+        )
+        .await?;
+        assert_eq!(ack.features, vec![ASSISTANT_HISTORY_FEATURE]);
+        reader.armed.store(true, Ordering::Release);
+
+        // A client that does not offer it gets the unchanged acknowledgement.
+        let older = visit()?;
+        let ack = greet(
+            &older,
+            &[ASSISTANT_HISTORY_FEATURE, ASSISTANT_SUBMIT_FEATURE],
+        )
+        .await?;
+        assert_eq!(
+            ack.features,
+            vec![ASSISTANT_HISTORY_FEATURE, ASSISTANT_SUBMIT_FEATURE]
+        );
+        let reply = plain(dispatch_ports(&older, ack.granted, cancel("request-1")).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::DENIED));
+
+        let ports = visit()?;
+        let ack = greet(
+            &ports,
+            &[
+                ASSISTANT_SUBMIT_CANCEL_FEATURE,
+                ASSISTANT_HISTORY_FEATURE,
+                ASSISTANT_SUBMIT_FEATURE,
+            ],
+        )
+        .await?;
+        assert_eq!(
+            ack.features,
+            vec![
+                ASSISTANT_HISTORY_FEATURE,
+                ASSISTANT_SUBMIT_FEATURE,
+                ASSISTANT_SUBMIT_CANCEL_FEATURE,
+            ]
+        );
+        let pending = dispatch_ports(&ports, ack.granted, submit());
+        tokio::pin!(pending);
+        tokio::select! {
+            _ = &mut pending => return Err("submit must stay pending".into()),
+            () = reader.started.notified() => {}
+        }
+        let history = request(
+            METHOD_ASSISTANT_HISTORY,
+            json!({"instance_id": "uia-1", "config_revision": 2, "limit": 8}),
+        );
+        for refused in [submit(), history] {
+            let reply = plain(dispatch_ports(&ports, ack.granted, refused).await)?;
+            assert_eq!(error_code(&reply), Some(error_codes::BUSY));
+        }
+        let private = "private selector";
+        let reply = plain(dispatch_ports(&ports, ack.granted, cancel(private)).await)?;
+        let error = reply.error.ok_or("invalid cancel must be refused")?;
+        assert_eq!(error.code, error_codes::INVALID_PARAMS);
+        assert!(!error.message.contains(private));
+
+        let reply = plain(dispatch_ports(&ports, ack.granted, cancel("request-1")).await)?;
+        let reply: AssistantSubmitCancelReply = ctx(
+            serde_json::from_value(reply.result.ok_or("missing cancel reply")?),
+            "cancel",
+        )?;
+        assert!(reply.stopped && reply.request_id == "request-1");
+        let reply = plain(pending.await)?;
+        let reply: AssistantSubmitReply = ctx(
+            serde_json::from_value(reply.result.ok_or("missing outcome")?),
+            "submit",
+        )?;
+        assert!(matches!(
+            reply.outcome,
+            AssistantSubmitOutcome::RefreshRequired
+        ));
+        Ok(())
+    }
+
+    /// Every operation of the second conversation version, the live view and
+    /// one review kind. A waiting call ends only through `stop`.
+    #[derive(Default)]
+    struct ConversationReader {
+        gone: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
+        outcome: Mutex<Option<harw_protocol::uia::AssistantSubmitV2Outcome>>,
+        unguarded: std::sync::atomic::AtomicBool,
+        started: tokio::sync::Notify,
+        stop: tokio::sync::Notify,
+    }
+
+    impl ConversationReader {
+        fn mounted(&self) -> bool {
+            !self.gone.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn called(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn count(&self) {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    fn assistant_instance() -> Value {
+        json!({
+            "key": {
+                "scope": {"issuer": "hub", "issuer_key_fingerprint": vec![1u8; 32],
+                          "tenant": "tenant", "user_id": "member"},
+                "instance_id": "uia-1"
+            },
+            "coordinator": {"node": "host", "key_fingerprint": vec![2u8; 32], "epoch": 1}
+        })
+    }
+
+    fn decoded_fixture<T: DeserializeOwned>(value: Value) -> Result<PrivateResponse<T>, PortError> {
+        Ok(PrivateResponse {
+            value: serde_json::from_value(value)
+                .map_err(|error| PortError::Protocol(error.to_string()))?,
+            guard: PrivateResponseGuard::new(|transmit| transmit()),
+        })
+    }
+
+    impl AssistantPresentationPort for ConversationReader {
+        fn presentation(
+            &self,
+            _: AssistantInstanceId,
+        ) -> PortFuture<'_, AssistantPresentationSnapshot> {
+            Box::pin(async { Err(PortError::NotFound) })
+        }
+
+        fn history_available(&self) -> bool {
+            true
+        }
+
+        fn submit_available(&self) -> bool {
+            true
+        }
+
+        fn submit_cancel_available(&self) -> bool {
+            true
+        }
+
+        fn submit_cancel(
+            &self,
+            request: AssistantSubmitCancelRequest,
+        ) -> PortFuture<'_, AssistantSubmitCancelReply> {
+            Box::pin(async move {
+                self.stop.notify_one();
+                Ok(AssistantSubmitCancelReply {
+                    request_id: request.request_id,
+                    stopped: true,
+                })
+            })
+        }
+
+        fn history_v2_available(&self) -> bool {
+            self.mounted()
+        }
+
+        fn submit_v2_available(&self) -> bool {
+            self.mounted()
+        }
+
+        fn submit_v2(
+            &self,
+            _: harw_protocol::uia::AssistantSubmitV2Request,
+        ) -> PortFuture<'_, AssistantSubmissionV2Response> {
+            Box::pin(async {
+                self.count();
+                let outcome = self.outcome.lock().map_err(|_| PortError::NotFound)?.take();
+                let outcome = match outcome {
+                    Some(outcome) => outcome,
+                    None => {
+                        self.started.notify_one();
+                        self.stop.notified().await;
+                        harw_protocol::uia::AssistantSubmitV2Outcome::Stopped { user_message: None }
+                    }
+                };
+                let guarded = !self.unguarded.load(std::sync::atomic::Ordering::Acquire);
+                Ok(AssistantSubmissionV2Response {
+                    outcome,
+                    guard: guarded.then(|| PrivateResponseGuard::new(|transmit| transmit())),
+                })
+            })
+        }
+
+        fn attachment_put_available(&self) -> bool {
+            self.mounted()
+        }
+
+        fn attachment_read_available(&self) -> bool {
+            self.mounted()
+        }
+
+        fn attachment_capability_available(&self) -> bool {
+            self.mounted()
+        }
+
+        fn turn_live_available(&self) -> bool {
+            self.mounted()
+        }
+
+        fn turn_live(
+            &self,
+            request: harw_protocol::uia::AssistantLiveRequest,
+        ) -> PortFuture<'_, PrivateResponse<harw_protocol::uia::AssistantLiveReply>> {
+            use harw_protocol::uia::AssistantLiveAction as Action;
+            Box::pin(async move {
+                self.count();
+                let result = match request.action {
+                    Action::Next { .. } => {
+                        self.started.notify_one();
+                        self.stop.notified().await;
+                        json!({
+                            "kind": "frames",
+                            "cursor": {
+                                "stream": harw_types::ContentDigest::of(b"stream"), "sequence": 1,
+                            },
+                            "events": [{"sequence": 1, "frame": {"kind": "snapshot"}}],
+                        })
+                    }
+                    Action::Stop { request_id } => {
+                        self.stop.notify_one();
+                        json!({
+                            "kind": "stop", "request_id": request_id,
+                            "outcome": {"status": "stopped_before_commit"},
+                        })
+                    }
+                    Action::Queue | Action::Withdraw { .. } => return Err(PortError::NotFound),
+                };
+                decoded_fixture(json!({
+                    "instance": assistant_instance(), "config_revision": 2, "result": result,
+                }))
+            })
+        }
+
+        fn capabilities_available(&self) -> bool {
+            self.mounted()
+        }
+
+        fn capabilities(
+            &self,
+            request: harw_protocol::uia::AssistantCapabilitiesRequest,
+        ) -> PortFuture<'_, PrivateResponse<harw_protocol::uia::AssistantCapabilitiesReply>>
+        {
+            Box::pin(async move {
+                self.count();
+                decoded_fixture(json!({
+                    "instance": request.instance, "definition": request.definition,
+                    "config_revision": request.config_revision,
+                    "grant_revision": request.grant_revision,
+                    "checked_at": "2026-01-02T10:00:00Z", "expires_at": "2026-01-02T10:01:30Z",
+                    "result": {
+                        "kind": "view", "surface": "work", "rows": [],
+                        "inventory": harw_types::ContentDigest::of(b"inventory"),
+                    },
+                }))
+            })
+        }
+    }
+
+    fn conversation_ports(reader: &Arc<ConversationReader>) -> TestResult<Ports> {
+        Ok(Ports::assistant_with_carrier_gate(
+            Arc::new(FakePort::new(false)?),
+            reader.clone(),
+            |_| {},
+        ))
+    }
+
+    async fn conversation_hello(
+        ports: &Ports,
+        features: &[&str],
+        caps: ClientCaps,
+    ) -> TestResult<ResponseEnvelope> {
+        let hello = request(
+            METHOD_SESSION_HELLO,
+            json!({
+                "client_label": "fixture", "wire_minor": 1, "features": features,
+                "requested_caps": caps,
+            }),
+        );
+        plain(dispatch_ports(ports, ClientCaps::NONE, hello).await)
+    }
+
+    fn acknowledged(response: ResponseEnvelope) -> TestResult<Vec<String>> {
+        let ack: HelloAck = ctx(
+            serde_json::from_value(response.result.ok_or("missing hello")?),
+            "hello",
+        )?;
+        Ok(ack.features)
+    }
+
+    fn released(dispatched: Dispatched) -> TestResult<Value> {
+        match dispatched {
+            Dispatched::GuardedResponse { response, .. } => response
+                .result
+                .ok_or_else(|| "missing guarded result".into()),
+            _ => Err("expected a guarded reply".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn second_conversation_version_extends_the_exact_acknowledgement() -> TestResult {
+        let reader = Arc::new(ConversationReader::default());
+        let offer = [
+            ASSISTANT_SUBMIT_CANCEL_FEATURE,
+            ASSISTANT_ATTACHMENT_CAPABILITY_FEATURE,
+            ASSISTANT_ATTACHMENT_READ_FEATURE,
+            ASSISTANT_ATTACHMENT_PUT_FEATURE,
+            ASSISTANT_SUBMIT_V2_FEATURE,
+            ASSISTANT_HISTORY_V2_FEATURE,
+            ASSISTANT_SUBMIT_FEATURE,
+            ASSISTANT_HISTORY_FEATURE,
+        ];
+        let first = [
+            ASSISTANT_HISTORY_FEATURE,
+            ASSISTANT_SUBMIT_FEATURE,
+            ASSISTANT_SUBMIT_CANCEL_FEATURE,
+        ];
+
+        // An older client sees no trace of the second version.
+        let ports = conversation_ports(&reader)?;
+        let reply = conversation_hello(&ports, &first, ASSISTANT_SUBMIT_CAPS).await?;
+        assert_eq!(acknowledged(reply)?, first);
+
+        let ports = conversation_ports(&reader)?;
+        let reply = conversation_hello(&ports, &offer, ASSISTANT_SUBMIT_CAPS).await?;
+        assert_eq!(
+            acknowledged(reply)?,
+            [
+                ASSISTANT_HISTORY_FEATURE,
+                ASSISTANT_SUBMIT_FEATURE,
+                ASSISTANT_HISTORY_V2_FEATURE,
+                ASSISTANT_SUBMIT_V2_FEATURE,
+                ASSISTANT_ATTACHMENT_PUT_FEATURE,
+                ASSISTANT_ATTACHMENT_READ_FEATURE,
+                ASSISTANT_ATTACHMENT_CAPABILITY_FEATURE,
+                ASSISTANT_SUBMIT_CANCEL_FEATURE,
+            ]
+        );
+
+        // Watching alone never negotiates anything that sends.
+        let ports = conversation_ports(&reader)?;
+        let reply = conversation_hello(&ports, &offer, ClientCaps::OBSERVE).await?;
+        assert_eq!(
+            acknowledged(reply)?,
+            [
+                ASSISTANT_HISTORY_FEATURE,
+                ASSISTANT_HISTORY_V2_FEATURE,
+                ASSISTANT_ATTACHMENT_READ_FEATURE,
+            ]
+        );
+
+        // A host without the second version leaves its parts unanswered.
+        reader
+            .gone
+            .store(true, std::sync::atomic::Ordering::Release);
+        let ports = conversation_ports(&reader)?;
+        let reply = conversation_hello(&ports, &offer, ASSISTANT_SUBMIT_CAPS).await?;
+        assert_eq!(acknowledged(reply)?, first);
+        let ports = conversation_ports(&reader)?;
+        let reply = conversation_hello(
+            &ports,
+            &[ASSISTANT_ATTACHMENT_PUT_FEATURE],
+            ASSISTANT_SUBMIT_CAPS,
+        )
+        .await?;
+        assert_eq!(error_code(&reply), Some(error_codes::DENIED));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_stop_passes_a_waiting_poll_and_needs_the_send_right() -> TestResult {
+        let reader = Arc::new(ConversationReader::default());
+        let live = |action: Value| {
+            request(
+                harw_protocol::methods::METHOD_ASSISTANT_TURN_LIVE,
+                json!({"instance_id": "uia-1", "config_revision": 2, "action": action}),
+            )
+        };
+        let next = || live(json!({"kind": "next", "wait_ms": 1000}));
+        let stop = || live(json!({"kind": "stop", "request_id": "request-1"}));
+        let feature = harw_protocol::channel::ASSISTANT_TURN_LIVE_FEATURE;
+
+        // The live view never shares a visit.
+        let mixed = conversation_ports(&reader)?;
+        let reply = conversation_hello(
+            &mixed,
+            &[ASSISTANT_HISTORY_FEATURE, feature],
+            ASSISTANT_SUBMIT_CAPS,
+        )
+        .await?;
+        assert_eq!(error_code(&reply), Some(error_codes::DENIED));
+
+        let watching = conversation_ports(&reader)?;
+        let reply = conversation_hello(&watching, &[feature], ClientCaps::OBSERVE).await?;
+        assert_eq!(acknowledged(reply)?, [feature]);
+        let reply = plain(dispatch_ports(&watching, ClientCaps::OBSERVE, stop()).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::DENIED));
+        assert_eq!(reader.called(), 0);
+
+        let ports = conversation_ports(&reader)?;
+        let reply = conversation_hello(&ports, &[feature], ASSISTANT_SUBMIT_CAPS).await?;
+        assert_eq!(acknowledged(reply)?, [feature]);
+        let pending = dispatch_ports(&ports, ASSISTANT_SUBMIT_CAPS, next());
+        tokio::pin!(pending);
+        tokio::select! {
+            _ = &mut pending => return Err("the poll must stay pending".into()),
+            () = reader.started.notified() => {}
+        }
+        // Neither a second poll nor an unreadable action passes the first one.
+        for waiting in [next(), live(json!({"request_id": "request-1"}))] {
+            let reply = plain(dispatch_ports(&ports, ASSISTANT_SUBMIT_CAPS, waiting).await)?;
+            assert_eq!(error_code(&reply), Some(error_codes::BUSY));
+        }
+        let reply = released(dispatch_ports(&ports, ASSISTANT_SUBMIT_CAPS, stop()).await)?;
+        assert_eq!(
+            reply["result"]["outcome"]["status"],
+            "stopped_before_commit"
+        );
+        let reply = released(pending.await)?;
+        assert_eq!(reply["result"]["kind"], "frames");
+        assert_eq!(reader.called(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submit_v2_can_be_stopped_and_reports_doubt_as_refresh() -> TestResult {
+        use harw_protocol::uia::AssistantSubmitV2Outcome as Outcome;
+        use std::sync::atomic::Ordering;
+
+        let reader = Arc::new(ConversationReader::default());
+        let ports = conversation_ports(&reader)?;
+        conversation_hello(
+            &ports,
+            &[
+                ASSISTANT_HISTORY_V2_FEATURE,
+                ASSISTANT_SUBMIT_V2_FEATURE,
+                ASSISTANT_SUBMIT_CANCEL_FEATURE,
+            ],
+            ASSISTANT_SUBMIT_CAPS,
+        )
+        .await?;
+        let submit = || {
+            request(
+                harw_protocol::methods::METHOD_ASSISTANT_SUBMIT_V2,
+                json!({
+                    "instance_id": "uia-1", "config_revision": 2, "request_id": "request-1",
+                    "proof": harw_types::ContentDigest::of(b"opaque proof"), "text": "hello",
+                    "thread_id": "thread-1",
+                }),
+            )
+        };
+        let pending = dispatch_ports(&ports, ASSISTANT_SUBMIT_CAPS, submit());
+        tokio::pin!(pending);
+        tokio::select! {
+            _ = &mut pending => return Err("submit must stay pending".into()),
+            () = reader.started.notified() => {}
+        }
+        let reply = plain(dispatch_ports(&ports, ASSISTANT_SUBMIT_CAPS, submit()).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::BUSY));
+        let cancel = request(
+            METHOD_ASSISTANT_SUBMIT_CANCEL,
+            json!({"instance_id": "uia-1", "config_revision": 2, "request_id": "request-1"}),
+        );
+        let reply = plain(dispatch_ports(&ports, ASSISTANT_SUBMIT_CAPS, cancel).await)?;
+        assert!(reply.error.is_none());
+        let reply = released(pending.await)?;
+        assert_eq!(reply["outcome"]["status"], "stopped");
+        assert_eq!(reply["thread_id"], "thread-1");
+        assert_eq!(reader.called(), 1);
+
+        // Not queued, so the first outcome contradicts the request. The second
+        // one is plausible but nothing may release it.
+        for (outcome, unguarded) in [
+            (Outcome::QueueFull, false),
+            (Outcome::Stopped { user_message: None }, true),
+        ] {
+            *ctx(reader.outcome.lock(), "outcome")? = Some(outcome);
+            reader.unguarded.store(unguarded, Ordering::Release);
+            let before = reader.called();
+            let reply = plain(dispatch_ports(&ports, ASSISTANT_SUBMIT_CAPS, submit()).await)?;
+            let reply = reply.result.ok_or("missing outcome")?;
+            assert_eq!(reply["outcome"]["status"], "refresh_required");
+            assert_eq!(reply["request_id"], "request-1");
+            assert_eq!(reader.called(), before + 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_review_kind_reaches_its_provider_exactly_once() -> TestResult {
+        let reader = Arc::new(ConversationReader::default());
+        let feature = harw_protocol::channel::ASSISTANT_CAPABILITIES_FEATURE;
+        let review = || {
+            request(
+                harw_protocol::methods::METHOD_ASSISTANT_CAPABILITIES,
+                json!({
+                    "instance": assistant_instance(),
+                    "definition": {
+                        "id": "personal", "revision": 1,
+                        "digest": harw_types::ContentDigest::of(b"definition"),
+                    },
+                    "config_revision": 2, "grant_revision": 1,
+                    "action": {"kind": "inspect", "surface": "work", "offset": 0},
+                }),
+            )
+        };
+        let ports = conversation_ports(&reader)?;
+        let reply = conversation_hello(&ports, &[feature], ASSISTANT_SUBMIT_CAPS).await?;
+        assert_eq!(acknowledged(reply)?, [feature]);
+        let reply = released(dispatch_ports(&ports, ASSISTANT_SUBMIT_CAPS, review()).await)?;
+        assert_eq!(reply["result"]["kind"], "view");
+        let reply = plain(dispatch_ports(&ports, ASSISTANT_SUBMIT_CAPS, review()).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::DENIED));
+        assert_eq!(reader.called(), 1);
+
+        // The provider may leave between hello and the one request.
+        let ports = conversation_ports(&reader)?;
+        conversation_hello(&ports, &[feature], ASSISTANT_SUBMIT_CAPS).await?;
+        reader
+            .gone
+            .store(true, std::sync::atomic::Ordering::Release);
+        let reply = plain(dispatch_ports(&ports, ASSISTANT_SUBMIT_CAPS, review()).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::DENIED));
+        assert_eq!(reader.called(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_assistant_cancel_decodes_strictly() -> TestResult {
+        let port = FakePort::new(false)?;
+        let method = harw_protocol::methods::METHOD_CLOUD_ASSISTANT_CANCEL;
+        for invalid in [
+            json!({"client_message_id": "private-id"}),
+            json!({"client_message_id": "private-id", "shared": false, "account": "other"}),
+        ] {
+            let reply = plain(dispatch(&port, request(method, invalid)).await)?;
+            let error = reply.error.ok_or("invalid cancel must be refused")?;
+            assert_eq!(error.code, error_codes::INVALID_PARAMS);
+            assert_eq!(error.message, "invalid Cloud Assistant cancel request");
+        }
+        assert!(port.calls().is_empty());
+        let params = json!({"client_message_id": "message-1", "shared": true});
+        let reply = plain(dispatch(&port, request(method, params)).await)?;
+        assert_eq!(reply.result, Some(json!(true)));
+        assert_eq!(port.calls(), vec!["cloud_assistant_cancel"]);
         Ok(())
     }
 

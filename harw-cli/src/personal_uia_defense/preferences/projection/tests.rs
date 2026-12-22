@@ -43,6 +43,7 @@ fn event(i: u64, answer: TriageAnswer) -> Decision {
 
 fn assignment() -> TestResult<Assignment> {
     Ok(Assignment {
+        terms: None,
         principal: principal()?,
         source: Installation {
             host: HostId::try_from_str("host")?,
@@ -53,6 +54,7 @@ fn assignment() -> TestResult<Assignment> {
         expires_unix: 90,
         execution: None,
         grant: Some(Grant {
+            duties: Vec::new(),
             revision: NonZeroU64::new(2).ok_or("revision")?,
             expires_unix: 80,
             orient: false,
@@ -79,13 +81,13 @@ fn changes(field: Field, value: Choice, d: &Decision, replaces: Option<String>) 
     }
 }
 
-fn populated(a: &Assignment) -> TestResult<Preferences> {
+fn populated(a: &Assignment, expires_unix: i64) -> TestResult<Preferences> {
     let mut store = Preferences::default();
     for field in [Field::DecisionPattern, Field::WorkingStyle] {
         store.fields.push(Policy {
             field,
             enrollment: enrollment(a)?,
-            expires_unix: 70,
+            expires_unix,
             pinned: false,
             rows: vec![],
         });
@@ -117,13 +119,16 @@ fn holdout(d: &Decision) -> TestResult<Holdout<'_>> {
 #[test]
 fn separate_holdout_never_changes_a_proposal_or_implies_an_answer() -> TestResult {
     let a = assignment()?;
-    let policies = populated(&a)?;
+    let policies = populated(&a, 70)?;
     let inherited = a.grant.clone();
     // Event 3 is held out. Its distinct answer cannot leak into this estimate.
     let (prior, summary) = project(&a, &policies, holdout(&a.decisions[2])?);
     assert_eq!(prior.as_array().ok_or("history")?.len(), 2);
     assert_eq!(summary["fields"][0]["confidence"], "tentative_pattern");
     assert_eq!(summary["fields"][0]["historical_choice"], "allow_current");
+    assert_eq!(summary["fields"][0]["valid_until_unix"], 70);
+    assert_eq!(summary["fields"][0]["until_revoked"], false);
+    assert_eq!(prior[0]["expires_unix"], 80);
     assert_eq!(summary["automatic_answer"], false);
     assert_eq!(summary["changes_proposal"], false);
     assert_eq!(summary["requires_independent_review"], true);
@@ -145,9 +150,32 @@ fn separate_holdout_never_changes_a_proposal_or_implies_an_answer() -> TestResul
 }
 
 #[test]
+fn an_end_until_revoked_is_shown_without_a_date() -> TestResult {
+    let end = crate::personal_uia_defense::unlimited();
+    let mut a = assignment()?;
+    a.expires_unix = end;
+    a.grant.as_mut().ok_or("grant")?.expires_unix = end;
+    for decision in &mut a.decisions {
+        decision.expires_unix = end;
+    }
+    let policies = populated(&a, end)?;
+    let (prior, summary) = project(&a, &policies, holdout(&a.decisions[2])?);
+    for (view, key) in [
+        (&prior[0], "expires_unix"),
+        (&summary["fields"][0], "valid_until_unix"),
+    ] {
+        assert_eq!(view.get(key), Some(&Value::Null));
+        assert_eq!(view["until_revoked"], true);
+    }
+    // The stored form keeps the exact end.
+    assert_eq!(json!(a.decisions[0])["expires_unix"], end);
+    Ok(())
+}
+
+#[test]
 fn mismatched_actor_asset_epoch_time_or_field_never_produces_a_precedent() -> TestResult {
     let a = assignment()?;
-    let policies = populated(&a)?;
+    let policies = populated(&a, 70)?;
     for change in 0..6 {
         let mut d = event(4, TriageAnswer::TreatNormally);
         match change {
@@ -174,7 +202,7 @@ fn mismatched_actor_asset_epoch_time_or_field_never_produces_a_precedent() -> Te
 #[test]
 fn pinned_rows_exact_corrections_and_retractions_preserve_original_human_receipt() -> TestResult {
     let a = assignment()?;
-    let mut data = populated(&a)?;
+    let mut data = populated(&a, 70)?;
     let d = &a.decisions[0];
     let request = d.receipt.clone();
     let field = Field::DecisionPattern;

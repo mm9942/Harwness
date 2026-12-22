@@ -4,7 +4,8 @@
 #
 # Benutzerdefinierter Child-Orchestrator auf `child-orchestrator-base@1`:
 # die Basis besitzt Werkzeuge, Tiefe (`max_depth = 1`) und Budget; hier
-# stehen nur Identität, Skills und die namentlichen Delegationsziele.
+# stehen nur Identität, Skills, die namentlichen Delegationsziele,
+# Auswahldaten und Weitergabewerkzeuge.
 
 schema = "harwness.agent/v1"
 id = "harwness.agent.debug-orchestrator@1"
@@ -26,4 +27,26 @@ targets = [
   "incident-triager",
   "test-engineer",
   "explorer",
+]
+# Nur zur Weitergabe an Kinder: der Orchestrator selbst kann diese Werkzeuge nie
+# aufrufen (für seine eigenen Aufrufe gelten nur `admitted` und `forbidden`).
+pass_on_tools = [
+  "fsread.ls", "fsread.stat", "fsread.find", "fsread.du",
+  "fsread.df", "fsread.wc", "fsread.head", "fsread.tail",
+  "fsread.cat", "fsread.file", "fsread.tree", "fsread.readlink",
+  "fsread.realpath", "fsread.hash", "fsread.diff", "fsread.json",
+  "git.status", "git.diff", "git.log", "git.show", "git.branch", "git.blame",
+  "web.search", "web.fetch",
+  "fs.write", "fs.edit",
+  # Für den `test-engineer`: genau ein Test; keine freie Shell, denn kein Ziel
+  # dieses Orchestrators braucht eine.
+  "cargo.test_one",
+]
+
+[selection]
+task_kinds = ["debugging"]
+keywords = [
+  "debug", "debuggen", "debugging", "fehlersuche", "absturz", "crash", "panic",
+  "reproduzieren", "reproduce", "regression", "störung", "incident", "logs", "log",
+  "stacktrace", "ursache", "diagnose", "diagnosis",
 ]

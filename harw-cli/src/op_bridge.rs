@@ -12,7 +12,7 @@
 //! 2. Die [`RuntimeAssembly`] mit einem nie aufgerufenen Echo-Modell, einem
 //!    flüchtigen Verlaufsspeicher, dem Job-Speicher des aktiven Profils, den
 //!    Plan-Diensten (falls eingeschaltet) und dem Gedächtnis des aktiven
-//!    Profils montieren.
+//!    Profils montieren; in einem isolierten Projekt mit denen seines Teils.
 //! 3. Die Operation über ihren Slash-Pfad ([`CommandAdapter`]) finden, die
 //!    Berechtigungsstufe prüfen und auf einer Single-Thread-Tokio-Runtime
 //!    ausführen.
@@ -34,6 +34,7 @@ use std::sync::Arc;
 use harw_agent_dsl::roles::AgentRoleId;
 use harw_config::{ChannelToml, ResolvedConfig};
 use harw_core::{InMemoryStateStore, StateStore};
+use harw_home::{ProjectMemoryState, ResolvedHomeContext};
 use harw_operations::OpContext;
 use harw_operations::OpError;
 use harw_operations::OpOutput;
@@ -41,13 +42,14 @@ use harw_operations::adapter::CommandAdapter;
 use harw_registry_defaults::ConfigAgents;
 use harw_runtime::{
     EntryKind, ModelSource, RuntimeAssembly, RuntimeSpec, RuntimeStores, ServiceSurface,
+    job_store_root, open_tier_store,
 };
 use harw_session_store::JobStore;
 use harw_types::{
     IngressSurface, PeerId, PermissionTier, Principal, PrincipalKind, SessionId, TurnId,
 };
 
-use crate::runtime_entry::{local_principal, runtime_spec};
+use crate::runtime_entry::{LocalMemory, local_principal, profile_sessions_root, runtime_spec};
 
 /// Slash-Befehle, die nur innerhalb einer laufenden Chat-Sitzung Sinn haben.
 const SESSION_BOUND_COMMANDS: [&str; 5] = ["/status", "/usage", "/new", "/compact", "/mode"];
@@ -358,6 +360,10 @@ fn telegram_command_principal(
 ///
 /// # Rückgabe
 /// Die Assembly und den Empfänger ihres Sitzungs-Ereigniskanals.
+///
+/// # Fehler
+/// Das Projekt ist nicht benutzbar oder die Sitzung gehört zu einem anderen
+/// (dann ist noch kein Projektspeicher geöffnet), oder die Montage scheitert.
 fn bridge_assembly(
     spec: RuntimeSpec,
     home: &Path,
@@ -372,9 +378,14 @@ fn bridge_assembly(
     ),
     String,
 > {
-    let job_store = Arc::new(JobStore::new(&profile_storage_root(home)?));
-    let plan = open_plan_services(&spec.cwd, config)?;
-    let memory = open_memory(home, config, agents);
+    let local_memory = LocalMemory::open(&spec, config, agents, &profile_sessions_root(home)?)?;
+    local_memory.check_session(root_session_id.as_ref())?;
+    let context = local_memory.context();
+    let ledger = job_store_root(context)
+        .ok_or("Der Job-Speicher des Projekts lässt sich nicht bestimmen.")?;
+    let job_store = Arc::new(JobStore::new(&ledger));
+    let plan = open_plan_services(&spec.cwd, context, config)?;
+    let memory = open_memory(context, config, agents);
 
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut builder = RuntimeAssembly::builder(spec)
@@ -447,63 +458,60 @@ fn op_error_message(command: &str, error: &OpError) -> String {
     }
 }
 
-/// Ordner des aktiven Profils; [`JobStore::new`] hängt selbst `jobs` an.
-fn profile_storage_root(home: &Path) -> Result<PathBuf, String> {
-    let profile = harw_home::active_profile_name(home);
-    harw_home::profile_dir(home, &profile)
-        .map_err(|error| format!("Profilverzeichnis für '{profile}' nicht auflösbar: {error}"))
-}
-
-/// Öffnet die Plan-Dienste, falls die Planungsfläche eingeschaltet ist.
+/// Öffnet die Plan-Dienste, falls die Planungsfläche eingeschaltet ist: am
+/// selben Ort wie der Chat, bei einem isolierten Projekt in dessen Teil.
 ///
 /// # Fehler
 /// `Err(String)` bei ungültiger `[tools.plan]`-Konfiguration, fehlgeschlagener
 /// Projekterkennung oder nicht öffenbarem Speicher.
 fn open_plan_services(
     cwd: &Path,
+    context: &ResolvedHomeContext,
     config: &ResolvedConfig,
 ) -> Result<Option<harw_runtime::PlanServices>, String> {
     let plan_config = crate::plan_tool_config_from_section(&config.harness.tools.plan)?;
     if !plan_config.is_enabled() {
         return Ok(None);
     }
+    let isolated = context.memory.state() == ProjectMemoryState::Isolated;
     let project =
         harw_home::project::discover_project(cwd, &[]).map_err(|error| error.to_string())?;
-    let project_home = harw_home::project::ProjectHome::at(&project);
+    // Der Chat sucht das Projekt ohne eigene Marker. Findet er dabei ein anderes
+    // gewöhnliches Projekt, bleiben die Pläne an dessen Ort.
+    let project_home = if isolated || project.root == context.project.root {
+        context.project_home.clone()
+    } else {
+        harw_home::project::ProjectHome::at(&project)
+    };
     let services = crate::build_plan_services(
         &project_home,
         &plan_config,
         crate::DEFAULT_PLAN_SPACE,
         crate::DEFAULT_GOAL_SPACE,
-    )?;
+    )
+    .map_err(|error| {
+        if isolated {
+            // Der Fehler nennt den Pfad des Teils.
+            "Die Planung des isolierten Projekts konnte nicht geöffnet werden.".to_owned()
+        } else {
+            error
+        }
+    })?;
     Ok(services.to_runtime())
 }
 
 /// Öffnet das Gedächtnis wie der Chat: das der aktiven UIA, sonst das des
-/// aktiven Profils. Scheitert das Öffnen, bleibt es aus (die Operation meldet
-/// dann selbst, dass kein Gedächtnis verfügbar ist).
+/// aktiven Profils, bei einem isolierten Projekt das seines Teils. Scheitert
+/// das Öffnen, bleibt es aus (die Operation meldet dann selbst, dass kein
+/// Gedächtnis verfügbar ist).
 fn open_memory(
-    home: &Path,
+    context: &ResolvedHomeContext,
     config: &ResolvedConfig,
     agents: &ConfigAgents,
 ) -> Option<Arc<dyn harw_memory::Memory>> {
-    let root = match uia_memory_root(config, agents) {
-        Some(root) => root,
-        None => match profile_storage_root(home) {
-            Ok(profile) => profile.join("memories"),
-            Err(error) => {
-                tracing::warn!(%error, "op_bridge: Profilverzeichnis für Gedächtnis fehlt");
-                return None;
-            }
-        },
-    };
-    match harw_memory::FileMemoryStore::open(&root) {
-        Ok(store) => Some(Arc::new(store)),
-        Err(error) => {
-            tracing::warn!(path = %root.display(), %error, "op_bridge: Gedächtnis nicht öffenbar");
-            None
-        }
-    }
+    let ordinary_root = uia_memory_root(config, agents)
+        .unwrap_or_else(|| context.profile_dir.join("memories"));
+    open_tier_store(context, &ordinary_root).map(|store| store as Arc<dyn harw_memory::Memory>)
 }
 
 /// `<agent_dir>/memory`, wenn eine aktive UIA (Rolle `user-interface`)
@@ -524,6 +532,7 @@ fn uia_memory_root(config: &ResolvedConfig, agents: &ConfigAgents) -> Option<Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_entry::memory_fixture::{World, tree};
     use crate::test_support::{TestError, TestResult, ctx};
     use tempfile::TempDir;
 
@@ -601,6 +610,73 @@ mod tests {
             .ok_or(TestError::Missing("unknown command must fail"))?;
 
         assert!(error.contains("/gibt-es-nicht"), "{error}");
+        Ok(())
+    }
+
+    /// Die Speicher der Brücke gehören zum Projekt: im isolierten Projekt zum
+    /// Teil, sonst zum Profil.
+    #[test]
+    fn bridge_stores_follow_the_project() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let shop = world.folder("shop")?;
+        let sessions = world.sessions()?;
+        let repository = tree(&garden)?;
+        for (folder, isolated) in [(&garden, true), (&shop, false)] {
+            let spec = runtime_spec(
+                EntryKind::Analyze,
+                &world.home,
+                folder,
+                local_principal(IngressSurface::Cli),
+            );
+            let (config, agents, _trust) =
+                harw_runtime::load_config_with_agents(&spec).map_err(ctx("config"))?;
+            let local_memory = LocalMemory::open(&spec, &config, &agents, &sessions)
+                .map_err(TestError::Unexpected)?;
+            let context = local_memory.context();
+            assert_eq!(local_memory.is_isolated(), isolated);
+
+            assert!(open_memory(context, &config, &agents).is_some());
+            let plan = open_plan_services(folder, context, &config)
+                .map_err(TestError::Unexpected)?;
+            assert!(plan.is_some());
+            let plans = context.project_home.plans_dir();
+            assert!(plans.is_dir());
+            assert_eq!(plans.starts_with(folder), !isolated);
+        }
+        assert_eq!(tree(&garden)?, repository);
+        let uia_tier = world.profile_dir().join("agents/memory-uia/memory/warm");
+        assert!(uia_tier.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn a_channel_session_of_another_project_is_refused_before_any_store() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let shop = world.folder("shop")?;
+        let own = world.session(&garden, "garden-1")?;
+        let spec = runtime_spec(
+            EntryKind::Analyze,
+            &world.home,
+            &shop,
+            local_principal(IngressSurface::Cli),
+        );
+        let (config, agents, _trust) =
+            harw_runtime::load_config_with_agents(&spec).map_err(ctx("config"))?;
+        let error = bridge_assembly(
+            spec,
+            &world.home,
+            &config,
+            &agents,
+            Arc::new(InMemoryStateStore::new()),
+            Some(own),
+        )
+        .err()
+        .ok_or(TestError::Missing("refusal"))?;
+        assert!(!error.is_empty());
+        assert!(!world.profile_dir().join("jobs").exists());
+        assert!(!shop.join(".harw/plans").join(crate::DEFAULT_PLAN_SPACE).exists());
         Ok(())
     }
 }

@@ -21,4 +21,12 @@
         <item quantity="one">Stille Aktualisierung an Android übergeben · %1$d Wiederholung in dieser Serie</item>
         <item quantity="other">Stille Aktualisierung an Android übergeben · %1$d Wiederholungen in dieser Serie</item>
     </plurals>
+    <string name="dod_medium_channel">DoD · Befunde mit Schweregrad Mittel</string>
+    <string name="dod_medium_title">Harw-Befunde mit Schweregrad Mittel</string>
+    <string name="dod_medium_message">Öffne DoD zur Prüfung.</string>
+    <string name="dod_medium_note">Eine stille Benachrichtigung mit Anzahl. Standardmäßig aus.</string>
+    <plurals name="dod_medium_count">
+        <item quantity="one">%1$d neuer Befund mit Schweregrad Mittel</item>
+        <item quantity="other">%1$d neue Befunde mit Schweregrad Mittel</item>
+    </plurals>
 </resources>

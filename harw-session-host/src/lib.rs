@@ -77,6 +77,7 @@ pub use agents::{AgentCredential, AgentRegistry, Delegation, ResolvedAgent};
 pub use durable_approvals::DurableApprovals;
 pub use durable_replay::DurableTranscripts;
 pub use error::HostError;
+pub use host::device_access;
 pub use host::{
     AssistantAdmission, AssistantDeliveryGuard, AssistantDeliveryScope, AssistantDeviceGrant,
     AssistantGrantAuthority, AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage,
@@ -95,6 +96,22 @@ pub use host::{
     MAX_ASSISTANT_HISTORY_MESSAGES, ManagedOwnerStatusPublication, OwnerObservationScope,
     OwnerObservationStatus, OwnerProcessPin, PersonalUiaReceiptRequest, SessionHost,
     canonical_persistent_uia_user_message_id, read_persistent_uia_completed_receipt,
+};
+pub use host::{
+    AssistantApprovalsProvider, AssistantAutomationProvider, AssistantCapabilitiesProvider,
+    AssistantChatSettingsProvider, AssistantContactProvider, AssistantCooperationProvider,
+    AssistantDefenseProvider, AssistantDevicesProvider, AssistantIntentsProvider,
+    AssistantLearningControlProvider, AssistantNotebook2Provider, AssistantNoticesProvider,
+    AssistantPersonaEditorProvider, AssistantPolicyProvider, AssistantProvisioningProvider,
+    AssistantResultDecisionProvider, AssistantSessionControlProvider, AssistantThreadsProvider,
+    AssistantTopicsProvider, AssistantWatchesProvider, AssistantWorkControlProvider,
+    AssistantWorkListProvider,
+};
+pub use host::{
+    AssistantAttachmentCapabilityProvider, AssistantAttachmentPutProvider,
+    AssistantAttachmentReadProvider, AssistantConversationVisit, AssistantHistoryV2Details,
+    AssistantHistoryV2Provider, AssistantHistoryV2Query, AssistantHistoryV2Read,
+    AssistantSubmitV2Provider, AssistantTurnLiveProvider,
 };
 pub use identity::{
     AgentPrincipal, ClientIdentity, ConnectionId, ToolGrant, ToolGrantError, caps_for_tier,

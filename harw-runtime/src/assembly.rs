@@ -126,11 +126,13 @@ use tokio::sync::mpsc::UnboundedSender;
 
 mod personal_uia;
 use personal_uia::PersonalAssemblySelection;
+pub use personal_uia::data as personal_data;
 pub use personal_uia::persona as personal_persona;
 pub use personal_uia::recall as personal_recall;
 pub use personal_uia::{
-    PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture,
-    PersonalTurnLease, PersonalTurnMessage, PersonalUiaBinding, PersonalUiaComposer,
+    PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnDisclosure,
+    PersonalTurnFuture, PersonalTurnLease, PersonalTurnMessage, PersonalUiaBinding,
+    PersonalUiaComposer,
 };
 
 use crate::approval::ApprovalChain;
@@ -1471,6 +1473,9 @@ pub struct RuntimeAssemblyBuilder {
     embedded_transport: Option<crate::deployment::TransportProfile>,
     model: Option<ModelSource>,
     stores: Option<RuntimeStores>,
+    /// Job-Speicher allein für den Kind-Ausführer
+    /// ([`Self::agent_job_store`]); nie ein Dienst.
+    agent_job_store: Option<Arc<JobStore>>,
     plan_services: Option<PlanServices>,
     memory: Option<Arc<dyn Memory>>,
     session_controller: Option<SharedSessionController>,
@@ -1489,12 +1494,13 @@ pub struct RuntimeAssemblyBuilder {
     narrowing: Option<RuntimeNarrowing>,
     /// Projekt-Fakten-Wurzel für den Gedächtnis-Recall (Addendum B, §2/§4);
     /// ohne expliziten Aufruf öffnet [`Self::build`] die Vorgabe unter
-    /// `home_project.memories_dir()` best-effort selbst.
+    /// `home_project.memories_dir()` best-effort selbst. Für ein isoliertes
+    /// Projekt wird der Wert übergangen.
     project_facts: Option<Arc<harw_memory::FactStore>>,
     /// Globale Fakten-Wurzel, analog zu [`Self::project_facts`]; ohne
-    /// expliziten Aufruf bleibt sie `None` — anders als die Projekt-Wurzel
-    /// kennt die Montage keinen Vorgabepfad für sie (das Profilverzeichnis
-    /// liegt außerhalb von `RuntimeSpec`).
+    /// expliziten Aufruf öffnet [`Self::build`] die des aktiven Profils, außer
+    /// für einen eingebetteten Lauf. Für ein isoliertes Projekt wird der Wert
+    /// übergangen.
     global_facts: Option<Arc<harw_memory::FactStore>>,
     /// Zusätzliche Lebenszyklus-Haken des Aufrufers (Addendum B,
     /// [`crate::memory_wiring::MemoryConsolidationHook`] u. ä.); werden in
@@ -1520,6 +1526,7 @@ impl std::fmt::Debug for RuntimeAssemblyBuilder {
             .field("entry", &self.spec.entry)
             .field("model", &self.model)
             .field("stores", &self.stores)
+            .field("agent_job_store", &self.agent_job_store.is_some())
             .field("plan_services", &self.plan_services.is_some())
             .field("memory", &self.memory.is_some())
             .field("session_controller", &self.session_controller.is_some())
@@ -1633,6 +1640,26 @@ impl RuntimeAssemblyBuilder {
     #[must_use]
     pub fn stores(mut self, stores: RuntimeStores) -> Self {
         self.stores = Some(stores);
+        self
+    }
+
+    /// Übergibt den Job-Speicher allein für den durablen Kind-Ausführer.
+    ///
+    /// # Beschreibung
+    /// Für viele Sitzungen auf einem gemeinsamen Speicher: er trägt nur den
+    /// Submitter der Kind-Jobs und den daneben liegenden Lease-Speicher. Er
+    /// ist kein Dienst, kein Kanban- und kein Gedächtnis-Ledger; keine Fläche
+    /// bekommt dadurch Job-Operationen ([`RuntimeAssembly::job_store`] bleibt
+    /// `None`). Ist zusätzlich [`RuntimeStores::job_store`] gesetzt, gilt
+    /// ausschließlich jener.
+    ///
+    /// Neue Kinder laufen sofort. Die Wiederaufnahme früherer Jobs wartet
+    /// dagegen, bis der Aufrufer nach dem Veröffentlichen der Sitzung
+    /// [`harw_extension_api::AgentJobSubmitter::start_recovery`] ruft; eine
+    /// verworfene Montage fasst so nie einen Job an.
+    #[must_use]
+    pub fn agent_job_store(mut self, store: Arc<JobStore>) -> Self {
+        self.agent_job_store = Some(store);
         self
     }
 
@@ -1782,8 +1809,10 @@ impl RuntimeAssemblyBuilder {
     /// Beide Argumente sind optional und unabhängig voneinander: fehlt
     /// `project`, öffnet [`Self::build`] die Projekt-Vorgabe unter
     /// `home_project.memories_dir()` selbst (best-effort, `warn!` bei
-    /// Fehlschlag); fehlt `global`, bleibt der globale Anteil des Recalls
-    /// leer — dafür gibt es keine eingebaute Vorgabe. Ein Aufrufer, der
+    /// Fehlschlag); fehlt `global`, öffnet sie die Fakten des aktiven Profils,
+    /// außer für einen eingebetteten Lauf. Für ein isoliertes Projekt werden
+    /// beide übergangen: es bekommt nur die Fakten seines Teils und höchstens
+    /// lesenden Zugriff auf die des Profils. Ein Aufrufer, der
     /// bereits Stores geöffnet hat (etwa `harw-cli/src/chat.rs`s
     /// `open_fact_stores`), reicht sie hier durch, statt sie doppelt zu
     /// öffnen.
@@ -1934,6 +1963,7 @@ impl RuntimeAssemblyBuilder {
             embedded_transport,
             model,
             stores,
+            agent_job_store,
             plan_services,
             memory,
             session_controller,
@@ -2114,7 +2144,11 @@ impl RuntimeAssemblyBuilder {
             }
             dispatch.check(&spec, root_session_id.as_ref())?;
         }
-        if personal_compose && (stores.job_store.is_some() || stores.approval_store.is_some()) {
+        if personal_compose
+            && (stores.job_store.is_some()
+                || agent_job_store.is_some()
+                || stores.approval_store.is_some())
+        {
             return Err(RuntimeError::Store {
                 detail: "personal composition uses the coordinator's isolated transcript"
                     .to_owned(),
@@ -2294,8 +2328,8 @@ impl RuntimeAssemblyBuilder {
         // 2b. Projekt-Home nach Contract §3 (`harw_home::project`) —
         //     eigenständig von der Projekterkennung oben: jene speist den
         //     Modellkontext, diese die Scope-Architektur (Trust-Anker,
-        //     `.harw`, Projekt-Einstellungsdatei). Ein Fehler beim Anlegen
-        //     der Home-Verzeichnisse ist nie fatal (z. B. `$HOME` selbst).
+        //     `.harw`, Projekt-Einstellungsdatei). Wo das Gedächtnis des
+        //     Projekts liegt, entscheidet erst Schritt 4b.
         let markers = config
             .harness
             .project_root_markers
@@ -2306,35 +2340,6 @@ impl RuntimeAssemblyBuilder {
                 detail: format!("could not discover the project home below the cwd: {error}"),
             }
         })?;
-        let home_project = ProjectHome::at(&home_project_root);
-        if !isolated_context && let Err(error) = home_project.ensure() {
-            tracing::warn!(
-                root = %home_project_root.root.display(),
-                error = %error,
-                "runtime.project_home.ensure_failed"
-            );
-        }
-
-        // Addendum B: die Projekt-Erfassungsfläche (`<home_project>/memories`)
-        // best-effort öffnen — ein Fehlschlag (kaputtes Verzeichnis, fehlende
-        // Rechte) darf die Montage nie zu Fall bringen, nur den Recall/die
-        // Erfassung dieses Laufs abschalten.
-        let memory_capture = if isolated_context {
-            None
-        } else {
-            match harw_memory::capture::ProjectMemoryCapture::open(&home_project.memories_dir()) {
-                Ok(capture) => Some(Arc::new(capture)),
-                Err(error) => {
-                    tracing::warn!(
-                        root = %home_project_root.root.display(),
-                        error = %error,
-                        "runtime.memory_capture.open_failed"
-                    );
-                    None
-                }
-            }
-        };
-
         // Kontext-Ledger (`[memory] context_ledger`, Standard aus): best-effort
         // öffnen; ein Fehlschlag schaltet ihn nur für diesen Lauf ab.
         let context_ledger: Option<Arc<dyn harw_context_ledger::LedgerSink>> =
@@ -2353,60 +2358,14 @@ impl RuntimeAssemblyBuilder {
                 None
             };
 
-        // Vorgabe der Projekt-Fakten-Wurzel, falls der Aufrufer keine über
-        // `RuntimeAssemblyBuilder::fact_stores` mitgebracht hat (siehe dessen
-        // Doku). Dieselbe Wurzel wie `memory_capture`, unabhängig davon, ob
-        // deren Öffnen gelang — `FactStore::open` legt `facts/` bei Bedarf
-        // selbst an.
-        let project_facts = if isolated_context {
-            None
-        } else {
-            project_facts.or_else(|| {
-                match harw_memory::FactStore::open(
-                    home_project.memories_dir(),
-                    harw_memory::FactScope::Project,
-                ) {
-                    Ok(store) => Some(Arc::new(store)),
-                    Err(error) => {
-                        tracing::warn!(
-                            root = %home_project_root.root.display(),
-                            error = %error,
-                            "runtime.memory_facts.project_default_open_failed"
-                        );
-                        None
-                    }
-                }
-            })
-        };
-
-        // Globale Fakten-Wurzel des aktiven Profils als Vorgabe für JEDEN
-        // Einstieg (Gateway, Web, Jobs, …), nicht nur den Chat: bringt der
-        // Aufrufer keine mit, öffnet die Montage sie selbst (best-effort,
-        // `warn!` bei Fehlschlag). Eingebettete Läufe lesen kein `~/.harw`.
-        let global_facts = if isolated_context {
-            None
-        } else {
-            global_facts.or_else(|| {
-                if spec.embedded.is_some() {
-                    None
-                } else {
-                    crate::memory_wiring::open_global_fact_store(&spec.home)
-                }
-            })
-        };
-
-        // Addendum F+G: Wächter-Schwellen, Rollen-Reasoning-Gewichtung und
-        // Pitfall-Berater dieses Laufs — alle drei einmalig hier aufgelöst,
-        // damit [`Self::new_root_session`] sie unverändert wiederverwendet
-        // statt bei jedem Aufruf neu zu bauen (`build_registry` ruft
-        // `new_root_session` genau einmal, aber `role_effort_weights` wird
-        // auch von [`build_spawner`] gebraucht).
+        // Addendum F+G: Wächter-Schwellen und Rollen-Reasoning-Gewichtung
+        // dieses Laufs — wie der Pitfall-Berater (Schritt 4b) einmalig
+        // aufgelöst, damit [`Self::new_root_session`] sie unverändert
+        // wiederverwendet statt bei jedem Aufruf neu zu bauen
+        // (`build_registry` ruft `new_root_session` genau einmal, aber
+        // `role_effort_weights` wird auch von [`build_spawner`] gebraucht).
         let guard_policy = crate::guard_wiring::guard_policy_from_config(&config);
         let role_effort_weights = crate::guard_wiring::role_effort_weights_from_config(&config);
-        let pitfall_advisor: Option<Arc<dyn PitfallAdvisor>> = project_facts.clone().map(|store| {
-            Arc::new(crate::guard_wiring::MemoryPitfallAdvisor::new(store))
-                as Arc<dyn PitfallAdvisor>
-        });
 
         // Die komplette Konfigurationskette, einschließlich der
         // autoritätsgewährenden Projekt-Einstellungen außerhalb des Repos,
@@ -2573,6 +2532,183 @@ impl RuntimeAssemblyBuilder {
         } else {
             resolve_active_uia(spec.entry, &config, &config_agents, &agent_definitions)?
         };
+
+        // 4b. Das Projektgedächtnis, genau einmal aufgelöst: Projekt-Home,
+        //     Fakten, Erfassung, Wissen, Ledger und Kind-Fabrik hängen alle an
+        //     diesem einen Kontext. Erst hier, weil seine Identität die UIA der
+        //     Wurzel braucht. Die Sitzung wird gebunden, bevor irgendein
+        //     Datensatz, Titel oder Lease von ihr entsteht.
+        let root_session_id = root_session_id.unwrap_or_else(SessionId::new);
+        let home = std::path::absolute(&spec.home).map_err(|error| RuntimeError::Config {
+            detail: error.to_string(),
+        })?;
+        let part_base =
+            profile_dir(&home, &profile_name).map_err(|error| RuntimeError::Config {
+                detail: error.to_string(),
+            })?;
+        let sessions_root = crate::dream_run::transcript_root_for_profile(&part_base, &config);
+        let memory_principal = match uia_ir
+            .as_ref()
+            .filter(|_| matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot))
+        {
+            Some(uia) => harw_home::UiaPrincipal::local_definition(
+                profile_name.as_str(),
+                uia.id().to_string(),
+            ),
+            None => harw_home::UiaPrincipal::profile_root(profile_name.as_str()),
+        }
+        .map_err(|error| RuntimeError::Config {
+            detail: error.to_string(),
+        })?;
+        let session_binding = if isolated_context {
+            harw_home::SessionBinding::New
+        } else {
+            root_session_binding(&sessions_root, &root_session_id)
+        };
+        let home_context = Arc::new(open_assembly_home(
+            &harw_home::MemoryRequest {
+                home,
+                principal: memory_principal,
+                part_base,
+                cwd: spec.cwd.clone(),
+                project: home_project_root.clone(),
+                session: session_binding,
+            },
+            &profile_name,
+            spec.entry,
+            isolated_context,
+            embedded_transport.is_some(),
+        )?);
+        if !isolated_context {
+            crate::project_memory::bind_new_session(
+                &home_context,
+                &sessions_root,
+                &root_session_id,
+            )?;
+        }
+        let home_project = home_context.project_home.clone();
+        let isolated_project =
+            home_context.memory.state() == harw_home::ProjectMemoryState::Isolated;
+        let may_open = |what: &'static str| {
+            !isolated_context && crate::project_memory::may_create(&home_context, what)
+        };
+
+        // Jobs eines isolierten Projekts stehen nur im Ledger seines Teils. Ein
+        // passender Speicher des Aufrufers bleibt dieselbe Instanz; ein fremder
+        // wird ersetzt, bevor irgendetwas ihn liest.
+        let own_ledger = |ledger: Arc<JobStore>| {
+            if crate::project_memory::ledger_matches(&home_context, &ledger) {
+                return Some(ledger);
+            }
+            crate::project_memory::job_store_root(&home_context)
+                .map(|root| Arc::new(JobStore::new(&root)))
+        };
+        let agent_job_store = agent_job_store.and_then(own_ledger);
+        let stores = RuntimeStores {
+            job_store: stores.job_store.and_then(own_ledger),
+            ..stores
+        };
+
+        // Das v2-Gedächtnis des Aufrufers liegt im Profil. Ein isoliertes
+        // Projekt bekommt an seiner Stelle das seines Teils, ein Lauf ohne
+        // Schreibwurzel keines.
+        let memory = if isolated_project {
+            memory
+                .and_then(|_| {
+                    crate::project_memory::open_tier_store(&home_context, &home_context.profile_dir)
+                })
+                .map(|store| store as Arc<dyn Memory>)
+        } else {
+            memory.filter(|_| home_context.memory.write_root().is_some())
+        };
+
+        // Addendum B: die Projekt-Erfassungsfläche (`<home_project>/memories`)
+        // best-effort öffnen — ein Fehlschlag (kaputtes Verzeichnis, fehlende
+        // Rechte) darf die Montage nie zu Fall bringen, nur den Recall/die
+        // Erfassung dieses Laufs abschalten.
+        let memory_capture = if may_open("memory capture") {
+            match harw_memory::capture::ProjectMemoryCapture::open(&home_project.memories_dir()) {
+                Ok(capture) => Some(Arc::new(capture)),
+                Err(error) => {
+                    tracing::warn!(
+                        root = %home_project_root.root.display(),
+                        error = %crate::project_memory::loggable(Some(&home_context), &error),
+                        "runtime.memory_capture.open_failed"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // Fakten-Wurzeln für JEDEN Einstieg (Gateway, Web, Jobs, …), nicht nur
+        // den Chat. Was der Aufrufer über `RuntimeAssemblyBuilder::fact_stores`
+        // mitbringt, gilt nur für ein gewöhnliches Projekt; Fehlendes öffnet die
+        // Montage dort selbst (best-effort, `warn!` bei Fehlschlag).
+        // Eingebettete Läufe öffnen nie die Fakten des Profils.
+        let (project_facts, global_facts, shared_facts) = if isolated_context {
+            (None, None, None)
+        } else if isolated_project || home_context.memory.write_root().is_none() {
+            let opened = crate::memory_wiring::open_session_fact_stores(&home_context);
+            let shared = opened.shared.filter(|_| spec.embedded.is_none());
+            (opened.project, opened.global, shared)
+        } else if spec.embedded.is_some() {
+            let project = project_facts.or_else(|| {
+                match harw_memory::FactStore::open(
+                    home_project.memories_dir(),
+                    harw_memory::FactScope::Project,
+                ) {
+                    Ok(store) => {
+                        let origin = crate::project_memory::write_origin(&home_context);
+                        Some(Arc::new(match crate::project_memory::fact_label(&origin) {
+                            Some(label) => store.with_origin(label),
+                            None => store,
+                        }))
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            root = %home_project_root.root.display(),
+                            error = %error,
+                            "runtime.memory_facts.project_default_open_failed"
+                        );
+                        None
+                    }
+                }
+            });
+            (project, global_facts, None)
+        } else if project_facts.is_some() && global_facts.is_some() {
+            (project_facts, global_facts, None)
+        } else {
+            let opened = crate::memory_wiring::open_session_fact_stores(&home_context);
+            (
+                project_facts.or(opened.project),
+                global_facts.or(opened.global),
+                None,
+            )
+        };
+        let pitfall_advisor: Option<Arc<dyn PitfallAdvisor>> = project_facts.clone().map(|store| {
+            Arc::new(crate::guard_wiring::MemoryPitfallAdvisor::new(store))
+                as Arc<dyn PitfallAdvisor>
+        });
+
+        // Genau ein `ToolMemory` je Montage, in die Provider geklont: seine
+        // Grenzen je Turn gelten für alle Werkzeuge zusammen. Freigegebene Teile
+        // anderer Projekte bleiben ausgeblendet, solange Erfassung, Diary und
+        // Übergabe daraus Gelesenes nicht getrennt ablegen können.
+        let tool_memory = (!isolated_context).then(|| {
+            harw_registry_defaults::memory_tools::ToolMemory::new(
+                home_context.memory.narrowed(&harw_home::ReadGrant {
+                    sources: Vec::new(),
+                    ..home_context.memory.reads().clone()
+                }),
+                &home_context.home,
+                &home_context.profile_dir,
+            )
+            .with_shared_knowledge(Arc::new(harw_knowledge::KnowledgeStore::new(
+                &harw_home::knowledge_dir(&home_context.profile_dir),
+            )))
+        });
         // Die Kind-Decke ist die *tatsächliche* Aktivierung der Root-Session:
         // `new_root_session` wendet ausschließlich `agent_ir` an (bei aktiver
         // UIA `None` → `SessionActivation::default()`), nie `uia_ir`. Früher
@@ -2617,6 +2753,33 @@ impl RuntimeAssemblyBuilder {
             .as_ref()
             .map(|dispatch| dispatch.actor())
             .or(approval_actor);
+        // The root can delegate a child orchestrator only when a definition
+        // lists that exact role. Normally this is its frozen active one, and
+        // no active definition means no such grant. A hosted session without
+        // a UIA or an explicit agent acts as the built-in root orchestrator,
+        // so that definition's list applies there.
+        let allowed_child_orchestrators = if spec.entry == EntryKind::SessionHost
+            && spawner_policy == SpawnerPolicy::BuiltinRoles
+            && uia_ir.is_none()
+            && agent_ir.is_none()
+        {
+            match agent_definitions.get(role_names::ROOT_ORCHESTRATOR) {
+                Some(ir) => ir.spawn_contract().child_orchestrators().to_vec(),
+                None => {
+                    tracing::warn!(
+                        role = role_names::ROOT_ORCHESTRATOR,
+                        "runtime.hosted_root.builtin_definition_missing"
+                    );
+                    Vec::new()
+                }
+            }
+        } else {
+            uia_ir
+                .as_ref()
+                .or(agent_ir.as_ref())
+                .map(|ir| ir.spawn_contract().child_orchestrators().to_vec())
+                .unwrap_or_default()
+        };
         let spawn_context = SpawnContext {
             sandbox: sandbox.clone(),
             suggestions: None,
@@ -2629,14 +2792,7 @@ impl RuntimeAssemblyBuilder {
                 || root_organizational_role(profile.spawner),
                 ExecutableAgentIr::role,
             ),
-            // The root can delegate a child orchestrator only when its frozen
-            // active definition lists that exact role. No active definition
-            // means no such delegation grant.
-            allowed_child_orchestrators: uia_ir
-                .as_ref()
-                .or(agent_ir.as_ref())
-                .map(|ir| ir.spawn_contract().child_orchestrators().to_vec())
-                .unwrap_or_default(),
+            allowed_child_orchestrators,
             trace: Some(trace),
             ceiling: Some(ceiling.clone()),
         };
@@ -2706,6 +2862,14 @@ impl RuntimeAssemblyBuilder {
         // auflösbar ist — dann bleibt das Werkzeug ungeregistriert (kein
         // eigenes `identity.md`/`USER.md`/`Personality.md` ohne UIA-Wurzel).
         let mut uia_agent_dir_for_self_document: Option<PathBuf> = None;
+        // Die typisierte `[persona]` der UIA, auch einer eingebetteten ohne
+        // Agent-Verzeichnis; registriert wird sie unten nur an der Wurzel.
+        let uia_persona = match uia_ir.as_ref() {
+            Some(uia) if !personal_compose => {
+                personal_persona::PersonalPersonaProjection::for_local_root(uia)?
+            }
+            _ => None,
+        };
         if !personal_compose && let Some(uia) = uia_ir.as_ref() {
             let definition_id = uia.id().to_string();
             if let Some(agent_dir) = config_agents.agent_definition_dirs.get(&definition_id) {
@@ -2719,7 +2883,13 @@ impl RuntimeAssemblyBuilder {
                             ),
                         }
                     })?;
-                named_context.extend(fragments.into_iter().map(|(part, body)| {
+                let typed_identity = uia_persona
+                    .as_ref()
+                    .is_some_and(|persona| persona.replaces_identity_text());
+                let fragments = fragments.into_iter().filter(|(part, _)| {
+                    !typed_identity || *part != harw_config::PersonalizationPart::Identity
+                });
+                named_context.extend(fragments.map(|(part, body)| {
                     let source = match part {
                         harw_config::PersonalizationPart::Identity => {
                             InstructionSource::UiaIdentity
@@ -2927,7 +3097,7 @@ impl RuntimeAssemblyBuilder {
         // für Orchestratoren. Andere Einstiege enden mit ihrem Prozess und
         // bekommen keine Jobs.
         let (session_jobs, job_notifications, job_wiring) =
-            if !personal_compose && spec.entry == EntryKind::Tui {
+            if !personal_compose && spec.entry == EntryKind::Tui && may_open("session jobs") {
                 // `[jobs] max_running` — Höchstzahl laufender Jobs dieser Sitzung.
                 // PL-97 E3: `[jobs] cgroup_root`/`trampoline` erreichen den Befehls-Port.
                 let port_options = crate::job_wiring::host_port_options(&config.harness.jobs);
@@ -2951,7 +3121,10 @@ impl RuntimeAssemblyBuilder {
                         (Some(jobs), Some(receiver), Some(job_wiring))
                     }
                     Err(error) => {
-                        tracing::warn!(error = %error, "runtime.jobs.open_failed");
+                        tracing::warn!(
+                            error = %crate::project_memory::loggable(Some(&home_context), &error),
+                            "runtime.jobs.open_failed"
+                        );
                         (None, None, None)
                     }
                 }
@@ -3006,6 +3179,8 @@ impl RuntimeAssemblyBuilder {
             let default_model_id = config.harness.default_model.as_deref().unwrap_or_default();
             let ceiling = harw_registry_defaults::agent_definition_tools::DefinitionAuthorCeiling {
                 role: AgentRoleId::UserInterface,
+                pass_on_tools: std::collections::BTreeSet::new(),
+                child_orchestrators: std::collections::BTreeSet::new(),
                 // Plan Teil D: die lesenden Wissenswerkzeuge trägt die UIA
                 // selbst (Schritt 12a–12a'''), also darf sie sie auch in
                 // Definitionen vergeben — nur mit `ReadWorkspace` in der
@@ -3101,6 +3276,9 @@ impl RuntimeAssemblyBuilder {
                 ),
             ));
         }
+        if let Some(persona) = uia_persona {
+            registry_builder = registry_builder.instructions_provider(Arc::new(persona));
+        }
         // Plan R9, Teil A: der lesende Skill-Katalog (siehe oben).
         if skill_catalog_at_root {
             registry_builder = registry_builder.tool_provider(Arc::new(
@@ -3119,7 +3297,8 @@ impl RuntimeAssemblyBuilder {
                         .map(|dir| dir.join("skills")),
                     harw_registry_defaults::DefinitionWriteMode::Commit,
                     Some(ceiling),
-                ),
+                )
+                .with_project_memory(tool_memory.clone()),
             ));
         }
         // `[tools.container]` (global-only, default off): `container.images` and
@@ -3167,10 +3346,21 @@ impl RuntimeAssemblyBuilder {
         // 7b. Plan-Dienste: expliziter Builder-Wert gewinnt; sonst eingebaute
         //     Vorgabe für interaktive TUI-Einstiege, sofern `[tools.plan]`
         //     nicht ausdrücklich abweicht (Plan Schritt 1, G-010/F-154,
-        //     G-024/G-098).
-        let plan_services = if isolated_context {
+        //     G-024/G-098). Ohne Schreibwurzel gibt es keine Pläne; ein
+        //     isoliertes Projekt nimmt nur Dienste über seinem eigenen Teil.
+        let plan_services = if isolated_context || home_context.memory.write_root().is_none() {
             None
         } else {
+            if isolated_project
+                && plan_services.as_ref().is_some_and(|plan| {
+                    plan.findings.root() != home_project.plans_dir().as_path()
+                })
+            {
+                return Err(RuntimeError::Config {
+                    detail: "the given plan services do not belong to this isolated project"
+                        .to_owned(),
+                });
+            }
             resolve_plan_services(
                 spec.entry,
                 plan_services,
@@ -3338,55 +3528,47 @@ impl RuntimeAssemblyBuilder {
         // `crate::model::build_uia_model_with_registry_and_resolver`-Doku).
         let mut provider_load_registry: ProviderLoadRegistry = uia_load_registry;
         provider_load_registry.extend(root_load_registry);
-        let root_session_id = root_session_id.unwrap_or_else(SessionId::new);
         // Runde 5, Teil N: Wurzel des Baum-Pfads für Host-Mode-Anfragen.
         crate::host_escalation_wiring::register_root(
             host_permit_wiring_for_children.as_ref(),
             &root_session_id,
             host_root_label.as_deref(),
         );
-        // Plan Teil D: der Wissensspeicher des Profils entsteht **vor** dem
-        // Spawner, damit Wurzel (Schritt 11/12a) und Kind-Registries
-        // dieselbe Instanz teilen. Er legt nichts an; ohne auflösbares
-        // Profilverzeichnis bleibt er `None` (die Dienste bauen ihn dann wie
-        // bisher aus dem Home-Kontext, und Kinder bekommen keine
-        // Wissenswerkzeuge).
-        let knowledge_store = profile_dir(&spec.home, &profile_name).ok().map(|dir| {
-            Arc::new(harw_knowledge::KnowledgeStore::new(
-                &harw_home::knowledge_dir(&dir),
-            ))
-        });
+        // Plan Teil D: der Wissensspeicher der Sitzung (Profil, bei einem
+        // isolierten Projekt sein Teil) entsteht **vor** dem Spawner, damit
+        // Wurzel (Schritt 11/12a) und Kind-Registries dieselbe Instanz teilen.
+        // Er legt nichts an; ohne Schreibwurzel bleibt er `None` (dann haben
+        // weder Dienste noch Kinder Wissenswerkzeuge).
+        let knowledge_store = crate::project_memory::knowledge_store(&home_context).map(Arc::new);
         let child_knowledge = knowledge_store.as_ref().map(|store| {
             (
                 Arc::clone(store),
                 crate::services::kanban_transitions(stores.job_store.as_ref(), &spec.principal),
             )
         });
-        // Der gebundene Root-Space entsteht **vor** dem Spawner, damit die
-        // Wurzel-Dienste (Schritt 11) und die Kind-Fabrik (Game Master,
-        // Matrix-Speicher) dieselbe Instanz teilen. Kein Rückfall auf
-        // `HARW_HOME`: scheitert die Bindung, scheitert die Montage.
-        let home_context = Arc::new(
-            harw_home::ResolvedHomeContext::new(
-                &spec.home,
-                profile_name.clone(),
-                home_project_root.clone(),
-            )
-            .and_then(|context| context.with_config_discovery_cwd(&spec.cwd))
-            .map_err(|error| RuntimeError::Config {
-                detail: error.to_string(),
-            })?,
-        );
+        // Die Wurzel-Dienste (Schritt 11) und die Kind-Fabrik (Game Master,
+        // Matrix-Speicher) teilen den Root-Space aus Schritt 4b als dieselbe
+        // Instanz. Kein Rückfall auf `HARW_HOME`: scheitert seine Auflösung,
+        // scheitert die Montage.
+        //
         // Child/job ownership must be durable before the submitter can make
         // work Ready. Derive the lease root from the actual ledger, including
         // caller-injected stores, rather than from the runtime's home path.
-        let queue = stores.job_store.as_ref().map(|jobs| {
-            (
-                Arc::clone(jobs),
-                sandbox.workspace().tenant().clone(),
-                sandbox.workspace().workspace().clone(),
-            )
-        });
+        // A store given only for child jobs feeds nothing but this queue.
+        let hosted_agent_jobs = stores.job_store.is_none() && agent_job_store.is_some();
+        #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+        let hosted_agent_jobs = hosted_agent_jobs && remote_child_dispatch.is_none();
+        let queue = stores
+            .job_store
+            .as_ref()
+            .or(agent_job_store.as_ref())
+            .map(|jobs| {
+                (
+                    Arc::clone(jobs),
+                    sandbox.workspace().tenant().clone(),
+                    sandbox.workspace().workspace().clone(),
+                )
+            });
         #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
         let queue = remote_child_dispatch
             .as_ref()
@@ -3449,6 +3631,7 @@ impl RuntimeAssemblyBuilder {
                 host_permit_wiring: &host_permit_wiring_for_children,
                 state_store: Arc::clone(&stores.state_store),
                 child_lease_store,
+                internal_child_transcripts: hosted_agent_jobs,
                 agent_events: agent_events.clone(),
                 // Welle 4: die vertrauten Config-Layer, aus denen die
                 // Kind-Fabriken die Skill-Verzeichnisse auflösen.
@@ -3458,6 +3641,8 @@ impl RuntimeAssemblyBuilder {
                 // Derselbe Root-Space wie `RuntimeServices::with_home_context`
                 // in Schritt 11 (Matrix-Speicher des Game Masters).
                 home_context: Arc::clone(&home_context),
+                sessions_root: &sessions_root,
+                root_definition: uia_ir.as_ref().or(agent_ir.as_ref()),
                 // Welle 3C: reicht `RuntimeSpec::child_backend` an den
                 // gebauten `ManagedAgentSpawner` durch.
                 child_backend: spec
@@ -3508,7 +3693,11 @@ impl RuntimeAssemblyBuilder {
                 job_store,
                 {
                     let executions = Arc::new(JobExecutionRegistry::new());
-                    agent_job_executions = Some(Arc::clone(&executions));
+                    // Ohne veröffentlichten JobStore auch keine
+                    // veröffentlichte Ausführungs-Registry.
+                    if !hosted_agent_jobs {
+                        agent_job_executions = Some(Arc::clone(&executions));
+                    }
                     executions
                 },
                 actor,
@@ -3517,6 +3706,11 @@ impl RuntimeAssemblyBuilder {
             );
             #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
             let runtime_submitter = runtime_submitter.with_remote_dispatch(remote_child_dispatch);
+            let runtime_submitter = if hosted_agent_jobs {
+                runtime_submitter.with_hosted_recovery()
+            } else {
+                runtime_submitter
+            };
             let runtime_submitter = Arc::new(runtime_submitter);
             runtime_submitter.start_recovery_worker();
             let submitter: Arc<dyn harw_extension_api::AgentJobSubmitter> = runtime_submitter;
@@ -3613,9 +3807,10 @@ impl RuntimeAssemblyBuilder {
         let mut lifecycle_hooks = lifecycle_hooks;
         lifecycle_hooks.extend(extra_lifecycle_hooks);
         if let Some(capture) = memory_capture.as_ref() {
-            lifecycle_hooks.push(Arc::new(crate::memory_wiring::MemoryConsolidationHook::new(
-                Arc::clone(capture),
-            )) as Arc<dyn SessionLifecycleHook>);
+            lifecycle_hooks.push(Arc::new(
+                crate::memory_wiring::MemoryConsolidationHook::new(Arc::clone(capture))
+                    .with_home_context(Arc::clone(&home_context)),
+            ) as Arc<dyn SessionLifecycleHook>);
         }
 
         let operations = Arc::new(operations);
@@ -3666,9 +3861,7 @@ impl RuntimeAssemblyBuilder {
                 budget.max_total_tokens,
             ),
         ));
-        // Plan Teil D: dieselbe Speicher-Instanz wie die Kind-Registries;
-        // `with_home_context` legt nur dann einen eigenen an, wenn hier
-        // keiner gesetzt wurde.
+        // Plan Teil D: dieselbe Speicher-Instanz wie die Kind-Registries.
         let services = match &knowledge_store {
             Some(store) => services.with_knowledge_store(Arc::clone(store)),
             None => services,
@@ -3708,16 +3901,16 @@ impl RuntimeAssemblyBuilder {
             services.knowledge_store().cloned(),
         ) {
             (true, Some(knowledge)) => {
-                services.with_dream_launcher(Arc::new(crate::dream_run::RuntimeDreamLauncher::new(
-                    Arc::clone(&model),
-                    knowledge,
-                    stores.job_store.clone(),
-                    crate::dream_run::transcript_root_for_profile(
-                        &home_context.profile_dir,
-                        &config,
+                services.with_dream_launcher(Arc::new(
+                    crate::dream_run::RuntimeDreamLauncher::for_scope(
+                        Arc::clone(&model),
+                        knowledge,
+                        stores.job_store.clone(),
+                        sessions_root.clone(),
+                        Arc::clone(&config),
+                        crate::dream_run::DreamScope::for_context(&home_context),
                     ),
-                    Arc::clone(&config),
-                )))
+                ))
             }
             _ => services,
         };
@@ -3899,6 +4092,7 @@ impl RuntimeAssemblyBuilder {
             Some(store) if workbench_allowed => registry_builder
                 .tool_provider(Arc::new(
                     harw_registry_defaults::WorkbenchToolProvider::new(Arc::clone(store))
+                        .with_project_memory(tool_memory.clone())
                         // Runde 5, Teil C: Live-Update der `/workbench`-Ansicht
                         // nach `workbench.note`/`workbench.hypothesis`.
                         .with_change_notifier({
@@ -3915,11 +4109,13 @@ impl RuntimeAssemblyBuilder {
                 .tool_provider(Arc::new(
                     harw_registry_defaults::WorkbenchReadToolProvider::new(Arc::clone(store))
                         .with_project(harw_knowledge::workbench::WorkbenchScope::project_for_path(
-                            &bound_root,
-                        )),
+                            home_context.memory.project_root(),
+                        ))
+                        .with_project_memory(tool_memory.clone()),
                 ))
                 .context_provider(Arc::new(
-                    harw_registry_defaults::WorkbenchContextProvider::new(Arc::clone(store)),
+                    harw_registry_defaults::WorkbenchContextProvider::new(Arc::clone(store))
+                        .with_project_memory(tool_memory.clone()),
                 ))
                 .map_err(|error| RuntimeError::Registry {
                     detail: format!("could not register the workbench context provider: {error}"),
@@ -3941,7 +4137,8 @@ impl RuntimeAssemblyBuilder {
             .all(|needed| sandbox.permissions().contains(*needed));
         let registry_builder = match services.knowledge_store() {
             Some(store) if palace_allowed => registry_builder.tool_provider(Arc::new(
-                harw_registry_defaults::PalaceToolProvider::new(Arc::clone(store)),
+                harw_registry_defaults::PalaceToolProvider::new(Arc::clone(store))
+                    .with_project_memory(tool_memory.clone()),
             )),
             _ => registry_builder,
         };
@@ -3973,7 +4170,8 @@ impl RuntimeAssemblyBuilder {
         let registry_builder = match services.knowledge_store() {
             Some(store) if kanban_allowed => registry_builder.tool_provider(Arc::new(
                 harw_registry_defaults::KanbanReadToolProvider::new(Arc::clone(store))
-                    .with_ledger(services.kanban_ledger(ServiceSurface::ModelTool)),
+                    .with_ledger(services.kanban_ledger(ServiceSurface::ModelTool))
+                    .with_project_memory(tool_memory.clone()),
             )),
             _ => registry_builder,
         };
@@ -3993,6 +4191,7 @@ impl RuntimeAssemblyBuilder {
         let diary_recorder = services.knowledge_store().map(|store| {
             Arc::new(
                 crate::diary_wiring::DiaryRecorder::new(Arc::clone(store), diary_agent.clone())
+                    .with_home_context(Arc::clone(&home_context))
                     .with_agent_events(agent_events.clone()),
             )
         });
@@ -4005,7 +4204,8 @@ impl RuntimeAssemblyBuilder {
             .all(|needed| sandbox.permissions().contains(*needed));
         let registry_builder = match services.knowledge_store() {
             Some(store) if diary_allowed => registry_builder.tool_provider(Arc::new(
-                harw_registry_defaults::DiaryToolProvider::new(Arc::clone(store), diary_agent),
+                harw_registry_defaults::DiaryToolProvider::new(Arc::clone(store), diary_agent)
+                    .with_project_memory(tool_memory.clone()),
             )),
             _ => registry_builder,
         };
@@ -4018,12 +4218,10 @@ impl RuntimeAssemblyBuilder {
         //     `crate::handoff::handoff_path`) in den Modellkontext der
         //     Wurzelsitzung ein — dieselbe Registrierungsart wie jeder andere
         //     Provider (`ExtensionRegistryBuilder::context_provider`).
-        //     `home_project` wird unten in den `RuntimeAssembly`-Literal
-        //     verschoben, deshalb hier geklont statt geliehen.
         let registry_builder = registry_builder
-            .context_provider(Arc::new(crate::handoff::HandoffContextProvider::new(
-                home_project.clone(),
-            )))
+            .context_provider(Arc::new(
+                crate::handoff::HandoffContextProvider::for_context(Arc::clone(&home_context)),
+            ))
             .map_err(|error| RuntimeError::Registry {
                 detail: format!("could not register the handoff context provider: {error}"),
             })?;
@@ -4055,18 +4253,22 @@ impl RuntimeAssemblyBuilder {
         //      (`harw_knowledge::caller_identity::CallerIdentity`), nicht bloß
         //      ein weiterer `context_provider`-Aufruf.
         let registry_builder = if config.harness.memory.enabled
-            && (project_facts.is_some() || global_facts.is_some())
+            && (project_facts.is_some() || global_facts.is_some() || shared_facts.is_some())
         {
-            let file_index =
-                harw_memory::file_index::FileKnowledgeIndex::open(&home_project.memories_dir())
-                    .map(Arc::new)
-                    .map_err(|error| {
-                        tracing::warn!(
-                            error = %error,
-                            "runtime.memory_file_index.open_failed"
-                        );
-                    })
-                    .ok();
+            let file_index = may_open("file index")
+                .then(|| {
+                    harw_memory::file_index::FileKnowledgeIndex::open(&home_project.memories_dir())
+                        .map(Arc::new)
+                        .map_err(|error| {
+                            tracing::warn!(
+                                error =
+                                    %crate::project_memory::loggable(Some(&home_context), &error),
+                                "runtime.memory_file_index.open_failed"
+                            );
+                        })
+                        .ok()
+                })
+                .flatten();
             registry_builder
                 .context_provider(Arc::new(
                     MemoryFactsContextProvider::new(
@@ -4078,7 +4280,9 @@ impl RuntimeAssemblyBuilder {
                         config.harness.memory.global_enabled,
                         config.harness.memory.token_budget,
                     )
-                    .with_feedback(feedback_tracker.clone()),
+                    .with_feedback(feedback_tracker.clone())
+                    .with_shared_facts(shared_facts)
+                    .with_home_context(Arc::clone(&home_context)),
                 ))
                 .map_err(|error| RuntimeError::Registry {
                     detail: format!(
@@ -4154,8 +4358,23 @@ impl RuntimeAssemblyBuilder {
             } else {
                 (registry_builder, provider)
             };
+            // Ohne Schreibwurzel hat kein Plan einen Ort: von den Werkzeugen
+            // bleibt nur die Rückfrage. Das Tor des Plan-Modus bleibt immer.
+            let provider: Arc<dyn harw_extension_api::ToolProvider> = Arc::new(provider);
+            let provider: Arc<dyn harw_extension_api::ToolProvider> = if home_context
+                .memory
+                .write_root()
+                .is_some()
+            {
+                provider
+            } else {
+                Arc::new(harw_registry_defaults::RestrictedToolProvider::new(
+                    provider,
+                    &[harw_tool_plan::ASK_USER_TOOL],
+                ))
+            };
             registry_builder
-                .tool_provider(Arc::new(provider))
+                .tool_provider(provider)
                 .approval_handler(Arc::new(harw_tool_plan::PlanModeGate::new(
                     plan_session.lock().clone(),
                     InteractionMode::Plan
@@ -4182,20 +4401,15 @@ impl RuntimeAssemblyBuilder {
         if let Some(capture) = memory_capture.as_ref()
             && entry_wants_startup_sweep(spec.entry)
         {
-            // Als `memory_maintenance`-Job im Ledger des Profils (Frist
-            // aus `[memory] sweep_deadline_secs`), nie inline im
-            // Build-Pfad.
+            // Als `memory_maintenance`-Job im Ledger des Profils bzw. des
+            // isolierten Projekts (Frist aus `[memory] sweep_deadline_secs`),
+            // nie inline im Build-Pfad.
             let ledger = stores.job_store.clone().or_else(|| {
-                profile_dir(&spec.home, &profile_name)
-                    .ok()
-                    .map(|dir| Arc::new(JobStore::new(&dir)))
+                crate::project_memory::job_store_root(&home_context)
+                    .map(|root| Arc::new(JobStore::new(&root)))
             });
-            crate::memory_wiring::enqueue_learning_extract(
-                capture.memories_root(),
-                ledger.as_deref(),
-                &config.harness.memory,
-            );
-            let _ = crate::memory_wiring::spawn_startup_sweep_job(
+            let _ = crate::memory_wiring::start_memory_jobs(
+                &home_context,
                 Arc::clone(capture),
                 ledger,
                 &config.harness.memory,
@@ -4358,6 +4572,7 @@ impl RuntimeAssemblyBuilder {
             project,
             home_project_root,
             home_project,
+            home_context,
             sandbox,
             ceiling,
             spawn_context,
@@ -6225,6 +6440,8 @@ fn memory_search_keywords(text: &str) -> Vec<String> {
 /// Kein eigener Fehlertyp: ein Lesefehler eines Stores wird nur
 /// `tracing::warn!`, der betroffene Abschnitt liefert dann schlicht nichts —
 /// derselbe Grundsatz wie `harw_memory::context_provider::MemoryContextProvider`.
+/// Eine Projektion mit Lesefehler erhält aber nie eine Quellrevision (siehe
+/// [`MemoryProjection::revision`]) und wird deshalb nicht wiederverwendet.
 struct MemoryFactsContextProvider {
     /// Projekt-Fakten-Wurzel; Projekt geht laut Design §4 im Lesepfad vor.
     project_facts: Option<Arc<harw_memory::FactStore>>,
@@ -6241,6 +6458,36 @@ struct MemoryFactsContextProvider {
     token_budget: Option<usize>,
     /// Verbucht pro Turn, welche Fakten geliefert wurden (Lernschleife).
     feedback: Option<Arc<harw_memory::feedback::FeedbackTracker>>,
+    /// Fakten des Profils, die ein isoliertes Projekt nur lesen darf. Sie
+    /// werden nie verbucht: jede Verbuchung schriebe in das Profil.
+    shared_facts: Option<crate::project_memory::SharedFactReader>,
+    /// Aufgelöstes Projektgedächtnis; `None` nur ohne Montage (Tests).
+    home_context: Option<Arc<harw_home::ResolvedHomeContext>>,
+}
+
+/// Zeile, die ausgelassene Fakten aus [`MemoryFactsContextProvider::shared_facts`]
+/// meldet.
+const SHARED_FACTS_OMITTED_LINE: &str = "- (shared) weitere Einträge ausgelassen";
+
+/// Behält Präferenzen und Fallen mit ausreichender Konfidenz, die
+/// zuverlässigsten zuerst; bei Gleichstand nach Name stabil.
+fn guiding_facts(facts: Vec<harw_memory::Fact>) -> Vec<harw_memory::Fact> {
+    let mut facts: Vec<harw_memory::Fact> = facts
+        .into_iter()
+        .filter(|fact| {
+            matches!(
+                fact.fact_type,
+                harw_memory::FactType::Preference | harw_memory::FactType::Pitfall
+            ) && fact.confidence >= MEMORY_FACT_MIN_CONFIDENCE
+        })
+        .collect();
+    facts.sort_by(|a, b| {
+        b.confidence
+            .partial_cmp(&a.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    facts
 }
 
 /// Geschätzte Tokenzahl eines Textes (4 Zeichen je Token, aufgerundet).
@@ -6277,6 +6524,45 @@ impl MemoryTokenBudget {
     }
 }
 
+/// Wirkungsfrei gelesene Auswahl des [`MemoryFactsContextProvider`]: die
+/// Nutzung verbucht erst [`MemoryFactsContextProvider::record_delivery`].
+#[derive(Default)]
+struct MemoryProjection {
+    fragments: Vec<ContextFragment>,
+    /// Ausgewählte Fakten; `None`, wenn der Faktenabschnitt nicht angefragt war.
+    delivered: Option<Vec<harw_memory::feedback::DeliveredFact>>,
+    /// Mindestens eine Quelle war nicht lesbar.
+    read_failed: bool,
+}
+
+impl MemoryProjection {
+    /// Quellrevision genau dieser Auswahl.
+    ///
+    /// # Beschreibung
+    /// Bindet die ausgelieferten Bytes und damit jede Abhängigkeit der Auswahl
+    /// (Fakten beider Wurzeln, Dateiwissen, Stichwörter, `[memory]`-Grenzen).
+    /// Nach einem Lesefehler gibt es keine Revision: lesbare Reste bleiben
+    /// `Unversioned` und werden jede Runde neu gelesen, ohne Rest ist die
+    /// Quelle `Unavailable`.
+    fn revision(&self) -> ContextSourceRevision {
+        if self.read_failed {
+            return if self.fragments.is_empty() {
+                ContextSourceRevision::Unavailable
+            } else {
+                ContextSourceRevision::Unversioned
+            };
+        }
+        let mut bytes = Vec::new();
+        for fragment in &self.fragments {
+            for part in [&fragment.label, &fragment.content] {
+                bytes.extend_from_slice(&(part.len() as u64).to_le_bytes());
+                bytes.extend_from_slice(part.as_bytes());
+            }
+        }
+        ContextSourceRevision::Current(ContentDigest::of(&bytes))
+    }
+}
+
 impl MemoryFactsContextProvider {
     /// Baut den Provider aus bereits geöffneten Quellen.
     #[must_use]
@@ -6292,6 +6578,8 @@ impl MemoryFactsContextProvider {
             global_enabled: true,
             token_budget: None,
             feedback: None,
+            shared_facts: None,
+            home_context: None,
         }
     }
 
@@ -6305,6 +6593,25 @@ impl MemoryFactsContextProvider {
         self
     }
 
+    /// Hängt die nur lesbaren Fakten des Profils an (isoliertes Projekt).
+    #[must_use]
+    fn with_shared_facts(
+        mut self,
+        shared_facts: Option<crate::project_memory::SharedFactReader>,
+    ) -> Self {
+        self.shared_facts = shared_facts;
+        self
+    }
+
+    /// Bindet das aufgelöste Projektgedächtnis der Sitzung: bei einem
+    /// isolierten Projekt liefert der Provider nur, solange es gilt, und
+    /// verbucht wird nie ohne geprüftes Schreibrecht.
+    #[must_use]
+    fn with_home_context(mut self, context: Arc<harw_home::ResolvedHomeContext>) -> Self {
+        self.home_context = Some(context);
+        self
+    }
+
     /// Setzt die `[memory]`-Grenzen (`global_enabled`, `token_budget`); die
     /// Vorgaben von [`Self::new`] entsprechen dem Verhalten ohne
     /// `[memory]`-Abschnitt.
@@ -6315,14 +6622,92 @@ impl MemoryFactsContextProvider {
         self
     }
 
+    /// Liest die angefragten Abschnitte, ohne eine Nutzung zu verbuchen.
+    fn project(&self, keywords: &[String], facts: bool, files: bool) -> MemoryProjection {
+        let mut budget = MemoryTokenBudget {
+            remaining: self.token_budget,
+        };
+        let mut projection = MemoryProjection::default();
+        if let Some(context) = self.home_context.as_deref()
+            && context.memory.state() == harw_home::ProjectMemoryState::Isolated
+            && crate::project_memory::recheck(context).is_err()
+        {
+            tracing::warn!("runtime.memory_facts.project_memory_changed");
+            projection.read_failed = true;
+            return projection;
+        }
+        if facts {
+            self.preferences_and_pitfalls(keywords, &mut budget, &mut projection);
+        }
+        if files {
+            self.known_files(keywords, &mut budget, &mut projection);
+        }
+        projection
+    }
+
+    /// [`Self::project`] für eine Projektionsanfrage der Runde.
+    fn project_request(&self, request: &ContextReadRequest<'_>) -> MemoryProjection {
+        let keywords = request.user_query.map_or_else(
+            || derive_memory_search_keywords(request.input),
+            memory_search_keywords,
+        );
+        self.project(
+            &keywords,
+            request.wants("memory.facts.preferences"),
+            request.wants("memory.files.known"),
+        )
+    }
+
+    /// Verbucht die ausgelieferten Fakten einer Auswahl.
+    ///
+    /// # Beschreibung
+    /// Meldet die Lieferung dem Rückmeldungs-Tracker und zählt die Nutzung:
+    /// ausgelieferte Fakten gelten für den Verfall (`FactStore::decay`) als
+    /// genutzt und verlieren keine Konfidenz.
+    fn record_delivery(
+        &self,
+        session_id: &str,
+        delivered: Option<Vec<harw_memory::feedback::DeliveredFact>>,
+    ) {
+        use harw_memory::feedback::DeliveredScope;
+        let Some(delivered) = delivered else { return };
+        if !crate::project_memory::may_write(self.home_context.as_deref(), "fact usage") {
+            return;
+        }
+        for (scope_name, scope, store) in [
+            ("project", DeliveredScope::Project, &self.project_facts),
+            ("global", DeliveredScope::Global, &self.global_facts),
+        ] {
+            let Some(store) = store else { continue };
+            let names: Vec<&str> = delivered
+                .iter()
+                .filter(|fact| fact.scope == scope)
+                .map(|fact| fact.name.as_str())
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            if let Err(error) = store.record_usage(&names) {
+                tracing::warn!(
+                    scope = scope_name,
+                    error = %error,
+                    "runtime.memory_facts.record_usage_failed"
+                );
+            }
+        }
+        if let Some(tracker) = &self.feedback {
+            tracker.note_delivery(session_id, delivered);
+        }
+    }
+
     /// Rendert den Abschnitt „Präferenzen & Fallen" (Addendum B).
     ///
     /// # Beschreibung
     /// Liest [`harw_memory::FactType::Preference`]- und
     /// [`harw_memory::FactType::Pitfall`]-Fakten aus Projekt- (zuerst) und
     /// Global-Store, bis [`MEMORY_FACTS_MAX_DELIVERED`] insgesamt erreicht
-    /// sind. Ein Lesefehler eines Stores wird nur geloggt; der andere Store
-    /// trägt trotzdem weiter bei.
+    /// sind. Ein Lesefehler eines Stores wird geloggt und in `projection`
+    /// vermerkt; der andere Store trägt trotzdem weiter bei.
     ///
     /// # Arguments
     /// - `keywords` (`&[String]`): über [`derive_memory_search_keywords`]
@@ -6334,14 +6719,12 @@ impl MemoryFactsContextProvider {
     ///   insgesamt [`MEMORY_FACTS_TOTAL_MAX_DELIVERED`] Zeilen erreicht sind.
     fn preferences_and_pitfalls(
         &self,
-        session_id: &str,
         keywords: &[String],
         budget: &mut MemoryTokenBudget,
-    ) -> Vec<ContextFragment> {
+        projection: &mut MemoryProjection,
+    ) {
         let mut lines: Vec<String> = Vec::new();
         let mut seen_facts: std::collections::HashSet<String> = std::collections::HashSet::new();
-        // Ausgelieferte Fakten je Store-Rolle, für `record_usage`.
-        let mut delivered: Vec<(&str, Vec<String>)> = Vec::new();
         let mut delivered_facts: Vec<harw_memory::feedback::DeliveredFact> = Vec::new();
         let delivered_scope = |scope_name: &str| {
             if scope_name == "project" {
@@ -6363,24 +6746,7 @@ impl MemoryFactsContextProvider {
             }
             match store.list() {
                 Ok(facts) => {
-                    let mut facts: Vec<harw_memory::Fact> = facts
-                        .into_iter()
-                        .filter(|fact| {
-                            matches!(
-                                fact.fact_type,
-                                harw_memory::FactType::Preference | harw_memory::FactType::Pitfall
-                            ) && fact.confidence >= MEMORY_FACT_MIN_CONFIDENCE
-                        })
-                        .collect();
-                    // Zuverlässigste zuerst; bei Gleichstand nach Name stabil.
-                    facts.sort_by(|a, b| {
-                        b.confidence
-                            .partial_cmp(&a.confidence)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then_with(|| a.name.cmp(&b.name))
-                    });
-                    let mut names = Vec::new();
-                    for fact in facts {
+                    for fact in guiding_facts(facts) {
                         if lines.len() >= MEMORY_FACTS_MAX_DELIVERED {
                             break;
                         }
@@ -6396,14 +6762,13 @@ impl MemoryFactsContextProvider {
                         lines.push(line);
                         delivered_facts.push(harw_memory::feedback::DeliveredFact {
                             scope: delivered_scope(scope_name),
-                            name: fact.name.clone(),
-                            description: fact.description.clone(),
+                            name: fact.name,
+                            description: fact.description,
                         });
-                        names.push(fact.name);
                     }
-                    delivered.push((scope_name, names));
                 }
                 Err(error) => {
+                    projection.read_failed = true;
                     tracing::warn!(
                         scope = scope_name,
                         error = %error,
@@ -6422,7 +6787,6 @@ impl MemoryFactsContextProvider {
                 let remaining = MEMORY_FACTS_TOTAL_MAX_DELIVERED - lines.len();
                 match store.search(&keyword_refs, remaining) {
                     Ok(facts) => {
-                        let mut names = Vec::new();
                         for fact in facts {
                             if lines.len() >= MEMORY_FACTS_TOTAL_MAX_DELIVERED {
                                 break;
@@ -6444,14 +6808,13 @@ impl MemoryFactsContextProvider {
                             lines.push(line);
                             delivered_facts.push(harw_memory::feedback::DeliveredFact {
                                 scope: delivered_scope(scope_name),
-                                name: fact.name.clone(),
-                                description: fact.description.clone(),
+                                name: fact.name,
+                                description: fact.description,
                             });
-                            names.push(fact.name);
                         }
-                        delivered.push((scope_name, names));
                     }
                     Err(error) => {
+                        projection.read_failed = true;
                         tracing::warn!(
                             scope = scope_name,
                             error = %error,
@@ -6461,41 +6824,79 @@ impl MemoryFactsContextProvider {
                 }
             }
         }
-        if let Some(tracker) = &self.feedback {
-            tracker.note_delivery(session_id, delivered_facts);
+        if self.global_enabled
+            && let Some(shared) = &self.shared_facts
+        {
+            Self::shared_facts_lines(shared, keywords, budget, &mut lines);
         }
+        projection.delivered = Some(delivered_facts);
         if lines.is_empty() {
-            return Vec::new();
+            return;
         }
-        // Nutzung verbuchen: ausgelieferte Fakten gelten für den Verfall
-        // (`FactStore::decay`) als genutzt und verlieren keine Konfidenz.
-        for (scope_name, names) in &delivered {
-            if names.is_empty() {
-                continue;
-            }
-            let store = if *scope_name == "project" {
-                &self.project_facts
-            } else {
-                &self.global_facts
-            };
-            if let Some(store) = store {
-                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                if let Err(error) = store.record_usage(&refs) {
-                    tracing::warn!(
-                        scope = *scope_name,
-                        error = %error,
-                        "runtime.memory_facts.record_usage_failed"
-                    );
-                }
-            }
-        }
-        vec![ContextFragment {
+        projection.fragments.push(ContextFragment {
             label: "memory.facts.preferences".to_owned(),
             content: fence_untrusted_memory(&format!(
                 "Präferenzen & bekannte Fallen:\n{}",
                 lines.join("\n")
             )),
-        }]
+        });
+    }
+
+    /// Hängt die lesbaren Fakten des Profils an: zuerst Präferenzen und Fallen,
+    /// dann Treffer zu `keywords`.
+    ///
+    /// # Beschreibung
+    /// Neben den Grenzen des Abschnitts gelten eigene:
+    /// [`crate::project_memory::MAX_FOREIGN_HITS`] Zeilen und
+    /// [`crate::project_memory::MAX_FOREIGN_TOKENS`] geschätzte Tokens. Bleibt
+    /// dabei ein lesbarer Fakt weg, sagt das eine Zeile mehr
+    /// ([`SHARED_FACTS_OMITTED_LINE`]). Die Zeilen zählen nicht als Lieferung,
+    /// weil Nutzung und Rückmeldung in das Profil schrieben.
+    fn shared_facts_lines(
+        shared: &crate::project_memory::SharedFactReader,
+        keywords: &[String],
+        budget: &mut MemoryTokenBudget,
+        lines: &mut Vec<String>,
+    ) {
+        let mut candidates: Vec<(&str, harw_memory::Fact)> = guiding_facts(shared.list())
+            .into_iter()
+            .map(|fact| ("", fact))
+            .collect();
+        if !keywords.is_empty() {
+            let keyword_refs: Vec<&str> = keywords.iter().map(String::as_str).collect();
+            candidates.extend(
+                shared
+                    .search(&keyword_refs, usize::MAX)
+                    .into_iter()
+                    .filter(|fact| fact.confidence >= MEMORY_FACT_MIN_CONFIDENCE)
+                    .map(|fact| (" · Stichwort", fact)),
+            );
+        }
+        let mut foreign = MemoryTokenBudget {
+            remaining: Some(crate::project_memory::MAX_FOREIGN_TOKENS),
+        };
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut delivered = 0_usize;
+        for (marker, fact) in candidates {
+            if !seen.insert(fact.name.clone()) {
+                continue;
+            }
+            let line = format!(
+                "- (shared, {}{marker}) {}",
+                fact.fact_type,
+                sanitize_untrusted_line(&fact.description)
+            );
+            if delivered >= crate::project_memory::MAX_FOREIGN_HITS
+                || lines.len() >= MEMORY_FACTS_TOTAL_MAX_DELIVERED
+                || !foreign.take(&line)
+                || !budget.take(&line)
+            {
+                lines.push(SHARED_FACTS_OMITTED_LINE.to_owned());
+                break;
+            }
+            lines.push(line);
+            delivered += 1;
+        }
     }
 
     /// Rendert den Abschnitt „Bekannte Dateien" (Addendum B).
@@ -6507,24 +6908,27 @@ impl MemoryFactsContextProvider {
     /// Stichwort aus dem Turn-Eingang ableitbar) fällt diese Funktion auf die
     /// bisherige Recency-Liste zurück: bis zu [`MEMORY_FILES_MAX_DELIVERED`]
     /// Einträge des Dateiwissen-Index, nach `last_seen` absteigend sortiert
-    /// (jüngstes zuerst). Ein Lesefehler des Index wird nur geloggt.
+    /// (jüngstes zuerst). Ein Lesefehler des Index wird geloggt und in
+    /// `projection` vermerkt.
     fn known_files(
         &self,
         keywords: &[String],
         budget: &mut MemoryTokenBudget,
-    ) -> Vec<ContextFragment> {
+        projection: &mut MemoryProjection,
+    ) {
         let Some(index) = self.file_index.as_ref() else {
-            return Vec::new();
+            return;
         };
         if budget.exhausted() {
-            return Vec::new();
+            return;
         }
         let entries = if keywords.is_empty() {
             let mut entries = match index.list() {
                 Ok(entries) => entries,
                 Err(error) => {
+                    projection.read_failed = true;
                     tracing::warn!(error = %error, "runtime.memory_files.list_failed");
-                    return Vec::new();
+                    return;
                 }
             };
             entries.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
@@ -6534,13 +6938,14 @@ impl MemoryFactsContextProvider {
             match index.search(keywords, MEMORY_FILES_MAX_DELIVERED) {
                 Ok(entries) => entries,
                 Err(error) => {
+                    projection.read_failed = true;
                     tracing::warn!(error = %error, "runtime.memory_files.search_failed");
-                    return Vec::new();
+                    return;
                 }
             }
         };
         if entries.is_empty() {
-            return Vec::new();
+            return;
         }
 
         let mut lines: Vec<String> = Vec::new();
@@ -6561,15 +6966,15 @@ impl MemoryFactsContextProvider {
             lines.push(line);
         }
         if lines.is_empty() {
-            return Vec::new();
+            return;
         }
-        vec![ContextFragment {
+        projection.fragments.push(ContextFragment {
             label: "memory.files.known".to_owned(),
             content: fence_untrusted_memory(&format!(
                 "Bekannte Dateien (bereits gelesen):\n{}",
                 lines.join("\n")
             )),
-        }]
+        });
     }
 }
 
@@ -6586,30 +6991,23 @@ impl ContextProvider for MemoryFactsContextProvider {
         Some(OUTPUTS)
     }
 
+    /// Liest die Quellen live und ohne Nutzungsverbuchung. Die Auswahl hängt
+    /// vom Nutzertext ab und jede Lieferung wird je Turn verbucht; deshalb
+    /// bleibt es bei der Vorgabe, Ergebnisse nur im selben Turn
+    /// wiederzuverwenden.
+    fn context_revision(&self, request: &ContextReadRequest<'_>) -> ContextSourceRevision {
+        self.project_request(request).revision()
+    }
+
     fn read_context<'a>(
         &'a self,
         request: &'a ContextReadRequest<'a>,
     ) -> ExtFuture<'a, ContextRead> {
         Box::pin(async move {
-            let keywords = request.user_query.map_or_else(
-                || derive_memory_search_keywords(request.input),
-                memory_search_keywords,
-            );
-            let mut budget = MemoryTokenBudget {
-                remaining: self.token_budget,
-            };
-            let mut fragments = Vec::new();
-            if request.wants("memory.facts.preferences") {
-                fragments.extend(self.preferences_and_pitfalls(
-                    request.input.session_id.as_str(),
-                    &keywords,
-                    &mut budget,
-                ));
-            }
-            if request.wants("memory.files.known") {
-                fragments.extend(self.known_files(&keywords, &mut budget));
-            }
-            ContextRead::from_v1(fragments, ContextSourceRevision::Unversioned)
+            let projection = self.project_request(request);
+            let revision = projection.revision();
+            self.record_delivery(request.input.session_id.as_str(), projection.delivered);
+            ContextRead::from_v1(projection.fragments, revision)
         })
     }
 
@@ -6639,13 +7037,9 @@ impl ContextProvider for MemoryFactsContextProvider {
     fn contribute<'a>(&'a self, ctx: &'a TurnInputContext) -> ExtFuture<'a, Vec<ContextFragment>> {
         Box::pin(async move {
             let keywords = derive_memory_search_keywords(ctx);
-            let mut budget = MemoryTokenBudget {
-                remaining: self.token_budget,
-            };
-            let mut fragments =
-                self.preferences_and_pitfalls(ctx.session_id.as_str(), &keywords, &mut budget);
-            fragments.extend(self.known_files(&keywords, &mut budget));
-            fragments
+            let projection = self.project(&keywords, true, true);
+            self.record_delivery(ctx.session_id.as_str(), projection.delivered);
+            projection.fragments
         })
     }
 }
@@ -6971,6 +7365,11 @@ fn model_limits_for_provider(
 
 /// Die Nachschlage-Logik von [`model_limits_for`] ohne Warnung.
 ///
+/// Trifft `model_id` keinen Eintrag, gilt die Form `<provider>/<id>`: der
+/// Teil vor dem ersten `/` muss dann der Provider des Eintrags sein (und
+/// `provider_id`, falls bekannt). Eine Kennung, die selbst `/` enthält,
+/// trifft vorher als Ganzes.
+///
 /// # Rückgabe
 /// `(limits, local)` — `local` ist `true`, wenn das Modell über einen lokalen
 /// Provider läuft ([`model_runs_locally`]).
@@ -6986,6 +7385,31 @@ fn lookup_model_limits(
         config.models.values().find(|model| {
             model.id == model_id || model.aliases.iter().any(|alias| alias.as_str() == model_id)
         })
+    });
+    let qualified = match configured {
+        Some(_) => None,
+        None => model_id.split_once('/').filter(|(provider, name)| {
+            !provider.is_empty() && !name.is_empty() && provider_id.is_none_or(|id| id == *provider)
+        }),
+    };
+    if let Some((provider, name)) = qualified
+        && let Some(limits) = foundry_model_limits(config, name, Some(provider))
+    {
+        return (limits, false);
+    }
+    let configured = configured.or_else(|| {
+        let (provider, name) = qualified?;
+        config
+            .models
+            .get(name)
+            .filter(|model| model.provider == provider)
+            .or_else(|| {
+                config.models.values().find(|model| {
+                    model.provider == provider
+                        && (model.id == name
+                            || model.aliases.iter().any(|alias| alias.as_str() == name))
+                })
+            })
     });
     let catalog = builtin_catalog();
     // Runde 7, Teil L3: Ein lokal betriebenes Modell (vLLM/LM Studio/Ollama)
@@ -7248,6 +7672,312 @@ impl OrchestrationObserver for StateStoreOrchestrationObserver {
     }
 }
 
+/// Was die Wurzelsitzung selbst über ihr Gedächtnis sagt.
+///
+/// # Beschreibung
+/// Eine Kennung, die kein Transkript-Speicher annimmt (etwa eine frei gewählte
+/// der SDK), kann dort weder Datensätze noch eine Bindung haben und zählt als
+/// neu; ein gewöhnliches Projekt läuft damit weiter wie bisher. Ein isoliertes
+/// weist sie beim Binden trotzdem ab
+/// ([`crate::project_memory::bind_new_session`]).
+fn root_session_binding(sessions_root: &Path, session: &SessionId) -> harw_home::SessionBinding {
+    if matches!(
+        harw_session_store::session_part(sessions_root, session),
+        Err(harw_session_store::SessionStoreError::UnsafeTranscriptPath(_))
+    ) {
+        return harw_home::SessionBinding::New;
+    }
+    crate::project_memory::session_binding(sessions_root, session)
+}
+
+/// Löst das Projektgedächtnis einer Montage auf und legt an, was der Einstieg
+/// anlegen darf.
+///
+/// # Beschreibung
+/// Eine Komposition mit eigenem Kontext (`isolated_context`) schreibt nichts.
+/// Ein kompilierter Agent legt nur das Projekt-Home an und trägt das Projekt
+/// nicht in die Projektliste ein; jeder andere Einstieg tut beides.
+///
+/// # Fehler
+/// [`RuntimeError::Config`], wenn das Projekt oder die Sitzung nicht benutzt
+/// werden darf, oder wenn eine gehostete Komposition (`isolated_context` oder
+/// `hosted`) in einem isolierten Projekt laufen soll: ihre Identität ist noch
+/// keine, der ein Teil gehört. In diesem Fall wurde nichts geschrieben.
+/// [`RuntimeError::Store`], wenn der Teil nicht angelegt werden kann.
+fn open_assembly_home(
+    request: &harw_home::MemoryRequest,
+    profile_name: &str,
+    entry: EntryKind,
+    isolated_context: bool,
+    hosted: bool,
+) -> RuntimeResult<harw_home::ResolvedHomeContext> {
+    let compiled = entry == EntryKind::CompiledAgent;
+    if isolated_context || hosted || compiled {
+        let context = crate::project_memory::resolve_home_context(request, profile_name)?;
+        if (isolated_context || hosted)
+            && context.memory.state() == harw_home::ProjectMemoryState::Isolated
+        {
+            return Err(RuntimeError::Config {
+                detail: "a hosted composition cannot run in an isolated project yet".to_owned(),
+            });
+        }
+        if isolated_context {
+            return Ok(context);
+        }
+        if compiled {
+            crate::project_memory::prepare_project_home(&context)?;
+            return Ok(context);
+        }
+    }
+    crate::project_memory::open_home_context(request, profile_name)
+}
+
+/// Bindet jedes Kind eines isolierten Projekts an dessen Teil, bevor sein
+/// Transkript oder Lease entsteht; alles andere reicht sie an `inner` weiter.
+///
+/// # Beschreibung
+/// [`ChildRegistryFactory::announce_child_session`] kann keinen Fehler melden.
+/// Ein gescheitertes Binden bleibt deshalb in `refusal` stehen, und der direkt
+/// folgende Bau der Registry verweigert das Kind. Der Kern ruft beides
+/// hintereinander unter seiner Sitzungssperre auf; diese Fabrik ruft nie in ihn
+/// zurück.
+struct PartBoundChildFactory {
+    inner: Arc<dyn ChildRegistryFactory>,
+    home_context: Arc<harw_home::ResolvedHomeContext>,
+    sessions_root: PathBuf,
+    /// Grund, aus dem das zuletzt angekündigte Kind nicht gebunden ist.
+    refusal: Mutex<Option<String>>,
+}
+
+impl PartBoundChildFactory {
+    fn new(
+        inner: Arc<dyn ChildRegistryFactory>,
+        home_context: Arc<harw_home::ResolvedHomeContext>,
+        sessions_root: PathBuf,
+    ) -> Self {
+        Self {
+            inner,
+            home_context,
+            sessions_root,
+            refusal: Mutex::new(None),
+        }
+    }
+
+    /// Fehler, wenn das zuletzt angekündigte Kind nicht gebunden ist.
+    fn take_refusal(&self) -> Result<(), harw_extension_api::AgentSpawnError> {
+        let refusal = self.refusal.lock().map_or_else(
+            |_| Some("the binding of the child session cannot be verified".to_owned()),
+            |mut refusal| refusal.take(),
+        );
+        refusal.map_or(Ok(()), |reason| {
+            Err(harw_extension_api::AgentSpawnError::new(reason))
+        })
+    }
+}
+
+impl ChildRegistryFactory for PartBoundChildFactory {
+    fn child_session_observers(
+        &self,
+        role: &str,
+        child: &SessionId,
+    ) -> harw_core::ChildSessionObservers {
+        self.inner.child_session_observers(role, child)
+    }
+
+    fn child_session_released(&self, role: &str, child: &SessionId) {
+        self.inner.child_session_released(role, child);
+    }
+
+    fn announce_child_session(&self, role: &str, child: &SessionId) {
+        let refused = crate::project_memory::bind_new_session(
+            &self.home_context,
+            &self.sessions_root,
+            child,
+        )
+        .err()
+        .map(|error| error.to_string());
+        // Eine vergiftete Sperre verweigert in `take_refusal`.
+        if let Ok(mut refusal) = self.refusal.lock() {
+            *refusal = refused;
+        }
+        self.inner.announce_child_session(role, child);
+    }
+
+    fn build_registry(
+        &self,
+        role: &str,
+        input: &harw_extension_api::SpawnInput,
+        suggestions: Option<&harw_catalog::AgentSuggestions>,
+    ) -> Result<ExtensionRegistry, harw_extension_api::AgentSpawnError> {
+        self.take_refusal()?;
+        self.inner.build_registry(role, input, suggestions)
+    }
+
+    fn capability_snapshot(
+        &self,
+        role: &str,
+        input: &harw_extension_api::SpawnInput,
+    ) -> Result<
+        Option<harw_catalog::SpawnCapabilitySnapshot>,
+        harw_extension_api::AgentSpawnError,
+    > {
+        self.inner.capability_snapshot(role, input)
+    }
+
+    fn build_registry_with_capabilities(
+        &self,
+        role: &str,
+        input: &harw_extension_api::SpawnInput,
+        capability_snapshot: Option<&harw_catalog::SpawnCapabilitySnapshot>,
+    ) -> Result<ExtensionRegistry, harw_extension_api::AgentSpawnError> {
+        self.take_refusal()?;
+        self.inner
+            .build_registry_with_capabilities(role, input, capability_snapshot)
+    }
+
+    fn build_registry_from_capability_snapshot_for_parent(
+        &self,
+        role: &str,
+        input: &harw_extension_api::SpawnInput,
+        snapshot: Option<&harw_catalog::SpawnCapabilitySnapshot>,
+        parent: &harw_core::ParentGrant,
+    ) -> Result<ExtensionRegistry, harw_extension_api::AgentSpawnError> {
+        self.take_refusal()?;
+        self.inner
+            .build_registry_from_capability_snapshot_for_parent(role, input, snapshot, parent)
+    }
+
+    fn build_registry_with_capabilities_for_parent(
+        &self,
+        role: &str,
+        input: &harw_extension_api::SpawnInput,
+        suggestions: Option<&harw_catalog::AgentSuggestions>,
+        parent: &harw_core::ParentGrant,
+    ) -> Result<ExtensionRegistry, harw_extension_api::AgentSpawnError> {
+        self.take_refusal()?;
+        self.inner
+            .build_registry_with_capabilities_for_parent(role, input, suggestions, parent)
+    }
+
+    fn model_for(
+        &self,
+        role: &str,
+    ) -> Result<Arc<dyn ModelProvider>, harw_extension_api::AgentSpawnError> {
+        self.inner.model_for(role)
+    }
+
+    fn model_for_task(
+        &self,
+        role: &str,
+        complexity: Option<harw_core::TaskComplexity>,
+    ) -> Result<Arc<dyn ModelProvider>, harw_extension_api::AgentSpawnError> {
+        self.inner.model_for_task(role, complexity)
+    }
+
+    fn pinned_model_for_task(
+        &self,
+        role: &str,
+        complexity: Option<harw_core::TaskComplexity>,
+    ) -> Option<String> {
+        self.inner.pinned_model_for_task(role, complexity)
+    }
+
+    fn main_model_for_task(
+        &self,
+        role: &str,
+        complexity: Option<harw_core::TaskComplexity>,
+    ) -> Option<String> {
+        self.inner.main_model_for_task(role, complexity)
+    }
+
+    fn pinned_provider_for_task(
+        &self,
+        role: &str,
+        complexity: Option<harw_core::TaskComplexity>,
+    ) -> Option<String> {
+        self.inner.pinned_provider_for_task(role, complexity)
+    }
+
+    fn main_provider_for_task(
+        &self,
+        role: &str,
+        complexity: Option<harw_core::TaskComplexity>,
+    ) -> Option<String> {
+        self.inner.main_provider_for_task(role, complexity)
+    }
+
+    fn reasoning_effort_defaults_for_role(
+        &self,
+        role: &str,
+    ) -> (
+        Option<harw_types::ReasoningEffort>,
+        Option<harw_types::ReasoningEffort>,
+    ) {
+        self.inner.reasoning_effort_defaults_for_role(role)
+    }
+
+    fn reasoning_effort_defaults_for_role_task(
+        &self,
+        role: &str,
+        complexity: Option<harw_core::TaskComplexity>,
+    ) -> (
+        Option<harw_types::ReasoningEffort>,
+        Option<harw_types::ReasoningEffort>,
+    ) {
+        self.inner
+            .reasoning_effort_defaults_for_role_task(role, complexity)
+    }
+
+    fn model_for_request(
+        &self,
+        request: harw_core::child_controller::ChildModelRequest<'_>,
+    ) -> Result<Arc<dyn ModelProvider>, harw_extension_api::AgentSpawnError> {
+        self.inner.model_for_request(request)
+    }
+
+    fn pinned_model_for_request(
+        &self,
+        request: harw_core::child_controller::ChildModelRequest<'_>,
+    ) -> Option<String> {
+        self.inner.pinned_model_for_request(request)
+    }
+
+    fn main_model_for_request(
+        &self,
+        request: harw_core::child_controller::ChildModelRequest<'_>,
+    ) -> Option<String> {
+        self.inner.main_model_for_request(request)
+    }
+
+    fn pinned_provider_for_request(
+        &self,
+        request: harw_core::child_controller::ChildModelRequest<'_>,
+    ) -> Option<String> {
+        self.inner.pinned_provider_for_request(request)
+    }
+
+    fn main_provider_for_request(
+        &self,
+        request: harw_core::child_controller::ChildModelRequest<'_>,
+    ) -> Option<String> {
+        self.inner.main_provider_for_request(request)
+    }
+
+    fn reasoning_effort_defaults_for_request(
+        &self,
+        request: harw_core::child_controller::ChildModelRequest<'_>,
+    ) -> (
+        Option<harw_types::ReasoningEffort>,
+        Option<harw_types::ReasoningEffort>,
+    ) {
+        self.inner.reasoning_effort_defaults_for_request(request)
+    }
+
+    fn executable_agent_ir(&self, role: &str) -> Option<&ExecutableAgentIr> {
+        self.inner.executable_agent_ir(role)
+    }
+}
+
 /// Die Eingaben, aus denen [`build_spawner`] den Spawner baut.
 ///
 /// # Beschreibung
@@ -7349,6 +8079,10 @@ struct SpawnerInputs<'a> {
     state_store: Arc<dyn StateStore>,
     /// Lease ledger sharing the configured job store's durable storage root.
     child_lease_store: Option<Arc<ChildLeaseStore>>,
+    /// Hosted sessions share a transcript root with ordinary chats: their
+    /// children open as internal transcripts
+    /// ([`ManagedAgentSpawner::with_internal_child_transcripts`]).
+    internal_child_transcripts: bool,
     /// Live-Bus des Laufs; jedes Kind bekommt ihn über den SessionManager.
     agent_events: harw_core::AgentEventHub,
     /// Die vertrauten Config-Layer in aufsteigender Präzedenz
@@ -7367,6 +8101,13 @@ struct SpawnerInputs<'a> {
     /// `factory` **und** `uia_worker_factory` durch; die Matrix-Werkzeuge des
     /// Game Masters lesen ihren Speicher daraus, nie über `HARW_HOME`.
     home_context: Arc<harw_home::ResolvedHomeContext>,
+    /// Transkript-Wurzel der Montage; unter ihr bindet
+    /// [`PartBoundChildFactory`] die Kinder eines isolierten Projekts.
+    sessions_root: &'a Path,
+    /// Die Agent-Definition der Wurzel (UIA, sonst der ausdrücklich gewählte
+    /// Agent). Sie liefert nur die deklarierten Worker und die Werkzeuge, die
+    /// die Wurzel bloß weitergibt.
+    root_definition: Option<&'a ExecutableAgentIr>,
     /// [`RuntimeSpec::child_backend`] des Laufs (#22 Welle 3C); `Some` lässt
     /// den gebauten `ManagedAgentSpawner` jedes Kind über dieses
     /// [`harw_core::child_backend::ChildBackend`] statt in-process laufen.
@@ -7424,10 +8165,13 @@ fn build_spawner(
         host_permit_wiring,
         state_store,
         child_lease_store,
+        internal_child_transcripts,
         agent_events,
         skill_roots,
         knowledge,
         home_context,
+        sessions_root,
+        root_definition,
         child_backend,
     } = inputs;
 
@@ -7452,6 +8196,7 @@ fn build_spawner(
                 Arc::clone(store),
                 harw_knowledge::AgentId::new("child".to_owned()),
             )
+            .with_home_context(Arc::clone(&home_context))
             .with_agent_events(agent_events.clone()),
         )
     });
@@ -7568,12 +8313,27 @@ fn build_spawner(
         // Modell der UIA-Sitzung (ohne aktive UIA: das Vorgabemodell).
         .with_effective_main_model(root_model_id.clone())
         // Derselbe gebundene Root-Space wie `factory`.
-        .with_home_context(home_context)
+        .with_home_context(Arc::clone(&home_context))
         .with_skill_catalog(config, skill_roots.clone())?
         .with_optional_knowledge(knowledge)
         // Runde 5, Teil C: Diary der Kind-Agenten.
         .with_child_diary(child_diary),
     );
+    // Nur die Kinder eines isolierten Projekts werden gebunden; sonst bleiben
+    // die Fabriken unverändert.
+    let (factory, uia_worker_factory) =
+        if home_context.memory.state() == harw_home::ProjectMemoryState::Isolated {
+            let bound = |inner| -> Arc<dyn ChildRegistryFactory> {
+                Arc::new(PartBoundChildFactory::new(
+                    inner,
+                    Arc::clone(&home_context),
+                    sessions_root.to_path_buf(),
+                ))
+            };
+            (bound(factory), bound(uia_worker_factory))
+        } else {
+            (factory, uia_worker_factory)
+        };
 
     let model_id = config.harness.default_model.as_deref().unwrap_or_default();
     let manager = Arc::new(std::sync::Mutex::new(
@@ -7653,6 +8413,9 @@ fn build_spawner(
     if let Some(lease_store) = child_lease_store {
         spawner = spawner.with_lease_store(lease_store);
     }
+    if internal_child_transcripts {
+        spawner = spawner.with_internal_child_transcripts();
+    }
     // Welle 3C: ein gesetztes `RuntimeSpec::child_backend` lässt jedes über
     // diesen Spawner admittierte Kind über dieses `ChildBackend` laufen
     // (z. B. `harw-agent-runner`s `JobChildBackend`) statt in-process.
@@ -7720,6 +8483,14 @@ fn build_spawner(
         .map_err(|error| RuntimeError::Spawner {
             detail: format!("could not register the trusted runtime root parent: {error}"),
         })?;
+    let spawner = match root_definition {
+        Some(definition) => spawner
+            .with_external_root_definition(definition)
+            .map_err(|error| RuntimeError::Spawner {
+                detail: format!("could not register the root definition: {error}"),
+            })?,
+        None => spawner,
+    };
 
     let spawner = Arc::new(spawner);
     spawner_slot
@@ -7732,11 +8503,15 @@ fn build_spawner(
 }
 
 /// Plan R9, Teil C: die Katalogdaten eines Roster-Eintrags für
-/// `agents.catalog`, `transfer_to_*`-Beschreibungen und die Plan-Modus-Regel
+/// `agents.catalog`, `transfer_to_*`-Beschreibungen, die Auswahl eines Ziels
+/// und die Plan-Modus-Regel
 /// ([`harw_core::delegation_visibility::delegable_in_mode`]).
 fn delegation_target_info(
     entry: &harw_registry_defaults::RosterEntry,
 ) -> harw_extension_api::DelegationTargetInfo {
+    use harw_extension_api::TargetOrigin;
+    use harw_registry_defaults::config_agents::AgentOrigin;
+
     harw_extension_api::DelegationTargetInfo {
         name: entry.name.clone(),
         role: harw_core::delegation_visibility::role_label(entry.role).to_owned(),
@@ -7746,6 +8521,18 @@ fn delegation_target_info(
         read_only: entry.read_only,
         budget_tokens: entry.budget_tokens,
         custom: entry.is_custom(),
+        task_kinds: entry.task_kinds.clone(),
+        keywords: entry.keywords.clone(),
+        generic: entry.generic,
+        origin: match entry.origin {
+            AgentOrigin::Owner => TargetOrigin::Owner,
+            AgentOrigin::BuiltIn => TargetOrigin::BuiltIn,
+            AgentOrigin::Bundled => TargetOrigin::Bundled,
+            AgentOrigin::Project => TargetOrigin::Project,
+            AgentOrigin::Run => TargetOrigin::Run,
+        },
+        required_tools: entry.required_tools.clone(),
+        required_permissions: entry.required_permissions.iter().collect(),
     }
 }
 
@@ -7772,8 +8559,12 @@ pub struct RuntimeAssembly {
     /// eigenständig von [`Self::project`] (Modellkontext): dieser hier trägt
     /// die Scope-Architektur (Projekt-Home, Projekt-Einstellungsdatei).
     home_project_root: ProjectRoot,
-    /// Projekt-lokaler Zustand (`<root>/.harw`) desselben Projekts.
+    /// Projekt-lokaler Zustand (`<root>/.harw`) desselben Projekts, bei einem
+    /// isolierten Projekt sein Teil.
     home_project: ProjectHome,
+    /// Das eine aufgelöste Projektgedächtnis des Laufs; [`Self::home_project`]
+    /// stammt daraus.
+    home_context: Arc<harw_home::ResolvedHomeContext>,
     sandbox: SandboxSpec,
     ceiling: ContextCeiling,
     spawn_context: SpawnContext,
@@ -7944,6 +8735,7 @@ impl RuntimeAssembly {
             embedded_transport: None,
             model: None,
             stores: None,
+            agent_job_store: None,
             plan_services: None,
             memory: None,
             session_controller: None,
@@ -8271,6 +9063,9 @@ impl RuntimeAssembly {
     /// Das Projekt-lokale Home (`<root>/.harw`) dieses Laufs (Contract §3).
     ///
     /// # Beschreibung
+    /// Bei einem isolierten Projekt ist es dessen Teil außerhalb des
+    /// Projektordners. Ohne nutzbares Projektgedächtnis (etwa bei beschädigter
+    /// Projektliste) ist es nur ein Name, unter dem nichts angelegt wurde.
     /// [`RuntimeAssemblyBuilder::build`] hat [`ProjectHome::ensure`] bereits
     /// best-effort aufgerufen (ein Fehler dort bleibt ein `warn!`, ohne den
     /// Bau abzubrechen); dieser Zugriff liefert dasselbe Objekt zum
@@ -8801,7 +9596,7 @@ impl RuntimeAssembly {
                 // Ersatz) und zählt Verdichtungen und Runden mit.
                 .with_compaction_observer({
                     let handoff: Arc<dyn harw_core::compaction::CompactionObserver> = Arc::new(
-                        crate::handoff::HandoffWriter::new(self.home_project.clone()),
+                        crate::handoff::HandoffWriter::for_context(Arc::clone(&self.home_context)),
                     );
                     Some(match &self.diary_recorder {
                         Some(recorder) => recorder.compaction_observer(Some(handoff)),
@@ -8817,6 +9612,7 @@ impl RuntimeAssembly {
                         });
                         Arc::new(
                             crate::memory_wiring::MemoryCaptureObserver::new(capture)
+                                .with_home_context(Arc::clone(&self.home_context))
                                 .with_feedback(feedback)
                                 .with_digest(digest),
                         )
@@ -9692,6 +10488,59 @@ mod tests {
     }
 
     #[test]
+    fn a_provider_qualified_model_id_finds_that_providers_entry() {
+        let mut config = two_provider_config();
+        for (key, provider, alias, window) in [
+            ("key-a", "local-a", "alias-a", 32_000),
+            ("key-b", "local-b", "alias-b", 64_000),
+        ] {
+            let mut model = model_toml("shared-model", Some(window), None);
+            model.provider = provider.to_owned();
+            model.aliases = vec![alias.to_owned()];
+            config.models.insert(key.to_owned(), model);
+        }
+        config.models.insert(
+            "key-slash".to_owned(),
+            model_toml("vendor/shared-model", Some(96_000), None),
+        );
+
+        for (model_id, window) in [
+            ("local-a/shared-model", 32_000),
+            ("local-b/shared-model", 64_000),
+            ("local-a/key-a", 32_000),
+            ("local-b/key-b", 64_000),
+            ("local-a/alias-a", 32_000),
+            ("local-b/alias-b", 64_000),
+            // Die Kennung enthält selbst einen Schrägstrich.
+            ("vendor/shared-model", 96_000),
+            ("local-a/vendor/shared-model", 96_000),
+        ] {
+            let limits = model_limits_for(&config, model_id);
+            assert!(limits.known, "{model_id}");
+            assert_eq!(limits.context_window, window, "{model_id}");
+        }
+        assert_eq!(
+            model_limits_for_provider(&config, "local-b/shared-model", Some("local-b"))
+                .context_window,
+            64_000
+        );
+
+        for (model_id, provider_id) in [
+            ("unknown/shared-model", None),
+            ("local-a/key-b", None),
+            ("local-b/vendor/shared-model", None),
+            ("/shared-model", None),
+            ("local-a/", None),
+            ("local-b/shared-model", Some("local-a")),
+        ] {
+            assert!(
+                !model_limits_for_provider(&config, model_id, provider_id).known,
+                "{model_id} mit Provider {provider_id:?}"
+            );
+        }
+    }
+
+    #[test]
     fn effective_root_model_follows_the_uia_pair_only_for_uia_roots() -> TestResult {
         let mut config = two_provider_config();
         assert_eq!(
@@ -10299,10 +11148,15 @@ mod tests {
     /// Ein Builder mit Echo-Modell und In-Memory-Verlauf. Nur für Einstiege
     /// mit [`SpawnerPolicy::None`] baubar (kein `session_events` gesetzt).
     fn fixture_builder(entry: EntryKind, fixture: &BuildFixture) -> RuntimeAssemblyBuilder {
+        builder_at(entry, &fixture.home, &fixture.project)
+    }
+
+    /// Wie [`fixture_builder`], für ein beliebiges Home und Arbeitsverzeichnis.
+    fn builder_at(entry: EntryKind, home: &Path, cwd: &Path) -> RuntimeAssemblyBuilder {
         let spec = RuntimeSpec {
             entry,
-            home: fixture.home.clone(),
-            cwd: fixture.project.clone(),
+            home: home.to_path_buf(),
+            cwd: cwd.to_path_buf(),
             principal: harw_types::Principal::trusted_ingress(
                 harw_types::PrincipalKind::Human,
                 "r0",
@@ -10731,6 +11585,404 @@ mod tests {
             .map_err(ctx("agent job completion timeout"))??;
             assert_eq!(terminal.job.state, harw_job_core::JobState::Completed);
         }
+        Ok(())
+    }
+
+    /// Eine gehostete Sitzung, deren Speicher allein die Kind-Jobs trägt.
+    fn hosted_builder(fixture: &BuildFixture, jobs: &Arc<JobStore>) -> RuntimeAssemblyBuilder {
+        let (events, _event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+        fixture_builder(EntryKind::SessionHost, fixture)
+            .session_events(events)
+            .agent_job_store(Arc::clone(jobs))
+    }
+
+    fn hosted_job_store(fixture: &BuildFixture) -> Arc<JobStore> {
+        Arc::new(JobStore::new(&fixture._dir.path().join("hosted-jobs")))
+    }
+
+    fn root_submitter(
+        assembly: &RuntimeAssembly,
+    ) -> TestResult<Option<Arc<dyn harw_extension_api::AgentJobSubmitter>>> {
+        let submitter = assembly
+            .registry
+            .lock()
+            .map_err(ctx("root registry lock"))?
+            .as_ref()
+            .and_then(ExtensionRegistry::agent_job_submitter)
+            .cloned();
+        Ok(submitter)
+    }
+
+    async fn spawn_hosted_child(
+        assembly: &RuntimeAssembly,
+        role: &str,
+        parent: &SessionId,
+    ) -> TestResult<SessionId> {
+        use harw_extension_api::{AgentSpawner, SpawnInput};
+
+        assembly
+            .spawner()
+            .ok_or(TestError::Missing("managed child spawner"))?
+            .spawn_child(
+                role,
+                SpawnInput {
+                    parent_session_id: parent.clone(),
+                    handoff_call_id: harw_types::ToolCallId::new(),
+                    instructions: None,
+                    context: serde_json::json!({"task": "hosted delegation"}),
+                    ceiling: None,
+                },
+                assembly.sandbox().clone(),
+                None,
+            )
+            .await
+            .map_err(ctx("hosted child admission"))
+    }
+
+    async fn wait_for_terminal_job(
+        jobs: &JobStore,
+        work_id: &harw_types::WorkId,
+    ) -> TestResult<harw_job_core::StoredJob> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let job = jobs.get(work_id).map_err(ctx("hosted job"))?;
+                if matches!(
+                    job.job.state,
+                    harw_job_core::JobState::Completed
+                        | harw_job_core::JobState::Failed
+                        | harw_job_core::JobState::Cancelled
+                ) {
+                    return Ok::<_, TestError>(job);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(ctx("hosted job timeout"))?
+    }
+
+    #[tokio::test]
+    async fn a_hosted_root_offers_the_builtin_child_orchestrators() -> TestResult {
+        use harw_extension_api::AgentSpawner;
+
+        let fixture = build_fixture()?;
+        let jobs = hosted_job_store(&fixture);
+        let assembly = hosted_builder(&fixture, &jobs).build()?;
+        let names = assembly
+            .spawner()
+            .ok_or(TestError::Missing("managed child spawner"))?
+            .delegation_targets(assembly.root_session_id(), false)
+            .map_err(ctx("delegation targets"))?
+            .names();
+        for role in [
+            role_names::CODING_ORCHESTRATOR,
+            role_names::RESEARCH_ORCHESTRATOR,
+            role_names::ANALYSIS_ORCHESTRATOR,
+        ] {
+            assert!(names.iter().any(|name| name == role), "missing {role}");
+        }
+        assert!(
+            !names
+                .iter()
+                .any(|name| name == role_names::ROOT_ORCHESTRATOR)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_agent_mode_leaves_a_hosted_root_without_delegation() -> TestResult {
+        let fixture = build_fixture()?;
+        let config_path = fixture.home.join("profiles/default/config.toml");
+        let existing = std::fs::read_to_string(&config_path).map_err(ctx("read fixture config"))?;
+        std::fs::write(
+            &config_path,
+            format!("{existing}\nsingle_agent_mode = true\n"),
+        )
+        .map_err(ctx("enable single agent mode"))?;
+        let jobs = hosted_job_store(&fixture);
+        let assembly = hosted_builder(&fixture, &jobs).build()?;
+        assert!(assembly.spawner().is_none());
+        assert!(root_submitter(&assembly)?.is_none());
+        assert!(
+            assembly
+                .spawn_context()
+                .allowed_child_orchestrators
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_agent_job_store_is_never_published_as_a_service() -> TestResult {
+        let fixture = build_fixture()?;
+        let jobs = hosted_job_store(&fixture);
+        let assembly = hosted_builder(&fixture, &jobs).build()?;
+        assert!(root_submitter(&assembly)?.is_some());
+        assert!(assembly.job_store().is_none());
+        for surface in [ServiceSurface::Slash, ServiceSurface::ModelTool] {
+            let map = assembly.services().service_map(surface);
+            assert!(map.get::<Arc<JobStore>>().is_none());
+            assert!(map.get::<Arc<JobExecutionRegistry>>().is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_child_of_an_operator_session_has_no_execute_right() -> TestResult {
+        use harw_authority::Permission;
+
+        let fixture = build_fixture()?;
+        let jobs = hosted_job_store(&fixture);
+        let assembly = hosted_builder(&fixture, &jobs)
+            .narrowing(RuntimeNarrowing {
+                write_scope: FileWriteScope::workspace(),
+                registry_profile: RegistryProfile::Full,
+                identity: IdentityOverrides::default(),
+                permissions: crate::sandbox::permissions_for_tier(
+                    harw_types::PermissionTier::Operator,
+                ),
+                workspace_root: None,
+            })
+            .build()?;
+        let child = spawn_hosted_child(
+            &assembly,
+            role_names::CODING_ORCHESTRATOR,
+            assembly.root_session_id(),
+        )
+        .await?;
+        let view = assembly
+            .spawner()
+            .and_then(|spawner| spawner.child_recovery_view(&child))
+            .ok_or(TestError::Missing("child recovery view"))?;
+        assert!(view.authority.request().contains(Permission::ReadWorkspace));
+        assert!(
+            !view
+                .authority
+                .request()
+                .contains(Permission::ExecuteProcess)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_nested_hosted_child_names_the_root_and_writes_an_internal_transcript() -> TestResult
+    {
+        use harw_session_store::{SessionPurpose, TranscriptStore};
+
+        let fixture = build_fixture()?;
+        let jobs = hosted_job_store(&fixture);
+        let transcripts = fixture._dir.path().join("transcripts");
+        let assembly = hosted_builder(&fixture, &jobs)
+            .stores(RuntimeStores {
+                state_store: Arc::new(harw_core::TranscriptStateStore::new(
+                    TranscriptStore::new(&transcripts),
+                    |session| harw_types::ThreadRef::from_str(session.as_str()),
+                )),
+                job_store: None,
+                approval_store: None,
+            })
+            .build()?;
+        let root = assembly.root_session_id().clone();
+        let orchestrator =
+            spawn_hosted_child(&assembly, role_names::CODING_ORCHESTRATOR, &root).await?;
+        let explorer = spawn_hosted_child(&assembly, role_names::EXPLORER, &orchestrator).await?;
+        let handle = root_submitter(&assembly)?
+            .ok_or(TestError::Missing("durable agent job submitter"))?
+            .submit_child(&explorer, Some("look around"))
+            .await
+            .map_err(ctx("nested submission"))?;
+
+        let job = wait_for_terminal_job(&jobs, &handle.work_id).await?;
+        assert_eq!(job.input["root_session_id"], root.as_str());
+        assert_eq!(
+            job.input["recovery"]["snapshot"]["parent"],
+            orchestrator.as_str()
+        );
+        assert_eq!(
+            TranscriptStore::new(&transcripts)
+                .session_purpose(&explorer)
+                .map_err(ctx("child transcript purpose"))?,
+            Some(SessionPurpose::Internal)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_hosted_child_run_without_a_job_writes_an_internal_transcript() -> TestResult {
+        use harw_session_store::{SessionPurpose, TranscriptStore};
+
+        for (hosted, expected) in [(true, Some(SessionPurpose::Internal)), (false, None)] {
+            let fixture = build_fixture()?;
+            let transcripts = fixture._dir.path().join("transcripts");
+            let builder = if hosted {
+                hosted_builder(&fixture, &hosted_job_store(&fixture))
+            } else {
+                let (events, _event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+                fixture_builder(EntryKind::SessionHost, &fixture).session_events(events)
+            };
+            let state_store: Arc<dyn StateStore> = Arc::new(harw_core::TranscriptStateStore::new(
+                TranscriptStore::new(&transcripts),
+                |session| harw_types::ThreadRef::from_str(session.as_str()),
+            ));
+            let assembly = builder
+                .stores(RuntimeStores {
+                    state_store: Arc::clone(&state_store),
+                    job_store: None,
+                    approval_store: None,
+                })
+                .build()?;
+            let orchestrator = spawn_hosted_child(
+                &assembly,
+                role_names::CODING_ORCHESTRATOR,
+                assembly.root_session_id(),
+            )
+            .await?;
+            let explorer =
+                spawn_hosted_child(&assembly, role_names::EXPLORER, &orchestrator).await?;
+            assembly
+                .spawner()
+                .ok_or(TestError::Missing("managed child spawner"))?
+                .run_child_with_budget(
+                    &explorer,
+                    state_store.as_ref(),
+                    None,
+                    harw_core::TurnInput::user("look around"),
+                    harw_core::AgentBudget::default(),
+                )
+                .await
+                .map_err(ctx("direct child run"))?;
+
+            let disk = TranscriptStore::new(&transcripts);
+            assert!(
+                disk.transcript_path(&explorer)
+                    .map_err(ctx("child transcript path"))?
+                    .is_file()
+            );
+            assert_eq!(
+                disk.session_purpose(&explorer)
+                    .map_err(ctx("child transcript purpose"))?,
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_nested_job_left_by_a_restart_fails_with_a_readable_reason() -> TestResult {
+        use harw_job_core::{
+            Budget, Job, JobKind, JobOutcome, JobScope, JobState, RetryPolicy, StoredJob,
+        };
+
+        let fixture = build_fixture()?;
+        let jobs = hosted_job_store(&fixture);
+        let root = SessionId::new();
+        let work_id = harw_types::WorkId::new();
+        let first = hosted_builder(&fixture, &jobs)
+            .root_session_id(root.clone())
+            .build()?;
+        let orchestrator =
+            spawn_hosted_child(&first, role_names::CODING_ORCHESTRATOR, &root).await?;
+        let explorer = spawn_hosted_child(&first, role_names::EXPLORER, &orchestrator).await?;
+        let spawner = first
+            .spawner()
+            .ok_or(TestError::Missing("managed child spawner"))?;
+        let view = spawner
+            .child_recovery_view(&explorer)
+            .ok_or(TestError::Missing("child recovery view"))?;
+        // The process ends after the submission, before the child ran.
+        let now = jiff::Timestamp::now();
+        let delay = jiff::SignedDuration::from_secs(1);
+        jobs.admit(&StoredJob {
+            job: Job::new(
+                work_id.clone(),
+                JobKind::Custom("agent".to_owned()),
+                Budget::unbounded(),
+                RetryPolicy::try_new(3, delay, 2.0, delay).map_err(ctx("retry policy"))?,
+                now,
+            ),
+            scope: JobScope::new(
+                first.sandbox().workspace().tenant().clone(),
+                first.sandbox().workspace().workspace().clone(),
+                harw_types::ApprovalActor::Operator {
+                    id: "hosted-test".to_owned(),
+                },
+            ),
+            input: serde_json::json!({
+                "kind": "agent",
+                "child_id": explorer.as_str(),
+                "task": "look around",
+                "recovery": {
+                    "schema": "harw.agent-job.recovery/v1",
+                    "snapshot": view,
+                },
+                "root_session_id": root.as_str(),
+            }),
+            submitted_at: now,
+            not_before: now,
+            lease: None,
+            lease_epoch: 0,
+            completion: None,
+            cancellation: None,
+            revision: 0,
+            trace: None,
+        })
+        .map_err(ctx("admit nested job"))?;
+        spawner
+            .bind_child_job_owner(&explorer, &work_id)
+            .map_err(ctx("bind nested job"))?;
+        jobs.mark_ready(&work_id, now)
+            .map_err(ctx("ready nested job"))?;
+        drop(first);
+
+        let rebuilt = hosted_builder(&fixture, &jobs)
+            .root_session_id(root)
+            .build()?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            jobs.get(&work_id).map_err(ctx("gated job"))?.job.state,
+            JobState::Ready,
+            "nothing is claimed before the gate opens"
+        );
+        root_submitter(&rebuilt)?
+            .ok_or(TestError::Missing("durable agent job submitter"))?
+            .start_recovery();
+
+        let failed = wait_for_terminal_job(&jobs, &work_id).await?;
+        assert_eq!(failed.job.state, JobState::Failed);
+        let Some(JobOutcome::Failed { reason }) =
+            failed.completion.map(|completion| completion.outcome)
+        else {
+            return Err(TestError::Missing("failure reason of the nested job"));
+        };
+        assert!(
+            reason.contains("nested recovery is not enabled"),
+            "{reason}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_a_hosted_assembly_releases_spawner_and_submitter() -> TestResult {
+        let fixture = build_fixture()?;
+        let jobs = hosted_job_store(&fixture);
+        let assembly = hosted_builder(&fixture, &jobs).build()?;
+        let spawner = Arc::downgrade(
+            assembly
+                .spawner()
+                .ok_or(TestError::Missing("managed child spawner"))?,
+        );
+        let submitter = Arc::downgrade(
+            &root_submitter(&assembly)?.ok_or(TestError::Missing("agent job submitter"))?,
+        );
+        drop(assembly);
+        // The reaper still owns the spawner until its first poll.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while spawner.strong_count() > 0 || submitter.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(ctx("a background task keeps the dropped assembly alive"))?;
         Ok(())
     }
 
@@ -13050,6 +14302,166 @@ mod tests {
         Ok(())
     }
 
+    fn memory_request(input: &TurnInputContext) -> ContextReadRequest<'_> {
+        ContextReadRequest {
+            input,
+            outputs: None,
+            user_query: None,
+        }
+    }
+
+    #[test]
+    fn memory_revision_is_stable_until_delivered_content_changes() -> TestResult {
+        let (project_dir, _g, project, global) = two_scope_provider()?;
+        let index = Arc::new(
+            harw_memory::file_index::FileKnowledgeIndex::open(project_dir.path())
+                .map_err(ctx("open index"))?,
+        );
+        let provider = MemoryFactsContextProvider::new(
+            Some(project),
+            Some(Arc::clone(&global)),
+            Some(Arc::clone(&index)),
+        );
+        let input = TurnInputContext::default();
+        let request = memory_request(&input);
+
+        let probed = provider.context_revision(&request);
+        assert!(matches!(probed, ContextSourceRevision::Current(_)));
+        assert!(
+            global.usage("globale-regel").is_none(),
+            "die Revisionsprüfung darf keine Nutzung verbuchen"
+        );
+        let read = ready(provider.read_context(&request))?;
+        assert_eq!(read.revision, probed);
+        assert_eq!(read.fragments.len(), 1);
+        assert_eq!(
+            global.usage("globale-regel").map(|(count, _)| count),
+            Some(1)
+        );
+        // Die Nutzungsverbuchung selbst ist keine Inhaltsänderung.
+        assert_eq!(provider.context_revision(&request), probed);
+
+        global
+            .write(&memory_fact(
+                "globale-regel",
+                "GEÄNDERTE Regel",
+                harw_memory::FactType::Preference,
+                harw_memory::FactScope::Global,
+                0.9,
+            ))
+            .map_err(ctx("change fact"))?;
+        let changed = provider.context_revision(&request);
+        assert!(matches!(changed, ContextSourceRevision::Current(_)));
+        assert_ne!(changed, probed);
+
+        index
+            .upsert(harw_memory::file_index::extract_file_knowledge(
+                "src/a.rs",
+                "pub fn a() {}\n",
+                "2026-01-01T00:00:00Z",
+            ))
+            .map_err(ctx("index file"))?;
+        let with_file = provider.context_revision(&request);
+        assert!(matches!(with_file, ContextSourceRevision::Current(_)));
+        assert_ne!(with_file, changed);
+        Ok(())
+    }
+
+    #[test]
+    fn memory_revision_binds_query_and_projection() -> TestResult {
+        let (_p, _g, project, global) = two_scope_provider()?;
+        global
+            .write(&memory_fact(
+                "quartz-policy",
+                "Quartz is preferred for the test dependency",
+                harw_memory::FactType::Decision,
+                harw_memory::FactScope::Global,
+                0.9,
+            ))
+            .map_err(ctx("write fact"))?;
+        let provider = MemoryFactsContextProvider::new(Some(project), Some(global), None);
+        let input = TurnInputContext::default();
+        let plain = provider.context_revision(&memory_request(&input));
+        let queried = provider.context_revision(&ContextReadRequest {
+            user_query: Some("Explain quartz in the dependency"),
+            ..memory_request(&input)
+        });
+        assert_ne!(plain, queried);
+        let files = [ContextOutput::legacy("memory.files.known")];
+        let files_only = provider.context_revision(&ContextReadRequest {
+            outputs: Some(&files),
+            ..memory_request(&input)
+        });
+        assert_ne!(plain, files_only);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_memory_read_never_yields_a_reusable_revision() -> TestResult {
+        let (project_dir, global_dir, project, global) = two_scope_provider()?;
+        let provider = MemoryFactsContextProvider::new(Some(project), Some(global), None);
+        let input = TurnInputContext::default();
+        let request = memory_request(&input);
+        let intact = provider.context_revision(&request);
+
+        // Eine unlesbare Wurzel: die andere liefert weiter, aber unversioniert.
+        std::fs::remove_dir_all(project_dir.path().join("facts"))
+            .map_err(ctx("remove project facts"))?;
+        assert_eq!(
+            provider.context_revision(&request),
+            ContextSourceRevision::Unversioned
+        );
+        let partial = ready(provider.read_context(&request))?;
+        assert_eq!(partial.revision, ContextSourceRevision::Unversioned);
+        assert!(
+            partial
+                .fragments
+                .iter()
+                .any(|fragment| fragment.body.contains("GLOBAL-MARKER"))
+        );
+
+        std::fs::remove_dir_all(global_dir.path().join("facts"))
+            .map_err(ctx("remove global facts"))?;
+        assert_eq!(
+            provider.context_revision(&request),
+            ContextSourceRevision::Unavailable
+        );
+        let failed = ready(provider.read_context(&request))?;
+        assert_eq!(failed.revision, ContextSourceRevision::Unavailable);
+        assert!(failed.fragments.is_empty());
+        assert_ne!(failed.revision, intact);
+
+        // Eine lesbare, aber leere Quelle bleibt davon unterscheidbar.
+        let empty = MemoryFactsContextProvider::new(None, None, None);
+        assert!(matches!(
+            empty.context_revision(&request),
+            ContextSourceRevision::Current(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_file_index_withholds_the_memory_revision() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let index = Arc::new(
+            harw_memory::file_index::FileKnowledgeIndex::open(dir.path())
+                .map_err(ctx("open index"))?,
+        );
+        let provider = MemoryFactsContextProvider::new(None, None, Some(index));
+        let input = TurnInputContext::default();
+        let request = memory_request(&input);
+        assert!(matches!(
+            provider.context_revision(&request),
+            ContextSourceRevision::Current(_)
+        ));
+        std::fs::write(dir.path().join("files/index.json"), "{").map_err(ctx("damage index"))?;
+        assert_eq!(
+            provider.context_revision(&request),
+            ContextSourceRevision::Unavailable
+        );
+        Ok(())
+    }
+
     #[test]
     fn test_memory_provider_records_usage_and_decay_spares_delivered_facts() -> TestResult {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
@@ -13333,5 +14745,480 @@ mod tests {
         assert!(budget.take("abcdefgh")); // 2 Token
         assert!(!budget.take("a"));
         assert!(budget.exhausted());
+    }
+
+    // ── Projektgedächtnis: eine Auflösung je Montage ────────────────────────
+
+    use crate::project_memory::fixture::{Reads, World, files, part_root};
+
+    /// Builder eines Einstiegs ohne UIA in einem Ordner von `world`.
+    fn world_builder(world: &World, folder: &Path) -> RuntimeAssemblyBuilder {
+        builder_at(EntryKind::LocalEcho, &world.home, folder)
+    }
+
+    fn job_stores(jobs: &Arc<JobStore>) -> RuntimeStores {
+        RuntimeStores {
+            state_store: Arc::new(harw_core::InMemoryStateStore::new()),
+            job_store: Some(Arc::clone(jobs)),
+            approval_store: None,
+        }
+    }
+
+    fn part_name(context: &harw_home::ResolvedHomeContext) -> TestResult<String> {
+        let part = context.memory.part().ok_or(TestError::Missing("part"))?;
+        Ok(part.as_str().to_owned())
+    }
+
+    /// Schreibt Präferenzen in die Fakten des Profils.
+    fn seed_profile_facts(
+        world: &World,
+        origin: Option<harw_memory::OriginLabel>,
+        names: &[String],
+    ) -> TestResult {
+        let store = harw_memory::FactStore::open(
+            world.profile_dir().join("memories"),
+            harw_memory::FactScope::Global,
+        )
+        .map_err(ctx("open profile facts"))?;
+        let store = match origin {
+            Some(origin) => store.with_origin(origin),
+            None => store,
+        };
+        for name in names {
+            store
+                .write(&memory_fact(
+                    &name.to_lowercase(),
+                    name,
+                    harw_memory::FactType::Preference,
+                    harw_memory::FactScope::Global,
+                    0.9,
+                ))
+                .map_err(ctx("write profile fact"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_ordinary_project_keeps_its_folders_and_the_given_stores() -> TestResult {
+        let world = World::new()?;
+        let folder = world.folder("plain")?;
+        let jobs = Arc::new(JobStore::new(&world.home.join("elsewhere")));
+        let assembly = world_builder(&world, &folder)
+            .stores(job_stores(&jobs))
+            .build()?;
+
+        assert_eq!(
+            assembly.home_project(),
+            &ProjectHome::at(assembly.home_project_root())
+        );
+        assert_eq!(assembly.home_project().dir, folder.join(".harw"));
+        let given = assembly.job_store().ok_or(TestError::Missing("ledger"))?;
+        assert!(Arc::ptr_eq(given, &jobs));
+        let knowledge = assembly
+            .services()
+            .knowledge_store()
+            .ok_or(TestError::Missing("knowledge"))?;
+        assert_eq!(
+            knowledge.root(),
+            harw_home::knowledge_dir(&world.profile_dir())
+        );
+        assert!(!harw_home::project_parts_dir(&world.profile_dir()).exists());
+        Ok(())
+    }
+
+    /// Eine Kennung, die kein Transkript-Speicher annimmt, hält eine
+    /// gewöhnliche Montage nicht auf; ein isoliertes Projekt weist sie ab.
+    #[test]
+    fn an_id_without_a_transcript_path_only_stops_an_isolated_project() -> TestResult {
+        let world = World::new()?;
+        let odd = SessionId::from_str("team:one/two");
+        let plain = world.folder("plain")?;
+        let assembly = world_builder(&world, &plain)
+            .root_session_id(odd.clone())
+            .build()?;
+        assert_eq!(assembly.root_session_id(), &odd);
+
+        let garden = world.folder("garden")?;
+        world.isolate(&garden, Reads::default())?;
+        assert!(
+            world_builder(&world, &garden)
+                .root_session_id(odd)
+                .build()
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_isolated_project_replaces_foreign_stores_and_binds_the_session() -> TestResult {
+        let world = World::new()?;
+        let folder = world.folder("garden")?;
+        world.isolate(&folder, Reads::default())?;
+        seed_profile_facts(&world, None, &["PROFILE-MARKER".to_owned()])?;
+        let in_folder = files(&folder)?;
+        let memories = world.profile_dir().join("memories");
+        let in_profile = files(&memories)?;
+
+        let foreign = Arc::new(JobStore::new(&world.profile_dir()));
+        let facts = Arc::new(
+            harw_memory::FactStore::open(&memories, harw_memory::FactScope::Global)
+                .map_err(ctx("open profile facts"))?,
+        );
+        let tier = world.profile_dir().join("agents/uia/memory");
+        let tier_store: Arc<dyn Memory> = Arc::new(
+            harw_memory::FileMemoryStore::open(&tier).map_err(ctx("open profile tier"))?,
+        );
+        let in_tier = files(&tier)?;
+        let assembly = world_builder(&world, &folder)
+            .stores(job_stores(&foreign))
+            .fact_stores(None, Some(facts))
+            .memory(tier_store)
+            .build()?;
+
+        let part = part_root(&assembly.home_context)?;
+        assert_eq!(assembly.home_project().dir, part);
+        assert_eq!(files(&folder)?, in_folder);
+        let ledger = assembly.job_store().ok_or(TestError::Missing("ledger"))?;
+        assert_eq!(ledger.root().parent(), Some(part.as_path()));
+        assert!(assembly.memory().is_some());
+        assert!(part.join("tier").is_dir());
+        assert_eq!(files(&tier)?, in_tier);
+        let capture = assembly
+            .memory_capture
+            .as_ref()
+            .ok_or(TestError::Missing("capture"))?;
+        assert_eq!(capture.memories_root(), part.join("memories"));
+        assert_eq!(
+            crate::project_memory::session_binding(&world.sessions(), assembly.root_session_id()),
+            harw_home::SessionBinding::Part(
+                assembly
+                    .home_context
+                    .memory
+                    .part()
+                    .ok_or(TestError::Missing("part"))?
+                    .clone()
+            )
+        );
+        let context = registry_model_context(&assembly)?;
+        assert!(!context.iter().any(|text| text.contains("PROFILE-MARKER")));
+        assert_eq!(files(&memories)?, in_profile);
+        Ok(())
+    }
+
+    #[test]
+    fn an_isolated_project_refuses_foreign_plan_services() -> TestResult {
+        let world = World::new()?;
+        let folder = world.folder("garden")?;
+        world.isolate(&folder, Reads::default())?;
+        let plan = PlanServices {
+            plan: Arc::new(InMemoryPlanStore::new()),
+            goal: Arc::new(InMemoryGoalStore::new()),
+            findings: Arc::new(FindingStore::new(folder.join(".harw/plans"))),
+            plan_config: PlanToolConfig::enabled_defaults(),
+        };
+        let Err(error) = world_builder(&world, &folder).plan_services(plan).build() else {
+            return Err(TestError::Missing("refusal of foreign plan services"));
+        };
+        assert!(matches!(error, RuntimeError::Config { .. }), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_ordinary_session_is_not_opened_in_an_isolated_folder() -> TestResult {
+        use harw_session_store::{RecordKind, TranscriptRecord, TranscriptStore};
+
+        let world = World::new()?;
+        let (_, context) = world.isolated("garden", Reads::default())?;
+        let session = SessionId::from_str("ordinary");
+        TranscriptStore::new(&world.sessions())
+            .append(&TranscriptRecord::new(
+                session.clone(),
+                harw_types::ThreadRef::from_str("cli:test"),
+                0,
+                jiff::Timestamp::now(),
+                RecordKind::Lifecycle,
+                serde_json::json!({ "event": "opened" }),
+            ))
+            .map_err(ctx("append record"))?;
+
+        let Err(error) = world_builder(&world, &world.folder("garden")?)
+            .root_session_id(session)
+            .build()
+        else {
+            return Err(TestError::Missing("refusal of the ordinary session"));
+        };
+        assert!(!error.to_string().contains(&part_name(&context)?));
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_registry_leaves_the_session_without_project_memory() -> TestResult {
+        let world = World::new()?;
+        let folder = world.folder("plain")?;
+        world.damage_registry()?;
+        let assembly = world_builder(&world, &folder).build()?;
+
+        assert!(assembly.memory_capture.is_none());
+        assert!(assembly.feedback_tracker.is_none(), "no fact store is open");
+        assert!(assembly.services().knowledge_store().is_none());
+        assert!(assembly.plan_services().is_none());
+        let context = registry_model_context(&assembly)?;
+        assert!(
+            !context
+                .iter()
+                .any(|text| text.starts_with("memory.facts") || text.starts_with("memory.files"))
+        );
+        assert!(files(&folder)?.is_empty());
+        assert!(!folder.join(".harw").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_facts_are_capped_filtered_and_never_counted() -> TestResult {
+        let world = World::new()?;
+        let visible: Vec<String> = (0..10).map(|index| format!("SHARED-{index}")).collect();
+        seed_profile_facts(&world, Some(harw_memory::OriginLabel::General), &visible)?;
+        seed_profile_facts(&world, None, &["HIDDEN-MARKER".to_owned()])?;
+        let memories = world.profile_dir().join("memories");
+        let before = files(&memories)?;
+
+        let (record, context) = world.isolated(
+            "garden",
+            Reads {
+                general: true,
+                ..Reads::default()
+            },
+        )?;
+        let shared = crate::project_memory::SharedFactReader::open(&context)
+            .ok_or(TestError::Missing("shared facts"))?;
+        let provider = MemoryFactsContextProvider::new(None, None, None)
+            .with_shared_facts(Some(shared))
+            .with_home_context(Arc::clone(&context));
+        let text = turn_context_texts(&provider)?.join("\n");
+        let delivered = text
+            .lines()
+            .filter(|line| line.starts_with("- (shared, "))
+            .count();
+        assert_eq!(delivered, crate::project_memory::MAX_FOREIGN_HITS);
+        assert!(text.contains(SHARED_FACTS_OMITTED_LINE), "{text}");
+        assert!(!text.contains("HIDDEN-MARKER"), "{text}");
+        assert_eq!(files(&memories)?, before, "reading counts no usage");
+
+        world.withdraw_general(&record)?;
+        assert!(turn_context_texts(&provider)?.is_empty());
+        let input = TurnInputContext::default();
+        assert_eq!(
+            provider.context_revision(&memory_request(&input)),
+            ContextSourceRevision::Unavailable
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_hosted_composition_is_refused_in_an_isolated_project_without_a_write() -> TestResult {
+        let world = World::new()?;
+        let folder = world.folder("garden")?;
+        world.isolate(&folder, Reads::default())?;
+        let request = world.request(&folder, harw_home::SessionBinding::New)?;
+        let before = files(&world.home)?;
+        for (entry, isolated_context, hosted) in [
+            (EntryKind::OneShot, true, false),
+            (EntryKind::CompiledAgent, true, true),
+            (EntryKind::SessionHost, false, true),
+        ] {
+            let Err(error) =
+                open_assembly_home(&request, "default", entry, isolated_context, hosted)
+            else {
+                return Err(TestError::Missing("refusal of the hosted composition"));
+            };
+            assert!(matches!(error, RuntimeError::Config { .. }), "{error}");
+        }
+        assert_eq!(files(&world.home)?, before);
+
+        let context =
+            open_assembly_home(&request, "default", EntryKind::CompiledAgent, false, false)?;
+        assert!(part_root(&context)?.join("part.v1").is_file());
+
+        // Ein kompilierter Agent trägt ein gewöhnliches Projekt nicht ein.
+        let plain = world.folder("plain")?;
+        let request = world.request(&plain, harw_home::SessionBinding::New)?;
+        let context =
+            open_assembly_home(&request, "default", EntryKind::CompiledAgent, false, false)?;
+        assert!(context.memory.project().is_none());
+        assert!(plain.join(".harw/memories").is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn a_roster_entry_reaches_the_catalog_with_its_selection_data() -> TestResult {
+        use harw_registry_defaults::config_agents::AgentOrigin;
+
+        let (agents, definitions) = builtin()?;
+        let roster = harw_registry_defaults::AgentRoster::from_config(&definitions, &agents)
+            .map_err(ctx("roster"))?;
+        let executor = roster
+            .entry(role_names::EXECUTOR)
+            .ok_or(TestError::Missing("executor"))?;
+        let mut entry = executor.clone();
+        entry.origin = AgentOrigin::Owner;
+        entry.task_kinds = vec!["release".to_owned()];
+        entry.keywords = vec!["freigabe".to_owned()];
+        entry.generic = true;
+
+        let info = delegation_target_info(&entry);
+        assert_eq!(info.origin, harw_extension_api::TargetOrigin::Owner);
+        assert_eq!(info.task_kinds, ["release"]);
+        assert_eq!(info.keywords, ["freigabe"]);
+        assert!(info.generic);
+        assert_eq!(info.required_tools, ["shell.exec"]);
+        let permissions: std::collections::BTreeSet<_> =
+            executor.required_permissions.iter().collect();
+        assert!(!permissions.is_empty());
+        assert_eq!(info.required_permissions, permissions);
+        assert_eq!(
+            delegation_target_info(executor).origin,
+            harw_extension_api::TargetOrigin::BuiltIn
+        );
+        Ok(())
+    }
+
+    /// Innere Fabrik für [`PartBoundChildFactory`]: baut leere Registries und
+    /// zählt die Ankündigungen.
+    struct AnnouncedFactory {
+        ir: ExecutableAgentIr,
+        announced: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ChildRegistryFactory for AnnouncedFactory {
+        fn announce_child_session(&self, _role: &str, _child: &SessionId) {
+            self.announced
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn build_registry(
+            &self,
+            _role: &str,
+            _input: &harw_extension_api::SpawnInput,
+            _suggestions: Option<&harw_catalog::AgentSuggestions>,
+        ) -> Result<ExtensionRegistry, harw_extension_api::AgentSpawnError> {
+            Ok(ExtensionRegistry::builder().build())
+        }
+
+        fn model_for(
+            &self,
+            role: &str,
+        ) -> Result<Arc<dyn ModelProvider>, harw_extension_api::AgentSpawnError> {
+            Err(harw_extension_api::AgentSpawnError::new(format!(
+                "inner model of {role}"
+            )))
+        }
+
+        fn main_model_for_request(
+            &self,
+            request: harw_core::child_controller::ChildModelRequest<'_>,
+        ) -> Option<String> {
+            Some(format!("inner main model of {}", request.role))
+        }
+
+        fn executable_agent_ir(&self, _role: &str) -> Option<&ExecutableAgentIr> {
+            Some(&self.ir)
+        }
+    }
+
+    #[test]
+    fn a_child_of_an_isolated_project_is_bound_or_refused() -> TestResult {
+        let world = World::new()?;
+        let (record, context) = world.isolated("garden", Reads::default())?;
+        let (_, definitions) = builtin()?;
+        let ir = definitions
+            .get(role_names::EXPLORER)
+            .ok_or(TestError::Missing("explorer"))?
+            .clone();
+        let inner = Arc::new(AnnouncedFactory {
+            ir: ir.clone(),
+            announced: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let raw: Arc<dyn ChildRegistryFactory> = inner.clone();
+        let factory = PartBoundChildFactory::new(raw, Arc::clone(&context), world.sessions());
+        let role = role_names::EXPLORER;
+
+        let model = factory.model_for(role).err().map(|error| error.message);
+        assert_eq!(model, Some(format!("inner model of {role}")));
+        assert_eq!(
+            factory.main_model_for_request(harw_core::child_controller::ChildModelRequest {
+                role,
+                complexity: None,
+                parent_role: None,
+            }),
+            Some(format!("inner main model of {role}"))
+        );
+        assert_eq!(
+            factory
+                .executable_agent_ir(role)
+                .map(|found| found.id().to_string()),
+            Some(ir.id().to_string())
+        );
+
+        let input = harw_extension_api::SpawnInput {
+            parent_session_id: SessionId::new(),
+            handoff_call_id: harw_types::ToolCallId::new(),
+            instructions: None,
+            context: serde_json::json!({"task": "look around"}),
+            ceiling: None,
+        };
+        let child = SessionId::new();
+        factory.announce_child_session(role, &child);
+        assert!(factory.build_registry(role, &input, None).is_ok());
+        let binding = |child: &SessionId| {
+            crate::project_memory::session_binding(&world.sessions(), child)
+        };
+        assert!(matches!(
+            binding(&child),
+            harw_home::SessionBinding::Part(_)
+        ));
+
+        world.delete(&record)?;
+        let late = SessionId::new();
+        factory.announce_child_session(role, &late);
+        let Err(error) = factory.build_registry_with_capabilities(role, &input, None) else {
+            return Err(TestError::Missing("refusal of the unbound child"));
+        };
+        assert!(!error.message.contains(&part_name(&context)?));
+        assert!(!matches!(
+            binding(&late),
+            harw_home::SessionBinding::Part(_)
+        ));
+        assert_eq!(
+            inner.announced.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "every announcement reaches the inner factory"
+        );
+        Ok(())
+    }
+
+    /// Die Definition der Wurzel ist beim Spawner hinterlegt: nur deklarierte
+    /// Worker sind Ziele, und `executor` passt allein durch das weitergegebene
+    /// `shell.exec`.
+    #[tokio::test]
+    async fn an_explicit_orchestrator_root_brings_its_own_delegation_contract() -> TestResult {
+        use harw_extension_api::AgentSpawner;
+
+        let fixture = build_fixture()?;
+        let (events, _event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+        let mut builder = fixture_builder(EntryKind::OneShot, &fixture).session_events(events);
+        builder.spec.active_agent = Some(role_names::CODING_ORCHESTRATOR.to_owned());
+        let assembly = builder.build()?;
+        let targets = assembly
+            .spawner()
+            .ok_or(TestError::Missing("managed child spawner"))?
+            .delegation_targets(assembly.root_session_id(), false)
+            .map_err(ctx("delegation targets"))?;
+        let names = targets.names();
+        assert!(names.iter().any(|name| name == role_names::EXECUTOR));
+        assert!(names.iter().any(|name| name == role_names::EXPLORER));
+        let undeclared = role_names::MEMORY_STEWARD;
+        assert!(!names.iter().any(|name| name == undeclared));
+        assert!(!targets.unsuitable.iter().any(|target| target.name == undeclared));
+        Ok(())
     }
 }

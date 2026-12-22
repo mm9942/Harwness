@@ -5,8 +5,10 @@
 Harw-DoD monitors host activity around agent operations, including process
 starts, network connections, configured integrity watches, authentication
 and resource pressure. Independent Linux operators can provision a separate
-path for a timed Freeze and optional early Thaw. Ordinary installation
-leaves that path off.
+path for a timed Freeze and optional early Thaw. Requests to isolate a
+target's network, lift that isolation or end all of its processes exist
+behind further opt-ins. Ordinary installation leaves every one of these
+paths off.
 
 The suite uses its own Makefile, service accounts and system directories.
 Its crates live under `harw-dod/` in the root Cargo workspace. The ordinary
@@ -330,7 +332,9 @@ files that harw cannot change:
   actions, scope prefixes and additional deny rules. The built-in deny
   rules still apply. The Warden loads policy at service startup.
 - `/etc/harw-dod/escalator.toml` sets the independent reviewer and service
-  identities, exact target, evidence spool group and early-Thaw opt-in.
+  identities, exact target, evidence spool group and one opt-in each for
+  early Thaw, network isolation, its lift and ending processes. All four
+  default to off.
   Each pending review rechecks the applicable policy and original requester.
 
 ### Owner settings and activation
@@ -361,6 +365,17 @@ See the [local owner prerequisites](../planning/dod-onion-terminal/07-dod-watch-
 - `[dod.approve] tui_tty` is a parsed preference. It does not create an
   approval requester or give a TUI, model or assistant control over a
   Warden action. The supported approval helper uses a separate login.
+
+#### Hand existing dispatcher state to the Owner service
+
+This step is optional and explicit. The daemon, `--prepare`, `--apply` and
+`--rollback` never start it. Stop the gateway and `harw-dod-owner.service`, run
+`provision-owner-profile.py --dod-handoff --manifest PATH` for a preview, then
+repeat with `--confirm-digest DIGEST`. If a confirmed run is interrupted,
+repeat the same command before restarting either service. Once either owner has
+gone on, the rerun can be refused with `installed DoD owner already has its own
+state`, and the legacy source stays unmarked. The full procedure is in the
+[Owner profile guide](phone-owner-profile.md#hand-over-existing-dodwatch-state-optional).
 
 ### Independent approval of a timed freeze
 
@@ -433,15 +448,86 @@ checks the original hold. Otherwise leave the Warden timer to release it.
 A repeat of the same invocation retrieves a retained receipt when
 available. An unresolved receipt means the effect is uncertain. Check
 the existing receipt and the cgroup state before considering any new
-request. The packaged helper accepts the spool ID and optional `--thaw`.
+request. The packaged helper accepts the spool ID and at most one of
+`--thaw`, `--isolate-network`, `--lift-isolation` and `--kill-process-tree`.
 
 The Escalator publishes bounded outcome history in
 `/run/harw-escalator/audit/outcomes.json` for `harw-dod-readers`.
 The active journal owner checks exact Warden receipts between approvals
 and refreshes the projection while idle. Consult [the readback guide](dod-observations.md)
 for independent expiry and unknown fields. Android **Decisions** shows
-recorded history. The installed helper has no network isolation, lift or
-kill requester. The shipped Warden unit also lacks `CAP_NET_ADMIN`.
+recorded history. Once the history contains a network or process request,
+the projection uses a newer version. Older clients reject that report and
+show the audit as unverifiable. A history of Freeze and Thaw stays readable.
+
+### Isolating, releasing or stopping a target
+
+The same helper can request three further actions for the configured
+cgroup. All of them are off after installation. Only the enrolled human
+approver can request them in an independent terminal. No assistant, client,
+model or triage verdict can create, prefill or approve a request.
+
+| Request | Effect | Undo |
+|---|---|---|
+| `harw-dod-approve <spool-id> --isolate-network` | Cuts inbound and outbound traffic. Open connections are lost. There is no timer | `--lift-isolation` with the same spool ID |
+| `harw-dod-approve <spool-id> --lift-isolation` | Removes the isolation that the same requester approved for this spool ID | A new isolation from a new finding |
+| `harw-dod-approve <spool-id> --kill-process-tree` | Ends every process in the cgroup and below it. Unsaved work is lost | None |
+
+Root has to opt in twice, and for the network also a third time:
+
+1. In `/etc/harw-dod/escalator.toml` set `allow_network_isolation = true`
+   together with `allow_isolation_lift = true`, or
+   `allow_process_tree_kill = true`. The Escalator refuses a policy that
+   allows isolation without its lift.
+2. In `/etc/harw-dod/warden.toml` add `isolate-network` together with
+   `lift-isolation`, or `kill-process-tree`, to `allowed_actions`. The
+   Warden's default allows Freeze and Thaw only.
+3. For the network actions also give the Warden `CAP_NET_ADMIN` through a
+   `harw-warden.service.d/isolation.conf` drop-in. The shipped unit still
+   lacks this capability. The repository file
+   `harw-dod/packaging/warden-isolation.example.conf` shows the lines. It
+   is documentation only and is never installed or activated.
+
+Removing an opt-in withdraws a pending request, also after the prompts.
+
+The helper shows the exact cgroup, its kernel ID, the consequence and
+whether it can be undone. It asks for the short proposal digest as usual.
+Isolation and ending processes then ask for a second, separate phrase
+that names the kernel ID. Only this typed phrase becomes the signed
+irreversible acknowledgement. A mismatch cancels the request. Afterwards
+each action needs its own Polkit administrator authentication.
+
+A request starts only from a finding that is less than five minutes old,
+directly observed and of severity `critical`. **No shipped rule reports
+`critical` today, so isolation and process requests are refused until a
+rule does.** The escalation stage is never lowered to make them pass.
+Another active timed hold on the same cgroup from a different finding also
+refuses the request.
+
+Only one isolation per target can be outstanding. Its approval record is
+kept until a lift is recorded, regardless of age. A lift also works after the
+cgroup itself is gone and then removes only the remaining rules. It is
+refused while another cgroup occupies the same path, for example after a
+service restart or a reboot.
+
+In that case the approval record of the old kernel ID stays, and it keeps
+one of the 256 retained isolation slots. Any native rules that remain for the
+old kernel ID do not affect the new cgroup. They make a new isolation at the
+same path fail, however, because the Warden names its rules after the path.
+Stop the replacing unit until the path is empty and request
+`--lift-isolation` with the original spool ID. This also closes the record
+when the rules are already gone. If the path cannot be emptied, check for
+rules of the old kernel ID on the host and remove them there. The record
+stays until a lift succeeds.
+
+An outcome is reported as observed only from evidence: the Warden's own
+rule readback for the network, or an empty or removed cgroup directly after
+the Warden's reply for ended processes. Otherwise the receipt says that the
+Warden recorded the execution, or that the outcome is unresolved. An
+unresolved request is never sent again. Release an unresolved isolation with
+`--lift-isolation`. A lift that verifiably did nothing can be requested
+again with a new proposal and authorization. An unresolved lift cannot. In
+that case check the Warden's ledger and the native rules on the host.
 
 ### Component availability
 
@@ -449,7 +535,7 @@ kill requester. The shipped Warden unit also lacks `CAP_NET_ADMIN`.
 |---|---|
 | `[dod.triage]`, `harw dod model`, dispatch and `[dod.watch]` | Local gateway path with explicit owner and model selection |
 | `harw dod verdicts` | Read-only access to retained verdicts |
-| Independent Escalator, `harw-dod-approve` and Polkit | Opt-in timed Freeze and separately enabled early Thaw |
+| Independent Escalator, `harw-dod-approve` and Polkit | Opt-in timed Freeze. Separately enabled early Thaw, network isolation, its lift and ending processes |
 | `warden.toml`, Warden deny rules and network backend | Implemented in source. Installed kernel acceptance remains open |
 | `harw dod status`, `sensors`, `warden status` and `inbox` | Read-only views. Inbox uses the local gateway and separate grants |
 | `harw dod assistant` | Optional owner-scoped observation and isolated analysis on supported builds |
@@ -626,10 +712,10 @@ protected Sentinel state directory.
   afterwards, so every thread that parses probe messages runs inside the
   sandbox. A probe that connects in between waits in the socket backlog.
 - *Undecodable probe messages.* A message from an admitted probe that is
-  not a valid event or exceeds the receive buffer is discarded and counted:
-  once per poll cycle the sentinel logs one `warn` line with the count
-  (never the payload) and reports the total as the meta-metric
-  `sensor_parse_errors_total` (expected: `0`).
+  not a valid event or exceeds the receive buffer is discarded and counted.
+  The sentinel logs the first occurrence, then a count at most once an hour,
+  then the recovery (never the payload). Every poll cycle with such messages
+  updates the meta-metric `sensor_parse_errors_total` (expected: `0`).
 
 **Non-Linux builds.** The sentinel's IPC path and Landlock are Linux-only;
 on other Unix targets the binary still compiles and runs without them
@@ -646,6 +732,83 @@ compiler for the target (`CC_x86_64_unknown_freebsd`). Non-Unix targets
 (Windows) are out of scope: workspace crates the sentinel depends on
 (`harw-fsutil`, `harw-home`, the spool in `harw-dod-sentinel`) are
 Unix-only.
+
+### Logging and disk use
+
+At the shipped level `--log info` the DoD services write to the journal:
+
+- their start and configuration lines
+- per rule and severity the first finding, then a count at most once an hour
+- a repeated failure as its first occurrence, then a count at most once an
+  hour, then the recovery. This covers the Sentinel, the Warden, the
+  Escalator and the probes. Some conditions have no recovery line, for
+  example refused peers of the Warden's socket
+- the lines of each approved Warden action
+- one statistics line per hour from the audit netlink probe (opt-in)
+
+The lines name rules, reasons and counts, never the observed paths,
+destinations or command lines. Every reported finding is in
+`findings.jsonl`, and all counts are in the telemetry and in `health.json`.
+A quiet journal is not a sign of missing findings. Use `--log debug` only
+for a short diagnosis: it writes several lines per poll cycle and event.
+
+The larger files the services write themselves have these limits:
+
+| File | Limit |
+|---|---|
+| telemetry | 10 MiB active plus 20 rotated files (`--telemetry-max-files`), about 210 MiB; never more than 256 MiB in total, whatever the flag |
+| findings export | 16 MiB for the active file and each kept one: 32 MiB as shipped, at most 64 kept files (`--findings-export-keep`) |
+| `health.json` | one file, replaced every poll cycle |
+| dedup state | 4096 keys, at most 2 MiB |
+| listener history | at most 1 MiB |
+| `spool` | 14 days and 1 GiB, applied at most once a minute; at most 65,536 records of 64 KiB (4 GiB) if deletion fails |
+| `escalator-spool` (opt-in) | the same limits as `spool`, in addition to it |
+| Warden action ledger | no size limit. It grows with each action; its hash chain is checked at every start, so never truncate or rotate it by hand |
+
+**Journal limit per service.** Every shipped `.service` file sets
+`LogRateLimitIntervalSec=600` and `LogRateLimitBurst=300`: journald drops
+what a service writes beyond 300 lines in 10 minutes and notes how many
+lines it dropped. To change the limit, run
+`sudo systemctl edit harw-sentinel.service` and add:
+
+```ini
+[Service]
+LogRateLimitIntervalSec=600
+LogRateLimitBurst=1000
+```
+
+This limit bounds the journal. Do not rely on it for `/var/log/syslog`: a
+syslog daemon may receive the messages before the limit applies, so that
+file needs its own limit.
+
+**Limit the system log.** For the journal, create
+`/etc/systemd/journald.conf.d/size.conf` and restart `systemd-journald`:
+
+```ini
+[Journal]
+SystemMaxUse=1G
+```
+
+For rsyslog, replace the stock line that writes `/var/log/syslog` with an
+output channel that rotates by size (943718400 bytes are 900 MiB):
+
+```text
+$outchannel syslog_cap,/var/log/syslog,943718400,/usr/local/sbin/rotate-syslog
+*.*;auth,authpriv.none :omfile:$syslog_cap
+```
+
+`/usr/local/sbin/rotate-syslog` must be executable for the rsyslog account,
+which also needs write access to `/var/log`:
+
+```sh
+#!/bin/sh
+mv -f /var/log/syslog /var/log/syslog.1
+```
+
+The active file and one archive then stay below 2 GB together. Remove
+`/var/log/syslog` from the logrotate configuration, so that only one of the
+two rotates it. logrotate alone is not enough: it checks the size only when
+it runs, and a flood can fill the disk in between.
 
 ### Sentinel flags added by PL-100 Phase 0
 
@@ -943,8 +1106,9 @@ Escalator, and the Warden out of one another's cgroups.
    path is normally `harwfixture.slice/harw-dod-fixture.service`.
    Confirm it against the cgroup path returned by systemd. Enroll only
    the dedicated approver in `harw-dod-approvers` and start a fresh
-   login so the group applies. Leave `allow_early_thaw` at its default
-   `false` for the first run.
+   login so the group applies. Leave `allow_early_thaw`,
+   `allow_network_isolation`, `allow_isolation_lift` and
+   `allow_process_tree_kill` at their default `false` for the first run.
 
 2. Set the Warden's `schema = 1` and `escalator_user = "harw-escalator"`
    in its root-owned policy. Use only the fixture cgroup path as
@@ -1020,17 +1184,20 @@ Escalator, and the Warden out of one another's cgroups.
    sudo systemctl start harw-escalator.socket
    sudo systemctl is-active harw-warden.socket harw-escalator.socket
    sudo install -o root -g root -m 0644 /dev/null "$fixture_dir/go"
-   sudo journalctl -u harw-sentinel.service -b -g 'Escalator evidence receipt committed'
+   sudo ls -1 /var/lib/harw-dod/escalator-spool | tail -n 3
+   sudo tail -n 5 /var/lib/harw-dod/export/findings.jsonl
    ```
 
    A sleeping process checks journal and freezer integration only. Use a
    synthetic heartbeat target and a separate control for independent
    progress measurements in [AC-18](../planning/pr180-persistent-uia/vm-walkthrough.md).
 
-   Match the Sentinel journal's `finding_id`, `record_digest` and
-   `spool_id` to the fixture's fresh finding. If no qualifying receipt
-   appears, check the selected profile, the exec probe and the dedicated
-   spool before proceeding. Use the existing emitted spool ID.
+   Find the fixture's fresh finding (`rule_id` `exec-writable-path`) in the
+   export lines. A spool file name without `.json` is the spool ID,
+   `<20-digit sequence>-<digest>`. Its digest must equal the `record_digest`
+   of that export line, both written as 64 lowercase hexadecimal characters.
+   If no record matches, check the selected profile, the exec probe and the
+   dedicated spool before proceeding. Use the existing spool ID.
 
 6. From the separate approver login, start a review for that spool ID
    once and cancel at the confirmation prompt. Verify the fixture remains
@@ -1100,6 +1267,11 @@ effects and recovery have been recorded. Restore the disposable snapshot.
 - **Observation is the default.** The Escalator and Warden require
   separate Linux provisioning. Watch and triage settings affect the
   local advisory path. The TUI preference grants no enforcement authority.
+- **Network and process requests are off and not yet accepted.** They exist
+  in source behind the opt-ins described in
+  [Isolating, releasing or stopping a target](#isolating-releasing-or-stopping-a-target).
+  No shipped rule reports the required `critical` severity. An independent
+  security review and an installed exercise are still open.
 - **Binary integration boundary.** Both observation units pass the
   configuration explicitly: `harw-sentinel --config
   /etc/harw-dod/config.toml --home /var/lib/harw-dod --socket
@@ -1133,7 +1305,7 @@ system unit (Crypto Masterplan v2 §22, H10); there is no second copy under
 |---|---|
 | `deploy/systemd/harw-dod.target`, `harw-sentinel.service`, `harw-probe-bpf.service`, `harw-probe-fs.service`, `harw-warden.service`, `harw-warden.socket`, `harw-escalator.service`, `harw-escalator.socket` | DoD (installed by `make -C harw-dod install`) |
 | `deploy/systemd/harw-infra.target`, `harw-control.{socket,service}`, `harw-auth-hub.{socket,service}`, `harw-netsec.{socket,service}`, `harw-security-hub.{socket,service}` | infrastructure daemons (not installed by the DoD package) |
-| `deploy/polkit/org.harw.dod.policy` | independent Freeze and early-Thaw administrator authorization |
+| `deploy/polkit/org.harw.dod.policy` | independent administrator authorization, one action each for Freeze, early Thaw, network isolation, its lift and ending processes |
 | `deploy/sysusers.d/harw.conf` | all system accounts and groups |
 | `deploy/tmpfiles.d/harw.conf` | `/run/harw`, `/run/harw/infra`, DoD state/log directories, the sentinel export directory |
 

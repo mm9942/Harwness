@@ -29,6 +29,7 @@ use crate::{ListenerError, box_response, status};
 
 mod attempt_child_info;
 mod child_info;
+mod intake_limits;
 mod memory;
 pub use memory::InternalMemoryHandler;
 mod peer_work;
@@ -45,6 +46,7 @@ pub use child_info::{
     InternalPeerAdmission, InternalSealedChildInfoHandler, SealedChildInfoIntakeOutcome,
     SealedChildInfoReceiptOutcome,
 };
+use intake_limits::IntakeLimits;
 pub use rollover::{
     InternalCandidateOwner, InternalCandidateRoute, InternalCommitRequest,
     InternalStageObservation, InternalStageRequest,
@@ -78,6 +80,7 @@ pub struct InternalProbeIntake {
     peers: Arc<PeerPolicy>,
     transport: NodeTransportServer,
     attempts: Arc<Attempts>,
+    intake_limits: Arc<IntakeLimits>,
     peer_work: Option<Arc<dyn InternalPeerWorkHandler>>,
     memory: Option<Arc<dyn InternalMemoryHandler>>,
     #[cfg(feature = "onion-child-info-broker")]
@@ -160,6 +163,7 @@ impl InternalProbeIntake {
             }),
             transport,
             attempts,
+            intake_limits: Arc::default(),
             peer_work: None,
             memory: None,
             #[cfg(feature = "onion-child-info-broker")]
@@ -300,6 +304,7 @@ impl InternalProbeIntake {
             child_info: route.is_none().then(|| {
                 child_info::Service::new(
                     self.attempts.clone(),
+                    self.intake_limits.clone(),
                     publication.clone(),
                     draining.clone(),
                     self.local_node_id().clone(),
@@ -309,6 +314,8 @@ impl InternalProbeIntake {
             #[cfg(feature = "onion-child-info-broker")]
             child_info_broker: (route.is_none() && !self.child_info_broker.is_empty())
                 .then(|| child_info_broker::Connection::new(self.child_info_broker.clone())),
+            #[cfg(feature = "onion-child-info-broker")]
+            intake_limits: self.intake_limits.clone(),
             rollover: route
                 .map(|route| rollover::CandidateService::new(route, publication.clone())),
         };
@@ -338,6 +345,8 @@ struct Probe {
     memory: Option<memory::Connection>,
     #[cfg(feature = "onion-child-info-broker")]
     child_info_broker: Option<child_info_broker::Connection>,
+    #[cfg(feature = "onion-child-info-broker")]
+    intake_limits: Arc<IntakeLimits>,
     rollover: Option<rollover::CandidateService>,
 }
 
@@ -424,6 +433,22 @@ impl Probe {
                 route.negotiate_runtime(admission, &request, &mut response);
             }
             return response;
+        }
+        // The sender probes before it marks its frame as possibly sent. A
+        // refusal here leaves that frame ready for a later attempt, while any
+        // refusal after the POST would leave it uncertain for good.
+        let exhausted = match (&self.child_info, child_admission.as_ref()) {
+            (Some(route), Some(admission)) => !route.intake_ready(admission),
+            _ => false,
+        };
+        #[cfg(feature = "onion-child-info-broker")]
+        let exhausted = exhausted
+            || self
+                .child_info_broker
+                .as_ref()
+                .is_some_and(|broker| broker.intake_exhausted(self, &request));
+        if exhausted {
+            return box_response(status(StatusCode::TOO_MANY_REQUESTS, ""));
         }
         #[cfg(feature = "onion-child-info-broker")]
         if let Some(broker) = &self.child_info_broker {

@@ -3,17 +3,28 @@
 use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::time::Instant;
 
 use harw_dod_sentinel::spool::SpoolId;
-use harw_dod_warden_proto::{AuthorizationBody, TimedFreezeStatus};
+use harw_dod_warden_proto::{AuthorizationBody, CgroupTarget, TimedFreezeStatus};
 use harw_types::ContentDigest;
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use self::log_gate::{LogGate, LogStep};
 use crate::wire::{Action, Outcome, Proposal};
 use harw_dod_warden_proto::{WardenAction, thaw_binding};
 
+#[allow(
+    dead_code,
+    reason = "shared with harw-sentinel; not every binary uses every method"
+)]
+#[path = "../../harw-sentinel/src/log_gate.rs"]
+pub(super) mod log_gate;
+
 const MAX_APPROVALS: usize = 256;
+/// Every action has its own quota of retained approvals.
+const ACTIONS: usize = 5;
 const MAX_BYTES: u64 = 8192;
 const RETENTION_SECS: i64 = 900;
 const UNCERTAIN_RETENTION_SECS: i64 = 86400;
@@ -61,6 +72,40 @@ impl Entry {
                 Outcome::ObservedFrozen | Outcome::RecordedExecution
             )
     }
+
+    /// Whether this isolation request may have cut the network. An unknown or
+    /// failed outcome counts, only a proven absence of any effect does not.
+    pub(super) fn may_have_isolated(&self) -> bool {
+        self.proposal.action == Action::IsolateNetwork
+            && self.submission_started
+            && !matches!(self.outcome, Outcome::Denied | Outcome::NoEffect)
+    }
+}
+
+/// The action whose journal entry a derived request refers to.
+fn source_action(action: Action) -> Option<Action> {
+    match action {
+        Action::Thaw => Some(Action::Freeze),
+        Action::LiftIsolation => Some(Action::IsolateNetwork),
+        Action::Freeze | Action::IsolateNetwork | Action::KillProcessTree => None,
+    }
+}
+
+/// An isolation has no timer. It ends only with a recorded lift.
+fn isolation_unlifted(
+    digest: ContentDigest,
+    entry: &Entry,
+    entries: &[(JournalKey, Entry)],
+) -> bool {
+    entry.may_have_isolated()
+        && !entries.iter().any(|(key, row)| {
+            key.digest == digest
+                && key.action == Action::LiftIsolation
+                && matches!(
+                    row.outcome,
+                    Outcome::ObservedIsolationLifted | Outcome::RecordedExecution
+                )
+        })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,6 +134,8 @@ enum RetirementWire {
 pub(super) struct Journal {
     directory: File,
     audit_pending: Cell<bool>,
+    /// Limits the lines about a failing audit export, never its retries.
+    audit_log: Cell<LogGate>,
 }
 
 impl Journal {
@@ -96,21 +143,37 @@ impl Journal {
         Self {
             directory,
             audit_pending: Cell::new(true),
+            audit_log: Cell::new(LogGate::new()),
         }
     }
 
     pub(super) fn publish_audit(&self, publisher: &mut harw_escalator_audit::AuditPublisher<'_>) {
         if self.audit_pending.get() {
-            if self
+            let exported = self
                 .directory
                 .sync_all()
                 .and_then(|()| publisher.publish_current())
-                .is_ok()
-            {
+                .is_ok();
+            let mut log = self.audit_log.take();
+            if exported {
                 self.audit_pending.set(false);
+                if let Some(unlogged) = log.recovered() {
+                    eprintln!(
+                        "harw-escalator: outcome audit export available again ({unlogged} failures not logged)"
+                    );
+                }
             } else {
-                eprintln!("harw-escalator: outcome audit export unavailable");
+                match log.hit(Instant::now()) {
+                    LogStep::First => {
+                        eprintln!("harw-escalator: outcome audit export unavailable");
+                    }
+                    LogStep::Repeat(failures) => eprintln!(
+                        "harw-escalator: outcome audit export unavailable ({failures} failures since the last line)"
+                    ),
+                    LogStep::Quiet => {}
+                }
             }
+            self.audit_log.set(log);
         }
     }
 
@@ -140,14 +203,39 @@ impl Journal {
                 || entry.authorization.target.path.as_str() != entry.proposal.cgroup
                 || entry.authorization.action.cgroup() != &entry.authorization.target.path
                 || entry.proposal.action != key.action
+                || entry.authorization.irreversible_ack
+                    != entry.authorization.action.requires_irreversible_ack()
                 || !matches!(
                     (
                         key.action,
                         &entry.authorization.action,
-                        &entry.proposal.original
+                        &entry.proposal.original,
+                        &entry.proposal.original_isolation
                     ),
-                    (Action::Freeze, WardenAction::FreezeCgroup { .. }, None)
-                        | (Action::Thaw, WardenAction::ThawCgroup { .. }, Some(_))
+                    (
+                        Action::Freeze,
+                        WardenAction::FreezeCgroup { .. },
+                        None,
+                        None
+                    ) | (Action::Thaw, WardenAction::ThawCgroup { .. }, Some(_), None)
+                        | (
+                            Action::IsolateNetwork,
+                            WardenAction::IsolateNetwork { .. },
+                            None,
+                            None
+                        )
+                        | (
+                            Action::LiftIsolation,
+                            WardenAction::LiftIsolation { .. },
+                            None,
+                            Some(_)
+                        )
+                        | (
+                            Action::KillProcessTree,
+                            WardenAction::KillProcessTree { .. },
+                            None,
+                            None
+                        )
                 )
         }) {
             return Err(invalid());
@@ -159,24 +247,30 @@ impl Journal {
     pub(super) fn entries(&self) -> io::Result<Vec<(JournalKey, Entry)>> {
         let mut entries = Vec::new();
         for (index, item) in Dir::read_from(&self.directory)?.enumerate() {
-            if index > MAX_APPROVALS * 4 + 8 {
+            if index > MAX_APPROVALS * ACTIONS * 2 + 8 {
                 return Err(invalid());
             }
             let item = item?;
             let name = item.file_name().to_str().map_err(|_| invalid())?;
-            let Some(digest) = name.strip_suffix(".approval") else {
+            let Some(stem) = name.strip_suffix(".approval") else {
                 // Do not admit further enforcement over pre-release two-file journals.
                 if name.ends_with(".intent") || name.ends_with(".outcome") {
                     return Err(invalid());
                 }
                 continue;
             };
-            if entries.len() == MAX_APPROVALS * 2 {
+            if entries.len() == MAX_APPROVALS * ACTIONS {
                 return Err(invalid());
             }
-            let (digest, action) = digest
-                .strip_suffix(".thaw")
-                .map_or((digest, Action::Freeze), |digest| (digest, Action::Thaw));
+            let (digest, action) = [
+                Action::Thaw,
+                Action::IsolateNetwork,
+                Action::LiftIsolation,
+                Action::KillProcessTree,
+            ]
+            .into_iter()
+            .find_map(|action| Some((stem.strip_suffix(name_suffix(action))?, action)))
+            .unwrap_or((stem, Action::Freeze));
             let key = JournalKey {
                 digest: digest.parse().map_err(|_| invalid())?,
                 action,
@@ -187,13 +281,39 @@ impl Journal {
         Ok(entries)
     }
 
+    /// Whether an earlier request may still isolate this exact cgroup.
+    pub(super) fn isolation_outstanding(&self, target: &CgroupTarget) -> io::Result<bool> {
+        let entries = self.entries()?;
+        Ok(entries.iter().any(|(key, entry)| {
+            let isolated = &entry.authorization.target;
+            isolated.path == target.path
+                && isolated.kernel_id == target.kernel_id
+                && isolation_unlifted(key.digest, entry, &entries)
+        }))
+    }
+
+    /// Whether an active timed Freeze of the same cgroup came from another
+    /// observation. The Warden refuses a target that differs from its hold.
+    pub(super) fn conflicting_hold(&self, target: &CgroupTarget) -> io::Result<bool> {
+        Ok(self.entries()?.iter().any(|(_, entry)| {
+            let held = &entry.authorization.target;
+            entry.holds_original()
+                && held.path == target.path
+                && held.kernel_id == target.kernel_id
+                && held != target
+        }))
+    }
+
     pub(super) fn prepare(&self, now: i64, observed_at: i64, action: Action) -> io::Result<bool> {
         let entries = self.entries()?;
         let mut retirement = self.retirement()?;
         let older_than = now.saturating_sub(RETENTION_SECS);
         let uncertain_until = now.saturating_sub(UNCERTAIN_RETENTION_SECS);
-        let expired = |entry: &Entry| {
-            if entry.outcome == Outcome::Unresolved {
+        let expired = |key: &JournalKey, entry: &Entry| {
+            if isolation_unlifted(key.digest, entry, &entries) {
+                // The original approval is the only way to a matching lift.
+                false
+            } else if entry.outcome == Outcome::Unresolved {
                 entry.authorization.expires_at.as_second() < uncertain_until
             } else {
                 entry.authorization.target.first_seen.as_second() < older_than
@@ -203,13 +323,14 @@ impl Journal {
         let mut retire: Vec<_> = entries
             .iter()
             .filter(|(key, entry)| {
-                expired(entry)
-                    && (key.action.is_freeze()
-                        || !entries.iter().any(|(original, row)| {
+                expired(key, entry)
+                    && source_action(key.action).is_none_or(|source| {
+                        !entries.iter().any(|(original, row)| {
                             original.digest == key.digest
-                                && original.action.is_freeze()
-                                && !expired(row)
-                        }))
+                                && original.action == source
+                                && !expired(original, row)
+                        })
+                    })
             })
             .collect();
         if !retire.is_empty() {
@@ -241,6 +362,9 @@ impl Journal {
             // Write the replay fence before pruning. A later clock rollback
             // cannot re-admit a previously retired source observation.
             self.write(FLOOR, &retirement, false)?;
+            // Remove a source before its derived entry. A crash in between
+            // must not leave an isolation without its recorded lift.
+            retire.sort_by_key(|(key, _)| source_action(key.action).is_some());
         }
         for (digest, _) in &retire {
             unlinkat(&self.directory, entry_name(*digest), AtFlags::empty())?;
@@ -257,7 +381,7 @@ impl Journal {
                 .filter(|(key, _)| key.action == action)
                 .count();
         Ok(
-            (!action.is_freeze() || observed_at > retirement.observed_through)
+            (source_action(action).is_some() || observed_at > retirement.observed_through)
                 && count < MAX_APPROVALS,
         )
     }
@@ -294,12 +418,20 @@ impl Journal {
         }))
     }
 
-    /// Publish once before any signing or submission.
+    /// Publish once before any signing or submission. Only a lift that proved
+    /// to have had no effect can be replaced by a new approval, because the
+    /// isolation would otherwise stay forever.
     pub(super) fn begin(&self, digest: JournalKey, entry: &Entry) -> io::Result<()> {
         if entry.outcome != Outcome::Unresolved || entry.submission_started {
             return Err(invalid());
         }
-        self.write(&entry_name(digest), entry, true)
+        let replaces = digest.action == Action::LiftIsolation
+            && self.get(digest)?.is_some_and(|prior| {
+                prior.spool_id == entry.spool_id
+                    && prior.requester_uid == entry.requester_uid
+                    && matches!(prior.outcome, Outcome::Denied | Outcome::NoEffect)
+            });
+        self.write(&entry_name(digest), entry, !replaces)
     }
 
     /// Commits the only possible submission opportunity before any signing.
@@ -419,10 +551,16 @@ impl Journal {
 }
 
 fn entry_name(key: JournalKey) -> String {
-    let digest = key.digest;
-    match key.action {
-        Action::Freeze => format!("{digest}.approval"),
-        Action::Thaw => format!("{digest}.thaw.approval"),
+    format!("{}{}.approval", key.digest, name_suffix(key.action))
+}
+
+fn name_suffix(action: Action) -> &'static str {
+    match action {
+        Action::Freeze => "",
+        Action::Thaw => ".thaw",
+        Action::IsolateNetwork => ".isolate",
+        Action::LiftIsolation => ".lift",
+        Action::KillProcessTree => ".kill",
     }
 }
 

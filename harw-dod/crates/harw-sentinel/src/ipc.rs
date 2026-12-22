@@ -118,13 +118,15 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use harw_dod_signals::SecurityEvent;
 use harw_macros::HarwError;
 use rustix::fd::OwnedFd;
 
+use crate::log_gate::{LogGate, LogStep};
 use crate::peer_allow::PeerAllowlist;
 
 /// Empfangspuffer-Größe je Nachricht.
@@ -484,6 +486,15 @@ pub struct IpcInbox {
     /// Stand von [`Self::decode_errors_total`] beim letzten
     /// [`Self::take_new_decode_errors`].
     decode_errors_reported: u64,
+    /// Begrenzt die Zeile über verdrängte Ereignisse
+    /// (`crate::drain_external_events`).
+    pub(crate) overflow_log: LogGate,
+    /// Begrenzt die Zeile über verworfene Nachrichten
+    /// (`crate::report_ipc_parse_errors`).
+    pub(crate) decode_log: LogGate,
+    /// Begrenzt die Zeile über abgerissene Verbindungen, über alle
+    /// Verbindungen hinweg.
+    pub(crate) connection_log: LogGate,
 }
 
 impl IpcInbox {
@@ -507,6 +518,9 @@ impl IpcInbox {
             dropped_reported: 0,
             decode_errors: 0,
             decode_errors_reported: 0,
+            overflow_log: LogGate::new(),
+            decode_log: LogGate::new(),
+            connection_log: LogGate::new(),
         }
     }
 
@@ -561,9 +575,8 @@ impl IpcInbox {
     /// merkt sich den aktuellen Stand.
     ///
     /// # Description
-    /// [`Self::dropped`] wächst monoton; der Entleerer meldet eine
-    /// Verdrängung auf `warn` nur einmal statt in jedem folgenden Zyklus
-    /// erneut.
+    /// [`Self::dropped`] wächst monoton; der Entleerer zählt eine
+    /// Verdrängung nur einmal statt in jedem folgenden Zyklus erneut.
     ///
     /// # Returns
     /// `dropped - <Stand beim vorigen Aufruf>`; `0`, wenn seitdem nichts
@@ -646,8 +659,8 @@ impl IpcInbox {
     ///
     /// # Description
     /// Der Sammelthread meldet den Block einmal je Zyklus
-    /// (`harw_observe::SensorMetrics::sensor_parse_errors`, eine
-    /// zusammengefasste Journalzeile) statt je Nachricht — eine flutende
+    /// (`harw_observe::SensorMetrics::sensor_parse_errors`; ins Journal
+    /// höchstens stündlich) statt je Nachricht — eine flutende
     /// Sonde kann so weder das Journal noch die Telemetrie überschwemmen.
     ///
     /// # Returns
@@ -792,6 +805,17 @@ fn note_decode_error(inbox: &Mutex<IpcInbox>) {
     }
 }
 
+/// Fragt [`IpcInbox::connection_log`], ob für eine abgerissene Verbindung
+/// eine Zeile fällig ist; eine vergiftete Sperre wird übernommen (wie in
+/// [`note_decode_error`]).
+fn note_connection_failure(inbox: &Mutex<IpcInbox>) -> LogStep {
+    inbox
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .connection_log
+        .hit(Instant::now())
+}
+
 /// Die eigentliche Empfangsschleife einer Verbindung (siehe
 /// [`receive_until_closed`]).
 fn receive_events(connection: &IpcConnection, peer: PeerCredentials, inbox: &Mutex<IpcInbox>) {
@@ -821,8 +845,8 @@ fn receive_events(connection: &IpcConnection, peer: PeerCredentials, inbox: &Mut
                 // wiedergeben (unbekannte Feldnamen, Wertausschnitte) — er
                 // steht nur auf `debug`. Gezählt wird die Nachricht in der
                 // Inbox; den Block meldet der Sammelthread einmal je Zyklus
-                // (`sensor_parse_errors_total` und eine `warn`-Zeile nur mit
-                // der Anzahl, `crate::report_ipc_parse_errors`), damit eine
+                // (`sensor_parse_errors_total`; auf `warn` höchstens stündlich
+                // eine Anzahl, `crate::report_ipc_parse_errors`), damit eine
                 // flutende Sonde das Journal nicht je Nachricht füllt.
                 // Auch auf `debug` nie der Fehlertext selbst (er kann
                 // Steuer- oder bidi-Zeichen der Sonde tragen), nur Kategorie,
@@ -849,7 +873,15 @@ fn receive_events(connection: &IpcConnection, peer: PeerCredentials, inbox: &Mut
                 );
             }
             Err(error) => {
-                tracing::warn!(?peer, error = %error, "ipc recv failed; closing this connection");
+                let step = note_connection_failure(inbox);
+                if step != LogStep::Quiet {
+                    tracing::warn!(
+                        error = %error,
+                        occurrences = step.occurrences(),
+                        "ipc recv failed; closing this connection"
+                    );
+                }
+                tracing::debug!(?peer, error = %error, "closed the connection of this ipc peer");
                 break;
             }
         }

@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -69,13 +70,13 @@ internal fun FleetSessionProfiles(
         try {
             val (document, parsed) = withContext(Dispatchers.IO) {
                 val document = checkNotNull(context.contentResolver.openInputStream(uri)) {
-                    "The selected session profile is unavailable."
+                    context.getString(R.string.work_panel_profile_unavailable)
                 }.use(::readProfileDocument)
                 document to validateFleetWorkerSessionProfile(document, request.worker)
             }
-            val fleet = FleetRoleSession.reviewWorker(request.worker, parsed)
+            val fleet = FleetRoleSession.reviewWorker(context, request.worker, parsed)
             check(connection.state.value.profileCatalog == request.catalog) {
-                "The saved session selection changed. Review the Worker again."
+                context.getString(R.string.work_panel_profile_changed_worker)
             }
             val binding = fleet.binding
             val row = request.catalog.rows.firstOrNull { it.document == document && it.worker == binding }
@@ -83,7 +84,7 @@ internal fun FleetSessionProfiles(
             review = SessionProfileReview(request.catalog, row, parsed, fleet)
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
-            error = failure.message ?: "The Worker session profile could not be verified."
+            error = failure.message ?: context.getString(R.string.work_panel_profile_worker_unverified)
         } finally {
             selectedFile = null
         }
@@ -94,17 +95,17 @@ internal fun FleetSessionProfiles(
             val parsed = withContext(Dispatchers.IO) { parseRememberedProfile(request.row) }
             val fleet = request.row.worker?.let { worker ->
                 val target = MobileFleetHubWorker(worker.node, worker.pin, worker.controlOnion, false, null)
-                FleetRoleSession.reviewWorker(target, parsed).also {
-                    check(it.binding == worker) { "The saved profile belongs to a different Fleet origin." }
+                FleetRoleSession.reviewWorker(context, target, parsed).also {
+                    check(it.binding == worker) { context.getString(R.string.work_panel_profile_other_origin) }
                 }
             }
             check(connection.state.value.profileCatalog == request.catalog) {
-                "The saved session selection changed. Review it again."
+                context.getString(R.string.work_panel_profile_changed)
             }
             review = SessionProfileReview(request.catalog, request.row, parsed, fleet)
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
-            error = failure.message ?: "The saved session source could not be verified."
+            error = failure.message ?: context.getString(R.string.work_panel_profile_source_unverified)
         } finally {
             savedRequest = null
         }
@@ -122,16 +123,16 @@ internal fun FleetSessionProfiles(
                     pendingImport = WorkerImport(catalog, worker)
                     picker.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
                 },
-            ) { Text("Import this Worker's session profile") }
+            ) { Text(stringResource(R.string.work_panel_profile_import)) }
         }
     }
     if (catalog.rows.isNotEmpty()) {
-        Text("Saved session profiles", style = MaterialTheme.typography.titleMedium)
+        Text(stringResource(R.string.work_panel_profile_saved_heading), style = MaterialTheme.typography.titleMedium)
         for (row in catalog.rows) {
             val profile = profiles[row]
-            val label = profile?.let { serverProfileLabel(it.label) } ?: "Saved session profile"
+            val label = profile?.let { serverProfileLabel(it.label) } ?: stringResource(R.string.work_panel_profile_saved_fallback)
             val selected = row.id == catalog.activeId
-            Text(if (selected) "$label · selected" else label)
+            Text(if (selected) stringResource(R.string.work_panel_profile_selected, label) else label)
             (row.worker?.node ?: profile?.serverNodeId)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             hubLabel(row, profile)?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall)
@@ -139,9 +140,9 @@ internal fun FleetSessionProfiles(
             TextButton(enabled = !busy && profile != null, onClick = {
                 error = null
                 savedRequest = SavedReviewRequest(catalog, row)
-            }) { Text("Review and connect") }
+            }) { Text(stringResource(R.string.work_panel_profile_review_connect)) }
             TextButton(enabled = !busy && row in profiles, onClick = { forget = SavedReviewRequest(catalog, row) }) {
-                Text("Forget saved profile")
+                Text(stringResource(R.string.work_panel_profile_forget_saved))
             }
         }
     }
@@ -151,24 +152,24 @@ internal fun FleetSessionProfiles(
         val selected = request.row.id == request.catalog.activeId
         val profile = profiles[request.row]
         val hub = hubReview(request.row, profile)
-        val message = if (selected) "The app will disconnect this session source and clear its selection."
-        else "The app will remove the saved profile from this phone."
+        val message = if (selected) stringResource(R.string.work_panel_profile_forget_selected_message)
+        else stringResource(R.string.work_panel_profile_forget_message)
         val remove = {
             forget = null
             connection.forgetSessionProfile(request.catalog, request.row)
         }
         if (hub != null) {
             FleetReviewDialog(
-                "Forget this session profile?", listOf(listOf(message) + hub), "Forget",
+                stringResource(R.string.work_panel_profile_forget_title), listOf(listOf(message) + hub), stringResource(R.string.work_panel_profile_forget),
                 onDismiss = { forget = null }, privateStatusHub = true, onConfirm = remove,
             )
         } else {
             AlertDialog(
                 onDismissRequest = { forget = null },
-                title = { Text("Forget this session profile?") },
+                title = { Text(stringResource(R.string.work_panel_profile_forget_title)) },
                 text = { Text(listOfNotNull(message, hubLabel(request.row, profile)).joinToString("\n")) },
-                confirmButton = { TextButton(onClick = remove) { Text("Forget") } },
-                dismissButton = { TextButton(onClick = { forget = null }) { Text("Cancel") } },
+                confirmButton = { TextButton(onClick = remove) { Text(stringResource(R.string.work_panel_profile_forget)) } },
+                dismissButton = { TextButton(onClick = { forget = null }) { Text(stringResource(R.string.common_cancel)) } },
             )
         }
     }
@@ -176,31 +177,39 @@ internal fun FleetSessionProfiles(
         val profile = candidate.profile
         val proof = candidate.fleet?.proof
         val route = listOfNotNull(
-            serverProfileLabel(profile.label), "Session node", profile.serverNodeId,
-            profile.onion?.let { "Session Onion $it" },
+            serverProfileLabel(profile.label), stringResource(R.string.work_panel_profile_session_node), profile.serverNodeId,
+            profile.onion?.let { stringResource(R.string.work_panel_profile_session_onion, it) },
             hubLabel(candidate.row, profile),
             profile.endpoint.takeIf { it.isNotBlank() }?.let {
-                if (proof != null) "Direct endpoint (unused by Fleet) $it" else "Direct endpoint $it"
+                if (proof != null) stringResource(R.string.work_panel_profile_direct_unused, it)
+                else stringResource(R.string.work_panel_profile_direct, it)
             },
-            "Full session transport public key", profile.serverPublicKeyHex,
+            stringResource(R.string.work_panel_profile_public_key), profile.serverPublicKeyHex,
         )
         val hub = hubReview(candidate.row, profile)
         val pages = if (proof != null) listOf(
             route,
             listOf(
-                "Fleet ${proof.origin.fleet}", "Current coordinator", proof.coordinatorNode,
+                stringResource(R.string.work_panel_profile_fleet, proof.origin.fleet.toString()),
+                stringResource(R.string.work_panel_profile_coordinator), proof.coordinatorNode,
                 proof.coordinatorPin, proof.coordinatorOnion,
-                "Generation ${proof.coordinatorGeneration} · membership revision ${proof.membershipRevision}",
-                "Worker control", proof.worker.node, proof.worker.pin, proof.worker.onion,
-                "Adopted generation ${proof.worker.adoptedGeneration} · Worker epoch ${proof.workerEpoch}",
-                "The session service must authorize this phone's existing enrollment.",
+                stringResource(
+                    R.string.work_panel_profile_generation,
+                    proof.coordinatorGeneration.toString(), proof.membershipRevision.toString(),
+                ),
+                stringResource(R.string.work_panel_profile_worker_control), proof.worker.node, proof.worker.pin, proof.worker.onion,
+                stringResource(
+                    R.string.work_panel_profile_adopted,
+                    proof.worker.adoptedGeneration.toString(), proof.workerEpoch.toString(),
+                ),
+                stringResource(R.string.work_panel_profile_enrollment),
             ),
         ) else listOfNotNull(route, hub)
-        FleetReviewDialog("Verify the session source", pages, "Connect to this profile",
+        FleetReviewDialog(stringResource(R.string.work_panel_profile_verify_title), pages, stringResource(R.string.work_panel_profile_connect),
             onDismiss = { review = null }, privateStatusHub = hub != null, onConfirm = {
                 review = null
                 if (!connection.selectSessionProfile(candidate, onSelected)) {
-                    error = "The saved session selection changed. Review it again."
+                    error = context.getString(R.string.work_panel_profile_changed)
                 }
             })
     }

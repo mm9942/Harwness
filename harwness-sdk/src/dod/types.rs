@@ -66,6 +66,9 @@ pub struct DodFinding {
     pub scope_obfuscated: bool,
     /// Independent execution and native rule observations at the given times.
     pub containment: Option<LiveContainment>,
+    /// Server-checked attribution at the observation. Absent when the host
+    /// did not check it. An empty field inside is an explicit unknown.
+    pub attribution: Option<wire::FindingAttribution>,
 }
 
 /// A producer-reported sensor health row.
@@ -84,6 +87,9 @@ pub struct DodSensor {
     pub errors: Option<u64>,
     /// Producer-provided degradation detail.
     pub reason: Option<String>,
+    /// What the producer knows about the sensor. Absent when the producer or
+    /// host does not report it. An absent field inside is unknown.
+    pub detail: Option<wire::SensorDetail>,
 }
 
 /// Producer-reported collection coverage.
@@ -429,6 +435,7 @@ impl DodSnapshot {
                     readings: row.readings_reported.then_some(row.readings),
                     errors: row.errors_reported.then_some(row.errors),
                     reason: row.reason,
+                    detail: row.detail,
                 })
                 .collect(),
             sensors_truncated: view.sensors_truncated,
@@ -477,6 +484,7 @@ impl DodSnapshot {
                     record_digest: row.record_digest,
                     scope_obfuscated: row.scope_obfuscated,
                     containment: row.containment,
+                    attribution: row.attribution,
                 })
                 .collect(),
             verdict_state: view.verdicts.as_ref().map(|page| status(page.state)),

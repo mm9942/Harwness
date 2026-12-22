@@ -17,13 +17,17 @@ export type Change =
   | { kind: "correct" | "edit_goal" | "edit_task"; handle: string; text: string }
   | { kind: "forget"; handle: string }
   | { kind: "block_goal" | "block_task"; handle: string }
-  | { kind: "revoke"; handle: string; right: Right };
+  | { kind: "revoke"; handle: string; right: Right }
+  | { kind: "share_create"; space: string }
+  | { kind: "share_grant"; space: string; recipient: string; right: SharedRight; purpose: SharedPurpose; days: number | null }
+  | { kind: "share_withdraw"; handle: string };
 
 export type ManagementCommand =
-  | { op: "learning" | "memory" | "planning" | "outreach" }
+  | { op: "learning" | "memory" | "planning" | "outreach" | "shared" }
   | { op: "scheduling"; note: string | null }
   | { op: "search"; query: string }
   | { op: "fact"; handle: string }
+  | { op: "shared_space"; handle: string }
   | { op: "more"; cursor: string }
   | { op: "preview"; change: Change }
   | { op: "apply"; review: string; change: Change };
@@ -46,9 +50,22 @@ export const taskStates = {
   completed: "Erledigt", superseded: "Ersetzt", invalidated: "Ungültig",
 };
 
-type Review = { handle: string; change: Change; device: boolean; fingerprint: string; message?: string };
+type Review = { handle: string; change: Change; device: boolean; fingerprint: string; message?: string; effect?: SharedEffect };
 type Lease = { valid_ms: number; writable: boolean; review?: Review };
-type Access = { view: boolean; save: boolean; forget: boolean; select: boolean; revoke: boolean };
+type Access = { view: boolean; save: boolean; forget: boolean; select: boolean; revoke: boolean; share?: boolean };
+export type SharedRight = "read" | "write";
+export type SharedPurpose = "conversation" | "lessons";
+export type SharedState = "active" | "expired" | "paused" | "unavailable" | "model_changed";
+export type SharedGrant = {
+  handle: string; instance: string; right: SharedRight; purpose: SharedPurpose; revision: string;
+  expires_at: string | null; state: SharedState; provider: string | null; model: string | null;
+};
+export type SharedRecord = { fact: string; revision: string; updated: string; author: string; purpose: SharedPurpose };
+/** Exact grant and all present records, as the host previewed them. */
+export type SharedEffect = Omit<SharedGrant, "handle" | "revision" | "state"> & {
+  space: string; replaces: string | null; records: SharedRecord[];
+};
+type SharedCounts = { space: string; records: number; readers: number; writers: number };
 export type Proposal = {
   handle: string; field: keyof typeof fields; scope: keyof typeof scopes; value: keyof typeof values;
   prior: keyof typeof values | null; correction: boolean;
@@ -70,7 +87,12 @@ export type OpenFact = Lease & { status: "fact"; access: Access; row: Fact; text
 export type Planning = Lease & { status: "planning"; goal: Goal | null; plan: Plan | null;
   tasks: Task[]; more: string | null; offset: number };
 export type Learning = Lease & { status: "learning"; rows: Proposal[]; revision: string };
-export type Current = Memory | Facts | OpenFact | Planning | Learning | (Lease & (Scheduling | Outreach));
+export type SharedMemory = Lease & {
+  status: "shared"; revision: string; spaces: (SharedCounts & { handle: string })[];
+  assistants: { handle: string; instance: string; active: boolean; provider: string | null; model: string | null }[];
+};
+export type SharedDetail = Lease & { status: "shared_space"; space: SharedCounts; grants: SharedGrant[]; records: SharedRecord[] };
+export type Current = Memory | Facts | OpenFact | SharedMemory | SharedDetail | Planning | Learning | (Lease & (Scheduling | Outreach));
 export type Management = Current | {
   status: "applied" | "unchanged" | "rejected" | "protected" | "conflict" | "expired" | "unavailable" | "uncertain";
   revision?: string | null; replay?: boolean; scheduled?: Schedule;
@@ -98,7 +120,8 @@ function lease(value: number) {
   return Number.isInteger(value) && value > 0 && value <= 90_000;
 }
 function access(value: Access) {
-  return !!value && flags(value.view, value.save, value.select, value.forget, value.revoke);
+  return !!value && flags(value.view, value.save, value.select, value.forget, value.revoke)
+    && (value.share === undefined || flags(value.share));
 }
 function bounded<T extends { handle: string }>(rows: T[], count: number) {
   return Array.isArray(rows) && rows.length <= count && rows.every(item => isToken(item.handle))
@@ -125,10 +148,58 @@ function proposal(row: Proposal) {
 }
 function sameAccess(before: Access, after: Access) {
   return before.view === after.view && before.save === after.save && before.forget === after.forget
-    && before.select === after.select && before.revoke === after.revoke;
+    && before.select === after.select && before.revoke === after.revoke
+    && (before.share === true) === (after.share === true);
 }
 function item(row: Item) {
   return isToken(row.handle) && alias(row.id) && flags(row.can_edit, row.can_block);
+}
+
+function date(value: unknown) {
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+function identity(value: unknown) {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{1,96}$/.test(value);
+}
+function count(value: number) {
+  return Number.isInteger(value) && value >= 0 && value <= 64;
+}
+function sharedCounts(row: SharedCounts) {
+  return memoryKey(row.space) && count(row.records) && count(row.readers) && count(row.writers)
+    && row.readers + row.writers <= 64;
+}
+function sharedPurpose(value: unknown) {
+  return value === "conversation" || value === "lessons";
+}
+// A read right names its exact processor, a write right names none.
+function sharedTerms(row: Omit<SharedGrant, "handle" | "revision" | "state">) {
+  return identity(row.instance) && (row.expires_at === null || date(row.expires_at))
+    && (row.right === "read" ? row.purpose === "conversation" && safeText(row.provider, 128) && safeText(row.model, 128)
+      : row.right === "write" && sharedPurpose(row.purpose) && row.provider === null && row.model === null);
+}
+function sharedRecords(rows: SharedRecord[]) {
+  return Array.isArray(rows) && rows.length <= 64 && new Set(rows.map(row => row.fact)).size === rows.length
+    && rows.every(row => memoryKey(row.fact) && revision(row.revision) && date(row.updated) && identity(row.author)
+      && sharedPurpose(row.purpose) && !("text" in row));
+}
+// Only a page whose connection acknowledged shared memory leads to it.
+function sharing(page?: Management) {
+  if (!page || !("valid_ms" in page) || page.review) return false;
+  return page.status === "shared" || page.status === "shared_space" || "access" in page && page.access.share === true;
+}
+function sharedChange(change: Change) {
+  return change.kind === "share_create" || change.kind === "share_grant" || change.kind === "share_withdraw";
+}
+// The confirmation shows what the host returned. It must be complete and
+// must name the chosen rows. No other change carries an effect.
+function matchesEffect(effect: SharedEffect | undefined, page: Current, change: Change) {
+  if (change.kind !== "share_grant") return effect === undefined;
+  return !!effect && page.status === "shared" && memoryKey(effect.space)
+    && page.spaces.find(row => row.handle === change.space)?.space === effect.space
+    && page.assistants.find(row => row.handle === change.recipient)?.instance === effect.instance
+    && effect.right === change.right && effect.purpose === change.purpose
+    && (effect.expires_at === null) === (change.days === null) && sharedTerms(effect)
+    && (effect.replaces === null || revision(effect.replaces)) && sharedRecords(effect.records);
 }
 
 export function deviceRequired(action: Change) {
@@ -170,22 +241,36 @@ function allowed(page: Current, change: Change) {
       return row?.handle === change.handle && ("text" in change
         ? row.can_edit && safeText(change.text, 512) : row.can_block);
     }
+    case "share_create":
+      return page.status === "shared" && memoryKey(change.space) && !page.spaces.some(row => row.space === change.space);
+    case "share_grant": {
+      if (page.status !== "shared") return false;
+      const target = page.assistants.find(row => row.handle === change.recipient);
+      return !!target && target.active && page.spaces.some(row => row.handle === change.space)
+        && (change.right === "read" ? change.purpose === "conversation" && target.provider !== null && target.model !== null
+          : change.right === "write" && sharedPurpose(change.purpose))
+        && (change.days === null || Number.isInteger(change.days) && change.days >= 1 && change.days <= 90);
+    }
+    case "share_withdraw":
+      return page.status === "shared_space" && page.grants.some(row => row.handle === change.handle);
     default: return false;
   }
 }
 
 export function readManagement(data: unknown, command: ManagementCommand, previous?: Management, note?: ReminderSource): Management {
-  const view = data as Management | { status: "review"; valid_ms: number; review: string; device: boolean; fingerprint: string; message?: string };
+  const view = data as Management | { status: "review"; valid_ms: number; review: string; device: boolean; fingerprint: string; message?: string; effect?: SharedEffect };
   if (command.op === "apply" && (!previous || !("valid_ms" in previous)
     || !previous.review || previous.review.handle !== command.review
     || JSON.stringify(previous.review.change) !== JSON.stringify(command.change))) throw Error();
   if (view.status === "review") {
     if (command.op !== "preview" || !previous || !("valid_ms" in previous) || previous.review
-      || !previous.writable || !allowed(previous, command.change) || !lease(view.valid_ms) || view.valid_ms > previous.valid_ms
+      // `writable` covers only private entries. The host decides about shared memory.
+      || !previous.writable && !sharedChange(command.change) || !allowed(previous, command.change) || !lease(view.valid_ms) || view.valid_ms > previous.valid_ms
       || (command.change.kind === "remind" ? !safeText(view.message, 4096, true) : view.message !== undefined)
+      || !matchesEffect(view.effect, previous, command.change)
       || !isToken(view.review) || !isToken(view.fingerprint) || view.device !== deviceRequired(command.change)) throw Error();
     return { ...previous, valid_ms: view.valid_ms, review: { handle: view.review, change: command.change,
-      device: view.device, fingerprint: view.fingerprint, message: view.message } };
+      device: view.device, fingerprint: view.fingerprint, message: view.message, effect: view.effect } };
   }
   if (["conflict", "protected", "unavailable", "uncertain", "applied", "rejected", "unchanged"].includes(view.status)) {
     const terminal = view as Exclude<Management, Current>;
@@ -251,6 +336,27 @@ export function readManagement(data: unknown, command: ManagementCommand, previo
         || prior.project !== view.row.project || prior.updated !== view.row.updated || prior.can_save !== view.row.can_save
         || prior.read_revision !== view.row.read_revision || prior.inference_revision !== view.row.inference_revision
         || prior.outreach_revision !== view.row.outreach_revision) throw Error();
+      break;
+    }
+    case "shared":
+      if (command.op !== "shared" || !sharing(previous) || !revision(view.revision, true)
+        || !bounded(view.spaces, 32) || !bounded(view.assistants, 64) || (view.revision === "0" && view.spaces.length > 0)
+        || view.spaces.some(row => !sharedCounts(row))
+        || new Set(view.spaces.map(row => row.space)).size !== view.spaces.length
+        || view.assistants.some(row => !identity(row.instance) || !flags(row.active)
+          || (row.provider !== null && !safeText(row.provider, 128)) || (row.model !== null && !safeText(row.model, 128)))
+        || new Set(view.assistants.map(row => row.instance)).size !== view.assistants.length) throw Error();
+      break;
+    case "shared_space": {
+      if (command.op !== "shared_space" || previous?.status !== "shared" || previous.review) throw Error();
+      const { space, grants, records } = view;
+      const opened = previous.spaces.find(row => row.handle === command.handle);
+      if (!opened || opened.space !== space.space || !sharedCounts(space) || !bounded(grants, 64)
+        || grants.some(row => !sharedTerms(row) || !revision(row.revision)
+          || !["active", "expired", "paused", "unavailable", "model_changed"].includes(row.state)
+          || (row.state === "expired" && row.expires_at === null) || (row.state === "model_changed" && row.right !== "read"))
+        || new Set(grants.map(row => [row.instance, row.right, row.purpose].join("/"))).size !== grants.length
+        || !sharedRecords(records) || records.length !== space.records) throw Error();
       break;
     }
     case "planning": {

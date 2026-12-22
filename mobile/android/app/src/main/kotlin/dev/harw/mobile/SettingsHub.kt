@@ -28,6 +28,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -40,6 +41,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
@@ -52,15 +56,17 @@ import uniffi.harw_mobile_ffi.ManageConfigEntry
 import uniffi.harw_mobile_ffi.ManageSupport
 import uniffi.harw_mobile_ffi.setLocalImageConcurrency
 
-internal enum class SettingsRoute { Hub, Connection, Models, Commands, Providers, Agents, Jobs, LocalModels, Files, Termux, Uias, Knowledge, PinBiometrics, Vpn, Fleet, Terminal, PersonalUia }
+internal enum class SettingsRoute { Hub, Connection, Models, Commands, Providers, Agents, Jobs, LocalModels, Files, Termux, Uias, Knowledge, PinBiometrics, Vpn, Fleet, Terminal, PersonalUia, AssistantLocal, AssistantCloud }
 
 /** Eltern-Route fuer Zurueck; `null` = Einstellungen schliessen. */
 internal fun settingsParent(route: SettingsRoute): SettingsRoute? = when (route) {
     SettingsRoute.Hub, SettingsRoute.PersonalUia -> null
     SettingsRoute.Connection, SettingsRoute.Models, SettingsRoute.Commands,
     SettingsRoute.Providers, SettingsRoute.Agents, SettingsRoute.Jobs, SettingsRoute.LocalModels,
-    SettingsRoute.Files, SettingsRoute.Termux, SettingsRoute.Uias, SettingsRoute.Knowledge,
-    SettingsRoute.PinBiometrics, SettingsRoute.Vpn, SettingsRoute.Fleet, SettingsRoute.Terminal -> SettingsRoute.Hub
+    SettingsRoute.Files, SettingsRoute.Termux, SettingsRoute.Knowledge,
+    SettingsRoute.PinBiometrics, SettingsRoute.Vpn, SettingsRoute.Fleet, SettingsRoute.Terminal,
+    SettingsRoute.AssistantLocal, SettingsRoute.AssistantCloud -> SettingsRoute.Hub
+    SettingsRoute.Uias -> SettingsRoute.AssistantLocal
 }
 
 internal const val UI_PREFS = "harw_ui"
@@ -113,7 +119,6 @@ private val THEME_CHOICES = listOf(
     "light" to R.string.settings_hub_theme_light,
     "dark" to R.string.settings_hub_theme_dark,
 )
-private const val CONFIG_READONLY_HINT = "Ändern braucht Profil Voll und Step-up"
 
 internal fun readThemePref(context: Context): String = try {
     val value = context.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).getString(PREF_THEME, "system")
@@ -164,11 +169,15 @@ internal fun manageOpenBlock(state: WorkspaceState): Int? {
 internal fun configWritable(support: ManageSupport?): Boolean =
     support != null && support.manage && support.observe && support.control && support.approve && support.stepup
 
-internal fun configApplyLabel(apply: String): String = when (apply) {
-    "now" -> "sofort"
-    "next_session" -> "ab nächster Session"
-    else -> apply
+/** `null` = a value this app does not know; it is shown as received. */
+internal fun configApplyLabel(apply: String): Int? = when (apply) {
+    "now" -> R.string.settings_hub_config_now
+    "next_session" -> R.string.settings_hub_config_next_session
+    else -> null
 }
+
+@Composable
+private fun configApplyText(apply: String): String = configApplyLabel(apply)?.let { stringResource(it) } ?: apply
 
 /** Phase and route only; never disclose the profile label or endpoint. */
 @Composable
@@ -190,25 +199,29 @@ private fun connectionSubtitle(state: WorkspaceState): String {
 }
 
 /** Diagnose OHNE Geheimnisse, Hostnamen, Ids: nur App-Version, Phase, Route-Art, Tor-Zustand, Features/Caps, Zaehler. */
-internal fun diagnosticReport(state: WorkspaceState, appVersion: String): String = buildString {
-    appendLine("Harw Diagnose")
-    appendLine("app: $appVersion")
-    appendLine("phase: ${state.phase.name.lowercase()}")
-    appendLine("route: ${state.activeRoute?.name?.lowercase() ?: "-"}")
-    appendLine("route-wahl: ${state.routePreference.name.lowercase()}")
-    state.tor?.let { appendLine("tor: ${it.percent}% bereit=${it.ready}") }
-    val support = state.manage.support
-    if (support == null) {
-        appendLine("verwalten: unbekannt")
-    } else {
-        appendLine(
-            "verwalten: manage=${support.manage} stepup=${support.stepup} observe=${support.observe} " +
-                "steer=${support.steer} approve=${support.approve} control=${support.control}",
-        )
+internal fun diagnosticReport(state: WorkspaceState, appVersion: String, text: (Int) -> String): String = buildString {
+    fun line(label: Int, value: Any) = appendLine("${text(label)}: $value")
+    appendLine(text(R.string.settings_hub_report_title))
+    line(R.string.settings_hub_report_app, appVersion)
+    line(R.string.settings_hub_report_phase, state.phase.name.lowercase())
+    line(R.string.settings_hub_report_route, state.activeRoute?.name?.lowercase() ?: "-")
+    line(R.string.settings_hub_report_route_choice, state.routePreference.name.lowercase())
+    state.tor?.let {
+        line(R.string.settings_hub_report_tor, "${it.percent}% ${text(R.string.settings_hub_report_ready)}=${it.ready}")
     }
-    appendLine("sessions: ${state.sessions.size}")
-    appendLine("projekte: ${state.projects.size}")
-    appendLine("befehle: ${state.manage.commands.size}")
+    val support = state.manage.support
+    line(
+        R.string.settings_hub_report_manage,
+        if (support == null) {
+            text(R.string.settings_hub_report_unknown)
+        } else {
+            "manage=${support.manage} stepup=${support.stepup} observe=${support.observe} " +
+                "steer=${support.steer} approve=${support.approve} control=${support.control}"
+        },
+    )
+    line(R.string.settings_hub_report_sessions, state.sessions.size)
+    line(R.string.settings_hub_report_projects, state.projects.size)
+    line(R.string.settings_hub_report_commands, state.manage.commands.size)
 }
 
 private fun appVersionOf(context: Context): String = try {
@@ -246,6 +259,7 @@ internal fun SettingsHub(
         }
     }
     var endpointOpen by remember(diagnosticsConnection) { mutableStateOf(false) }
+    var assignmentOpen by remember(diagnosticsConnection) { mutableStateOf(false) }
     var modelsFolderRevision by remember { mutableStateOf(0) }
 
     Column(Modifier.fillMaxSize()) {
@@ -253,7 +267,7 @@ internal fun SettingsHub(
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 4.dp)) {
             HubSection(stringResource(R.string.settings_hub_profile_section), first = true) {
                 HubRow(stringResource(R.string.settings_hub_connection), connectionSubtitle(state), null) { onOpen(SettingsRoute.Connection) }
-                HubRow("Fleet", "Hub role, execution workers and handover receipts", null) { onOpen(SettingsRoute.Fleet) }
+                HubRow(stringResource(R.string.fleet_screen_title), stringResource(R.string.settings_hub_fleet_detail), null) { onOpen(SettingsRoute.Fleet) }
                 if (android.os.Build.VERSION.SDK_INT >= 29) {
                     val vpnPhase by HarwVpnService.phase.collectAsState()
                     HubRow(stringResource(R.string.vpn_title), stringResource(vpnPhase.text), null) {
@@ -261,10 +275,16 @@ internal fun SettingsHub(
                     }
                 }
             }
-            HubSection(stringResource(R.string.settings_hub_models_section)) {
-                HubRow(stringResource(R.string.personal_uia_title), stringResource(R.string.personal_uia_settings_hub), null) {
-                    onOpen(SettingsRoute.PersonalUia)
+            HubSection(stringResource(R.string.assistant_settings_section)) {
+                AssistantRows(state, onOpen)
+            }
+            if (!diagnosticsLocal) HubSection(stringResource(R.string.uia_defense_section)) {
+                HubRow(stringResource(R.string.uia_defense_title), stringResource(R.string.uia_defense_summary), null) {
+                    protectDiagnostics()
+                    assignmentOpen = true
                 }
+            }
+            HubSection(stringResource(R.string.settings_hub_models_section)) {
                 HubRow(stringResource(R.string.settings_hub_cloud_models), stringResource(R.string.settings_hub_cloud_models_detail), cloudBlock) {
                     onOpen(SettingsRoute.Models)
                 }
@@ -300,9 +320,6 @@ internal fun SettingsHub(
                 HubRow(stringResource(R.string.settings_hub_jobs), stringResource(R.string.settings_hub_jobs_detail), null) {
                     onOpen(SettingsRoute.Jobs)
                 }
-                HubRow(stringResource(R.string.settings_hub_device_agents), stringResource(R.string.settings_hub_device_agents_detail), null) {
-                    onOpen(SettingsRoute.Uias)
-                }
                 if (!diagnosticsLocal) HubRow(
                     stringResource(R.string.workspace_reader_title), stringResource(R.string.workspace_reader_summary), null,
                 ) {
@@ -318,7 +335,7 @@ internal fun SettingsHub(
                 HubRow(stringResource(R.string.remote_terminal_title), stringResource(R.string.terminal_volume_settings), null) {
                     onOpen(SettingsRoute.Terminal)
                 }
-                HubRow("Termux", stringResource(R.string.settings_hub_termux_detail), null) { onOpen(SettingsRoute.Termux) }
+                HubRow(stringResource(R.string.settings_hub_termux), stringResource(R.string.settings_hub_termux_detail), null) { onOpen(SettingsRoute.Termux) }
             }
             HubSection(stringResource(R.string.settings_hub_app_section)) {
                 if (BuildConfig.LOCAL_UIA) {
@@ -332,7 +349,7 @@ internal fun SettingsHub(
                 AppUpdateHubRow(context)
                 LocalBackupSettings(localDisconnected, disconnectLocal)
                 HubRow(stringResource(R.string.settings_hub_share_diagnostics), stringResource(R.string.settings_hub_share_diagnostics_detail), null) {
-                    shareDiagnostic(context, diagnosticReport(state, appVersionOf(context)))
+                    shareDiagnostic(context, diagnosticReport(state, appVersionOf(context)) { context.getString(it) })
                 }
                 if (!diagnosticsLocal) HubRow(
                     stringResource(R.string.endpoint_title),
@@ -364,8 +381,35 @@ internal fun SettingsHub(
     if (endpointOpen && !diagnosticsLocal) {
         EndpointDialog(diagnosticsConnection) { endpointOpen = false }
     }
+    if (assignmentOpen && !diagnosticsLocal) {
+        DodAssistantAssignmentDialog(diagnosticsConnection, protectDiagnostics) { assignmentOpen = false }
+    }
     if (diagnosticsOpen) {
         DiagnosticsPanel(diagnosticsConnection, diagnosticsLocal, onClose = { diagnosticsOpen = false })
+    }
+}
+
+/** The device's own UIA and the one chosen for the server. Both can be read without a connection. */
+@Composable
+private fun AssistantRows(state: WorkspaceState, onOpen: (SettingsRoute) -> Unit) {
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val local by produceState<LocalAssistantChoice?>(null, context, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { value = readLocalAssistant(context) }
+    }
+    val localDetail = when (val choice = local) {
+        null -> stringResource(R.string.personal_uia_directory_loading)
+        is LocalAssistantChoice.Ready -> stringResource(
+            R.string.assistant_settings_local_row,
+            choice.name.ifBlank { stringResource(R.string.personal_uia_unnamed_local_definition) },
+            localUiaModelLabel(context, choice.model),
+        )
+        LocalAssistantChoice.Unavailable -> stringResource(R.string.assistant_open_missing)
+        LocalAssistantChoice.Failed -> stringResource(R.string.assistant_open_failed)
+    }
+    HubRow(stringResource(R.string.directory_local), localDetail, null) { onOpen(SettingsRoute.AssistantLocal) }
+    HubRow(stringResource(R.string.directory_cloud), stringResource(cloudUiaNotice(state)), null) {
+        onOpen(SettingsRoute.AssistantCloud)
     }
 }
 
@@ -455,7 +499,7 @@ private fun LocalImageSettings(context: Context) {
     val scope = rememberCoroutineScope()
     var imageConcurrency by remember { mutableStateOf<Int?>(null) }
     var saving by remember { mutableStateOf(false) }
-    var notice by remember { mutableStateOf<String?>(null) }
+    var notice by remember { mutableStateOf<Int?>(null) }
     LaunchedEffect(appContext) {
         imageConcurrency = withContext(Dispatchers.IO) {
             visionSettingsLock.withLock { readLocalImageConcurrency(appContext) }
@@ -496,10 +540,10 @@ private fun LocalImageSettings(context: Context) {
                                 imageConcurrency = if (change == VisionConcurrencyChange.Applied) count else previous
                                 notice = when (change) {
                                     VisionConcurrencyChange.Applied, VisionConcurrencyChange.Unchanged -> null
-                                    VisionConcurrencyChange.Invalid -> "Diese Bildparallelität wird nicht unterstützt."
-                                    VisionConcurrencyChange.NativeUnavailable -> "Die lokale Bildparallelität ist in diesem Build nicht verfügbar."
-                                    VisionConcurrencyChange.PersistenceFailed -> "Nicht gespeichert. Das bisherige Limit bleibt aktiv."
-                                    VisionConcurrencyChange.RestoreFailed -> "Das bisherige Limit ließ sich nicht sicher wiederherstellen. Bitte starte Harw neu und prüfe die Einstellung."
+                                    VisionConcurrencyChange.Invalid -> R.string.settings_hub_images_invalid
+                                    VisionConcurrencyChange.NativeUnavailable -> R.string.settings_hub_images_unavailable
+                                    VisionConcurrencyChange.PersistenceFailed -> R.string.settings_hub_images_not_saved
+                                    VisionConcurrencyChange.RestoreFailed -> R.string.settings_hub_images_restore_failed
                                 }
                                 saving = false
                             }
@@ -512,8 +556,8 @@ private fun LocalImageSettings(context: Context) {
         imageConcurrency?.let { value ->
             Text(stringResource(R.string.harw_local_vision_parallel_requested, value), style = MaterialTheme.typography.bodySmall)
         }
-        if (saving) Text("Wird gespeichert …", style = MaterialTheme.typography.bodySmall)
-        notice?.let { StatusMessage(it, error = true) }
+        if (saving) Text(stringResource(R.string.models_screen_saving), style = MaterialTheme.typography.bodySmall)
+        notice?.let { StatusMessage(stringResource(it), error = true) }
     }
 }
 
@@ -522,24 +566,26 @@ private fun AppUpdateHubRow(context: Context) {
     val availableUpdate by AppUpdates.available.collectAsState()
     val channel by AppUpdates.channel.collectAsState()
     var selectingChannel by remember { mutableStateOf(false) }
-    val label = if (channel == AppReleaseChannel.Beta) "Beta" else "Stabil"
-    HubRow("Update-Kanal", label, null) { selectingChannel = true }
+    val label = stringResource(
+        if (channel == AppReleaseChannel.Beta) R.string.settings_hub_update_beta else R.string.settings_hub_update_stable,
+    )
+    HubRow(stringResource(R.string.settings_hub_update_channel), label, null) { selectingChannel = true }
     if (selectingChannel) {
         AlertDialog(
             onDismissRequest = { selectingChannel = false },
-            title = { Text("Update-Kanal") },
-            text = { Text("Beta enthält Vorabversionen. Beim Wechsel zu Stabil wird die nächste höhere stabile Version angeboten.") },
+            title = { Text(stringResource(R.string.settings_hub_update_channel)) },
+            text = { Text(stringResource(R.string.settings_hub_update_channel_detail)) },
             confirmButton = {
                 TextButton(onClick = {
                     AppUpdates.selectChannel(context, AppReleaseChannel.Beta)
                     selectingChannel = false
-                }) { Text("Beta") }
+                }) { Text(stringResource(R.string.settings_hub_update_beta)) }
             },
             dismissButton = {
                 TextButton(onClick = {
                     AppUpdates.selectChannel(context, AppReleaseChannel.Stable)
                     selectingChannel = false
-                }) { Text("Stabil") }
+                }) { Text(stringResource(R.string.settings_hub_update_stable)) }
             },
         )
     }
@@ -547,9 +593,12 @@ private fun AppUpdateHubRow(context: Context) {
     var updateStatus by remember(channel, availableUpdate) { mutableStateOf<String?>(null) }
     var checking by remember(channel) { mutableStateOf(false) }
     val subtitle = updateStatus
-        ?: availableUpdate?.let { "Version ${it.versionName} ist verfügbar. Tippen, um das aktuelle Angebot zu prüfen." }
-        ?: "Installiert: ${AppUpdates.installedName(context)}. Tippen, um nach Updates zu suchen."
-    HubRow(stringResource(R.string.settings_hub_updates), subtitle, if (checking) "Suche läuft …" else null) {
+        ?: availableUpdate?.let { stringResource(R.string.settings_hub_update_available, it.versionName) }
+        ?: stringResource(R.string.settings_hub_update_installed, AppUpdates.installedName(context))
+    HubRow(
+        stringResource(R.string.settings_hub_updates), subtitle,
+        if (checking) stringResource(R.string.settings_hub_update_searching) else null,
+    ) {
         checking = true
     }
     if (checking) LaunchedEffect(channel) {
@@ -558,12 +607,12 @@ private fun AppUpdateHubRow(context: Context) {
             val latest = withContext(Dispatchers.IO) { AppUpdates.fetchLatest(requested) }
             if (AppUpdates.channel.value != requested) return@LaunchedEffect
             if (latest == null) {
-                updateStatus = "Keine Verbindung zum Update-Dienst. Tippen zum Wiederholen."
+                updateStatus = context.getString(R.string.settings_hub_update_offline)
                 return@LaunchedEffect
             }
             AppUpdates.consider(context, latest, force = true)
             updateStatus = if (AppUpdates.available.value != null) null
-            else "Keine neuere Version im Kanal $label (installiert: ${AppUpdates.installedName(context)})."
+            else context.getString(R.string.settings_hub_update_none, label, AppUpdates.installedName(context))
         } finally {
             checking = false
         }
@@ -575,8 +624,8 @@ private fun AdvancedCloudSettings(state: WorkspaceState, connection: HarwConnect
     var expanded by remember(connection, state.generation) { mutableStateOf(false) }
     var editing by remember(connection, state.generation, cloudBlock) { mutableStateOf<ManageConfigEntry?>(null) }
     HubRow(
-        "Server- & TUI-Parameter",
-        "Cloud-Profil · ${if (expanded) "Ausblenden" else "Anzeigen"}",
+        stringResource(R.string.settings_hub_config),
+        stringResource(if (expanded) R.string.settings_hub_config_hide else R.string.settings_hub_config_show),
         null,
     ) {
         expanded = !expanded
@@ -594,18 +643,19 @@ private fun AdvancedCloudSettings(state: WorkspaceState, connection: HarwConnect
     val manage = state.manage
     val writable = configWritable(manage.support)
     if (!writable) {
-        StatusMessage(CONFIG_READONLY_HINT, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+        StatusMessage(stringResource(R.string.settings_hub_config_permission), Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
     }
     val configError = manage.configError
     if (configError != null) {
         StatusMessage(configError, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), error = true)
     } else if (manage.config.isEmpty()) {
-        StatusMessage("Noch keine Serverwerte verfügbar.", Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+        StatusMessage(stringResource(R.string.settings_hub_config_empty), Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
     }
     manage.config.forEach { entry ->
+        val applies = stringResource(R.string.settings_hub_config_applies, configApplyText(entry.apply))
         HubRow(
             title = "${entry.key} = ${entry.value}",
-            subtitle = "Cloud-Profil · Gilt ${configApplyLabel(entry.apply)}" + if (writable) "" else " · Nur lesen",
+            subtitle = if (writable) applies else stringResource(R.string.settings_hub_config_read_only, applies),
             block = null,
         ) { editing = entry }
     }
@@ -631,9 +681,10 @@ private fun AdvancedCloudSettings(state: WorkspaceState, connection: HarwConnect
 private fun modelsFolderLabel(context: Context, @Suppress("UNUSED_PARAMETER") revision: Int): String = try {
     val store = ModelStore(context)
     val custom = store.customDir()
-    if (custom != null) "${custom.path} (eigener Ordner)" else "${store.defaultDir().path} (Standard)"
+    if (custom != null) context.getString(R.string.settings_hub_folder_custom, custom.path)
+    else context.getString(R.string.settings_hub_folder_default, store.defaultDir().path)
 } catch (_: Exception) {
-    "Ordner unbekannt"
+    context.getString(R.string.settings_hub_folder_unknown)
 }
 
 /** Tree-URI des Dokumentenpickers -> Dateipfad im internen Speicher; `null` bei anderen Speichern. */
@@ -653,14 +704,14 @@ private fun treeUriToPath(uri: android.net.Uri): String? {
 private fun ModelsFolderDialog(context: Context, onDismiss: () -> Unit, onChanged: () -> Unit) {
     val store = remember { ModelStore(context) }
     var path by remember { mutableStateOf((store.customDir() ?: store.defaultDir()).path) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<Int?>(null) }
     var ggufCount by remember { mutableStateOf<Int?>(null) }
     val picker = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
         if (uri != null) {
             val picked = treeUriToPath(uri)
-            if (picked == null) error = "Nur Ordner im internen Speicher des Geräts sind möglich." else {
+            if (picked == null) error = R.string.settings_hub_folder_internal_only else {
                 path = picked
                 error = null
             }
@@ -679,36 +730,38 @@ private fun ModelsFolderDialog(context: Context, onDismiss: () -> Unit, onChange
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "Alle GGUF-Dateien in diesem Ordner erscheinen unter „Auf diesem Gerät“. " +
-                        "Ein neues Modell muss danach erneut gewählt werden.",
+                    stringResource(R.string.settings_hub_folder_detail),
                     style = MaterialTheme.typography.bodySmall,
                 )
                 OutlinedTextField(
                     value = path,
                     onValueChange = { path = it.replace("\n", "").replace("\r", ""); error = null },
                     singleLine = true,
-                    label = { Text("Pfad") },
+                    label = { Text(stringResource(R.string.settings_hub_folder_path)) },
                     supportingText = {
-                        Text(ggufCount?.let { "$it GGUF-Datei(en) gefunden" } ?: "Ordner nicht lesbar oder neu")
+                        Text(
+                            ggufCount?.let { pluralStringResource(R.plurals.settings_hub_folder_files, it, it) }
+                                ?: stringResource(R.string.settings_hub_folder_unread),
+                        )
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
-                TextButton(onClick = { picker.launch(null) }) { Text("Ordner wählen …") }
+                TextButton(onClick = { picker.launch(null) }) { Text(stringResource(R.string.settings_hub_folder_choose)) }
                 TextButton(onClick = { path = store.dirFor(store.location).path; error = null }) {
-                    Text("Standard verwenden")
+                    Text(stringResource(R.string.settings_hub_folder_use_default))
                 }
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Abbrechen") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
         confirmButton = {
             TextButton(
                 onClick = {
                     val dir = java.io.File(path.trim())
                     val isDefault = dir.absolutePath == store.dirFor(store.location).absolutePath
                     when {
-                        path.isBlank() || !dir.isAbsolute -> error = "Bitte einen absoluten Pfad angeben."
-                        !store.probeDir(dir) -> error = "Der Ordner ist nicht beschreibbar (Speicherzugriff prüfen)."
+                        path.isBlank() || !dir.isAbsolute -> error = R.string.settings_hub_folder_absolute
+                        !store.probeDir(dir) -> error = R.string.settings_hub_folder_read_only
                         else -> {
                             store.setCustomDir(if (isDefault) null else dir)
                             onChanged()
@@ -716,7 +769,7 @@ private fun ModelsFolderDialog(context: Context, onDismiss: () -> Unit, onChange
                         }
                     }
                 },
-            ) { Text("Übernehmen") }
+            ) { Text(stringResource(R.string.settings_hub_folder_apply)) }
         },
     )
 }
@@ -770,7 +823,7 @@ private fun ConfigEditDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "Cloud-Profil. Gilt ${configApplyLabel(entry.apply)}. Änderungen brauchen eine zusätzliche Gerätebestätigung.",
+                    stringResource(R.string.settings_hub_config_confirm, configApplyText(entry.apply)),
                     style = MaterialTheme.typography.bodySmall,
                 )
                 if (entry.choices.isNotEmpty()) {
@@ -791,18 +844,18 @@ private fun ConfigEditDialog(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                if (!enabled) Text(CONFIG_READONLY_HINT, style = MaterialTheme.typography.bodySmall)
+                if (!enabled) Text(stringResource(R.string.settings_hub_config_permission), style = MaterialTheme.typography.bodySmall)
             }
         },
         confirmButton = {
             TextButton(onClick = { onSet(text) }, enabled = enabled && text != entry.value && text.isNotBlank()) {
-                Text("Speichern")
+                Text(stringResource(R.string.common_save))
             }
         },
         dismissButton = {
             Row {
-                TextButton(onClick = onReset, enabled = enabled) { Text("Zurücksetzen") }
-                TextButton(onClick = onDismiss) { Text("Abbrechen") }
+                TextButton(onClick = onReset, enabled = enabled) { Text(stringResource(R.string.models_screen_reset)) }
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) }
             }
         },
     )
@@ -823,10 +876,10 @@ private fun shareDiagnostic(context: Context, report: String) {
     try {
         val send = Intent(Intent.ACTION_SEND)
             .setType("text/plain")
-            .putExtra(Intent.EXTRA_SUBJECT, "Harw Diagnose")
+            .putExtra(Intent.EXTRA_SUBJECT, context.getString(R.string.settings_hub_report_title))
             .putExtra(Intent.EXTRA_TEXT, report)
         context.startActivity(Intent.createChooser(send, context.getString(R.string.settings_hub_share_diagnostics)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     } catch (_: Exception) {
-        Toast.makeText(context, "Teilen nicht möglich", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, R.string.settings_hub_share_failed, Toast.LENGTH_SHORT).show()
     }
 }

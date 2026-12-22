@@ -65,6 +65,20 @@ pub enum NodeAction {
     ///
     /// Liest und erzeugt keinen Schlüssel im Auth-Hub.
     Status,
+    /// Zeigt den beobachteten Zustand der Onion-Dienste, Kanäle und versiegelten Nachrichten.
+    ///
+    /// Liest nur den Schnappschuss des laufenden Gateways. Was nicht beobachtet
+    /// wurde, heißt unbekannt; veröffentlicht bedeutet nicht erreichbar.
+    Connections {
+        /// Absolute, private Worker-Freigabe: zeigt auch die Warteschlange des Absenders.
+        #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
+        sender_config: Option<std::path::PathBuf>,
+        /// Absolute, private Empfängerfreigabe: zeigt auch den Empfangsbestand.
+        ///
+        /// Die Abfrage sperrt den Bestand kurz; eine gleichzeitige Zustellung kann abgewiesen werden.
+        #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
+        recipient_config: Option<std::path::PathBuf>,
+    },
 }
 
 /// Aktionen des `harw admin`-Subcommands (Admin-Konto und Enrollment-Webdienst).
@@ -94,6 +108,12 @@ pub enum AdminAction {
     ChildInfoJournal {
         #[command(flatten)]
         options: crate::admin::child_info_journal::Arguments,
+    },
+    /// Stellt getrennte Endpunktschlüssel und signierte Nachweise offline aus.
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    EndpointCredentials {
+        #[command(flatten)]
+        options: crate::admin::endpoint_credentials::Arguments,
     },
     /// Verwaltet die getrennte Onion-Identität für interne Laufzeit-Peers.
     OnionInternalIdentity {

@@ -3,7 +3,7 @@ use std::io::{self, Read as _, Write as _};
 use std::os::fd::AsFd as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harw_dod_warden_proto::{FreezeReceipt, TimedFreezeStatus, WardenAction};
 use harw_fsutil::{OpenMode, open_beneath, open_dir_at, open_dir_nofollow, same_file_at};
@@ -12,6 +12,15 @@ use harw_types::dod_audit::{
     TimedHoldReadback,
 };
 use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, renameat, unlinkat};
+
+use self::log_gate::{LogGate, LogStep};
+
+#[allow(
+    dead_code,
+    reason = "shared with harw-sentinel; not every binary uses every method"
+)]
+#[path = "../../harw-sentinel/src/log_gate.rs"]
+mod log_gate;
 
 const ACCOUNT: &str = "harw-escalator";
 const MAX_RECOVERY_PER_PASS: usize = 4;
@@ -35,14 +44,31 @@ pub fn reconcile_installed() -> io::Result<()> {
     let mut publisher = AuditPublisher::attach(installation, &state, &owner_lock)?;
     let mut after = None;
     let mut audit_pending = true;
+    // Limits only the lines; every pass retries the export.
+    let mut export_log = LogGate::new();
     loop {
         audit_pending |= publisher.reconcile_pass(&mut after)?;
         if audit_pending {
             match publisher.publish_current() {
-                Ok(()) => audit_pending = false,
+                Ok(()) => {
+                    audit_pending = false;
+                    if let Some(unlogged) = export_log.recovered() {
+                        eprintln!(
+                            "harw-escalator-audit: audit export available again ({unlogged} failures not logged)"
+                        );
+                    }
+                }
                 Err(error) => {
                     publisher.confirm_current()?;
-                    eprintln!("harw-escalator-audit: audit export unavailable: {error}");
+                    match export_log.hit(Instant::now()) {
+                        LogStep::First => {
+                            eprintln!("harw-escalator-audit: audit export unavailable: {error}");
+                        }
+                        LogStep::Repeat(failures) => eprintln!(
+                            "harw-escalator-audit: audit export unavailable ({failures} failures since the last line): {error}"
+                        ),
+                        LogStep::Quiet => {}
+                    }
                 }
             }
         }

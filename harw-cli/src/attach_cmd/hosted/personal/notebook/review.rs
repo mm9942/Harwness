@@ -20,6 +20,11 @@ pub(in super::super) enum Scope<'a> {
     Read,
     Create,
     Note(&'a str, u64),
+    /// Complete notes. The apply scope names the digest of the host's review.
+    FullRead,
+    FullCreate,
+    FullNote(&'a str, u64),
+    FullApply(&'a str, Timestamp),
     Suggestion(&'a str),
     SuggestionApproval(&'a str),
     Learning,
@@ -161,6 +166,11 @@ mod tests {
         let scopes = [
             Scope::Read,
             Scope::Note("trip", 1),
+            Scope::FullRead,
+            Scope::FullCreate,
+            Scope::FullNote("trip", 1),
+            Scope::FullApply("trip", checked),
+            Scope::FullApply("trip", Timestamp::from_second(30)?),
             Scope::Suggestion("trip"),
             Scope::SuggestionApproval("trip"),
             Scope::Learning,

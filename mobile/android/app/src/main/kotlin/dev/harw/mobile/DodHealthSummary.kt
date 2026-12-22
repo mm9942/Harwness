@@ -18,15 +18,20 @@ internal fun MobileDodSnapshot.currentHealth(elapsedMillis: Long): Boolean =
     source == "system" && installed && health == "readable" && healthStale == false &&
         dodHealthRemaining(asOfUnix, healthWrittenUnix, elapsedMillis) > 0L
 
-internal data class DodReportedSensors(val bound: Int, val reported: Int, val truncated: Boolean) {
-    val attention: Int get() = reported - bound
+internal data class DodReportedSensors(
+    val bound: Int, val reported: Int, val truncated: Boolean, val notPresent: Int = 0,
+) {
+    /** Hardware that does not exist on the host is not a fault. An unknown state still is. */
+    val attention: Int get() = reported - bound - notPresent
 }
 
 internal fun dodReportedSensors(
     health: String, sensors: List<MobileDodSensor>, truncated: Boolean,
 ): DodReportedSensors? {
     if (health != "readable" || sensors.isEmpty()) return null
-    return DodReportedSensors(sensors.count { it.state == "bound" }, sensors.size, truncated)
+    return DodReportedSensors(
+        sensors.count { it.state == "bound" }, sensors.size, truncated, sensors.count { it.state == "not_present" },
+    )
 }
 
 internal enum class DodFindingPageScope { Unavailable, VerifiedEmpty, Recent, Partial }

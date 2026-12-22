@@ -8,7 +8,7 @@ use std::{
 };
 
 use harw_core::{
-    ConversationHistory, CoreResult, TurnOutcome,
+    ConversationHistory, CoreError, CoreResult, TurnOutcome,
     cancel::CancelToken,
     state_store::{StateStoreError, StateStoreResult},
     turn_loop::PersonalTurnPurpose,
@@ -16,8 +16,9 @@ use harw_core::{
 use harw_extension_api::ExtFuture;
 use harw_protocol::{Cursor, items::TurnItem, uia::AssistantCapability};
 use harw_runtime::{
-    PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture,
+    PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnDisclosure, PersonalTurnFuture,
     PersonalTurnLease, PersonalTurnMessage, PersonalUiaComposer, RuntimeError,
+    personal_data::PersonalDataSection,
     personal_persona::PersonalPersonaDisclosureAuthority,
     personal_recall::{PersonalRecallCommitGate, PersonalRecallSelection},
 };
@@ -35,6 +36,8 @@ pub use harw_runtime::personal_recall::PersonalRecallInput as PersonalForeground
 pub struct PersonalForegroundDisclosure {
     pub recall: Option<PersonalRecallSelection>,
     pub persona: Option<Arc<dyn PersonalPersonaDisclosureAuthority>>,
+    /// Further data sections. Each is checked again immediately before sending.
+    pub data: Vec<PersonalDataSection>,
 }
 
 /// A foreground message and the caller's last verified durable cursor.
@@ -51,11 +54,36 @@ pub struct PersonalForegroundReceipt {
     pub assistant_message: ItemId,
 }
 
+/// How one turn ended, and what is certain about its stored messages.
+pub enum PersonalForegroundOutcome {
+    Completed(PersonalForegroundReceipt),
+    /// It is certain that no reply was stored.
+    Unanswered {
+        /// Absent when no stored user message is confirmed.
+        user_message: Option<ItemId>,
+        end: CoreResult<TurnOutcome>,
+    },
+    /// A reply may be stored without its receipt.
+    Uncertain(CoreError),
+}
+
+impl PersonalForegroundOutcome {
+    fn into_receipt(self) -> CoreResult<Option<PersonalForegroundReceipt>> {
+        match self {
+            Self::Completed(receipt) => Ok(Some(receipt)),
+            Self::Unanswered { end, .. } => end.map(|_| None),
+            Self::Uncertain(error) => Err(error),
+        }
+    }
+}
+
 #[derive(Default)]
 struct DurableMessages {
     writer: Option<Arc<AssistantTurnWriter>>,
     user: Option<ItemId>,
     assistant: Option<ItemId>,
+    /// Set before the first write of a reply. A failed write may be durable.
+    replying: bool,
 }
 
 /// Submit a text turn from a currently authenticated, explicitly admitted
@@ -133,6 +161,7 @@ pub async fn compose_personal_message_with_horizon_and_recall(
         PersonalForegroundDisclosure {
             recall: recall.map(Into::into),
             persona: None,
+            data: Vec::new(),
         },
     )
     .await
@@ -148,9 +177,33 @@ pub async fn compose_personal_message_with_horizon_and_disclosure(
     cancel: CancelToken,
     disclosure: PersonalForegroundDisclosure,
 ) -> CoreResult<Option<PersonalForegroundReceipt>> {
+    compose_personal_turn(
+        composer,
+        connection,
+        horizon,
+        message,
+        max_history_bytes,
+        cancel,
+        disclosure,
+    )
+    .await
+    .into_receipt()
+}
+
+/// Like [`compose_personal_message_with_horizon_and_disclosure`], but keeps
+/// apart a turn that certainly stored no reply and one that may have.
+pub async fn compose_personal_turn(
+    composer: &mut PersonalUiaComposer,
+    connection: Arc<HostConnection>,
+    horizon: AssistantSubmitHorizon,
+    message: PersonalForegroundMessage,
+    max_history_bytes: NonZeroU64,
+    cancel: CancelToken,
+    disclosure: PersonalForegroundDisclosure,
+) -> PersonalForegroundOutcome {
     let messages = Arc::new(Mutex::new(DurableMessages::default()));
     let text_digest = ContentDigest::of(message.text.as_bytes());
-    let outcome = compose_message(
+    let end = compose_message(
         composer,
         HostTurnAuthority {
             connection,
@@ -162,25 +215,24 @@ pub async fn compose_personal_message_with_horizon_and_disclosure(
         disclosure,
         cancel,
     )
-    .await?;
-    if !matches!(outcome, TurnOutcome::Completed) {
-        return Ok(None);
-    }
-    let (writer, pair) = {
-        let mut messages = messages.lock().map_err(|_| {
-            harw_core::CoreError::TurnRejected(
-                "personal UIA transcript requires reconciliation".into(),
-            )
-        })?;
-        (
-            messages.writer.take(),
-            messages.user.take().zip(messages.assistant.take()),
-        )
+    .await;
+    let Ok(DurableMessages {
+        writer,
+        user,
+        assistant,
+        replying,
+    }) = messages
+        .lock()
+        .map(|mut messages| std::mem::take(&mut *messages))
+    else {
+        return PersonalForegroundOutcome::Uncertain(reconciliation());
     };
-    let (Some(writer), Some((user_message, assistant_message))) = (writer, pair) else {
-        return Ok(None);
+    let completed = matches!(end, Ok(TurnOutcome::Completed));
+    let (writer, user_message, assistant_message) = match (writer, user, assistant) {
+        (Some(writer), Some(user), Some(assistant)) if completed => (writer, user, assistant),
+        (_, user, _) => return unconfirmed(replying, user, end),
     };
-    Ok(tokio::task::spawn_blocking(move || {
+    let receipt = tokio::task::spawn_blocking(move || {
         writer
             .complete_foreground_receipt(&user_message, &assistant_message, text_digest)
             .ok()?;
@@ -191,7 +243,29 @@ pub async fn compose_personal_message_with_horizon_and_disclosure(
     })
     .await
     .ok()
-    .flatten())
+    .flatten();
+    match receipt {
+        Some(receipt) => PersonalForegroundOutcome::Completed(receipt),
+        None => PersonalForegroundOutcome::Uncertain(reconciliation()),
+    }
+}
+
+/// A stored reply without its receipt is not the same as no reply. The output
+/// limit also stores a partial reply before the turn goes on.
+fn unconfirmed(
+    replying: bool,
+    user_message: Option<ItemId>,
+    end: CoreResult<TurnOutcome>,
+) -> PersonalForegroundOutcome {
+    if replying {
+        PersonalForegroundOutcome::Uncertain(end.err().unwrap_or_else(reconciliation))
+    } else {
+        PersonalForegroundOutcome::Unanswered { user_message, end }
+    }
+}
+
+fn reconciliation() -> CoreError {
+    CoreError::TurnRejected("personal UIA transcript requires reconciliation".into())
 }
 
 async fn compose_message(
@@ -206,7 +280,7 @@ async fn compose_message(
         authority.connection.identity(),
         &message.client_message_id,
     )
-    .map_err(|_| harw_core::CoreError::TurnRejected("invalid personal message identity".into()))?;
+    .map_err(|_| CoreError::TurnRejected("invalid personal message identity".into()))?;
     let expected_head = message.expected_head;
     let purpose = message.purpose;
     let message = PersonalTurnMessage {
@@ -221,30 +295,37 @@ async fn compose_message(
         ),
         None => None,
     };
-    if let Some(persona) = disclosure.persona {
-        let persona = composer
-            .prepare_persona(expected_head, purpose, &message, persona)
-            .await?;
-        return composer
-            .compose_with_persona(
-                &authority,
-                expected_head,
-                purpose,
-                message,
-                cancel,
-                PersonalContextDisclosure { persona, recall },
-            )
-            .await;
-    }
-    if let Some(recall) = recall {
-        composer
-            .compose_with_recall(&authority, expected_head, purpose, message, cancel, recall)
-            .await
+    let persona = match disclosure.persona {
+        Some(persona) => Some(
+            composer
+                .prepare_persona(expected_head, purpose, &message, persona)
+                .await?,
+        ),
+        None => None,
+    };
+    let data = if disclosure.data.is_empty() {
+        None
     } else {
-        composer
-            .compose(&authority, expected_head, purpose, message, cancel)
-            .await
-    }
+        Some(
+            composer
+                .prepare_data(expected_head, purpose, &message, disclosure.data)
+                .await?,
+        )
+    };
+    composer
+        .compose_with_disclosure(
+            &authority,
+            expected_head,
+            purpose,
+            message,
+            cancel,
+            PersonalTurnDisclosure {
+                recall,
+                persona,
+                data,
+            },
+        )
+        .await
 }
 
 struct HostTurnAuthority {
@@ -375,6 +456,9 @@ impl HostTurnLease {
         let messages = self.messages.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
+                if let (TurnItem::AssistantMessage(_), Some(messages)) = (&item, &messages) {
+                    messages.lock().map_err(|_| transcript_failed())?.replying = true;
+                }
                 match gate {
                     Some((gate, expires_at)) => {
                         writer.append_disclosed_reply_until(&item, expires_at, |append| {
@@ -413,4 +497,53 @@ fn transcript_failed() -> StateStoreError {
     StateStoreError::SessionStore(SessionStoreError::Io(io::Error::other(
         "personal UIA transcript requires reconciliation",
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rejected() -> CoreResult<TurnOutcome> {
+        Err(CoreError::TurnRejected("fixture".into()))
+    }
+
+    #[test]
+    fn only_a_turn_that_never_wrote_a_reply_is_certainly_unanswered() {
+        for end in [
+            Ok(TurnOutcome::Completed),
+            Ok(TurnOutcome::Truncated),
+            rejected(),
+        ] {
+            let failed = end.is_err();
+            let user = ItemId::new();
+            let outcome = unconfirmed(false, Some(user.clone()), end);
+            assert!(matches!(
+                &outcome,
+                PersonalForegroundOutcome::Unanswered { user_message: Some(id), .. }
+                    if *id == user
+            ));
+            // The older entry point reports a missing reply or the error.
+            match outcome.into_receipt() {
+                Ok(receipt) => assert!(!failed && receipt.is_none()),
+                Err(_) => assert!(failed),
+            }
+        }
+        for end in [Ok(TurnOutcome::Truncated), rejected()] {
+            let outcome = unconfirmed(true, Some(ItemId::new()), end);
+            assert!(matches!(outcome, PersonalForegroundOutcome::Uncertain(_)));
+            assert!(outcome.into_receipt().is_err());
+        }
+    }
+
+    #[test]
+    fn a_confirmed_pair_keeps_its_receipt() {
+        let receipt = PersonalForegroundReceipt {
+            user_message: ItemId::from_str("user-1"),
+            assistant_message: ItemId::from_str("assistant-1"),
+        };
+        assert!(matches!(
+            PersonalForegroundOutcome::Completed(receipt).into_receipt(),
+            Ok(Some(receipt)) if receipt.assistant_message.as_str() == "assistant-1"
+        ));
+    }
 }

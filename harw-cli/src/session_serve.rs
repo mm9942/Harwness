@@ -186,6 +186,8 @@ impl SessionServeConfig {
 pub struct GatewayCoreFactory {
     model: Arc<dyn ModelProvider>,
     store: Arc<dyn StateStore>,
+    /// Root of `store`; its metadata says whether a session names a folder.
+    sessions_root: PathBuf,
     home: PathBuf,
     cwd: PathBuf,
     /// Approval actor of the local owner (`uid:<euid>`); the fallback.
@@ -197,13 +199,14 @@ pub struct GatewayCoreFactory {
     /// authenticated actor takes precedence over the local owner fallback.
     /// The host authorizes the responding connection separately.
     actor: Option<ApprovalActor>,
-    /// Per-session working directory (shared-profile mode); `None` or a
-    /// `None` answer falls back to `cwd`.
+    /// Per-session working directory (shared-profile mode). Without an answer
+    /// `harw_local_host::session_workdir` decides between `cwd` and a refusal.
     session_cwd: Option<SessionCwdResolver>,
 }
 
-/// Resolves the working directory of a session; `None` = the factory's
-/// default `cwd`.
+/// Resolves the working directory of a session; `None` = no folder resolved:
+/// a session that names one is then refused, one that names none keeps the
+/// factory's default `cwd`.
 pub type SessionCwdResolver = Arc<dyn Fn(&SessionId) -> Option<PathBuf> + Send + Sync>;
 
 impl std::fmt::Debug for GatewayCoreFactory {
@@ -258,6 +261,7 @@ impl GatewayCoreFactory {
                 TranscriptStore::new(sessions_root),
                 hosted_thread,
             )),
+            sessions_root: sessions_root.to_path_buf(),
             home,
             cwd,
             // The local socket's peer is the gateway's own uid, mapped like
@@ -279,11 +283,13 @@ impl GatewayCoreFactory {
             TranscriptStore::new(sessions_root).with_writer_kind(HolderKind::Gateway),
             mapper,
         ));
+        self.sessions_root = sessions_root.to_path_buf();
         self
     }
 
     /// Working directory per session (shared-profile mode: from the profile
-    /// index), so a session runs in its project folder.
+    /// index), so a session runs in its project folder. Without an answer a
+    /// session that names a folder is refused; one that names none keeps `cwd`.
     #[must_use]
     pub fn with_session_cwd(mut self, resolver: SessionCwdResolver) -> Self {
         self.session_cwd = Some(resolver);
@@ -341,11 +347,14 @@ impl GatewayCoreFactory {
         admission: Option<&harw_session_host::driver::ExecutionAdmission>,
     ) -> Result<CoreSession, DriverBridgeError> {
         let runtime = |error: String| DriverBridgeError::Runtime(error);
-        let cwd = self
-            .session_cwd
-            .as_ref()
-            .and_then(|resolve| resolve(session_id))
-            .unwrap_or_else(|| self.cwd.clone());
+        let cwd = harw_local_host::session_workdir(
+            &self.sessions_root,
+            session_id,
+            self.session_cwd
+                .as_ref()
+                .and_then(|resolve| resolve(session_id)),
+            &self.cwd,
+        )?;
         let spec = crate::runtime_entry::runtime_spec(
             EntryKind::SessionHost,
             &self.home,
@@ -741,6 +750,58 @@ mod tests {
         // One assembly per session: a second session builds independently.
         let other = factory.build(&second, None, wiring())?;
         assert_eq!(other.session.id(), &second);
+        Ok(())
+    }
+
+    /// The text a session was refused with ([`CoreSession`] has no `Debug`).
+    fn refusal(result: Result<CoreSession, DriverBridgeError>) -> TestResult<String> {
+        match result {
+            Err(error) => Ok(error.to_string()),
+            Ok(_) => Err("the session was not refused".into()),
+        }
+    }
+
+    #[test]
+    fn a_session_whose_folder_is_gone_is_refused_and_an_old_one_still_builds() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        write_fixture_uia(temp.path())?;
+        let factory = factory_in(temp.path(), 4242)
+            .with_session_cwd(Arc::new(|_: &SessionId| None::<PathBuf>));
+        let gone = temp.path().join("gone");
+        let assigned = SessionId::new();
+        harw_session_store::meta::set_project(
+            &temp.path().join("sessions"),
+            &assigned,
+            Some(&gone),
+            Some(&gone),
+            Some("gone"),
+        )?;
+        let text = refusal(factory.build(&assigned, None, wiring()))?;
+        assert!(
+            text.contains("the folder of this session is missing"),
+            "{text}"
+        );
+        // A session without metadata never named a folder.
+        factory.build(&SessionId::new(), None, wiring())?;
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_metadata_is_looked_up_in_the_shared_store() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        write_fixture_uia(temp.path())?;
+        let own = temp.path().join("sessions");
+        let shared = temp.path().join("shared");
+        let factory = factory_in(temp.path(), 4242).with_thread_mapper(cli_session_thread, &shared);
+        let broken = SessionId::new();
+        let elsewhere = SessionId::new();
+        for (root, id) in [(&shared, &broken), (&own, &elsewhere)] {
+            std::fs::create_dir_all(root)?;
+            std::fs::write(harw_session_store::meta::meta_path(root, id), b"{ not json")?;
+        }
+        let text = refusal(factory.build(&broken, None, wiring()))?;
+        assert!(text.contains("its project is unknown"), "{text}");
+        factory.build(&elsewhere, None, wiring())?;
         Ok(())
     }
 

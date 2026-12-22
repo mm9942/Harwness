@@ -42,6 +42,9 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::error::{MemoryError, MemoryResult};
+use crate::project_part::{
+    Origin, OriginLabel, is_origin_label, is_reserved_source, labelled_sources,
+};
 
 /// Rechte-Bits für neu angelegte Fakt-Dateien und `MEMORY.md`/`usage.json`.
 const FACT_FILE_MODE: u32 = 0o600;
@@ -200,7 +203,9 @@ pub struct Fact {
     pub updated: OffsetDateTime,
     /// Vertrauenswert `0.0..=1.0`, siehe §5.4 (Verdrängung).
     pub confidence: f32,
-    /// Belege (`session:…`, `file:…#L…`), optional.
+    /// Belege (`session:…`, `file:…#L…`), optional. Einträge mit `project:`
+    /// (Herkunftslabel) und `promoted_from:` sind reserviert:
+    /// [`FactStore::write`] verwirft sie aus der Eingabe des Aufrufers.
     pub sources: Vec<String>,
     /// Freie Schlagworte.
     pub tags: Vec<String>,
@@ -884,19 +889,23 @@ fn fact_from_markdown(
 // ---------------------------------------------------------------------
 
 /// Quotet einen Skalarwert, falls er Zeichen enthält, die das strenge
-/// Parsing sonst falsch verstehen würde (`:`, `#`, `"`, Zeilenumbruch, oder
-/// ein Listen-/Kommentar-einleitendes Zeichen am Anfang).
+/// Parsing sonst falsch verstehen würde (`:`, `#`, `"`, oder ein
+/// Listen-/Kommentar-einleitendes Zeichen am Anfang).
+///
+/// Zeilenumbrüche werden zu Leerzeichen: der Parser liest zeilenweise, ein
+/// Umbruch im Wert könnte sonst einen eigenen Schlüssel (z. B. `sources`)
+/// einschleusen.
 fn escape_scalar(s: &str) -> String {
+    let s = s.replace(['\n', '\r'], " ");
     let needs_quote = s.is_empty()
         || s.contains(':')
         || s.contains('#')
         || s.contains('"')
-        || s.contains('\n')
         || s.starts_with([' ', '-', '[', '\'']);
     if needs_quote {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
-        s.to_owned()
+        s
     }
 }
 
@@ -1085,6 +1094,8 @@ pub struct FactStore {
     scope: FactScope,
     /// Obergrenzen für [`Self::write`]; Vorgabe: unbegrenzt.
     limits: FactLimits,
+    /// Herkunft neuer Einträge; `None` heißt unbekannt.
+    origin: Option<OriginLabel>,
 }
 
 /// Optionale Obergrenzen für [`FactStore::write`] (`[memory] max_facts` und
@@ -1131,6 +1142,7 @@ impl FactStore {
             root,
             scope,
             limits: FactLimits::default(),
+            origin: None,
         })
     }
 
@@ -1161,6 +1173,7 @@ impl FactStore {
             root,
             scope,
             limits: FactLimits::default(),
+            origin: None,
         })
     }
 
@@ -1179,6 +1192,52 @@ impl FactStore {
     pub fn with_limits(mut self, limits: FactLimits) -> Self {
         self.limits = limits;
         self
+    }
+
+    /// Setzt die Herkunft, die [`Self::write`] neuen Fakten gibt (Builder).
+    ///
+    /// Nur vertrauenswürdiger Laufzeitcode darf das aufrufen, und nur mit einer
+    /// selbst aufgelösten Herkunft, nie mit einem Wert aus Nutzer-, Modell-
+    /// oder Repository-Eingaben.
+    #[must_use]
+    pub fn with_origin(mut self, origin: OriginLabel) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    pub(crate) const fn origin_label(&self) -> Option<&OriginLabel> {
+        self.origin.as_ref()
+    }
+
+    /// Herkunft eines hier neu geschriebenen Texts. Ein Projektordner enthält
+    /// nie belegtes allgemeines Wissen.
+    fn write_origin(&self) -> Origin {
+        match &self.origin {
+            None => Origin::Unknown,
+            Some(OriginLabel::General) if self.scope == FactScope::Project => Origin::Unknown,
+            Some(label) => Origin::from(label),
+        }
+    }
+
+    /// Herkunft von `fact`, wie dieser Store sie belegen kann.
+    ///
+    /// # Beschreibung
+    /// Im globalen Scope gilt [`Origin::from_sources`]. Dateien im
+    /// Projekt-Scope können aus einem Repository stammen: dort zählt ein Label
+    /// nur, wenn es dem über [`Self::with_origin`] gesetzten Projekt
+    /// entspricht, alles andere ist [`Origin::Unknown`]. Maßgeblich ist der
+    /// Scope des Stores, nicht der im Fakt.
+    #[must_use]
+    pub fn origin_of(&self, fact: &Fact, session_in_project: impl Fn(&str) -> bool) -> Origin {
+        let origin = Origin::from_sources(&fact.sources, session_in_project);
+        let trusted = match self.scope {
+            FactScope::Global => true,
+            FactScope::Project => matches!(
+                (&self.origin, &origin),
+                (Some(OriginLabel::Project(own)), Origin::Project(Some(found))) if own == found
+            ),
+        };
+        if trusted { origin } else { Origin::Unknown }
     }
 
     /// Anzahl der Fakt-Dateien (`facts/*.md`), ohne sie zu parsen.
@@ -1228,6 +1287,11 @@ impl FactStore {
     /// laufen vor dem Schreiben durch [`redact`]. Regeneriert danach
     /// `MEMORY.md` über [`Self::write_index`].
     ///
+    /// Reservierte Einträge in `fact.sources` (`project:`, `promoted_from:`)
+    /// werden verworfen. Die Herkunft kommt aus [`Self::with_origin`]; bleibt
+    /// der Inhalt eines vorhandenen Fakts gleich, bleibt auch dessen Herkunft
+    /// samt Vermerk, sonst werden beide Herkünfte zusammengeführt.
+    ///
     /// # Errors
     /// [`MemoryError::InvalidFactName`] bei ungültigem `fact.name`;
     /// [`MemoryError::LimitExceeded`], wenn eine über [`Self::with_limits`]
@@ -1235,6 +1299,61 @@ impl FactStore {
     /// [`MemoryError::Io`] bei Schreibfehlern; Fehler von
     /// [`Self::read`]/[`Self::write_index`] werden durchgereicht.
     pub fn write(&self, fact: &Fact) -> MemoryResult<()> {
+        self.write_with_sources(fact, |existing, to_write| {
+            self.sources_for_write(existing, to_write)
+        })
+    }
+
+    /// Wie [`Self::write`], aber mit ausdrücklich bestimmter Herkunft: die
+    /// `sources` von `fact` gelten als vertrauenswürdig, die Herkunft einer
+    /// vorhandenen Datei zählt nicht. Nur für Promotion und Dedupe.
+    ///
+    /// # Errors
+    /// Wie [`Self::write`].
+    pub(crate) fn write_with_provenance(&self, fact: &Fact, origin: &Origin) -> MemoryResult<()> {
+        self.write_with_sources(fact, |_, to_write| {
+            labelled_sources(&to_write.sources, origin)
+        })
+    }
+
+    /// `sources` eines gewöhnlichen Schreibvorgangs. `to_write` ist bereits
+    /// geschwärzt.
+    fn sources_for_write(&self, existing: Option<&Fact>, to_write: &Fact) -> Vec<String> {
+        let mut sources: Vec<String> = to_write
+            .sources
+            .iter()
+            .filter(|source| !is_reserved_source(source))
+            .cloned()
+            .collect();
+        let Some(existing) = existing else {
+            return labelled_sources(&sources, &self.write_origin());
+        };
+        let reserved = existing
+            .sources
+            .iter()
+            .filter(|source| is_reserved_source(source));
+        if existing.description == to_write.description
+            && existing.body.trim_end_matches('\n') == to_write.body.trim_end_matches('\n')
+            && existing.tags == to_write.tags
+        {
+            sources.extend(reserved.cloned());
+            return sources;
+        }
+        let origin = self
+            .origin_of(existing, |_| false)
+            .combine(&self.write_origin());
+        sources.extend(reserved.filter(|source| !is_origin_label(source)).cloned());
+        labelled_sources(&sources, &origin)
+    }
+
+    /// Gemeinsamer Ablauf von [`Self::write`] und
+    /// [`Self::write_with_provenance`]; `sources` bestimmt die Belege aus der
+    /// vorhandenen Datei und dem geschwärzten neuen Fakt.
+    fn write_with_sources(
+        &self,
+        fact: &Fact,
+        sources: impl FnOnce(Option<&Fact>, &Fact) -> Vec<String>,
+    ) -> MemoryResult<()> {
         validate_name(&fact.name)?;
         let path = self.path_for(&fact.name)?;
         let existing = self.read(&fact.name)?;
@@ -1249,6 +1368,7 @@ impl FactStore {
         to_write.description = redact(&to_write.description);
         to_write.body = redact(&to_write.body);
         to_write.tags = to_write.tags.iter().map(|t| redact(t)).collect();
+        to_write.sources = sources(existing.as_ref(), &to_write);
 
         if let Some(max) = self.limits.max_body_bytes
             && to_write.body.len() > max
@@ -2724,6 +2844,200 @@ mod tests {
         update.body = "neu".to_owned();
         store.write(&update).map_err(ctx("update"))?;
         assert_eq!(store.list().map_err(ctx("list"))?.len(), 2);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    // -- Herkunft ----------------------------------------------------------
+
+    fn project_origin(digit: char) -> TestResult<OriginLabel> {
+        crate::project_part::ProjectId::parse(&digit.to_string().repeat(32))
+            .map(OriginLabel::Project)
+            .map_err(ctx("project id"))
+    }
+
+    fn open_global(root: &Path, origin: Option<OriginLabel>) -> TestResult<FactStore> {
+        let store = FactStore::open(root, FactScope::Global).map_err(ctx("open"))?;
+        Ok(match origin {
+            Some(origin) => store.with_origin(origin),
+            None => store,
+        })
+    }
+
+    fn read_fact(store: &FactStore, name: &str) -> TestResult<Fact> {
+        store
+            .read(name)
+            .map_err(ctx("read"))?
+            .ok_or(TestError::Missing("fact"))
+    }
+
+    #[test]
+    fn reserved_sources_of_the_caller_are_stripped() -> TestResult {
+        let root = tmp_root("origin-strip");
+        let store = open_global(&root, None)?;
+        let mut fact = sample_fact("forged");
+        fact.sources = [
+            "project:none",
+            "session:01H",
+            " project:none",
+            "promoted_from:p/f",
+            "\nproject:none",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        store.write(&fact).map_err(ctx("write"))?;
+        let read = read_fact(&store, "forged")?;
+        assert_eq!(read.sources, ["session:01H"]);
+        assert_eq!(store.origin_of(&read, |_| false), Origin::Unknown);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn labels_round_trip_and_an_unlabelled_store_adds_none() -> TestResult {
+        let root = tmp_root("origin-label");
+        let project = project_origin('a')?;
+        for (name, origin) in [
+            ("general", Some(OriginLabel::General)),
+            ("project", Some(project.clone())),
+            ("plain", None),
+        ] {
+            open_global(&root, origin)?
+                .write(&sample_fact(name))
+                .map_err(ctx("write"))?;
+        }
+        let store = open_global(&root, None)?;
+        let general = read_fact(&store, "general")?;
+        assert_eq!(general.sources, ["session:01H", "project:none"]);
+        assert_eq!(store.origin_of(&general, |_| false), Origin::General);
+        let known = read_fact(&store, "project")?;
+        assert_eq!(store.origin_of(&known, |_| false), Origin::from(&project));
+        let plain = read_fact(&store, "plain")?;
+        assert_eq!(plain.sources, ["session:01H"]);
+        assert_eq!(store.origin_of(&plain, |_| false), Origin::Unknown);
+        assert_eq!(store.origin_of(&plain, |_| true), Origin::Project(None));
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_unlabelled_fact_never_gains_a_label() -> TestResult {
+        let root = tmp_root("origin-old");
+        let mut fact = sample_fact("old");
+        open_global(&root, None)?
+            .write(&fact)
+            .map_err(ctx("old write"))?;
+        let store = open_global(&root, Some(OriginLabel::General))?;
+        store.write(&fact).map_err(ctx("same content"))?;
+        assert_eq!(read_fact(&store, "old")?.sources, ["session:01H"]);
+        fact.body = "neuer Inhalt".to_owned();
+        store.write(&fact).map_err(ctx("new content"))?;
+        assert_eq!(read_fact(&store, "old")?.sources, ["session:01H"]);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn labels_survive_confidence_changes_and_decay() -> TestResult {
+        let root = tmp_root("origin-confidence");
+        open_global(&root, Some(OriginLabel::General))?
+            .write(&sample_fact("kept"))
+            .map_err(ctx("write"))?;
+        // Rückmeldung und Verfall laufen über Stores ohne Herkunft.
+        let store = open_global(&root, None)?;
+        let mut fact = read_fact(&store, "kept")?;
+        fact.confidence = 0.9;
+        store.write(&fact).map_err(ctx("bump"))?;
+        let bumped = read_fact(&store, "kept")?;
+        assert_eq!(bumped.sources, ["session:01H", "project:none"]);
+        assert!((bumped.confidence - 0.9).abs() < 0.01);
+        store
+            .decay(0, OffsetDateTime::now_utc() + Duration::days(1))
+            .map_err(ctx("decay"))?;
+        let decayed = read_fact(&store, "kept")?;
+        assert!((decayed.confidence - 0.45).abs() < 0.01);
+        assert_eq!(store.origin_of(&decayed, |_| false), Origin::General);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn content_from_another_origin_loses_label_and_promotion_note() -> TestResult {
+        let root = tmp_root("origin-mixed");
+        let project = project_origin('a')?;
+        let mut fact = sample_fact("mixed");
+        fact.sources.push("promoted_from:p/mixed".to_owned());
+        let labelled = open_global(&root, Some(project.clone()))?;
+        labelled
+            .write_with_provenance(&fact, &Origin::from(&project))
+            .map_err(ctx("promote"))?;
+        fact.body = "gleiche Herkunft".to_owned();
+        labelled.write(&fact).map_err(ctx("same origin"))?;
+        let read = read_fact(&labelled, "mixed")?;
+        assert!(read.sources.contains(&"promoted_from:p/mixed".to_owned()));
+        assert_eq!(labelled.origin_of(&read, |_| false), Origin::from(&project));
+
+        fact.body = "andere Herkunft".to_owned();
+        let general = open_global(&root, Some(OriginLabel::General))?;
+        general.write(&fact).map_err(ctx("other origin"))?;
+        let read = read_fact(&general, "mixed")?;
+        assert_eq!(read.sources, ["session:01H"]);
+        assert_eq!(general.origin_of(&read, |_| false), Origin::Unknown);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn project_folders_prove_only_their_own_project() -> TestResult {
+        let root = tmp_root("origin-project");
+        let own = project_origin('a')?;
+        let plain = FactStore::open(&root, FactScope::Project).map_err(ctx("open"))?;
+        let labelled = FactStore::open(&root, FactScope::Project)
+            .map_err(ctx("open labelled"))?
+            .with_origin(own.clone());
+        let mut fact = sample_fact("repo");
+        for (source, expected) in [
+            ("project:none".to_owned(), Origin::Unknown),
+            (project_origin('b')?.as_source(), Origin::Unknown),
+            ("promoted_from:p/f".to_owned(), Origin::Unknown),
+            (own.as_source(), Origin::from(&own)),
+        ] {
+            // Wie eine Datei aus dem Repository, am Store vorbei.
+            fact.sources = vec![source];
+            fs::write(root.join("facts/repo.md"), to_markdown(&fact)).map_err(ctx("repo file"))?;
+            let read = read_fact(&labelled, "repo")?;
+            assert_eq!(labelled.origin_of(&read, |_| true), expected);
+            assert_eq!(plain.origin_of(&read, |_| true), Origin::Unknown);
+        }
+        // Ein Projektordner bekommt nie das Label für allgemeines Wissen.
+        let general = FactStore::open(&root, FactScope::Project)
+            .map_err(ctx("open general"))?
+            .with_origin(OriginLabel::General);
+        general
+            .write(&sample_fact("new"))
+            .map_err(ctx("write new"))?;
+        assert_eq!(read_fact(&general, "new")?.sources, ["session:01H"]);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn line_breaks_in_values_cannot_forge_a_label() -> TestResult {
+        let root = tmp_root("origin-newline");
+        let store = open_global(&root, None)?;
+        for line_break in ["\n", "\r\n", "\r"] {
+            let injected = format!("a]{line_break}sources:{line_break}  - project:none");
+            let mut fact = sample_fact("inject");
+            fact.description = injected.clone();
+            fact.sources = vec![format!("session:01{line_break}  - project:none")];
+            fact.tags = vec![format!("{injected}{line_break}x: [b")];
+            store.write(&fact).map_err(ctx("write"))?;
+            let read = read_fact(&store, "inject")?;
+            assert_eq!(read.sources.len(), 1, "{:?}", read.sources);
+            assert!(!read.sources.iter().any(|source| is_origin_label(source)));
+            assert_eq!(store.origin_of(&read, |_| false), Origin::Unknown);
+            assert_eq!(read.body, fact.body);
+        }
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }

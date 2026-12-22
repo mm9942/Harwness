@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_persona_title">Datos de la persona (opcional)</string>
+    <string name="uia_persona_show">Mostrar datos de la persona</string>
+    <string name="uia_persona_hide">Ocultar datos de la persona</string>
+    <string name="uia_persona_hint">Estos datos se aplican en todos los chats locales con esta UIA. Si difieren del texto de la personalidad, prevalecen estos datos.</string>
+    <string name="uia_persona_gender">Género</string>
+    <string name="uia_persona_pronouns">Pronombres</string>
+    <string name="uia_persona_address">Cómo dirigirse a la UIA</string>
+    <string name="uia_persona_age">Edad</string>
+    <string name="uia_persona_age_hint">Años o una fecha de nacimiento con el formato AAAA-MM-DD. Con una fecha de nacimiento, la edad sigue el calendario.</string>
+    <string name="uia_persona_traits">Rasgos</string>
+    <string name="uia_persona_style">Estilo de comunicación</string>
+    <string name="uia_persona_interests">Intereses</string>
+    <string name="uia_persona_humor">Humor</string>
+    <string name="uia_persona_relationship">Estilo de relación</string>
+    <string name="uia_persona_language">Idioma</string>
+    <string name="uia_persona_language_hint">Por ejemplo, de, en o auto.</string>
+    <string name="uia_persona_list_hint">Separa varios datos con comas.</string>
+    <string name="uia_persona_learning">Permitir propuestas de aprendizaje</string>
+    <string name="uia_persona_learning_hint">Desactivado de forma predeterminada. Los cambios solo se te proponen, nunca se aplican automáticamente.</string>
+    <string name="uia_persona_locked">Esta UIA tiene datos de la persona que este formulario no puede mostrar. Se conservan sin cambios.</string>
+    <string name="uia_persona_invalid">Revisa este dato: %1$s</string>
+    <string name="uia_persona_too_large">Los datos de la persona son demasiado largos en total.</string>
+    <string name="uia_persona_unavailable">Los datos de la persona no están disponibles en esta versión de la aplicación.</string>
+</resources>

@@ -252,6 +252,7 @@ impl CloudAssistant {
                     owner: proof.clone(),
                     joins: Vec::new(),
                 }),
+                summary: None,
             };
             self.save(grant, &new_room, None)?;
             grant.require_authorized(self)?;
@@ -377,9 +378,13 @@ fn view(room: Option<Room>, proof: &DeviceProof) -> Result<Snapshot> {
                     pending: entry.pending,
                 })
                 .collect();
-            (room.turns, None, devices)
+            (shown_turns(room.summary, room.turns), None, devices)
         }
-        Status::Participant => (room.turns, own.map(|(_, id)| id), Vec::new()),
+        Status::Participant => (
+            shown_turns(room.summary, room.turns),
+            own.map(|(_, id)| id),
+            Vec::new(),
+        ),
         Status::Pending => (Vec::new(), own.map(|(_, id)| id), Vec::new()),
         _ => (Vec::new(), None, Vec::new()),
     };
@@ -407,4 +412,122 @@ fn valid_request_id(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         && id.bytes().any(|b| b != b'0')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{
+        OnFold, TestResult, grant_on, held_store, ids, lock, old_turns, scripted_store, send,
+        was_stopped,
+    };
+    use super::*;
+    use harw_types::TenantId;
+
+    fn device(
+        store: &CloudAssistant,
+        connection: u64,
+        device: &str,
+        fingerprint: u8,
+    ) -> std::result::Result<CloudAssistantGrant, Box<dyn std::error::Error>> {
+        let member = VerifiedUserMembership {
+            user_id: "user-1".into(),
+            tenant: TenantId::try_from_str("tenant-1")?,
+            device: DeviceId::try_from_str(device)?,
+            node: NodeId::try_from_str("node-1")?,
+            key_fingerprint: [fingerprint; 32],
+            issued_revision: 1,
+        };
+        let base = grant_on(store, connection);
+        Ok(store.shared_grant(base, &member, || Ok(()), |_| Ok(true))?)
+    }
+
+    #[tokio::test]
+    async fn only_the_sending_device_stops_a_shared_reply() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (store, model) = held_store(&dir)?;
+        let owner = device(&store, 1, "device-1", 1)?;
+        let other = device(&store, 2, "device-2", 2)?;
+        store
+            .shared_command(owner.clone(), Command::Provision)
+            .await?;
+        store
+            .shared_command(other.clone(), Command::RequestJoin)
+            .await?;
+        let view = store.shared_command(owner.clone(), Command::Status).await?;
+        let request_id = view.devices[0].request_id.clone();
+        store
+            .shared_command(owner.clone(), Command::Approve { request_id })
+            .await?;
+
+        let running = send(&store, &owner, "message-one");
+        model.started.notified().await;
+        assert!(!store.cancel_turn(&other, "message-one")?);
+        // The device room of the same connection is another room.
+        assert!(!store.cancel_turn(&grant_on(&store, 1), "message-one")?);
+        let reconnected = device(&store, 3, "device-1", 1)?;
+        assert!(store.cancel_turn(&reconnected, "message-one")?);
+        assert!(was_stopped(&running.await?));
+        assert!(
+            store
+                .shared_command(owner, Command::Status)
+                .await?
+                .turns
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_current_members_see_or_extend_the_summary() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (store, model) = scripted_store(&dir)?;
+        let owner = device(&store, 1, "device-1", 1)?;
+        let other = device(&store, 2, "device-2", 2)?;
+        store
+            .shared_command(owner.clone(), Command::Provision)
+            .await?;
+        let mut room = store.load(&owner.scope)?.ok_or("missing shared room")?;
+        room.turns = old_turns(10, 2048);
+        room.attempts = ids(&room.turns);
+        room.summary = Some(Summary {
+            through: "gone".into(),
+            text: "Private summary".into(),
+            removed: true,
+        });
+        store.save(&owner, &room, None)?;
+
+        let stranger = store.shared_command(other.clone(), Command::Status).await?;
+        assert!(stranger.status == Status::NotGranted && stranger.turns.is_empty());
+        let pending = store
+            .shared_command(other.clone(), Command::RequestJoin)
+            .await?;
+        assert!(pending.status == Status::Pending && pending.turns.is_empty());
+        let request_id = pending.own_request_id.ok_or("missing request")?;
+        let approve = Command::Approve {
+            request_id: request_id.clone(),
+        };
+        let seen = store.shared_command(owner.clone(), approve).await?;
+        assert_eq!(seen.turns[0].answer, "Private summary");
+        let seen = store.shared_command(other.clone(), Command::Status).await?;
+        assert!(seen.status == Status::Participant);
+        assert_eq!(seen.turns[0].answer, "Private summary");
+
+        *lock(&model.on_fold) = OnFold::Hold;
+        let running = send(&store, &other, "message-one");
+        model.started.notified().await;
+        let remove = Command::WithdrawOrRemove { request_id };
+        let seen = store.shared_command(owner.clone(), remove).await?;
+        assert!(matches!(running.await?, Err(HostError::Revoked)));
+        assert_eq!(lock(&model.asked).len(), 1);
+        assert_eq!(seen.turns.len(), 11);
+        let room = store.load(&owner.scope)?.ok_or("missing shared room")?;
+        assert_eq!(ids(&room.turns), ids(&old_turns(10, 2048)));
+        assert!(
+            room.summary
+                .is_some_and(|summary| summary.through == "gone")
+        );
+        let removed = store.shared_command(other, Command::Status).await?;
+        assert!(removed.status == Status::NotGranted && removed.turns.is_empty());
+        Ok(())
+    }
 }

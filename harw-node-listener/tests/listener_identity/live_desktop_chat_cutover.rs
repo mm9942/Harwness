@@ -600,8 +600,9 @@ async fn run_cutover(
     assert_eq!(shown.durable, first.head.durable);
     assert_eq!(shown.durable, 1);
 
-    // Genesis has no signed Client Commit. This refusal must leave the
-    // original attachment intact, including its recorded replay position.
+    // Genesis has no signed Client Commit. The client picks the separate
+    // genesis lane, which this Owner did not enable. The failed visit must leave
+    // the original attachment intact, including its recorded replay position.
     let status = owner
         .read_managed_owner_status(
             &profile,
@@ -611,7 +612,10 @@ async fn run_cutover(
         )
         .await;
     assert!(
-        matches!(status, Err(RolloverError::Invalid)),
+        matches!(
+            status,
+            Err(RolloverError::ManagedStatus(_) | RolloverError::Connect(_))
+        ),
         "unexpected genesis status: {status:?}"
     );
     let listed = tokio::time::timeout(RPC, old.list()).await??;

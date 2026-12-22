@@ -16,7 +16,9 @@ pub(super) const HISTORY_NOTICE: &str = concat!(
     "Ein Owner-Gerät mit eigener Konfigurationsfreigabe darf zwischen genau diesen ",
     "Zielen und Denkstufen wechseln. Spätere Nachrichten können Gesprächsteile an ",
     "jedes dieser Ziele übertragen, einschließlich früherer persönlicher Angaben. ",
-    "Für Persona, /recall und Arbeitsbudgets gelten weiterhin die jeweiligen separaten Freigaben.",
+    "Für Persona, /recall und Arbeitsbudgets gelten weiterhin die jeweiligen separaten Freigaben. ",
+    "Bestätigst du eine geänderte Auswahl oder ein geändertes Anbieterziel, endet das ",
+    "bestehende Recht aller Geräte zur Modellwahl, bis du es neu freigibst.",
 );
 
 pub(super) fn resolve_choice(

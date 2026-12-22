@@ -8,9 +8,7 @@ pub(super) fn snapshot(
     options: super::DodOwnerReadOptions,
     owner: Option<&super::DodWatch>,
 ) -> Result<harw_protocol::dod::Snapshot, harw_protocol::PortError> {
-    use harw_dod_client::{
-        DodClientContext, ExportState, SensorHealthState, health::HealthDocumentRead,
-    };
+    use harw_dod_client::{DodClientContext, ExportState, health::HealthDocumentRead};
     use harw_protocol::dod as wire;
     use harw_types::dod_health::SCHEMA_V1;
     let now = time::OffsetDateTime::now_utc();
@@ -108,12 +106,7 @@ pub(super) fn snapshot(
                 .take(wire::MAX_SENSORS)
                 .map(|row| wire::SensorRow {
                     id: bounded(&row.id, wire::MAX_LABEL_BYTES),
-                    state: match row.health {
-                        SensorHealthState::Bound => wire::SensorState::Bound,
-                        SensorHealthState::Retrying => wire::SensorState::Retrying,
-                        SensorHealthState::Degraded => wire::SensorState::Degraded,
-                        SensorHealthState::Unknown => wire::SensorState::Unknown,
-                    },
+                    state: sensor_state(row.health),
                     last_ok_unix: row.last_ok_at.map(|t| t.unix_timestamp()),
                     readings: row.readings_total.unwrap_or_default(),
                     errors: row.errors_total.unwrap_or_default(),
@@ -123,6 +116,10 @@ pub(super) fn snapshot(
                         .degrade_reason
                         .as_deref()
                         .map(|s| bounded(s, wire::MAX_LABEL_BYTES)),
+                    detail: row
+                        .detail
+                        .as_ref()
+                        .map(|detail| sensor_detail(detail, verified)),
                 })
                 .collect()
         })
@@ -422,6 +419,97 @@ pub(super) fn project_finding(
             .map(|source| source.sensor.clone()),
         record_digest: row.record_digest.clone().filter(|_| known),
         containment,
+        attribution: verified.then(|| attribution(row)),
+    }
+}
+
+/// Attribution of a record from a verified, stable export. Whatever its
+/// boot-scoped identity does not cover stays explicitly unknown. The cgroup
+/// path is withheld and only committed to by the target digest.
+fn attribution(row: &harw_dod_client::FindingLine) -> harw_protocol::dod::FindingAttribution {
+    use harw_protocol::dod as wire;
+    wire::FindingAttribution {
+        uid: row.attributed_uid(),
+        process: row
+            .attributed_process()
+            .map(|process| wire::FindingProcess {
+                pid: process.pid,
+                comm: Some(bounded(&process.comm, wire::MAX_LABEL_BYTES))
+                    .filter(|comm| !comm.is_empty()),
+                start_boottime_ns: process.start_boottime_ns,
+            }),
+        cgroup: row
+            .scope_identity()
+            .zip(row.cgroup_kid)
+            .map(|(target, kernel_id)| wire::FindingCgroup {
+                kernel_id,
+                target_digest: target.to_string(),
+            }),
+    }
+}
+
+fn sensor_state(state: harw_dod_client::SensorHealthState) -> harw_protocol::dod::SensorState {
+    use harw_dod_client::SensorHealthState as S;
+    use harw_protocol::dod::SensorState;
+    match state {
+        S::Bound => SensorState::Bound,
+        S::Retrying => SensorState::Retrying,
+        S::Degraded => SensorState::Degraded,
+        S::NotPresent => SensorState::NotPresent,
+        S::Unknown => SensorState::Unknown,
+    }
+}
+
+/// Project what the Sentinel reported about one sensor. An unreported value
+/// stays absent. Only a verified export can establish the configured roster.
+fn sensor_detail(
+    detail: &harw_dod_client::health::SensorDetail,
+    verified: bool,
+) -> harw_protocol::dod::SensorDetail {
+    use harw_dod_client::health::{SensorFamily as F, SensorProvenance as P};
+    use harw_protocol::dod as wire;
+    wire::SensorDetail {
+        family: detail.family.map(|family| match family {
+            F::Cpu => wire::SensorFamily::Cpu,
+            F::Memory => wire::SensorFamily::Memory,
+            F::Thermal => wire::SensorFamily::Thermal,
+            F::Gpu => wire::SensorFamily::Gpu,
+            F::BlockIo => wire::SensorFamily::BlockIo,
+            F::ProcessCgroup => wire::SensorFamily::ProcessCgroup,
+            F::Network => wire::SensorFamily::Network,
+            F::Integrity => wire::SensorFamily::Integrity,
+            F::Container => wire::SensorFamily::Container,
+            F::Advisory => wire::SensorFamily::Advisory,
+            F::Probe => wire::SensorFamily::Probe,
+            F::Sandbox => wire::SensorFamily::Sandbox,
+            F::Unknown => wire::SensorFamily::Unknown,
+        }),
+        capability: detail.capability.clone(),
+        configured: detail.configured.filter(|_| verified),
+        provenance: detail.provenance.map(|source| match source {
+            P::Procfs => wire::SensorProvenance::Procfs,
+            P::Sysfs => wire::SensorProvenance::Sysfs,
+            P::Cgroupfs => wire::SensorProvenance::Cgroupfs,
+            P::LocalFiles => wire::SensorProvenance::LocalFiles,
+            P::ProbeIpc => wire::SensorProvenance::ProbeIpc,
+            P::Unknown => wire::SensorProvenance::Unknown,
+        }),
+        last_poll_unix: detail.last_poll_at.map(|at| at.unix_timestamp()),
+        dropped: detail.dropped_total,
+        history: detail.history.as_ref().map(|rows| {
+            let skipped = rows.len().saturating_sub(wire::MAX_SENSOR_HISTORY);
+            rows.iter()
+                .skip(skipped)
+                .map(|row| wire::SensorTransition {
+                    at_unix: row.at.unix_timestamp(),
+                    state: sensor_state(row.health),
+                    reason: row
+                        .degrade_reason
+                        .as_deref()
+                        .map(|reason| bounded(reason, wire::MAX_LABEL_BYTES)),
+                })
+                .collect()
+        }),
     }
 }
 
@@ -466,9 +554,122 @@ fn health_coverage(
 #[cfg(test)]
 mod tests {
     use super::super::tests::{line, tail};
-    use super::retained_counts;
-    use harw_protocol::dod::{MAX_FINDINGS, SeverityCounts};
+    use super::{project_finding, retained_counts, sensor_detail, sensor_state};
+    use harw_protocol::dod::{self as wire, MAX_FINDINGS, SeverityCounts};
     use harw_types::ImpactSeverity;
+
+    #[test]
+    fn attribution_needs_a_verified_boot_scoped_record() -> Result<(), Box<dyn std::error::Error>> {
+        const BOOT: &str = "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b";
+        let mut row = line(1, 4)?;
+        // The producer supplied a uid, but no boot, scope or process.
+        let partial = project_finding(&row, true, None)
+            .attribution
+            .ok_or("attribution")?;
+        assert_eq!(partial.uid, Some(1000));
+        assert_eq!(partial.process, None);
+        assert_eq!(partial.cgroup, None);
+
+        row.first_seen = Some(row.observed_at);
+        row.scope_boot = Some(BOOT.into());
+        row.scope = Some("/sys/fs/cgroup/job".into());
+        row.cgroup_kid = Some(77);
+        row.evidence_card = Some(serde_json::from_value(serde_json::json!({
+            "uid": 1000,
+            "process": {"pid": 42, "comm": "curl", "start_boottime_ns": 7},
+        }))?);
+        let full = project_finding(&row, true, None)
+            .attribution
+            .ok_or("attribution")?;
+        assert_eq!(full.uid, Some(1000));
+        assert_eq!(
+            full.process,
+            Some(wire::FindingProcess {
+                pid: 42,
+                comm: Some("curl".into()),
+                start_boottime_ns: Some(7),
+            })
+        );
+        let cgroup = full.cgroup.as_ref().ok_or("cgroup")?;
+        assert_eq!(cgroup.kernel_id, 77);
+        assert_eq!(
+            Some(&cgroup.target_digest),
+            row.scope_identity().map(|id| id.to_string()).as_ref()
+        );
+        assert!(!serde_json::to_string(&full)?.contains("/sys/fs/cgroup"));
+
+        // An unverified export carries no attribution at all, while an older
+        // verified record says explicitly that nothing is known.
+        assert_eq!(project_finding(&row, false, None).attribution, None);
+        assert_eq!(
+            project_finding(&line(1, 3)?, true, None).attribution,
+            Some(wire::FindingAttribution {
+                uid: None,
+                process: None,
+                cgroup: None,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sensor_detail_keeps_unknown_values_and_the_newest_history() -> serde_json::Result<()> {
+        let unknown = sensor_detail(&serde_json::from_value(serde_json::json!({}))?, true);
+        assert_eq!(unknown, wire::SensorDetail::default());
+
+        let history: Vec<_> = (0..10)
+            .map(|second| {
+                serde_json::json!({
+                    "at": format!("2026-11-30T00:00:{second:02}Z"), "health": "retrying",
+                })
+            })
+            .collect();
+        let reported = serde_json::from_value(serde_json::json!({
+            "family": "container", "capability": "read-container-scopes", "configured": false,
+            "provenance": "cgroupfs", "last_poll_at": "1970-01-01T00:00:09Z",
+            "dropped_total": 0, "history": history,
+        }))?;
+        let detail = sensor_detail(&reported, true);
+        assert_eq!(detail.family, Some(wire::SensorFamily::Container));
+        assert_eq!(detail.capability.as_deref(), Some("read-container-scopes"));
+        assert_eq!(detail.configured, Some(false));
+        assert_eq!(detail.provenance, Some(wire::SensorProvenance::Cgroupfs));
+        assert_eq!(detail.last_poll_unix, Some(9));
+        assert_eq!(detail.dropped, Some(0));
+        let rows = detail.history.unwrap_or_default();
+        assert_eq!(rows.len(), wire::MAX_SENSOR_HISTORY);
+        assert_eq!(
+            rows.last().map(|row| row.at_unix),
+            reported
+                .history
+                .as_ref()
+                .and_then(|rows| rows.last())
+                .map(|row| row.at.unix_timestamp())
+        );
+        assert_eq!(sensor_detail(&reported, false).configured, None);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_hardware_keeps_its_own_state_and_reason() -> serde_json::Result<()> {
+        assert_eq!(
+            sensor_state(harw_dod_client::SensorHealthState::NotPresent),
+            wire::SensorState::NotPresent
+        );
+        let reported = serde_json::from_value(serde_json::json!({
+            "family": "thermal",
+            "history": [{
+                "at": "2026-11-30T00:00:00Z", "health": "not_present",
+                "degrade_reason": "virtual_machine",
+            }],
+        }))?;
+        let rows = sensor_detail(&reported, true).history.unwrap_or_default();
+        assert_eq!(
+            rows.first().map(|row| (row.state, row.reason.as_deref())),
+            Some((wire::SensorState::NotPresent, Some("virtual_machine")))
+        );
+        Ok(())
+    }
 
     #[test]
     fn retained_severity_includes_findings_before_the_recent_page() -> std::io::Result<()> {

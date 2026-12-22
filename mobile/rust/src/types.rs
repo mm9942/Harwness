@@ -1359,6 +1359,7 @@ mod tests {
             }),
             last_origin: Some(LastOrigin::Tui),
             first_message: Some("Hallo".to_owned()),
+            memory: None,
         }
     }
 
@@ -1419,6 +1420,7 @@ mod tests {
             session_count: 4,
             last_activity: timestamp("2026-01-02T03:04:05Z"),
             active_count: 1,
+            memory: None,
         }
         .into();
         assert_eq!(project.project_key, "");

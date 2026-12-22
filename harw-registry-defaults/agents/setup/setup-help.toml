@@ -1,0 +1,52 @@
+# Einrichtungshilfe des lokalen Bootstraps (memory-setup#21).
+#
+# KEINE startbare Rolle: `agents/setup/` ist in
+# `embedded_agents::NON_ROLE_ROOT_DIRS` reserviert. Die Definition steht
+# deshalb weder in `role_names::ALL` noch in `builtin_agent_toml()` und ist
+# nicht delegierbar. Geladen wird sie nur vom CLI-Bootstrap
+# (`harw-cli/src/uia_bootstrap/setup_help.rs`) ueber
+# `setup_help::SetupHelpRole`, solange noch keine UIA gewaehlt ist.
+#
+# Kein Schreibwerkzeug: `setup.status` liest, die beiden `setup.propose_*`
+# merken einen Vorschlag nur im Speicher vor. Gespeichert wird allein im
+# deterministischen Dialog nach der Bestaetigung des Menschen. Die Werte hier
+# koennen die festen Grenzen in `setup_help.rs` nur verengen.
+#
+# `[lifecycle]` und `[context]` gehoeren `worker-base`.
+
+schema = "harwness.agent/v1"
+id = "harwness.agent.setup-help@1"
+version = "1.0.0"
+extends = { id = "harwness.agent.worker-base@1" }
+role = "worker"
+specialization = "setup-help"
+
+name = "Setup Help"
+description = "Befristete Hilfe vor der ersten UIA-Auswahl: liest den Einrichtungsstand und merkt Vorschlaege vor; speichert, aktiviert und genehmigt nichts."
+
+[work]
+mode = "setup-help"
+may_write_code = false
+may_research_web = false
+may_change_plan = false
+
+[tools]
+admitted = ["setup.status", "setup.propose_uia", "setup.propose_selection"]
+forbidden = [
+  "fs.write",
+  "fs.edit",
+  "shell.exec",
+  "web.fetch",
+  "web.search",
+  "agents.write_uia",
+  "agents.write_definition",
+  "agents.commit_proposal",
+]
+
+[spawn]
+max_depth = 0
+
+[spawn.budget]
+max_tokens = 40000
+max_tool_calls = 16
+max_wall_secs = 600

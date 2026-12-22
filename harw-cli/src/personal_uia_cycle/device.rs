@@ -309,11 +309,7 @@ impl<'a> Local<'a> {
         if !confirmed {
             return Ok(None);
         }
-        let state = match self.jobs.get(work) {
-            Ok(_) => AssistantCycleStartState::AlreadyAdmitted,
-            Err(SessionStoreError::JobNotFound { .. }) => AssistantCycleStartState::Admitted,
-            Err(error) => return Err(error.into()),
-        };
+        let state = start_state(self.target, &self.jobs, work)?;
         let principal = local_owner();
         let authority = OwnerAdmission {
             workspace: &reviewed.workspace,
@@ -372,6 +368,23 @@ pub(super) fn recheck_preparation(
         return Err(HostError::Revoked);
     }
     Ok(())
+}
+
+/// A repeated start reattaches to its admitted job. Only a new job is subject
+/// to the owner's pause. The caller holds the catalog lock.
+pub(super) fn start_state(
+    target: &Target,
+    jobs: &JobStore,
+    work: &harw_types::WorkId,
+) -> Result<AssistantCycleStartState, HostError> {
+    match jobs.get(work) {
+        Ok(_) => Ok(AssistantCycleStartState::AlreadyAdmitted),
+        Err(SessionStoreError::JobNotFound { .. }) => {
+            target.require_new_work()?;
+            Ok(AssistantCycleStartState::Admitted)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn make_offer(

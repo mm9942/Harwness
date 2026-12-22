@@ -135,6 +135,9 @@
     <string name="dod_status_bound">Bound</string>
     <string name="dod_status_retrying">Retrying</string>
     <string name="dod_status_degraded">Degraded</string>
+    <string name="dod_status_not_present">Not present on this machine</string>
+    <string name="dod_sensor_not_present">%1$s: not present on this machine</string>
+    <string name="dod_sensor_not_present_virtual">%1$s: not present on this machine (virtual machine)</string>
     <string name="dod_status_available">Available</string>
     <string name="dod_status_fresh">Up to date</string>
     <string name="dod_status_not_detected">Not detected</string>

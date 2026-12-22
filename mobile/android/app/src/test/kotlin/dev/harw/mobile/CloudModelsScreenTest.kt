@@ -60,15 +60,10 @@ class CloudModelsScreenTest {
             uiaModelWriteBlock(device.copy(control = control, approve = approve), hasAccess = false),
         )
 
-        val missingApproval = hint(control = true, approve = false)
-        assertTrue("Approve" in missingApproval)
-        assertFalse("Control" in missingApproval)
-        val missingControl = hint(control = false, approve = true)
-        assertTrue("Control" in missingControl)
-        assertFalse("Approve" in missingControl)
-        val missingBoth = hint(control = false, approve = false)
-        assertTrue("Control" in missingBoth && "Approve" in missingBoth)
-        assertTrue("Owner-Gerät" in hint(control = true, approve = true))
+        assertEquals(R.string.models_screen_uia_no_approve, hint(control = true, approve = false))
+        assertEquals(R.string.models_screen_uia_no_control, hint(control = false, approve = true))
+        assertEquals(R.string.models_screen_uia_no_control_approve, hint(control = false, approve = false))
+        assertEquals(R.string.models_screen_uia_no_grant, hint(control = true, approve = true))
         assertNull(uiaModelWriteBlock(device, hasAccess = true))
     }
 
@@ -192,16 +187,16 @@ class CloudModelsScreenTest {
 
     @Test
     fun writeBlockedWithoutControl() {
-        assertEquals("Ändern braucht Profil Voll", manageWriteBlock(support(control = false)))
+        assertEquals(R.string.models_screen_block_control, manageWriteBlock(support(control = false)))
         assertNull(manageWriteBlock(support()))
-        assertEquals(NO_MANAGE_TEXT, manageWriteBlock(null))
+        assertEquals(R.string.models_screen_no_manage, manageWriteBlock(null))
         assertNotNull(manageWriteBlock(support(stepup = false)))
     }
 
     @Test
     fun authLabelsNeverShowValues() {
-        assertEquals("Secret-Store anthropic-key", authLabel(ManageAuthKind.SECRETS, "anthropic-key", true))
-        assertEquals("Secret-Store anthropic-key (fehlt)", authLabel(ManageAuthKind.SECRETS, "anthropic-key", false))
+        assertEquals(AuthLabel(R.string.models_screen_auth_secrets, "anthropic-key", false), authLabel(ManageAuthKind.SECRETS, "anthropic-key", true))
+        assertEquals(AuthLabel(R.string.models_screen_auth_secrets, "anthropic-key", true), authLabel(ManageAuthKind.SECRETS, "anthropic-key", false))
     }
 
     @Test
@@ -214,7 +209,7 @@ class CloudModelsScreenTest {
             providerAddLine(custom(ManageKnownAuth.NONE), null),
             modelsSetLine("uia", "p", "m", "high"),
             modelSwitchLine("p", "m"),
-            authLabel(ManageAuthKind.SECRETS, "anthropic-key", true),
+            authLabel(ManageAuthKind.SECRETS, "anthropic-key", true).toString(),
         )
         lines.forEach {
             assertNotNull(it)

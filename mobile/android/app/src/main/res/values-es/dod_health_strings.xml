@@ -26,4 +26,6 @@
     <string name="dod_health_journal_unavailable">Historial de incidentes no disponible.</string>
     <string name="dod_health_journal_incidents">ID de incidente distintos en esta página del registro · %1$d</string>
     <string name="dod_health_journal_gap">El registro ha cambiado. Se ha restablecido esta página.</string>
+    <string name="dod_health_family_other">Otra</string>
+    <string name="dod_health_family_unknown">Familia desconocida</string>
 </resources>

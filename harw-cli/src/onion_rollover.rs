@@ -34,6 +34,7 @@ pub(crate) mod operator;
 mod reachability;
 pub(crate) mod recipients;
 mod recovery_export;
+mod retention;
 mod runtime;
 mod store;
 #[cfg(test)]
@@ -364,6 +365,37 @@ fn now_ms() -> Result<u64> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "rollover clock is unavailable")?;
     u64::try_from(delta.as_millis()).map_err(|_| "rollover clock is out of range")
+}
+
+fn opaque(value: impl Serialize) -> Result<String> {
+    let bytes = serde_json::to_vec(&value).map_err(|_| "rollover report is unavailable")?;
+    Ok(blake3::Hash::from_bytes(digest(&bytes))
+        .to_hex()
+        .to_string())
+}
+
+/// Name of one required recipient in local reports. It reveals neither the
+/// device nor its key.
+fn recipient_label(scope: &RouteScope) -> Result<String> {
+    let commitment = scope
+        .commitment()
+        .map_err(|_| "invalid rollover recipient scope")?;
+    let mut label = opaque(("harw.rollover.recipient-label/v1", commitment))?;
+    label.truncate(16);
+    Ok(label)
+}
+
+/// Exact ordered membership, primary first. Independent of any state.
+fn roster_digest<'a>(scopes: impl IntoIterator<Item = &'a RouteScope>) -> Result<String> {
+    let commitments = scopes
+        .into_iter()
+        .map(|scope| {
+            scope
+                .commitment()
+                .map_err(|_| "invalid rollover recipient scope")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    opaque(("harw.rollover.roster/v1", commitments))
 }
 
 fn locator(version: &RouteVersion) -> Result<OnionLocator> {

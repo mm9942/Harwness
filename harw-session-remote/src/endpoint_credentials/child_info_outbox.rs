@@ -16,7 +16,8 @@ use super::{
     ChildInfoAllocation, ChildInfoDestination, SealedDeliveryError as Error, SealedMessageSigner,
     child_info_receipt::verify_child_info_receipt,
     replay::{
-        GenesisRecord, JournalRole, PrivateDirectory, initialize_unpublished_pair, separate_paths,
+        GenesisRecord, JournalRole, PrivateDirectory, SealedQueueStatus,
+        initialize_unpublished_pair, separate_paths,
     },
     seal_child_info,
 };
@@ -147,6 +148,20 @@ struct State {
     pending: Option<Pending>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_receipt: Option<Vec<u8>>,
+    /// Absent in the genesis record and in journals that staged their first
+    /// frame before these totals existed. Absent means unknown, not zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activity: Option<Activity>,
+}
+
+/// Totals since the first staged frame.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Activity {
+    /// Submissions proven unsent, so the frame became ready again.
+    retries: u64,
+    /// Signed terminal receipts that reported a rejection.
+    refusals: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -427,6 +442,9 @@ impl SealedChildInfoOutbox {
                 may_have_sent: false,
                 delivery: Some(ContentDigest::of(item.as_str().as_bytes())),
             });
+            if state.revision == 0 {
+                state.activity = Some(Activity::default());
+            }
             Ok(())
         })
     }
@@ -436,6 +454,14 @@ impl SealedChildInfoOutbox {
         let _journal = self.journal.lock()?;
         let (state, _) = self.current()?;
         Ok(state.status())
+    }
+
+    /// Numbers for the operator. Nothing is changed and an uncertain frame
+    /// stays uncertain.
+    pub fn queue_status(&self, now_ms: u64) -> Result<SealedQueueStatus, Error> {
+        let _floor = self.floor.lock()?;
+        let _journal = self.journal.lock()?;
+        self.current()?.0.queue_status(now_ms)
     }
 
     /// Whether this scope has ever staged a frame. Its authenticated
@@ -533,7 +559,7 @@ impl SealedChildInfoOutbox {
             if !current_grant() {
                 return Err(Error::NotAdmitted);
             }
-            state.finish_receipt(receipt)?;
+            state.finish_receipt(receipt, outcome)?;
             Ok(outcome)
         })
     }
@@ -557,7 +583,7 @@ impl SealedChildInfoOutbox {
             {
                 return Err(Error::NotAdmitted);
             }
-            state.finish_receipt(&receipt.wire)?;
+            state.finish_receipt(&receipt.wire, receipt.outcome)?;
             Ok(receipt.outcome)
         })
     }
@@ -684,6 +710,7 @@ impl State {
             next_sequence: 0,
             pending: None,
             last_receipt: None,
+            activity: None,
         }
     }
 
@@ -693,6 +720,37 @@ impl State {
             Some(pending) if pending.may_have_sent => SealedChildInfoOutboxStatus::Uncertain,
             Some(_) => SealedChildInfoOutboxStatus::Ready,
         }
+    }
+
+    fn queue_status(&self, now_ms: u64) -> Result<SealedQueueStatus, Error> {
+        let mut status = SealedQueueStatus {
+            queued_messages: 0,
+            queued_bytes: Some(0),
+            oldest_expires_at_ms: None,
+            delivery_lag_ms: None,
+            receipt_lag_ms: None,
+            uncertain: 0,
+            expired: 0,
+            retries: self.activity.as_ref().map(|activity| activity.retries),
+            refusals: self.activity.as_ref().map(|activity| activity.refusals),
+        };
+        let Some(pending) = &self.pending else {
+            return Ok(status);
+        };
+        let frame = pending.frame()?;
+        let header = frame.header();
+        let lag = Some(now_ms.saturating_sub(header.issued_at_ms));
+        status.queued_messages = 1;
+        status.queued_bytes = u64::try_from(pending.ciphertext.len()).ok();
+        status.oldest_expires_at_ms = Some(header.expires_at_ms);
+        status.expired = u64::from(now_ms >= header.expires_at_ms);
+        if pending.may_have_sent {
+            status.uncertain = 1;
+            status.receipt_lag_ms = lag;
+        } else {
+            status.delivery_lag_ms = lag;
+        }
+        Ok(status)
     }
 
     fn unsent_expired(&self, now_ms: u64) -> Result<bool, Error> {
@@ -706,10 +764,19 @@ impl State {
         Ok(now_ms >= pending.frame()?.header().expires_at_ms)
     }
 
-    fn finish_receipt(&mut self, receipt: &[u8]) -> Result<(), Error> {
+    fn finish_receipt(
+        &mut self,
+        receipt: &[u8],
+        outcome: SealedChildInfoOutcome,
+    ) -> Result<(), Error> {
         self.next_sequence = self.next_sequence.checked_add(1).ok_or(Error::Capacity)?;
         self.pending = None;
         self.last_receipt = Some(receipt.to_vec());
+        if outcome == SealedChildInfoOutcome::RejectedAfterReservation
+            && let Some(activity) = &mut self.activity
+        {
+            activity.refusals = activity.refusals.saturating_add(1);
+        }
         Ok(())
     }
 
@@ -720,6 +787,7 @@ impl State {
                     && self.next_sequence == 0
                     && self.pending.is_none()
                     && self.last_receipt.is_none()
+                    && self.activity.is_none()
             }
             Some(prior) => {
                 prior.scope == scope && prior.revision.checked_add(1) == Some(self.revision)
@@ -922,6 +990,122 @@ mod initialization_tests {
         assert!(SealedChildInfoOutbox::reopen(&journal, &floor, scope).is_ok());
         Ok(())
     }
+
+    fn pending(scope: ContentDigest) -> Result<Pending, Error> {
+        use harw_protocol::e2ee::{SEALED_CONTROL_SIGNATURE_BYTES, SealedControlHeader};
+
+        let header = SealedControlHeader {
+            plane: SealedControlPlane::AgentInternal,
+            context_commitment: *scope.as_bytes(),
+            sender_credential: [1; 32],
+            recipient_credential: [2; 32],
+            message_id: [3; 16],
+            sequence: 0,
+            issued_at_ms: 10,
+            expires_at_ms: 100,
+            envelope_len: 1,
+        };
+        Ok(Pending {
+            ciphertext: SealedControlFrame::encode(
+                &header,
+                b"c",
+                &[1; SEALED_CONTROL_SIGNATURE_BYTES],
+            )
+            .map_err(|_| Error::Storage)?,
+            may_have_sent: false,
+            delivery: None,
+        })
+    }
+
+    #[test]
+    fn genesis_bytes_stay_those_of_earlier_versions() -> Result<(), Error> {
+        let scope = ContentDigest::of(b"genesis bytes");
+        let bytes = serde_json::to_vec(&State::genesis(scope)).map_err(|_| Error::Storage)?;
+        let expected = format!(
+            "{{\"scope\":\"{scope}\",\"revision\":0,\"predecessor\":null,\
+             \"next_sequence\":0,\"pending\":null}}"
+        );
+        assert_eq!(bytes, expected.as_bytes());
+        // Totals belong to a staged history, never to the genesis record.
+        let mut state = State::genesis(scope);
+        state.activity = Some(Activity::default());
+        assert_eq!(state.check(scope), Err(Error::Storage));
+        Ok(())
+    }
+
+    #[test]
+    fn queue_numbers_follow_the_retained_frame() -> Result<(), Error> {
+        let temporary = tempfile::tempdir().map_err(|_| Error::Storage)?;
+        let journal = temporary.path().join("journal");
+        let floor = temporary.path().join("floor");
+        let scope = ContentDigest::of(b"queue numbers");
+        let outbox = Arc::new(SealedChildInfoOutbox::provision(&journal, &floor, scope)?);
+        let empty = outbox.queue_status(50)?;
+        assert_eq!((empty.queued_messages, empty.queued_bytes), (0, Some(0)));
+        assert_eq!((empty.retries, empty.refusals), (None, None));
+
+        let frame = pending(scope)?;
+        let length = u64::try_from(frame.ciphertext.len()).map_err(|_| Error::Storage)?;
+        let digest = ContentDigest::of(&frame.ciphertext);
+        outbox.update(|state| {
+            state.pending = Some(frame);
+            state.activity = Some(Activity::default());
+            Ok(())
+        })?;
+        let ready = SealedQueueStatus {
+            queued_messages: 1,
+            queued_bytes: Some(length),
+            oldest_expires_at_ms: Some(100),
+            delivery_lag_ms: Some(40),
+            receipt_lag_ms: None,
+            uncertain: 0,
+            expired: 0,
+            retries: Some(0),
+            refusals: Some(0),
+        };
+        assert_eq!(outbox.queue_status(50)?, ready);
+        // A clock behind the frame shows no lag instead of failing.
+        assert_eq!(outbox.queue_status(5)?.delivery_lag_ms, Some(0));
+
+        let submission = outbox.begin(digest)?;
+        let uncertain = outbox.queue_status(100)?;
+        assert_eq!((uncertain.uncertain, uncertain.expired), (1, 1));
+        assert_eq!(uncertain.delivery_lag_ms, None);
+        assert_eq!(uncertain.receipt_lag_ms, Some(90));
+        assert_eq!(outbox.status()?, SealedChildInfoOutboxStatus::Uncertain);
+        submission.before_send()?;
+        assert_eq!(outbox.queue_status(50)?.retries, Some(1));
+        outbox.update(|state| {
+            state.finish_receipt(&[], SealedChildInfoOutcome::RejectedAfterReservation)?;
+            // This fixture has no signed receipt to retain.
+            state.last_receipt = None;
+            Ok(())
+        })?;
+        let refused = outbox.queue_status(50)?;
+        assert_eq!((refused.queued_messages, refused.refusals), (0, Some(1)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_journal_without_totals_stays_unknown() -> Result<(), Error> {
+        let temporary = tempfile::tempdir().map_err(|_| Error::Storage)?;
+        let journal = temporary.path().join("journal");
+        let floor = temporary.path().join("floor");
+        let scope = ContentDigest::of(b"earlier journal");
+        let outbox = Arc::new(SealedChildInfoOutbox::provision(&journal, &floor, scope)?);
+        let frame = pending(scope)?;
+        let digest = ContentDigest::of(&frame.ciphertext);
+        outbox.update(|state| {
+            state.pending = Some(frame);
+            Ok(())
+        })?;
+        outbox.begin(digest)?.before_send()?;
+        let status = outbox.queue_status(50)?;
+        assert_eq!((status.retries, status.refusals), (None, None));
+        let bytes = outbox.journal.read(STATE, MAX_STATE)?;
+        assert!(!String::from_utf8_lossy(&bytes).contains("activity"));
+        Ok(())
+    }
 }
 
 impl Pending {
@@ -987,6 +1171,9 @@ impl Submission {
                 state.pending = None;
             } else {
                 pending.may_have_sent = false;
+                if let Some(activity) = &mut state.activity {
+                    activity.retries = activity.retries.saturating_add(1);
+                }
             }
             Ok(())
         })

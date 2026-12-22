@@ -1,29 +1,31 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harw_node_transport::LocalNode;
 use harw_protocol::channel::{CLIENT_ONION_SERVICE, ClientChannel};
-use harw_protocol::onion_rollover::{RolloverPlane, RouteScope};
+use harw_protocol::onion_rollover::{RecoveryFrames, RolloverPlane, RouteScope};
 use harw_session_remote::{
     ChannelLiveness, ConnectCancellation, ConnectFailure, ConnectFailureKind, ConnectOptions,
     ConnectStage, ConnectionProfile, OnionConnectBudgets, PlatformOnionNetwork,
     PlatformRolloverCarrier, RemoteConnection,
     rollover::{
         CheckpointOwner, LocatorAuthority, LocatorGeneration, MountedRollover, PinCheckpoint,
-        PinMount, RecoveryBundle, RolloverEnrollment, RolloverError,
+        PinMount, RecoveryBundle, RolloverEnrollment, RolloverError, RolloverPhase, RolloverStatus,
+        RoutePinStore,
     },
 };
 use serde::Deserialize;
 use tokio::time::Instant;
 
 use super::{Dialer, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT, ONION_HANDSHAKE_TIMEOUT, lock};
-use crate::core::internal;
+use crate::core::{internal, now_ms};
 use crate::{MobileCore, MobileError, ServerProfile, identity::ValidatedProfile};
 
 const DOCUMENT_BYTES: usize = 16 * 1024;
 const MAX_MANAGED_PROFILES: usize = 16;
 const RECOVERY_BUDGET: Duration = Duration::from_secs(120);
+const STATUS_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct MobileOnionRolloverReview {
@@ -44,6 +46,92 @@ pub struct MobileOnionRolloverReview {
     pub genesis_generation: u64,
     #[uniffi(default = 1)]
     pub genesis_high_water: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileOnionRolloverPhase {
+    /// No locator change is pending.
+    Current,
+    /// A signed offer is staged and awaits its decision.
+    Pending,
+    /// The change is durable here. The old locator drains or the controller
+    /// has not confirmed this device's commit yet.
+    Committed,
+    /// The pin could not be verified or a signed recovery is unfinished.
+    RecoveryNeeded,
+}
+
+/// Local rollover state of one enrolled profile. It contains no locator.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileOnionRolloverStatus {
+    pub phase: MobileOnionRolloverPhase,
+    /// Last verified generation. Absent when the pin could not be verified.
+    #[uniffi(default = None)]
+    pub active_generation: Option<u64>,
+    #[uniffi(default = None)]
+    pub offer_expires_at_ms: Option<u64>,
+    #[uniffi(default = false)]
+    pub offer_expired: bool,
+}
+
+/// Scanned and required codes of one signed recovery history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileOnionRecoveryProgress {
+    pub received: u32,
+    pub total: u32,
+}
+
+/// Collects the QR codes of one signed recovery history in any order. The
+/// result is untrusted input for `recover_onion_rollover`, nothing more.
+#[derive(uniffi::Object)]
+pub struct MobileOnionRecoveryScan(Mutex<RecoveryFrames>);
+
+#[uniffi::export]
+impl MobileOnionRecoveryScan {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(RecoveryFrames::default())))
+    }
+
+    /// Add one scanned text. Any other code is refused and changes nothing.
+    pub fn add(&self, text: String) -> Result<MobileOnionRecoveryProgress, MobileError> {
+        let progress = lock(&self.0)
+            .add(&text)
+            .map_err(|_| MobileError::InvalidProfile {
+                detail: "This code does not belong to the scanned Onion recovery history.".into(),
+            })?;
+        Ok(MobileOnionRecoveryProgress {
+            received: progress.received.into(),
+            total: progress.total.into(),
+        })
+    }
+
+    /// The complete history, or nothing while codes are missing. After an
+    /// error the scan has to start again.
+    pub fn bundle(&self) -> Result<Option<Vec<u8>>, MobileError> {
+        lock(&self.0)
+            .finish()
+            .map_err(|_| MobileError::InvalidProfile {
+                detail: "The scanned Onion recovery codes do not fit together.".into(),
+            })
+    }
+}
+
+/// Public details of a separate recovery service for review by a person.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileOnionRecoveryEndpoint {
+    /// Identifies the exact reviewed document.
+    pub endpoint_key: String,
+    pub onion: String,
+    pub node: String,
+    pub fingerprint: String,
+}
+
+/// Why the durable pin is staged. `RolloverStatus` reports both alike.
+#[derive(Clone, Copy)]
+enum StagedPin {
+    Offer { expires_at_ms: u64 },
+    Recovering,
 }
 
 #[derive(Clone, Debug, thiserror::Error, uniffi::Error)]
@@ -202,6 +290,38 @@ impl MobileCore {
         Ok(())
     }
 
+    /// Read the retained pin of one mounted enrollment. This never dials,
+    /// recovers or changes a route.
+    pub async fn onion_rollover_status(
+        &self,
+        profile: ServerProfile,
+        expected_role_key: String,
+    ) -> Result<MobileOnionRolloverStatus, MobileError> {
+        let profile = ValidatedProfile::new(profile)?;
+        let managed = self
+            .shared
+            .dialer
+            .managed_for(&profile, &self.local)
+            .filter(|managed| managed.role == expected_role_key)
+            .ok_or_else(|| MobileError::Denied {
+                detail: "Onion rollover status requires this profile's enrolled rollover role."
+                    .into(),
+            })?;
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| internal("Runtime stopped"))?;
+        let work = runtime.spawn(async move {
+            // A synchronization can hold the workflow for its whole dial budget.
+            tokio::time::timeout(STATUS_BUDGET, managed.local_status())
+                .await
+                .unwrap_or_else(|_| Err(status_busy()))
+        });
+        tokio_util::task::AbortOnDropHandle::new(work)
+            .await
+            .map_err(|_| internal("Onion rollover status task stopped"))?
+    }
+
     /// Recover one already mounted enrollment using caller-supplied signed history.
     /// Success returns the active locator generation after the normal carrier proof.
     pub async fn recover_onion_rollover(
@@ -271,6 +391,184 @@ impl MobileCore {
             .await
             .map_err(|_| internal("Onion recovery task stopped"))?
     }
+
+    /// Check a separately delivered recovery service document for review. No
+    /// network is used and nothing is stored.
+    pub fn review_onion_recovery_endpoint(
+        &self,
+        profile: ServerProfile,
+        expected_role_key: String,
+        document: String,
+    ) -> Result<MobileOnionRecoveryEndpoint, MobileError> {
+        let profile = ValidatedProfile::new(profile)?;
+        let managed = self.enrolled_for_recovery(&profile, &expected_role_key)?;
+        let endpoint = recovery_endpoint(&managed, &document)?;
+        let onion = endpoint.onion().ok_or_else(invalid_recovery_endpoint)?;
+        Ok(MobileOnionRecoveryEndpoint {
+            endpoint_key: blake3::hash(document.as_bytes()).to_hex().to_string(),
+            onion: onion.to_string(),
+            node: endpoint.node_id().to_string(),
+            fingerprint: crate::qr::fingerprint(&hex::encode(endpoint.public_key()))?,
+        })
+    }
+
+    /// Fetch this phone's signed history from its pinned recovery service,
+    /// over Tor only. The untrusted result still has to pass
+    /// `recover_onion_rollover`; no route, pin or checkpoint is changed here.
+    pub async fn fetch_onion_recovery(
+        &self,
+        profile: ServerProfile,
+        expected_role_key: String,
+        endpoint_document: String,
+    ) -> Result<Vec<u8>, MobileError> {
+        let profile = ValidatedProfile::new(profile)?;
+        let managed = self.enrolled_for_recovery(&profile, &expected_role_key)?;
+        let endpoint = recovery_endpoint(&managed, &endpoint_document)?;
+        let dialer = self.shared.dialer.clone();
+        let local = self.local.clone();
+        let shared = self.shared.clone();
+        let route_epoch = {
+            let state = shared.state();
+            if state.run.is_some() {
+                return Err(recovery_unreachable());
+            }
+            state.route_policy_epoch
+        };
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| internal("Runtime stopped"))?;
+        let work = runtime.spawn(async move {
+            let deadline = Instant::now() + RECOVERY_BUDGET;
+            let route =
+                crate::android_vpn_jni::hub_route(&profile).map_err(|_| recovery_unreachable())?;
+            let lifetime = route.lifetime;
+            let cancellation = ConnectCancellation::new();
+            let _retire = cancellation.clone().drop_guard();
+            let fetch = async {
+                let locator = endpoint.onion().ok_or(RolloverError::Scope)?;
+                let isolation = MountedRollover::recovery_isolation(&endpoint)?;
+                // While the VPN holds Tor only its own client may dial.
+                let io = match route.client {
+                    Some(client) => {
+                        client
+                            .dial_hub_isolated_before(
+                                locator,
+                                isolation,
+                                ONION_BOOTSTRAP_TIMEOUT,
+                                ONION_DIAL_TIMEOUT,
+                                deadline,
+                            )
+                            .await
+                    }
+                    None => {
+                        let client = dialer.tor_client().map_err(|_| {
+                            ConnectFailure::new(
+                                ConnectStage::TorBootstrap,
+                                ConnectFailureKind::Unavailable,
+                            )
+                        })?;
+                        client
+                            .dial_isolated_retaining_client_before(
+                                locator,
+                                isolation,
+                                ONION_BOOTSTRAP_TIMEOUT,
+                                ONION_DIAL_TIMEOUT,
+                                deadline,
+                            )
+                            .await
+                    }
+                }
+                .map_err(ConnectFailure::from_onion)?;
+                managed
+                    .owner
+                    .fetch_recovery_over(
+                        io,
+                        &local,
+                        &endpoint,
+                        ONION_HANDSHAKE_TIMEOUT,
+                        deadline,
+                        &cancellation,
+                    )
+                    .await
+            };
+            let result = tokio::select! {
+                biased;
+                () = lifetime.cancelled() => return Err(recovery_unreachable()),
+                result = Box::pin(fetch) => result,
+            };
+            {
+                let state = shared.state();
+                if lifetime.is_cancelled()
+                    || state.route_policy_epoch != route_epoch
+                    || state.run.is_some()
+                {
+                    return Err(recovery_unreachable());
+                }
+            }
+            result
+                .and_then(|bundle| RecoveryBundle::to_json(bundle.transitions()))
+                .map_err(recovery_fetch_failure)
+        });
+        tokio_util::task::AbortOnDropHandle::new(work)
+            .await
+            .map_err(|_| internal("Onion recovery task stopped"))?
+    }
+}
+
+impl MobileCore {
+    fn enrolled_for_recovery(
+        &self,
+        profile: &ValidatedProfile,
+        expected_role_key: &str,
+    ) -> Result<Arc<ProfileRollover>, MobileError> {
+        self.shared
+            .dialer
+            .managed_for(profile, &self.local)
+            .filter(|managed| managed.role == expected_role_key)
+            .ok_or_else(|| MobileError::Denied {
+                detail: "A recovery service requires this profile's enrolled rollover role.".into(),
+            })
+    }
+}
+
+fn recovery_endpoint(
+    managed: &ProfileRollover,
+    document: &str,
+) -> Result<ConnectionProfile, MobileError> {
+    let endpoint =
+        ConnectionProfile::from_json(document).map_err(|_| invalid_recovery_endpoint())?;
+    match managed.owner.check_recovery_endpoint(&endpoint) {
+        Ok(()) => Ok(endpoint),
+        Err(RolloverError::Scope) => Err(invalid_recovery_endpoint()),
+        Err(RolloverError::Conflict) => Err(status_busy()),
+        Err(_) => Err(recovery_failed()),
+    }
+}
+
+fn invalid_recovery_endpoint() -> MobileError {
+    MobileError::InvalidProfile {
+        detail: "This is not a separate Onion recovery service with its own identity.".into(),
+    }
+}
+
+fn recovery_unreachable() -> MobileError {
+    MobileError::Transport {
+        detail: "The Onion recovery service could not be reached.".into(),
+    }
+}
+
+/// Fixed texts: neither the service nor its address appears in an error.
+fn recovery_fetch_failure(error: RolloverError) -> MobileError {
+    match error {
+        RolloverError::Unsupported => MobileError::Session {
+            detail: "The recovery service has no signed history for this phone.".into(),
+        },
+        RolloverError::Connect(_) => recovery_unreachable(),
+        _ => MobileError::Connect {
+            detail: "The recovery service returned no usable signed history for this phone.".into(),
+        },
+    }
 }
 
 fn recovery_operation_failure(error: RolloverError) -> MobileError {
@@ -287,6 +585,59 @@ fn recovery_failed() -> MobileError {
     MobileError::Connect {
         detail: "Onion recovery could not verify the signed history, device checkpoint, or current route."
             .into(),
+    }
+}
+
+fn status_busy() -> MobileError {
+    MobileError::Busy {
+        detail: "The Onion rollover state is in use. Try again.".into(),
+    }
+}
+
+fn local_rollover_status(
+    status: &RolloverStatus,
+    staged: Option<StagedPin>,
+    now_ms: u64,
+) -> MobileOnionRolloverStatus {
+    let mut offer_expires_at_ms = None;
+    let phase = match status.phase {
+        RolloverPhase::Stable | RolloverPhase::Aborted => MobileOnionRolloverPhase::Current,
+        RolloverPhase::Offered => MobileOnionRolloverPhase::Pending,
+        RolloverPhase::Staged => match staged {
+            Some(StagedPin::Offer { expires_at_ms }) => {
+                offer_expires_at_ms = Some(expires_at_ms);
+                MobileOnionRolloverPhase::Pending
+            }
+            Some(StagedPin::Recovering) | None => MobileOnionRolloverPhase::RecoveryNeeded,
+        },
+        // The journal keeps the last commit forever. Only a live drain window
+        // or a missing confirmation still makes it worth reporting.
+        RolloverPhase::Committed => {
+            let settled = match status.drain_until_ms {
+                Some(until) => now_ms >= until,
+                None => status.commit_confirmed,
+            };
+            if settled {
+                MobileOnionRolloverPhase::Current
+            } else {
+                MobileOnionRolloverPhase::Committed
+            }
+        }
+    };
+    MobileOnionRolloverStatus {
+        phase,
+        active_generation: Some(status.active_generation.get()),
+        offer_expires_at_ms,
+        offer_expired: offer_expires_at_ms.is_some_and(|expires| now_ms >= expires),
+    }
+}
+
+fn unverified_rollover_status(active_generation: Option<u64>) -> MobileOnionRolloverStatus {
+    MobileOnionRolloverStatus {
+        phase: MobileOnionRolloverPhase::RecoveryNeeded,
+        active_generation,
+        offer_expires_at_ms: None,
+        offer_expired: false,
     }
 }
 
@@ -413,6 +764,65 @@ pub(in crate::core) struct ProfileRollover {
     checkpoints: Arc<Checkpoints>,
     carrier: PlatformRolloverCarrier,
     pub(in crate::core) owner: Arc<MountedRollover>,
+    enrollment: RolloverEnrollment,
+    /// Last staged pin read from the journal, bound to its exact checkpoint.
+    staged: std::sync::Mutex<Option<(PinCheckpoint, StagedPin)>>,
+}
+
+impl ProfileRollover {
+    /// A journal or workflow in use is reported as busy, never as a verdict.
+    async fn local_status(&self) -> Result<MobileOnionRolloverStatus, MobileError> {
+        let status = match self.owner.status().await {
+            Ok(status) => status,
+            Err(RolloverError::Conflict) => return Err(status_busy()),
+            Err(_) => return Ok(unverified_rollover_status(None)),
+        };
+        let staged = if status.phase == RolloverPhase::Staged {
+            match self.staged_pin() {
+                Ok(staged) => Some(staged),
+                Err(RolloverError::Conflict) => return Err(status_busy()),
+                Err(_) => {
+                    return Ok(unverified_rollover_status(Some(
+                        status.active_generation.get(),
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        Ok(local_rollover_status(&status, staged, now_ms()))
+    }
+
+    /// The checkpoint commits to the exact offer or recovery plan, so one read
+    /// per staged pin suffices. The managed carrier retires its connections
+    /// when it finds the journal locked, so avoid every further read.
+    fn staged_pin(&self) -> Result<StagedPin, RolloverError> {
+        let retained = self
+            .checkpoints
+            .current(&self.checkpoints.scope)?
+            .ok_or(RolloverError::Checkpoint)?;
+        let cached = *lock(&self.staged);
+        if let Some((checkpoint, staged)) = cached
+            && checkpoint == retained
+        {
+            return Ok(staged);
+        }
+        let snapshot =
+            RoutePinStore::open(&self.journal, self.enrollment.clone(), retained)?.current()?;
+        if snapshot.checkpoint() != retained {
+            return Err(RolloverError::Conflict);
+        }
+        let staged = if snapshot.is_recovering() {
+            StagedPin::Recovering
+        } else {
+            let pending = snapshot.pending().ok_or(RolloverError::Conflict)?;
+            StagedPin::Offer {
+                expires_at_ms: pending.offer.expires_at_ms,
+            }
+        };
+        *lock(&self.staged) = Some((retained, staged));
+        Ok(staged)
+    }
 }
 
 impl Dialer {
@@ -456,7 +866,7 @@ impl Dialer {
         }
         let (carrier, owner) = PlatformRolloverCarrier::mount(
             journal,
-            reviewed.enrollment,
+            reviewed.enrollment.clone(),
             checkpoint.clone(),
             if provision {
                 PinMount::ProvisionIfAbsent
@@ -472,7 +882,11 @@ impl Dialer {
                 node_handshake: ONION_HANDSHAKE_TIMEOUT,
             },
         )
-        .map_err(|_| mount_failed())?;
+        .map_err(|error| match error {
+            // Another holder of an existing journal says nothing about its pin.
+            RolloverError::Conflict if !provision => status_busy(),
+            _ => mount_failed(),
+        })?;
         mounted.insert(
             reviewed.review.profile_key,
             Arc::new(ProfileRollover {
@@ -481,6 +895,8 @@ impl Dialer {
                 checkpoints: checkpoint,
                 carrier,
                 owner: Arc::new(owner),
+                enrollment: reviewed.enrollment,
+                staged: std::sync::Mutex::new(None),
             }),
         );
         Ok(true)
@@ -913,8 +1329,6 @@ pub(super) fn session_failure(error: ConnectFailure) -> harw_session_remote::Rem
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
     use harw_node_transport::node_key_fingerprint;
 
@@ -936,6 +1350,52 @@ mod tests {
             assert!(matches!(
                 recovery_operation_failure(error),
                 MobileError::Connect { detail } if detail.contains("could not verify")
+            ));
+        }
+    }
+
+    #[test]
+    fn scanned_recovery_codes_are_collected_in_any_order() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let bundle: Vec<u8> = (0_u8..=250).cycle().take(1_200).collect();
+        let frames = harw_protocol::onion_rollover::recovery_frames(&bundle)?;
+        let scan = MobileOnionRecoveryScan::new();
+        assert_eq!(scan.bundle()?, None);
+        for (received, frame) in (1..).zip(frames.iter().rev()) {
+            assert_eq!(scan.bundle()?, None);
+            assert!(matches!(
+                scan.add("HARW:OTHER".into()),
+                Err(MobileError::InvalidProfile { .. })
+            ));
+            for _ in 0..2 {
+                assert_eq!(
+                    scan.add(frame.clone())?,
+                    MobileOnionRecoveryProgress { received, total: 3 }
+                );
+            }
+        }
+        assert_eq!(scan.bundle()?, Some(bundle));
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_history_is_told_apart_from_an_unreachable_service() {
+        assert!(matches!(
+            recovery_fetch_failure(RolloverError::Unsupported),
+            MobileError::Session { .. }
+        ));
+        assert!(matches!(
+            recovery_fetch_failure(route_retired().into()),
+            MobileError::Transport { .. }
+        ));
+        for error in [
+            RolloverError::Scope,
+            RolloverError::Probe,
+            RolloverError::Capacity,
+        ] {
+            assert!(matches!(
+                recovery_fetch_failure(error),
+                MobileError::Connect { .. }
             ));
         }
     }
@@ -989,6 +1449,79 @@ mod tests {
         ] {
             assert!(!rollover_failure(error).is_retryable());
         }
+    }
+
+    #[test]
+    fn local_status_separates_pending_offers_recovery_and_settled_commits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let generation = LocatorGeneration::new(4)?;
+        let report = |phase, commit_confirmed, drain_until_ms| RolloverStatus {
+            phase,
+            active_generation: generation,
+            reserved_high_water: generation,
+            progress: None,
+            commit_confirmed,
+            drain_until_ms,
+        };
+        let expected = |phase| MobileOnionRolloverStatus {
+            phase,
+            active_generation: Some(4),
+            offer_expires_at_ms: None,
+            offer_expired: false,
+        };
+        for (status, phase) in [
+            (
+                report(RolloverPhase::Stable, false, None),
+                MobileOnionRolloverPhase::Current,
+            ),
+            (
+                report(RolloverPhase::Aborted, false, None),
+                MobileOnionRolloverPhase::Current,
+            ),
+            (
+                report(RolloverPhase::Offered, false, None),
+                MobileOnionRolloverPhase::Pending,
+            ),
+            (
+                report(RolloverPhase::Staged, false, None),
+                MobileOnionRolloverPhase::RecoveryNeeded,
+            ),
+            (
+                report(RolloverPhase::Committed, false, None),
+                MobileOnionRolloverPhase::Committed,
+            ),
+            (
+                report(RolloverPhase::Committed, true, None),
+                MobileOnionRolloverPhase::Current,
+            ),
+            (
+                report(RolloverPhase::Committed, true, Some(101)),
+                MobileOnionRolloverPhase::Committed,
+            ),
+            (
+                report(RolloverPhase::Committed, false, Some(100)),
+                MobileOnionRolloverPhase::Current,
+            ),
+        ] {
+            assert_eq!(local_rollover_status(&status, None, 100), expected(phase));
+        }
+        let staged = report(RolloverPhase::Staged, false, None);
+        assert_eq!(
+            local_rollover_status(&staged, Some(StagedPin::Recovering), 100),
+            expected(MobileOnionRolloverPhase::RecoveryNeeded)
+        );
+        let offer = Some(StagedPin::Offer { expires_at_ms: 100 });
+        for (now, expired) in [(99, false), (100, true), (101, true)] {
+            assert_eq!(
+                local_rollover_status(&staged, offer, now),
+                MobileOnionRolloverStatus {
+                    offer_expires_at_ms: Some(100),
+                    offer_expired: expired,
+                    ..expected(MobileOnionRolloverPhase::Pending)
+                }
+            );
+        }
+        Ok(())
     }
 
     #[derive(Default)]
@@ -1127,6 +1660,14 @@ mod tests {
             recover(found.role_key.clone(), Vec::new()),
             Err(MobileError::Denied { detail }) if detail.contains("enrolled rollover role")
         ));
+        let status = |role_key: &str| {
+            runtime
+                .block_on(phone.onion_rollover_status(profile.profile.clone(), role_key.to_owned()))
+        };
+        assert!(matches!(
+            status(&found.role_key),
+            Err(MobileError::Denied { .. })
+        ));
 
         let dir = tempfile::tempdir()?;
         let journal = dir.path().join("rollover");
@@ -1141,6 +1682,68 @@ mod tests {
         )?;
         let retained = floor.current(found.role_key.clone())?;
         assert!(retained.is_some());
+        let current = MobileOnionRolloverStatus {
+            phase: MobileOnionRolloverPhase::Current,
+            active_generation: Some(1),
+            offer_expires_at_ms: None,
+            offer_expired: false,
+        };
+        assert_eq!(status(&found.role_key)?, current);
+        assert!(matches!(
+            status("wrong role"),
+            Err(MobileError::Denied { .. })
+        ));
+        let (_, helper) = restore_identity(&[14; 32], "recovery fixture".into())?;
+        let service = |node: &LocalNode, onion: &str| {
+            serde_json::json!({
+                "version": 1, "label": "recovery", "onion": onion,
+                "server_node_id": node.node_id().as_str(),
+                "server_public_key_hex": hex::encode(&node.identity.public_key),
+            })
+        };
+        let separate = "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead.onion:443";
+        let check = |role_key: &str, value: &serde_json::Value| {
+            phone.review_onion_recovery_endpoint(
+                profile.profile.clone(),
+                role_key.to_owned(),
+                value.to_string(),
+            )
+        };
+        let valid = service(&helper, separate);
+        let endpoint = check(&found.role_key, &valid)?;
+        assert_eq!(endpoint.onion, separate);
+        assert_eq!(endpoint.node, helper.node_id().to_string());
+        assert!(matches!(
+            check("wrong role", &valid),
+            Err(MobileError::Denied { .. })
+        ));
+        let mut direct = valid.clone();
+        direct["endpoint"] = "192.0.2.2:443".into();
+        for refused in [
+            direct,
+            service(&server, separate),
+            service(&client, separate),
+            service(&helper, genesis),
+            serde_json::Value::Null,
+        ] {
+            assert!(matches!(
+                check(&found.role_key, &refused),
+                Err(MobileError::InvalidProfile { .. })
+            ));
+        }
+        assert_eq!(floor.current(found.role_key.clone())?, retained);
+        // A journal in use is unknown. It is not a failed verification.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(journal.join("writer.lock"))?;
+        held.lock()?;
+        assert!(matches!(
+            status(&found.role_key),
+            Err(MobileError::Busy { .. })
+        ));
+        drop(held);
+        assert_eq!(status(&found.role_key)?, current);
         let mount_again = |path: &Path, checkpoints: Arc<TestFloor>| {
             phone.mount_onion_rollover(
                 profile.profile.clone(),
@@ -1167,7 +1770,9 @@ mod tests {
             mount_again(&journal, replacement),
             Err(MobileError::Connect { .. })
         ));
+        assert_eq!(status(&found.role_key)?, unverified_rollover_status(None));
         *lock(&floor.0) = retained.clone();
+        assert_eq!(status(&found.role_key)?, current);
         assert!(matches!(
             recover("wrong role".into(), Vec::new()),
             Err(MobileError::Denied { detail }) if detail.contains("enrolled rollover role")

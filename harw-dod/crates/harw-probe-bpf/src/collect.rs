@@ -107,11 +107,13 @@
 //! nie mehrfach gezählt. Dafür müssen alle übergebenen Quellen denselben
 //! Lader teilen (so baut sie `main`).
 //!
-//! Hat ein Sensor in einer Runde Verlust oder verworfene Records, loggt
-//! diese Datei **eine** `tracing::warn`-Zeile mit den Zahlen und sendet
-//! **genau ein** `EventKind::SensorDegraded { sensor }` für diesen Sensor —
-//! auch wenn mehrere Griffe oder mehrere Quellen desselben Sensors betroffen
-//! sind.
+//! Hat ein Sensor in einer Runde Verlust oder verworfene Records, sendet
+//! diese Datei **genau ein** `EventKind::SensorDegraded { sensor }` für
+//! diesen Sensor — auch wenn mehrere Griffe oder mehrere Quellen desselben
+//! Sensors betroffen sind. Die Zahlen stehen nur im Log: die erste Runde
+//! ergibt eine `tracing::warn`-Zeile, danach höchstens stündlich eine mit der
+//! Summe aller Runden seit der letzten Zeile, und eine `info`-Zeile, sobald
+//! eine Runde ohne Verlust folgt ([`LossLog`]). Keine Zahl fällt weg.
 //!
 //! # Ohne Kernel, ohne Socket testbar
 //! Der Sensor-Weg wird mit reinen Mock-Implementierungen von
@@ -128,10 +130,11 @@
 //!
 //! # Nebenläufigkeit
 //! [`run_once`] hat keine innere Veränderlichkeit.
-//! [`WireSource`] hält seinen letzten Verluststand hinter einem `Mutex`
-//! (vergiftet → der innere Wert wird weiterverwendet, wie in
-//! `RealBpfLoader`); [`drain_wire_once`] ist für genau einen Aufrufer je
-//! Quellenliste gedacht (die Sammelschleife).
+//! [`WireSource`] hält seinen letzten Verluststand und die noch nicht
+//! geloggten Verlustzahlen hinter je einem `Mutex` (vergiftet → der innere
+//! Wert wird weiterverwendet, wie in `RealBpfLoader`); die Begrenzung der
+//! Zeile zur Zeitbeziehung gilt prozessweit. [`drain_wire_once`] ist für
+//! genau einen Aufrufer je Quellenliste gedacht (die Sammelschleife).
 //!
 //! # Fehler
 //! [`crate::error::ProbeError`], durchgereicht aus `sensor.poll` (über
@@ -160,8 +163,12 @@ use harw_types::{ContentDigest, SensorId};
 use jiff::Timestamp;
 
 use crate::error::ProbeError;
+use crate::log_gate::{LogGate, LogStep};
 use crate::scope_rescan::ScopeRescan;
 use crate::sink::EventSink;
+
+/// Begrenzt die Zeile zur nicht messbaren Zeitbeziehung über alle Runden.
+static CLOCK_LOG: Mutex<LogGate> = Mutex::new(LogGate::new());
 
 /// Führt eine einzelne Erfassungsrunde über alle übergebenen Sensoren aus.
 ///
@@ -241,7 +248,8 @@ pub fn argv_not_collected_marker() -> ContentDigest {
 /// Flow-Sensor — den Zielbereich der Melderegel. Hält je Griff den zuletzt
 /// abgerechneten Verluststand (siehe Moduldoku, Abschnitt
 /// „Verlustabrechnung"); dieser Stand ist privat und startet bei null, weil
-/// die Zähler eines frisch geladenen Objekts bei null beginnen.
+/// die Zähler eines frisch geladenen Objekts bei null beginnen. Ebenso privat
+/// ist, was noch keine Verlustzeile genannt hat ([`LossLog`]).
 ///
 /// # Fields
 /// - `sensor` (`SensorId`): meldende Kennung.
@@ -259,6 +267,8 @@ pub struct WireSource {
     /// Zuletzt abgerechneter Verluststand, ein Eintrag je Griff (gleicher
     /// Index wie `handles`).
     last_loss: Mutex<Vec<BpfLossCounters>>,
+    /// Begrenzt die Verlustzeilen dieser Quelle über alle Runden.
+    loss_log: Mutex<LossLog>,
 }
 
 impl WireSource {
@@ -279,6 +289,7 @@ impl WireSource {
             handles,
             net_scope,
             last_loss,
+            loss_log: Mutex::new(LossLog::default()),
         }
     }
 
@@ -288,6 +299,11 @@ impl WireSource {
         self.last_loss
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sperrt die Begrenzung der Verlustzeilen, wie [`Self::lock_last_loss`].
+    fn lock_loss_log(&self) -> MutexGuard<'_, LossLog> {
+        self.loss_log.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -494,6 +510,17 @@ impl Rejections {
         *slot = slot.saturating_add(1);
     }
 
+    /// Addiert `other` sättigend auf.
+    fn accumulate(&mut self, other: Self) {
+        self.malformed = self.malformed.saturating_add(other.malformed);
+        self.exec_path_unavailable = self
+            .exec_path_unavailable
+            .saturating_add(other.exec_path_unavailable);
+        self.exec_path_truncated = self
+            .exec_path_truncated
+            .saturating_add(other.exec_path_truncated);
+    }
+
     /// Ob irgendein Record verworfen wurde.
     fn is_zero(&self) -> bool {
         self.malformed == 0 && self.exec_path_unavailable == 0 && self.exec_path_truncated == 0
@@ -508,9 +535,115 @@ struct SensorRound {
 }
 
 impl SensorRound {
+    /// Addiert `other` sättigend auf.
+    fn accumulate(&mut self, other: Self) {
+        self.loss.accumulate(other.loss);
+        self.rejections.accumulate(other.rejections);
+    }
+
     /// Ob dieser Sensor in dieser Runde Evidenz verloren hat.
     fn is_degraded(&self) -> bool {
         !self.loss.is_zero() || !self.rejections.is_zero()
+    }
+}
+
+/// Begrenzt die Verlustzeilen einer Quelle und summiert, was noch keine
+/// Zeile genannt hat.
+///
+/// # Description
+/// `EventKind::SensorDegraded` trägt keine Zahlen; stille Runden müssen
+/// deshalb in die nächste Zeile eingehen, statt wegzufallen.
+#[derive(Debug, Default)]
+struct LossLog {
+    gate: LogGate,
+    unlogged: SensorRound,
+}
+
+impl LossLog {
+    /// Verbucht eine gelesene Runde und schreibt die fällige Zeile.
+    ///
+    /// # Arguments
+    /// - `sensor` (`&SensorId`): die Kennung der Quelle.
+    /// - `round` (`SensorRound`): Bilanz der Runde; ohne Verlust gilt sie
+    ///   als Ende der Störung.
+    /// - `now` (`Instant`): injizierte monotone Zeit.
+    fn note(&mut self, sensor: &SensorId, round: SensorRound, now: Instant) {
+        if round.is_degraded() {
+            self.unlogged.accumulate(round);
+            let step = self.gate.hit(now);
+            if step == LogStep::Quiet {
+                tracing::debug!(
+                    sensor = %sensor.as_str(),
+                    ?round,
+                    "bpf sensor lost evidence again; reporting it as degraded"
+                );
+            } else {
+                warn_lost_evidence(
+                    sensor,
+                    std::mem::take(&mut self.unlogged),
+                    step.occurrences(),
+                );
+            }
+        } else if let Some(unlogged_rounds) = self.gate.recovered() {
+            let sum = std::mem::take(&mut self.unlogged);
+            tracing::info!(
+                sensor = %sensor.as_str(),
+                unlogged_rounds,
+                lost_exec = sum.loss.exec,
+                lost_process_exit = sum.loss.process_exit,
+                lost_tcp_connect = sum.loss.tcp_connect,
+                invalid_wire_events = sum.loss.invalid_wire_events,
+                rejected_malformed = sum.rejections.malformed,
+                rejected_exec_path_unavailable = sum.rejections.exec_path_unavailable,
+                rejected_exec_path_truncated = sum.rejections.exec_path_truncated,
+                "bpf sensor reads without loss again; the counts were not logged before"
+            );
+        } else if let Some(rounds) = self.gate.overdue(now) {
+            warn_lost_evidence(sensor, std::mem::take(&mut self.unlogged), Some(rounds));
+        }
+    }
+}
+
+/// Schreibt die Verlustzeile eines Sensors.
+///
+/// # Arguments
+/// - `sensor` (`&SensorId`): die Kennung der Quelle.
+/// - `lost` (`SensorRound`): die Zahlen einer Runde oder die Summe mehrerer.
+/// - `occurrences` (`Option<u64>`): Anzahl der summierten Runden; `None` bei
+///   der ersten.
+fn warn_lost_evidence(sensor: &SensorId, lost: SensorRound, occurrences: Option<u64>) {
+    tracing::warn!(
+        sensor = %sensor.as_str(),
+        lost_exec = lost.loss.exec,
+        lost_process_exit = lost.loss.process_exit,
+        lost_tcp_connect = lost.loss.tcp_connect,
+        invalid_wire_events = lost.loss.invalid_wire_events,
+        rejected_malformed = lost.rejections.malformed,
+        rejected_exec_path_unavailable = lost.rejections.exec_path_unavailable,
+        rejected_exec_path_truncated = lost.rejections.exec_path_truncated,
+        occurrences,
+        "bpf sensor lost evidence; reporting it as degraded"
+    );
+}
+
+/// Meldet, ob die Zeitbeziehung einer Runde gemessen werden konnte: die erste
+/// Störung, dann höchstens stündlich eine Anzahl, dann das Ende.
+fn log_clock_mapping(sampled: bool) {
+    let mut gate = CLOCK_LOG.lock().unwrap_or_else(PoisonError::into_inner);
+    if sampled {
+        if let Some(unlogged) = gate.recovered() {
+            tracing::info!(unlogged, "kernel time mapping can be sampled again");
+        }
+        return;
+    }
+    let step = gate.hit(Instant::now());
+    if step == LogStep::Quiet {
+        tracing::debug!("kernel time mapping still missing; wire records stay queued this round");
+    } else {
+        tracing::warn!(
+            occurrences = step.occurrences(),
+            "kernel time mapping could not be sampled; wire records stay queued this round"
+        );
     }
 }
 
@@ -585,8 +718,9 @@ pub(crate) fn sensor_degraded_events(sensors: &[&SensorId], now: Timestamp) -> V
 /// [`WIRE_ROUND_BUDGET`] geteilt durch die Griffzahl, Zeitbeziehung je Runde
 /// neu gemessen), jeden Record über den v1-Wandler formen und melden, danach
 /// `RealBpfLoader::loss_counters` abrechnen. Am Ende der Runde je
-/// betroffenem Sensor eine `tracing::warn`-Zeile und genau ein
-/// `EventKind::SensorDegraded`. Siehe Moduldoku für alle Einzelheiten.
+/// betroffenem Sensor genau ein `EventKind::SensorDegraded`; die Zeile mit
+/// den Verlustzahlen ist je Quelle begrenzt ([`LossLog`]). Siehe Moduldoku
+/// für alle Einzelheiten.
 ///
 /// # Arguments
 /// - `loader` (`&RealBpfLoader`): der **eine** Lader, der alle Griffe in
@@ -616,11 +750,7 @@ pub fn drain_wire_once(
     }
     let per_handle = per_handle_timeout(WIRE_ROUND_BUDGET, handle_count);
     let mapper = KernelTimeMapper::sample();
-    if mapper.is_none() {
-        tracing::warn!(
-            "kernel time mapping could not be sampled; wire records stay queued this round"
-        );
-    }
+    log_clock_mapping(mapper.is_some());
 
     let mut invalid_seen = sources
         .iter()
@@ -666,18 +796,12 @@ pub fn drain_wire_once(
             }
         }
 
-        if round.is_degraded() {
-            tracing::warn!(
-                sensor = %source.sensor.as_str(),
-                lost_exec = round.loss.exec,
-                lost_process_exit = round.loss.process_exit,
-                lost_tcp_connect = round.loss.tcp_connect,
-                invalid_wire_events = round.loss.invalid_wire_events,
-                rejected_malformed = round.rejections.malformed,
-                rejected_exec_path_unavailable = round.rejections.exec_path_unavailable,
-                rejected_exec_path_truncated = round.rejections.exec_path_truncated,
-                "bpf sensor lost evidence this round; reporting it as degraded"
-            );
+        // Ohne Zeitbeziehung wurde nichts gelesen: eine solche Runde ohne
+        // Verlust ist unbekannt, nicht sauber.
+        if round.is_degraded() || mapper.is_some() {
+            source
+                .lock_loss_log()
+                .note(&source.sensor, round, Instant::now());
         }
         rounds.push((&source.sensor, round));
     }
@@ -1063,7 +1187,7 @@ mod tests {
 #[cfg(test)]
 mod wire_tests {
     use std::net::{IpAddr, Ipv4Addr};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use harw_authority::{EgressTarget, NetworkScope};
     use harw_dod_bpf::{
@@ -1075,10 +1199,11 @@ mod wire_tests {
     use jiff::Timestamp;
 
     use super::{
-        Conversion, LossDelta, Rejection, Rejections, SensorRound, WIRE_ROUND_BUDGET,
+        Conversion, LossDelta, LossLog, Rejection, Rejections, SensorRound, WIRE_ROUND_BUDGET,
         argv_not_collected_marker, convert_wire_event, degraded_events, handle_loss_delta,
         invalid_baseline, per_handle_timeout,
     };
+    use crate::log_gate::{LogStep, REPEAT_INTERVAL};
     use crate::test_support::{TestError, TestResult, ctx};
 
     fn task() -> TaskIdentity {
@@ -1484,6 +1609,70 @@ mod wire_tests {
         let second = events.get(1).ok_or(TestError::Missing("flow degraded"))?;
         assert_eq!(second.sensor, flow);
         Ok(())
+    }
+
+    #[test]
+    fn test_loss_log_sums_quiet_rounds_until_a_line_names_them() {
+        let start = Instant::now();
+        let mut lossy = SensorRound::default();
+        lossy.loss.exec = 1;
+        let clean = SensorRound::default();
+        let mut log = LossLog::default();
+
+        // Die erste Runde wird geloggt, 999 weitere nur summiert.
+        for _ in 0..1000 {
+            log.note(&sensor(), lossy, start);
+        }
+        assert_eq!(log.unlogged.loss.exec, 999);
+        assert_eq!(log.gate.clone().hit(start), LogStep::Quiet);
+
+        // Die Zeile zum Ende nennt die Summe.
+        log.note(&sensor(), clean, start);
+        assert_eq!(log.unlogged, SensorRound::default());
+
+        // Neuer Verlust im selben Intervall: nur gezählt, die Summe bleibt
+        // stehen, bis ihre Zeile fällig ist — auch wenn nichts mehr verloren
+        // geht.
+        log.note(&sensor(), lossy, start);
+        log.note(&sensor(), clean, start);
+        assert_eq!(log.unlogged.loss.exec, 1);
+        log.note(&sensor(), clean, start + REPEAT_INTERVAL);
+        assert_eq!(log.unlogged, SensorRound::default());
+    }
+
+    #[test]
+    fn test_sensor_round_accumulates_every_count() {
+        let round = SensorRound {
+            loss: LossDelta {
+                exec: 1,
+                process_exit: 2,
+                tcp_connect: 3,
+                invalid_wire_events: 4,
+            },
+            rejections: Rejections {
+                malformed: 5,
+                exec_path_unavailable: 6,
+                exec_path_truncated: u64::MAX,
+            },
+        };
+        let mut sum = round;
+        sum.accumulate(round);
+        assert_eq!(
+            sum,
+            SensorRound {
+                loss: LossDelta {
+                    exec: 2,
+                    process_exit: 4,
+                    tcp_connect: 6,
+                    invalid_wire_events: 8,
+                },
+                rejections: Rejections {
+                    malformed: 10,
+                    exec_path_unavailable: 12,
+                    exec_path_truncated: u64::MAX,
+                },
+            }
+        );
     }
 
     #[test]

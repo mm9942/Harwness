@@ -18,6 +18,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -75,16 +76,16 @@ private data class ExactTitleFallback(val profile: String, val prefs: ChatTitleP
 @Composable
 internal fun ChatTitleFallbackButton(offer: ChatTitleFallbackOffer, modifier: Modifier = Modifier) {
     var open by remember(offer.label) { mutableStateOf(false) }
-    TextButton(onClick = { open = true }, modifier = modifier) { Text("Titel per API-Fallback erzeugen") }
+    TextButton(onClick = { open = true }, modifier = modifier) { Text(stringResource(R.string.work_panel_title_fallback_button)) }
     if (open) {
         AlertDialog(
             onDismissRequest = { open = false },
-            title = { Text("API-Fallback für diesen Titel nutzen?") },
-            text = { Text("Die ersten drei vollständigen Textpaare werden einmal an ${offer.label} gesendet. Keine Bilder oder übrigen Nachrichten.") },
+            title = { Text(stringResource(R.string.work_panel_title_fallback_title)) },
+            text = { Text(stringResource(R.string.work_panel_title_fallback_text, offer.label)) },
             confirmButton = {
-                TextButton(onClick = { open = false; offer.confirm() }) { Text("Senden") }
+                TextButton(onClick = { open = false; offer.confirm() }) { Text(stringResource(R.string.conv_send)) }
             },
-            dismissButton = { TextButton(onClick = { open = false }) { Text("Abbrechen") } },
+            dismissButton = { TextButton(onClick = { open = false }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }
 }

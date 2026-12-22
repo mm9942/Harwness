@@ -15,9 +15,10 @@
 //!    Warteschlange, Route und Prüfung. Ungültige Kennungen erscheinen
 //!    darin nur als feste Marke ([`crate::INVALID_FINDING_ID`],
 //!    [`crate::UNKNOWN_RULE`]), nie als fremde Zeichenkette.
-//! 2. **Prüfung:** UUIDv4, verifizierte Quelle, bekannte Regel, `dedup_key`,
-//!    Sensor, Fingerprint, bei KI-Routen der `record_digest`. Ein Verstoß
-//!    ergibt [`DispatchAction::Dropped`] und einen Zähler.
+//! 2. **Prüfung:** UUIDv4, verifizierte Quelle, bekannte Regel, `dedup_key`
+//!    (samt `scope_boot`, falls angegeben), Sensor, Fingerprint, bei
+//!    KI-Routen der `record_digest`. Ein Verstoß ergibt
+//!    [`DispatchAction::Dropped`] und einen Zähler.
 //! 3. **Keine KI** ([`Route::NoAi`]): nur der deterministische Hinweis, auch
 //!    unterhalb von `High`. `sensor-degraded` und `spool-degraded` setzen
 //!    zusätzlich die Markierung „Sensoren degradiert" für
@@ -73,6 +74,12 @@
 //! höchstens [`MAX_STARVED_EPISODES`] Paare aus Ursache und uid.
 //!
 //! # Schlüssel und Verdicts
+//! Ein Schlüssel gilt nur in seinem Boot ([`DispatchFinding::scope_boot`]):
+//! ein gleicher Befund nach einem Neustart des Hosts ist neu und wird nie als
+//! Duplikat verworfen, einem früheren Vorfall zugeschlagen oder in dessen
+//! Auftrag aufgenommen. Einträge ohne Boot (ältere Zustände) laden weiter,
+//! gelten aber nur für Befunde ohne Boot.
+//!
 //! Ein Schlüssel wird beim Einreihen (bzw. bei der Rückfrage) gemerkt und
 //! gehört dann zu genau einem Auftrag als Mitglied. Scheitert der Auftrag
 //! ([`TriageOutcome::Failed`], [`TriageOutcome::Cancelled`]) oder wird er
@@ -144,6 +151,7 @@
 //!     hardness: Hardness::Observed,
 //!     kind: FindingKind::RuleTriggered,
 //!     dedup_key: "00112233445566778899aabbccddeeff".to_owned(),
+//!     scope_boot: None,
 //!     cgroup_kid: Some(4242),
 //!     uid: Some(1000),
 //!     sensor: "probe-bpf-0".to_owned(),
@@ -1281,7 +1289,7 @@ impl Dispatcher {
             self.grouper.unbind_job(job.job_id);
             self.counters.completed = self.counters.completed.saturating_add(1);
             for member in &job.members {
-                self.known.touch(&member.dedup_key, now_unix);
+                self.known.touch(&member.known_key(), now_unix);
             }
         }
     }
@@ -1471,7 +1479,8 @@ impl Dispatcher {
             }
         }
         // `None` = bekannter Schlüssel ohne echte Änderung.
-        let freshness = match self.known.get(&finding.dedup_key) {
+        let key = finding.known_key();
+        let freshness = match self.known.get(&key) {
             None => Some((true, false)),
             Some(stored) => self
                 .policy
@@ -1479,7 +1488,7 @@ impl Dispatcher {
                 .then_some((false, true)),
         };
         let Some((novel, retriage)) = freshness else {
-            self.known.touch(&finding.dedup_key, now_unix);
+            self.known.touch(&key, now_unix);
             self.drop_finding(actions, shown_id, DropReason::Duplicate);
             return;
         };
@@ -1557,7 +1566,7 @@ impl Dispatcher {
                 TriageOutcome::Verdict => {
                     self.counters.completed = self.counters.completed.saturating_add(1);
                     for member in &flight.job.members {
-                        self.known.touch(&member.dedup_key, now_unix);
+                        self.known.touch(&member.known_key(), now_unix);
                     }
                 }
                 TriageOutcome::Failed | TriageOutcome::Cancelled => {
@@ -1629,10 +1638,10 @@ impl Dispatcher {
     ) {
         match answer {
             AskAnswer::Allow | AskAnswer::TreatAsLow => {
-                self.known.touch(&finding.dedup_key, now_unix);
+                self.known.touch(&finding.known_key(), now_unix);
             }
             AskAnswer::TreatNormally => {
-                self.known.forget(&finding.dedup_key);
+                self.known.forget(&finding.known_key());
                 let role = match admit(finding, self.routes.lookup(&finding.rule_id)) {
                     Ok(Route::Triage { role, .. }) => role,
                     // Ausgeschlossen: gefragt wird nur auf der Egress-Route.
@@ -1756,6 +1765,11 @@ impl Dispatcher {
     ///    - Rückfragen und Episoden haben keine Grenze aus `config`; über
     ///      ihrer Konstante lehnt schon Stufe 1 ab (eine Rückfrage zu kürzen
     ///      hieße, sie ohne [`DispatchAction::AskWithdrawn`] zu verlieren).
+    ///
+    /// Bekannte Schlüssel und Cgroups stehen im Zustand in je zwei Tabellen
+    /// (ohne und mit Boot); jede Grenze gilt für beide zusammen. Beide kommen
+    /// vor dem Kürzen in eine gemeinsame, durch Stufe 1 begrenzte Tabelle; die
+    /// Einträge werden dabei verschoben, nicht kopiert.
     ///
     /// Eine gekürzte Warteschlange kostet je verdrängtem Mitglied nur einen
     /// Zähler und das Vergessen seines Schlüssels; Vorfall-Bindungen an
@@ -2056,6 +2070,7 @@ impl Dispatcher {
             Some(cgroup_kid) => self.grouper.observe(
                 GroupInput {
                     cgroup_kid,
+                    scope_boot: finding.scope_boot.as_deref(),
                     rule_id: &finding.rule_id,
                     finding_id: &finding.finding_id,
                     role: admitted.role,
@@ -2076,6 +2091,7 @@ impl Dispatcher {
                 earlier_finding_ids,
                 role,
             } => {
+                let scope_boot = finding.scope_boot.as_deref();
                 for earlier in &earlier_finding_ids {
                     self.grouped(actions, incident_id, earlier);
                 }
@@ -2083,6 +2099,7 @@ impl Dispatcher {
                 for flight in &mut self.in_flight {
                     let job = &mut flight.job;
                     if job.incident_id.is_none()
+                        && job.is_in_boot(scope_boot)
                         && job
                             .members
                             .iter()
@@ -2092,9 +2109,10 @@ impl Dispatcher {
                     }
                 }
                 // Nur Einzelaufträge früherer Mitglieder gehen auf, nie der
-                // Auftrag eines anderen Vorfalls.
+                // Auftrag eines anderen Vorfalls oder eines anderen Boots.
                 let taken = self.queue.remove_where(|queued| {
                     queued.incident_id.is_none()
+                        && queued.is_in_boot(scope_boot)
                         && queued
                             .members
                             .iter()
@@ -2125,7 +2143,11 @@ impl Dispatcher {
                 // Budget und der Rolle des Vorfalls).
                 let waiting = job.and_then(|job_id| {
                     self.queue
-                        .remove_where(|queued| queued.job_id == job_id && queued.has_room())
+                        .remove_where(|queued| {
+                            queued.job_id == job_id
+                                && queued.has_room()
+                                && queued.is_in_boot(finding.scope_boot.as_deref())
+                        })
                         .into_iter()
                         .next()
                 });
@@ -2349,14 +2371,14 @@ impl Dispatcher {
     fn drop_restored_overflow(&mut self, job: &QueuedTriage) {
         for member in &job.members {
             self.counters.dropped.bump(DropReason::QueueOverflow);
-            self.known.forget(&member.dedup_key);
+            self.known.forget(&member.known_key());
         }
     }
 
     // Vergisst die Schlüssel eines Auftrags und löst ihn vom Vorfall.
     fn forget_members(&mut self, job: &QueuedTriage) {
         for member in &job.members {
-            self.known.forget(&member.dedup_key);
+            self.known.forget(&member.known_key());
         }
         self.grouper.unbind_job(job.job_id);
     }
@@ -2364,7 +2386,7 @@ impl Dispatcher {
     // Merkt den Schlüssel eines triagierten oder abgedeckten Befunds.
     fn remember(&mut self, finding: &DispatchFinding, now_unix: i64) {
         self.known.remember(
-            &finding.dedup_key,
+            &finding.known_key(),
             &finding.fingerprint,
             finding.hardness,
             now_unix,
@@ -2435,7 +2457,7 @@ impl Dispatcher {
                 .map(|(id, _)| id.clone());
             if let Some(id) = oldest {
                 if let Some(ask) = self.pending_asks.remove(&id) {
-                    self.known.forget(&ask.finding.dedup_key);
+                    self.known.forget(&ask.finding.known_key());
                 }
                 evicted = Some(id);
             }
@@ -2468,7 +2490,7 @@ impl Dispatcher {
             .collect();
         for id in &expired {
             if let Some(ask) = self.pending_asks.remove(id) {
-                self.known.forget(&ask.finding.dedup_key);
+                self.known.forget(&ask.finding.known_key());
             }
         }
         expired
@@ -2529,6 +2551,11 @@ fn admit(finding: &DispatchFinding, route: Option<Route>) -> Result<Route, DropR
         return Err(DropReason::UnknownRule);
     };
     if !is_dedup_key(&finding.dedup_key) {
+        return Err(DropReason::InvalidDedupKey);
+    }
+    // Der Boot ist Teil dieser Identität: ein ungültiger gilt nie als
+    // „unbekannt".
+    if !finding.scope_boot.as_deref().is_none_or(is_uuid_v4) {
         return Err(DropReason::InvalidDedupKey);
     }
     if !is_sensor_id(&finding.sensor) {

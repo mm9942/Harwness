@@ -1,22 +1,21 @@
 //! Capability metadata for the exact governed Personal UIA work session and
 //! separately admitted human command surface.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use harw_core::turn_loop::capabilities::{ToolCapability, has_tool_budget, tool_capabilities};
 use harw_core::{AgentSession, CoreResult};
 use harw_operations::adapter::CommandAdapter;
+pub use harw_protocol::uia::AssistantToolUnavailable as UnavailableReason;
+use harw_protocol::uia::{AssistantToolAccess, AssistantToolParity, AssistantToolRow};
 use harw_tools::ToolName;
-use harw_types::{IngressSurface, PermissionTier, Principal, PrincipalKind};
+use harw_types::{IngressSurface, NodeId, PermissionTier, Principal, PrincipalKind};
 use serde::Serialize;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UnavailableReason {
-    WorkSessionUnavailable,
-    ExecutionScopeUnavailable,
-    TurnDoesNotAllowTools,
-    ToolNotAdmitted,
-    OperatorCommandNotAdmitted,
-}
+use crate::spec::EntryKind;
+
+/// Roles the wire format accepts for one delegated tool.
+const MAX_WIRE_ROLES: usize = 8;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -33,8 +32,163 @@ pub enum Capability {
         permission: PermissionTier,
     },
     Unavailable {
+        /// Set for a tool, never for an operator command.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool: Option<ToolName>,
         reason: UnavailableReason,
+        /// The node that was asked, if the reason belongs to one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        node: Option<NodeId>,
+        /// The missing feature, if the reason belongs to one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        feature: Option<String>,
     },
+}
+
+/// Why this session can use no tool at all.
+fn blocked(session: Option<&AgentSession>) -> Option<UnavailableReason> {
+    let Some(session) = session else {
+        return Some(UnavailableReason::WorkSessionUnavailable);
+    };
+    if !has_tool_budget(session) {
+        return Some(UnavailableReason::TurnDoesNotAllowTools);
+    }
+    session
+        .spawn_context()
+        .is_none()
+        .then_some(UnavailableReason::ExecutionScopeUnavailable)
+}
+
+/// Why a tool is missing from the inventory of this session.
+#[must_use]
+pub fn missing_reason(session: Option<&AgentSession>) -> UnavailableReason {
+    blocked(session).unwrap_or(UnavailableReason::ToolNotAdmitted)
+}
+
+/// The built-in tools of the interactive CLI under its own permissions. Tools
+/// that exist only through configuration, such as MCP, are not part of it.
+#[must_use]
+pub fn baseline_tools() -> BTreeSet<&'static str> {
+    let profile = EntryKind::Tui.profile();
+    profile
+        .registry_profile
+        .tool_names_for(&profile.permissions)
+        .into_iter()
+        .collect()
+}
+
+/// Append one row for each baseline tool that this inventory does not have and
+/// report the coverage. This describes a difference and admits no tool.
+pub fn compare_with_baseline(
+    capabilities: &mut Vec<Capability>,
+    reason: UnavailableReason,
+    node: Option<&NodeId>,
+) -> AssistantToolParity {
+    let baseline = baseline_tools();
+    let present: BTreeSet<&str> = capabilities
+        .iter()
+        .filter_map(|capability| match capability {
+            Capability::Direct { tool } | Capability::Delegated { tool } => {
+                Some(tool.canonical_name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let missing: Vec<&str> = baseline
+        .iter()
+        .copied()
+        .filter(|name| !present.contains(name))
+        .collect();
+    let count = |tools: usize| u16::try_from(tools).unwrap_or(u16::MAX);
+    let parity = AssistantToolParity {
+        baseline: count(baseline.len()),
+        available: count(baseline.len() - missing.len()),
+    };
+    capabilities.extend(missing.into_iter().map(|name| Capability::Unavailable {
+        tool: Some(ToolName::new(name)),
+        reason,
+        node: node.cloned(),
+        feature: None,
+    }));
+    parity
+}
+
+/// Rows for a remote owner after a comparison with the baseline. They carry
+/// names and access only, no command text, description or descriptor digest.
+#[must_use]
+pub fn wire_rows(capabilities: &[Capability]) -> Vec<AssistantToolRow> {
+    let baseline = baseline_tools();
+    let mut rows = BTreeMap::new();
+    let mut operations = Vec::new();
+    for capability in capabilities {
+        let (name, canonical, access) = match capability {
+            Capability::Direct { tool } => (
+                tool.name.as_str(),
+                tool.canonical_name.as_str(),
+                AssistantToolAccess::Direct {},
+            ),
+            Capability::Delegated { tool } => (
+                tool.name.as_str(),
+                tool.canonical_name.as_str(),
+                AssistantToolAccess::Delegated {
+                    roles: wire_roles(tool),
+                },
+            ),
+            Capability::OperatorOnly {
+                operation,
+                permission,
+                ..
+            } => {
+                operations.push((*operation, *permission));
+                continue;
+            }
+            Capability::Unavailable {
+                tool: Some(tool),
+                reason,
+                node,
+                feature,
+            } => (
+                tool.as_str(),
+                tool.as_str(),
+                AssistantToolAccess::Unavailable {
+                    reason: *reason,
+                    node: node.clone(),
+                    feature: feature.clone(),
+                },
+            ),
+            Capability::Unavailable { tool: None, .. } => continue,
+        };
+        rows.entry(name.to_owned())
+            .or_insert_with(|| AssistantToolRow {
+                name: name.to_owned(),
+                access,
+                baseline: Some(baseline.contains(canonical)),
+            });
+    }
+    // A command of the same name never hides what is known about a tool.
+    for (operation, permission) in operations {
+        rows.entry(operation.to_owned())
+            .or_insert_with(|| AssistantToolRow {
+                name: operation.to_owned(),
+                access: AssistantToolAccess::OperatorOnly { permission },
+                baseline: Some(baseline.contains(operation)),
+            });
+    }
+    rows.into_values().collect()
+}
+
+/// The exact targets, or their fewer roles if there are too many targets.
+fn wire_roles(tool: &ToolCapability) -> Vec<String> {
+    let targets = &tool.delegation_targets;
+    let mut labels: BTreeSet<&str> = targets.iter().map(|target| target.name.as_str()).collect();
+    if labels.len() > MAX_WIRE_ROLES {
+        labels = targets.iter().map(|target| target.role.as_str()).collect();
+    }
+    labels
+        .into_iter()
+        .take(MAX_WIRE_ROLES)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Inventory of the tools available under the work session's mounted registry
@@ -66,30 +220,24 @@ pub fn tool_inventory(session: &AgentSession) -> CoreResult<Vec<Capability>> {
 /// # Errors
 /// Returns a registry error for an invalid current catalog.
 pub fn resolve_tool(session: Option<&AgentSession>, name: &ToolName) -> CoreResult<Capability> {
-    let Some(session) = session else {
-        return Ok(Capability::Unavailable {
-            reason: UnavailableReason::WorkSessionUnavailable,
-        });
+    let unavailable = |reason| Capability::Unavailable {
+        tool: Some(name.clone()),
+        reason,
+        node: None,
+        feature: None,
     };
-    if !has_tool_budget(session) {
-        return Ok(Capability::Unavailable {
-            reason: UnavailableReason::TurnDoesNotAllowTools,
-        });
+    if let Some(reason) = blocked(session) {
+        return Ok(unavailable(reason));
     }
-    if session.spawn_context().is_none() {
-        return Ok(Capability::Unavailable {
-            reason: UnavailableReason::ExecutionScopeUnavailable,
-        });
-    }
-    Ok(tool_inventory(session)?
+    let inventory = session.map(tool_inventory).transpose()?;
+    Ok(inventory
+        .unwrap_or_default()
         .into_iter()
         .find(|entry| match entry {
             Capability::Direct { tool } | Capability::Delegated { tool } => &tool.name == name,
             _ => false,
         })
-        .unwrap_or(Capability::Unavailable {
-            reason: UnavailableReason::ToolNotAdmitted,
-        }))
+        .unwrap_or_else(|| unavailable(UnavailableReason::ToolNotAdmitted)))
 }
 
 /// Describe an explicitly selected, locally mounted human command. The caller
@@ -115,19 +263,23 @@ pub fn resolve_operator_command(
         };
     }
     Capability::Unavailable {
+        tool: None,
         reason: UnavailableReason::OperatorCommandNotAdmitted,
+        node: None,
+        feature: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harw_core::turn_loop::TurnLimits;
+    use harw_core::InteractionMode;
+    use harw_core::turn_loop::{TurnLimits, capabilities::DelegationCapabilityTarget};
     use harw_extension_api::registry::ExtensionRegistry;
     use harw_operations::{
         CommandVisibility, OpContext, OpFuture, OpInput, Operation, OperationMeta, Surface,
     };
-    use harw_types::AgentRole;
+    use harw_types::{AgentRole, ContentDigest};
     use std::sync::Arc;
 
     struct OperatorFixture(OperationMeta);
@@ -181,7 +333,10 @@ mod tests {
             PermissionTier::Owner,
         );
         let unavailable = Capability::Unavailable {
+            tool: None,
             reason: UnavailableReason::OperatorCommandNotAdmitted,
+            node: None,
+            feature: None,
         };
 
         assert_eq!(
@@ -220,16 +375,177 @@ mod tests {
         assert!(tool_inventory(&session)?.is_empty());
         assert_eq!(
             resolve_tool(Some(&session), &name)?,
-            Capability::Unavailable {
-                reason: UnavailableReason::TurnDoesNotAllowTools,
-            }
+            missing(&name, UnavailableReason::TurnDoesNotAllowTools)
         );
         assert_eq!(
             resolve_tool(None, &name)?,
-            Capability::Unavailable {
-                reason: UnavailableReason::WorkSessionUnavailable,
-            }
+            missing(&name, UnavailableReason::WorkSessionUnavailable)
         );
+        assert_eq!(
+            missing_reason(Some(&session)),
+            UnavailableReason::TurnDoesNotAllowTools
+        );
+        Ok(())
+    }
+
+    fn missing(name: &ToolName, reason: UnavailableReason) -> Capability {
+        Capability::Unavailable {
+            tool: Some(name.clone()),
+            reason,
+            node: None,
+            feature: None,
+        }
+    }
+
+    fn mounted(name: &str, canonical: &str, targets: &[(&str, &str)]) -> ToolCapability {
+        ToolCapability {
+            name: ToolName::new(name),
+            canonical_name: canonical.to_owned(),
+            descriptor_digest: ContentDigest::of(b"descriptor"),
+            role: None,
+            mode: InteractionMode::default(),
+            delegation_targets: targets
+                .iter()
+                .map(|(name, role)| DelegationCapabilityTarget {
+                    name: (*name).to_owned(),
+                    role: (*role).to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn missing_baseline_tools_are_named_once_without_a_session()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let baseline = baseline_tools();
+        for name in ["fs.read", "fs.write", "shell.exec"] {
+            assert!(baseline.contains(name), "{name}");
+        }
+        let node = NodeId::try_from_str("coordinator")?;
+        let mut capabilities = vec![Capability::Direct {
+            tool: mounted("read_file", "fs.read", &[]),
+        }];
+        let parity = compare_with_baseline(&mut capabilities, missing_reason(None), Some(&node));
+        assert_eq!(usize::from(parity.baseline), baseline.len());
+        assert_eq!(parity.available, 1);
+        assert_eq!(capabilities.len(), baseline.len());
+        for capability in &capabilities[1..] {
+            let Capability::Unavailable {
+                tool: Some(tool),
+                reason: UnavailableReason::WorkSessionUnavailable,
+                node: Some(asked),
+                feature: None,
+            } = capability
+            else {
+                return Err(format!("unexpected row {capability:?}").into());
+            };
+            assert!(tool.as_str() != "fs.read" && baseline.contains(tool.as_str()));
+            assert_eq!(asked, &node);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wire_rows_are_unique_and_carry_no_command_text() -> Result<(), Box<dyn std::error::Error>> {
+        let names: Vec<String> = (0..=MAX_WIRE_ROLES)
+            .map(|index| format!("worker-{index}"))
+            .collect();
+        let many: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "coder")).collect();
+        let mut capabilities = vec![
+            Capability::Direct {
+                tool: mounted("fs.read", "fs.read", &[]),
+            },
+            Capability::Delegated {
+                tool: mounted(
+                    "delegate",
+                    "delegate",
+                    &[("one", "coder"), ("two", "coder")],
+                ),
+            },
+            Capability::Delegated {
+                tool: mounted("delegate_wave", "delegate_wave", &many),
+            },
+            Capability::Unavailable {
+                tool: None,
+                reason: UnavailableReason::OperatorCommandNotAdmitted,
+                node: None,
+                feature: None,
+            },
+        ];
+        for operation in ["fs.read", "fixture.manage"] {
+            capabilities.push(Capability::OperatorOnly {
+                operation,
+                command: "/private/command".to_owned(),
+                permission: PermissionTier::Owner,
+            });
+        }
+        compare_with_baseline(&mut capabilities, UnavailableReason::ToolNotAdmitted, None);
+        let rows = wire_rows(&capabilities);
+        let distinct: BTreeSet<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(distinct.len(), rows.len());
+        assert!(rows.iter().all(|row| row.baseline.is_some()));
+        let access = |name: &str| {
+            rows.iter()
+                .find(|row| row.name == name)
+                .map(|row| &row.access)
+        };
+        assert!(matches!(
+            access("fs.read"),
+            Some(AssistantToolAccess::Direct {})
+        ));
+        assert!(matches!(
+            access("fixture.manage"),
+            Some(AssistantToolAccess::OperatorOnly {
+                permission: PermissionTier::Owner
+            })
+        ));
+        assert!(matches!(
+            access("delegate"),
+            Some(AssistantToolAccess::Delegated { roles }) if *roles == ["one", "two"]
+        ));
+        assert!(matches!(
+            access("delegate_wave"),
+            Some(AssistantToolAccess::Delegated { roles }) if *roles == ["coder"]
+        ));
+        let json = serde_json::to_string(&rows)?;
+        for private in ["/private/command", "descriptor"] {
+            assert!(!json.contains(private));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn known_reasons_keep_their_json() -> Result<(), serde_json::Error> {
+        for (reason, name) in [
+            (
+                UnavailableReason::WorkSessionUnavailable,
+                "work_session_unavailable",
+            ),
+            (
+                UnavailableReason::ExecutionScopeUnavailable,
+                "execution_scope_unavailable",
+            ),
+            (
+                UnavailableReason::TurnDoesNotAllowTools,
+                "turn_does_not_allow_tools",
+            ),
+            (UnavailableReason::ToolNotAdmitted, "tool_not_admitted"),
+            (
+                UnavailableReason::OperatorCommandNotAdmitted,
+                "operator_command_not_admitted",
+            ),
+        ] {
+            let capability = Capability::Unavailable {
+                tool: None,
+                reason,
+                node: None,
+                feature: None,
+            };
+            assert_eq!(
+                serde_json::to_value(&capability)?,
+                serde_json::json!({"status": "unavailable", "reason": name})
+            );
+        }
         Ok(())
     }
 }

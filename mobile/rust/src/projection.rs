@@ -14,7 +14,9 @@ use harw_protocol::session_wire::{
     SessionSummary,
 };
 use harw_protocol::{ApprovalRequest, SessionEvent, SessionFrame, TurnEvent};
-use harw_types::{ActionId, ApprovalId, ItemId, ReviewDecision, RiskLevel, SessionId, TurnId};
+use harw_types::{
+    ActionId, ApprovalId, ItemId, ReviewDecision, RiskLevel, SessionId, ThreadId, TurnId,
+};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -28,6 +30,13 @@ use crate::{
 };
 
 const MAX_LIVE_TEXT_BYTES: usize = 1024 * 1024;
+
+/// Item ids of prompts shown before the host stored them.
+const ECHO_PREFIX: &str = "mobile-";
+
+/// Start of the session error a host sends when a turn failed. Newer hosts
+/// send the terminal turn event after it.
+const TURN_FAILED_PREFIX: &str = "turn failed (";
 
 // Legacy host control, sent as a non-retryable SessionError before Presence.
 const UNBOUND_APPROVAL_NOTICE: &str = concat!(
@@ -59,8 +68,13 @@ pub(crate) struct SessionState {
     approval_visit_id: Option<ActionId>,
     partial: Option<PartialText>,
     running_turn: Option<TurnId>,
+    /// Last turn whose end this phone saw. Late frames cannot reopen it.
+    ended_turn: Option<TurnId>,
     context: TurnContext,
     retain_context_on_refresh: bool,
+    /// The pending refresh follows the end of a turn, so an attach that still
+    /// reports a running session does not prove another turn.
+    refresh_after_turn_end: bool,
     last_turn_aborted: bool,
     live_reasoning: Option<(TurnId, String)>,
     head: Option<Cursor>,
@@ -107,9 +121,12 @@ impl TurnContext {
     }
 
     fn observe(&mut self, frame: &SessionFrame) {
+        if let Some(turn_id) = started_turn(frame) {
+            self.start(turn_id);
+            return;
+        }
         match frame {
-            SessionFrame::Snapshot { turn_id, .. }
-            | SessionFrame::Turn(TurnEvent::TurnStarted { turn_id, .. }) => self.start(turn_id),
+            SessionFrame::Snapshot { turn_id, .. } => self.start(turn_id),
             SessionFrame::Turn(
                 TurnEvent::TurnCompleted { turn_id, .. }
                 | TurnEvent::TurnAborted { turn_id }
@@ -197,6 +214,8 @@ type ReasoningStream = (String, TurnId);
 #[derive(Default)]
 struct MissionRing {
     mark: Option<RingMark>,
+    /// Turn of the last start or snapshot; a host can announce a turn twice.
+    turn: Option<TurnId>,
     /// The mission saw the ring's root `TurnStarted`, so `reasoning` counts
     /// every reasoning byte the ring holds up to `mark`.
     from_start: bool,
@@ -252,12 +271,17 @@ impl MissionRing {
 
     /// Account an applied frame; `replayed` is the stream's replayed total.
     fn account(&mut self, frame: &SessionFrame, replayed: Option<usize>) {
-        match frame {
-            SessionFrame::Turn(TurnEvent::TurnStarted { .. }) => {
+        if let Some(turn_id) = started_turn(frame) {
+            if self.turn.as_ref() != Some(turn_id) {
+                self.turn = Some(turn_id.clone());
                 self.from_start = true;
                 self.reasoning.clear();
             }
-            SessionFrame::Snapshot { .. } => {
+            return;
+        }
+        match frame {
+            SessionFrame::Snapshot { turn_id, .. } => {
+                self.turn = Some(turn_id.clone());
                 self.from_start = false;
                 self.reasoning.clear();
             }
@@ -356,6 +380,7 @@ impl SessionState {
         }
         let fresh = fresh || switched;
         let retain_context = std::mem::take(&mut self.retain_context_on_refresh);
+        let after_turn_end = std::mem::take(&mut self.refresh_after_turn_end);
         if fresh {
             // Stored message IDs can differ from their live IDs. Rebuild the
             // authoritative tail as one transcript, including user prompts.
@@ -374,6 +399,8 @@ impl SessionState {
             .then(|| std::mem::take(&mut self.context));
             let approvals = (self.attached_session.as_ref() == Some(&ack.session.session_id))
                 .then(|| std::mem::take(&mut self.approvals));
+            // A switch has already cleared the ended turn of the old session.
+            let ended_turn = self.ended_turn.take();
             // The live ring is dropped after turn completion. Carry observations
             // only through a deliberate refresh by this worker, subject to bind.
             let plans = retain_context.then(|| std::mem::take(&mut self.plans));
@@ -387,6 +414,7 @@ impl SessionState {
             if let Some(context) = context {
                 self.context = context;
             }
+            self.ended_turn = ended_turn;
             self.last_turn_aborted = aborted;
             self.server_error = failure;
         }
@@ -410,7 +438,14 @@ impl SessionState {
         self.approval_visit = Arc::new(CancellationToken::new());
         self.approval_visit_id = Some(ActionId::new());
         self.approvals.clear_visible();
-        self.mission.set_root_state(root_state(&ack.session.state));
+        // Older hosts report Running until the ended turn is settled. Only a
+        // frame of another turn shows that the session works again.
+        self.mission
+            .set_root_state(if after_turn_end && ack.session.state == HostedState::Running {
+                MobileAgentState::Done
+            } else {
+                root_state(&ack.session.state)
+            });
         self.replay = (!fresh && self.ring.mark.is_some()).then(|| RingReplay {
             head: ack.head,
             last: None,
@@ -442,6 +477,7 @@ impl SessionState {
     pub fn offline(&mut self, detail: &str) {
         self.plans = plans::Plans::default();
         self.begin_attach(detail);
+        self.clear_turn();
         self.approvals.clear_in_flight();
         if let Some(worker) = self.worker.take() {
             worker.stop.cancel();
@@ -455,10 +491,31 @@ impl SessionState {
         self.head
     }
 
+    /// Wait for the next attach attempt of the same worker. The turn may end
+    /// unseen meanwhile, so it is not shown as running.
+    pub fn reconnecting(&mut self) {
+        self.begin_attach("Reconnecting to the session stream");
+        self.clear_turn();
+    }
+
     pub fn worker_ended(&mut self, detail: &str) {
         self.plans = plans::Plans::default();
         self.begin_attach(detail);
+        self.clear_turn();
         self.worker = None;
+    }
+
+    /// Show no running turn. The transcript, the cursor and the ended turn stay.
+    fn clear_turn(&mut self) {
+        self.running_turn = None;
+        self.partial = None;
+        self.live_reasoning = None;
+        self.context.active = false;
+    }
+
+    fn end_turn(&mut self, turn_id: &TurnId) {
+        self.clear_turn();
+        self.ended_turn = Some(turn_id.clone());
     }
 
     fn reset_view(&mut self) {
@@ -476,8 +533,10 @@ impl SessionState {
         self.approvals = PendingApprovalsV1::default();
         self.partial = None;
         self.running_turn = None;
+        self.ended_turn = None;
         self.context = TurnContext::default();
         self.retain_context_on_refresh = false;
+        self.refresh_after_turn_end = false;
         self.live_reasoning = None;
         self.last_sync_millis = None;
         self.server_error = None;
@@ -586,13 +645,45 @@ impl SessionState {
             _ => {}
         }
 
+        let stale = self.head.is_some_and(|head| cursor < head);
+        let progress = turn_progress(&envelope.frame);
+        if progress.is_some() && progress == self.ended_turn.as_ref() {
+            // The end of this turn is known. A late or repeated frame moves
+            // only the cursor.
+            if !stale {
+                self.head = Some(cursor);
+                self.last_sync_millis = Some(jiff::Timestamp::now().as_millisecond());
+            }
+            return FrameAction::Continue;
+        }
         if let SessionFrame::Turn(TurnEvent::AssistantDelta { turn_id, text }) = &envelope.frame {
             self.append_delta(cursor, turn_id, text);
         }
-        let stale = self.head.is_some_and(|head| cursor < head);
         let mission = self.mission_step(envelope, stale);
+        // A stored tool call, or one of an ended turn, is history. It must not
+        // show a session as working that the attach reported as idle.
+        let root = self
+            .is_past_item(envelope)
+            .then(|| self.mission.root_state())
+            .flatten();
         self.apply_mission(envelope, mission);
+        if let Some(root) = root {
+            self.mission.set_root_state(root);
+        }
+        if (!stale || !self.ready)
+            && (started_turn(&envelope.frame).is_some()
+                || matches!(
+                    &envelope.frame,
+                    SessionFrame::Snapshot { .. }
+                        | SessionFrame::Turn(TurnEvent::AssistantDelta { .. })
+                ))
+        {
+            self.mission.root_running();
+        }
         if stale {
+            if !self.ready {
+                self.replay_turn(envelope);
+            }
             return FrameAction::Continue;
         }
         self.head = Some(cursor);
@@ -634,7 +725,8 @@ impl SessionState {
                     first_unseen_live: cursor.live,
                 });
             }
-            SessionFrame::Turn(TurnEvent::TurnStarted { turn_id, .. }) => {
+            SessionFrame::Turn(TurnEvent::TurnStarted { turn_id, .. })
+            | SessionFrame::Session(SessionEvent::TurnStarted { turn_id, .. }) => {
                 self.running_turn = Some(turn_id.clone());
                 self.last_turn_aborted = false;
                 if self
@@ -666,16 +758,13 @@ impl SessionState {
                 {
                     return FrameAction::Continue;
                 }
-                if self.running_turn.as_ref() == Some(turn_id) {
-                    self.last_turn_aborted = matches!(
-                        &envelope.frame,
-                        SessionFrame::Turn(TurnEvent::TurnAborted { .. })
-                    );
-                }
-                self.running_turn = None;
-                self.live_reasoning = None;
-                self.partial = None;
+                self.last_turn_aborted = matches!(
+                    &envelope.frame,
+                    SessionFrame::Turn(TurnEvent::TurnAborted { .. })
+                );
+                self.end_turn(turn_id);
                 if self.ready {
+                    self.refresh_after_turn_end = true;
                     return self.refresh_transcript();
                 }
             }
@@ -711,10 +800,91 @@ impl SessionState {
                 reason: message, ..
             }) => {
                 self.server_error = Some(message.clone());
+                let failed = match &envelope.frame {
+                    SessionFrame::Session(SessionEvent::SessionFailed { .. }) => true,
+                    _ => self.running_turn.is_some() && message.starts_with(TURN_FAILED_PREFIX),
+                };
+                if failed {
+                    // The terminal event can still follow and refreshes then,
+                    // so the turn does not count as ended yet.
+                    self.clear_turn();
+                    self.mission.set_root_state(MobileAgentState::Failed);
+                }
             }
             _ => {}
         }
         FrameAction::Continue
+    }
+
+    /// Turn state of a replayed ring frame the transcript already holds.
+    fn replay_turn(&mut self, envelope: &FrameEnvelope) {
+        if self.head.is_some_and(|head| {
+            head.generation != envelope.cursor.generation
+                || head.is_durably_ahead_of(&envelope.cursor)
+        }) {
+            return;
+        }
+        if let Some(turn_id) = started_turn(&envelope.frame) {
+            self.running_turn = Some(turn_id.clone());
+            self.last_turn_aborted = false;
+            self.context.start(turn_id);
+            return;
+        }
+        match &envelope.frame {
+            SessionFrame::Turn(TurnEvent::ItemAdded {
+                turn_id,
+                item: TurnItem::AssistantMessage(_),
+            }) => {
+                if self
+                    .partial
+                    .as_ref()
+                    .is_some_and(|partial| &partial.turn_id == turn_id)
+                {
+                    self.partial = None;
+                }
+                self.clear_visible_reasoning(turn_id);
+            }
+            SessionFrame::Turn(
+                TurnEvent::TurnCompleted { turn_id, .. }
+                | TurnEvent::TurnAborted { turn_id }
+                | TurnEvent::TurnFailed { turn_id, .. },
+            ) if self
+                .running_turn
+                .as_ref()
+                .is_none_or(|current| current == turn_id) =>
+            {
+                self.last_turn_aborted = matches!(
+                    &envelope.frame,
+                    SessionFrame::Turn(TurnEvent::TurnAborted { .. })
+                );
+                self.end_turn(turn_id);
+                // The mission skips a frame it has seen, but the replayed
+                // start has shown the root as working again.
+                self.mission.set_root_state(match &envelope.frame {
+                    SessionFrame::Turn(TurnEvent::TurnFailed { .. }) => MobileAgentState::Failed,
+                    _ => MobileAgentState::Done,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// A tool call that says nothing about the present: stored history of an
+    /// attach, or part of a turn that ended.
+    fn is_past_item(&self, envelope: &FrameEnvelope) -> bool {
+        match &envelope.frame {
+            SessionFrame::Turn(
+                TurnEvent::ToolCallRequested { turn_id, .. }
+                | TurnEvent::ItemAdded {
+                    turn_id,
+                    item: TurnItem::ToolCall(_),
+                },
+            ) => {
+                self.ended_turn.as_ref() == Some(turn_id)
+                    || (!self.ready && !is_ring_frame(envelope))
+            }
+            _ => false,
+        }
     }
 
     fn refresh_transcript(&mut self) -> FrameAction {
@@ -723,11 +893,32 @@ impl SessionState {
         FrameAction::RefreshTranscript
     }
 
-    fn request_approval_refresh(&mut self) {
+    /// Rebuild the tail on the current worker.
+    pub fn request_refresh(&mut self) {
         self.refresh_transcript();
         if let Some(worker) = &self.worker {
             worker.refresh.notify_one();
         }
+    }
+
+    fn request_approval_refresh(&mut self) {
+        self.request_refresh();
+    }
+
+    /// End `turn` here after the host said that it already finished. The
+    /// refresh fetches what was missed.
+    pub fn finish_turn(&mut self, turn: &TurnId) {
+        if self.running_turn.as_ref() != Some(turn) {
+            return;
+        }
+        self.end_turn(turn);
+        self.mission.set_root_state(MobileAgentState::Done);
+        self.refresh_after_turn_end = true;
+        self.request_refresh();
+    }
+
+    pub fn ended_turn(&self) -> Option<&TurnId> {
+        self.ended_turn.as_ref()
     }
 
     /// Decide how `envelope` reaches the mission view; during a ring replay
@@ -855,6 +1046,10 @@ impl SessionState {
                 state,
                 summary,
             } => self.mission.job(work_id, kind, state, summary.as_deref()),
+            SessionFrame::Session(SessionEvent::TurnStarted {
+                session_id,
+                turn_id,
+            }) => self.mission.root_event(&root_start(session_id, turn_id)),
             _ => {}
         }
     }
@@ -888,9 +1083,29 @@ impl SessionState {
     }
 
     fn observe_transcript(&mut self, envelope: &FrameEnvelope) {
-        let SessionFrame::Turn(event) = &envelope.frame else {
-            return;
+        let event = match &envelope.frame {
+            SessionFrame::Turn(event) => event,
+            SessionFrame::Session(SessionEvent::TurnStarted {
+                session_id,
+                turn_id,
+            }) => {
+                self.view.apply(&FrameEnvelope {
+                    session_id: envelope.session_id.clone(),
+                    cursor: envelope.cursor,
+                    frame: SessionFrame::Turn(root_start(session_id, turn_id)),
+                });
+                return;
+            }
+            _ => return,
         };
+        if let TurnEvent::ItemAdded {
+            item: TurnItem::UserMessage(stored),
+            ..
+        } = event
+            && !stored.id.as_str().starts_with(ECHO_PREFIX)
+        {
+            self.view.replace_local_echo(ECHO_PREFIX, stored);
+        }
         let projected = match event {
             TurnEvent::ToolCallRequested {
                 turn_id,
@@ -951,7 +1166,7 @@ impl SessionState {
                 frame: SessionFrame::Turn(TurnEvent::ItemAdded {
                     turn_id: TurnId::from_str("mobile-submit"),
                     item: TurnItem::UserMessage(UserMessageItem {
-                        id: ItemId::from_str(format!("mobile-{client_id}")),
+                        id: ItemId::from_str(format!("{ECHO_PREFIX}{client_id}")),
                         content: vec![ContentPart::Text { text }],
                         files,
                         file_context: String::new(),
@@ -1059,7 +1274,9 @@ impl SessionState {
         index: usize,
         expected: &harw_protocol::session_wire::SessionFileRef,
     ) -> bool {
-        if self.attached_session.as_ref() != Some(session) || item.as_str().starts_with("mobile-") {
+        if self.attached_session.as_ref() != Some(session)
+            || item.as_str().starts_with(ECHO_PREFIX)
+        {
             return false;
         }
         let mut rows = self
@@ -1132,17 +1349,22 @@ impl SessionState {
         }
     }
 
-    pub fn current_submission_head(
-        &self,
-        displayed: Cursor,
-    ) -> Result<Result<Cursor, Cursor>, MobileError> {
+    /// Head of a session that takes submissions, whatever head was displayed.
+    pub fn recheck_head(&self) -> Result<Cursor, MobileError> {
         self.require_live()?;
         if !self.can_submit() {
             return Err(MobileError::Denied {
                 detail: "This session does not allow submissions".into(),
             });
         }
-        let head = self.head.ok_or(MobileError::Disconnected)?;
+        self.head.ok_or(MobileError::Disconnected)
+    }
+
+    pub fn current_submission_head(
+        &self,
+        displayed: Cursor,
+    ) -> Result<Result<Cursor, Cursor>, MobileError> {
+        let head = self.recheck_head()?;
         Ok(
             if (head.generation, head.durable) == (displayed.generation, displayed.durable) {
                 Ok(displayed)
@@ -1300,7 +1522,7 @@ impl SessionState {
                 .filter(|_| online && !self.closed)
                 .map(ToString::to_string),
             can_interrupt: online && self.can_submit() && running_turn_id.is_some()
-                && approvals.is_empty() && !self.approval_replay_incomplete,
+                && approvals.is_empty(),
             running_turn_id,
             last_turn_interrupted: self.last_turn_aborted || self.restart_hint,
             turn_context: (online && !self.closed)
@@ -1342,6 +1564,41 @@ impl SessionState {
                 Vec::new()
             },
         }
+    }
+}
+
+/// Turn that a frame opens. Older hosts announce it only as a session event,
+/// newer ones as both.
+fn started_turn(frame: &SessionFrame) -> Option<&TurnId> {
+    match frame {
+        SessionFrame::Turn(TurnEvent::TurnStarted { turn_id, .. })
+        | SessionFrame::Session(SessionEvent::TurnStarted { turn_id, .. }) => Some(turn_id),
+        _ => None,
+    }
+}
+
+/// Root turn whose progress a frame reports. Items are not progress: they
+/// belong to the transcript also after the turn ended.
+fn turn_progress(frame: &SessionFrame) -> Option<&TurnId> {
+    match frame {
+        SessionFrame::Snapshot { turn_id, .. }
+        | SessionFrame::Turn(
+            TurnEvent::AssistantDelta { turn_id, .. }
+            | TurnEvent::ReasoningDelta { turn_id, .. }
+            | TurnEvent::TurnCompleted { turn_id, .. }
+            | TurnEvent::TurnAborted { turn_id }
+            | TurnEvent::TurnFailed { turn_id, .. },
+        ) => Some(turn_id),
+        _ => started_turn(frame),
+    }
+}
+
+/// The turn event that a session event for the start of a turn stands for.
+/// It names no thread; the session id takes its place, as on the host.
+fn root_start(session_id: &SessionId, turn_id: &TurnId) -> TurnEvent {
+    TurnEvent::TurnStarted {
+        turn_id: turn_id.clone(),
+        thread_id: ThreadId::from_str(session_id.as_str()),
     }
 }
 
@@ -2449,7 +2706,7 @@ mod tests {
         feed(&mut state, 1, incomplete_notice());
         feed(&mut state, 1, presence());
         let old = snapshot(&state);
-        assert!(old.online && !old.can_approve && !old.can_interrupt);
+        assert!(old.online && !old.can_approve && old.can_interrupt);
         let old_id = old.approval_visit.ok_or("missing first visit")?;
         let old_visit = state.approval_visit().clone();
         let request = question_request();
@@ -2903,8 +3160,15 @@ mod tests {
         );
         state.attached(&ack(HostedState::Running, at(0)), true);
         feed(&mut state, 0, presence());
-        feed(&mut state, 1, started());
-        feed(&mut state, 2, turn(context("t1", None)));
+        feed(
+            &mut state,
+            1,
+            turn(TurnEvent::TurnStarted {
+                turn_id: TurnId::from_str("t3"),
+                thread_id: ThreadId::from_str("th1"),
+            }),
+        );
+        feed(&mut state, 2, turn(context("t3", None)));
         assert!(snapshot(&state).turn_context.is_some());
         state.resume(2);
         assert!(
@@ -3024,5 +3288,464 @@ mod tests {
             assert_eq!(root.state, expected);
         }
         Ok(())
+    }
+
+    fn start_of(id: &str) -> SessionFrame {
+        turn(TurnEvent::TurnStarted {
+            turn_id: TurnId::from_str(id),
+            thread_id: ThreadId::from_str("th1"),
+        })
+    }
+
+    fn session_start(id: &str) -> SessionFrame {
+        SessionFrame::Session(SessionEvent::TurnStarted {
+            session_id: SessionId::from_str("s1"),
+            turn_id: TurnId::from_str(id),
+        })
+    }
+
+    fn delta(id: &str, text: &str) -> SessionFrame {
+        turn(TurnEvent::AssistantDelta {
+            turn_id: TurnId::from_str(id),
+            text: text.into(),
+        })
+    }
+
+    fn aborted(id: &str) -> SessionFrame {
+        turn(TurnEvent::TurnAborted {
+            turn_id: TurnId::from_str(id),
+        })
+    }
+
+    fn answer(id: &str, item: &str, text: &str) -> SessionFrame {
+        use harw_protocol::items::{AssistantMessageItem, ContentPart, TurnItem};
+
+        turn(TurnEvent::ItemAdded {
+            turn_id: TurnId::from_str(id),
+            item: TurnItem::AssistantMessage(AssistantMessageItem {
+                id: harw_types::ItemId::from_str(item),
+                content: vec![ContentPart::Text { text: text.into() }],
+                phase: None,
+            }),
+        })
+    }
+
+    fn stored_prompt(item: &str, text: &str) -> SessionFrame {
+        use harw_protocol::items::{ContentPart, TurnItem, UserMessageItem};
+
+        turn(TurnEvent::ItemAdded {
+            turn_id: TurnId::from_str("t1"),
+            item: TurnItem::UserMessage(UserMessageItem {
+                id: harw_types::ItemId::from_str(item),
+                content: vec![ContentPart::Text { text: text.into() }],
+                files: Vec::new(),
+                file_context: String::new(),
+            }),
+        })
+    }
+
+    fn feed_at(state: &mut SessionState, durable: u64, live: u32, frame: SessionFrame) {
+        state.observe(&FrameEnvelope {
+            session_id: SessionId::from_str("s1"),
+            cursor: Cursor { durable, ..at(live) },
+            frame,
+        });
+    }
+
+    fn root(state: &SessionState) -> Option<MobileAgentState> {
+        state.mission.root_state()
+    }
+
+    /// A ready chat of a device that may send.
+    fn ready(hosted: HostedState) -> SessionState {
+        let mut state = SessionState::default();
+        let mut attachment = ack(hosted, at(0));
+        attachment.granted.steer = true;
+        state.resume(1);
+        state.attached(&attachment, true);
+        feed(&mut state, 0, presence());
+        state
+    }
+
+    fn rows(state: &SessionState) -> Vec<String> {
+        snapshot(state)
+            .transcript
+            .into_iter()
+            .map(|row| row.id)
+            .collect()
+    }
+
+    #[test]
+    fn both_forms_of_a_turn_start_act_as_one() -> TestResult {
+        for frames in [
+            [started(), session_start("t1")],
+            [session_start("t1"), started()],
+        ] {
+            let mut state = ready(HostedState::Idle);
+            let [first, second] = frames;
+            feed(&mut state, 1, first);
+            feed(&mut state, 1, reasoning("Plan"));
+            feed(&mut state, 2, second);
+            feed(&mut state, 2, delta("t1", "Hi"));
+            let shown = snapshot(&state);
+            assert_eq!(shown.running_turn_id.as_deref(), Some("t1"));
+            assert!(shown.can_interrupt);
+            assert_eq!(shown.live_reasoning.as_deref(), Some("Plan"));
+            assert_eq!(shown.live_text.as_deref(), Some("Hi"));
+            assert_eq!(mission_view(&state)?.0, "Plan");
+
+            // The second start kept the count of the replayed text.
+            reattach(&mut state, at(4));
+            feed(&mut state, 1, started());
+            feed(&mut state, 3, reasoning("Plan B"));
+            feed(&mut state, 4, presence());
+            assert_eq!(mission_view(&state)?.0, "Plan B");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_start_seen_only_as_a_session_event_opens_the_turn() {
+        let mut state = ready(HostedState::Idle);
+        feed(
+            &mut state,
+            1,
+            turn(TurnEvent::TurnFailed {
+                turn_id: TurnId::from_str("t0"),
+                reason: "earlier".into(),
+                retryable: false,
+            }),
+        );
+        state.attached(&ack(HostedState::Idle, at(1)), true);
+        feed(&mut state, 1, presence());
+        assert!(snapshot(&state).last_failure.is_some());
+        feed(&mut state, 1, session_start("t1"));
+        let shown = snapshot(&state);
+        assert_eq!(shown.running_turn_id.as_deref(), Some("t1"));
+        assert!(shown.last_failure.is_none());
+        assert_eq!(root(&state), Some(MobileAgentState::Running));
+    }
+
+    #[test]
+    fn late_frames_of_an_ended_turn_change_nothing_also_after_the_refresh() {
+        let mut state = ready(HostedState::Running);
+        feed(&mut state, 1, started());
+        feed(&mut state, 2, delta("t1", "Hello"));
+        assert!(matches!(
+            state.observe(&FrameEnvelope {
+                session_id: SessionId::from_str("s1"),
+                cursor: at(3),
+                frame: aborted("t1"),
+            }),
+            super::FrameAction::RefreshTranscript
+        ));
+        state.attached(&ack(HostedState::Running, at(4)), true);
+        feed(&mut state, 4, presence());
+        for (live, frame) in [
+            (5, started()),
+            (6, session_start("t1")),
+            (7, delta("t1", " again")),
+            (8, reasoning("late")),
+            (
+                9,
+                SessionFrame::Snapshot {
+                    turn_id: TurnId::from_str("t1"),
+                    assistant_text: "Hello".into(),
+                    reasoning_collapsed: false,
+                    reasoning_text: None,
+                },
+            ),
+            (10, aborted("t1")),
+        ] {
+            assert!(matches!(
+                state.observe(&FrameEnvelope {
+                    session_id: SessionId::from_str("s1"),
+                    cursor: at(live),
+                    frame,
+                }),
+                super::FrameAction::Continue
+            ));
+        }
+        let shown = snapshot(&state);
+        assert!(shown.online && shown.last_turn_interrupted);
+        assert!(shown.running_turn_id.is_none() && shown.live_text.is_none());
+        assert_eq!(shown.head, Some(at(10).into()));
+        assert_eq!(root(&state), Some(MobileAgentState::Done));
+        assert_eq!(state.ended_turn(), Some(&TurnId::from_str("t1")));
+
+        feed(&mut state, 11, start_of("t2"));
+        assert_eq!(
+            snapshot(&state).running_turn_id.as_deref(),
+            Some("t2"),
+            "the next turn runs"
+        );
+        assert_eq!(root(&state), Some(MobileAgentState::Running));
+    }
+
+    #[test]
+    fn a_running_ack_after_the_end_needs_a_new_turn_to_show_work() {
+        for evidence in [
+            start_of("t2"),
+            session_start("t2"),
+            delta("t2", "x"),
+            SessionFrame::Snapshot {
+                turn_id: TurnId::from_str("t2"),
+                assistant_text: String::new(),
+                reasoning_collapsed: false,
+                reasoning_text: None,
+            },
+        ] {
+            let mut state = ready(HostedState::Running);
+            feed(&mut state, 1, started());
+            feed(&mut state, 2, aborted("t1"));
+            state.attached(&ack(HostedState::Running, at(2)), true);
+            feed(&mut state, 2, presence());
+            assert_eq!(root(&state), Some(MobileAgentState::Done));
+            feed(&mut state, 3, evidence);
+            assert_eq!(root(&state), Some(MobileAgentState::Running));
+        }
+        // A refresh for another reason believes the host.
+        let mut state = ready(HostedState::Idle);
+        state.request_refresh();
+        state.attached(&ack(HostedState::Running, at(0)), true);
+        assert_eq!(root(&state), Some(MobileAgentState::Running));
+        // Waiting input is work, also right after an end.
+        let mut state = ready(HostedState::Running);
+        feed(&mut state, 1, started());
+        feed(&mut state, 2, aborted("t1"));
+        state.attached(&ack(HostedState::Queued { depth: 1 }, at(2)), true);
+        assert_eq!(root(&state), Some(MobileAgentState::Running));
+    }
+
+    #[test]
+    fn stored_tool_calls_do_not_show_an_idle_session_as_working() {
+        use harw_protocol::items::{ToolCallItem, TurnItem};
+
+        let mut state = SessionState::default();
+        state.attached(&ack(HostedState::Idle, at(0)), true);
+        feed(
+            &mut state,
+            0,
+            turn(TurnEvent::ItemAdded {
+                turn_id: TurnId::from_str("older"),
+                item: TurnItem::ToolCall(ToolCallItem {
+                    id: harw_types::ItemId::from_str("c1"),
+                    call_id: ToolCallId::from_str("c1"),
+                    tool_name: "shell".into(),
+                    arguments: serde_json::Value::Null,
+                }),
+            }),
+        );
+        feed(&mut state, 0, presence());
+        assert_eq!(root(&state), Some(MobileAgentState::Done));
+        assert_eq!(rows(&state), ["c1"]);
+    }
+
+    #[test]
+    fn a_lost_reader_shows_no_running_turn() {
+        let losses: [fn(&mut SessionState); 3] = [
+            |state| state.offline("offline"),
+            |state| state.worker_ended("ended"),
+            |state| state.reconnecting(),
+        ];
+        for lose in losses {
+            let mut state = ready(HostedState::Running);
+            feed(&mut state, 1, started());
+            feed(&mut state, 2, reasoning("Plan"));
+            feed(&mut state, 3, delta("t1", "Hello"));
+            lose(&mut state);
+            let shown = snapshot(&state);
+            assert!(shown.running_turn_id.is_none() && !shown.can_interrupt);
+            assert!(shown.live_text.is_none() && shown.live_reasoning.is_none());
+            assert_eq!(state.head, Some(at(3)));
+
+            // The ring replay finds the turn again.
+            reattach(&mut state, at(4));
+            feed(&mut state, 1, started());
+            feed(&mut state, 3, delta("t1", "Hello"));
+            feed(&mut state, 4, presence());
+            let shown = snapshot(&state);
+            assert_eq!(shown.running_turn_id.as_deref(), Some("t1"));
+            assert_eq!(shown.live_text.as_deref(), Some("Hello"));
+        }
+    }
+
+    #[test]
+    fn a_failure_error_ends_the_display_and_the_terminal_event_refreshes() {
+        let error = |message: &str| {
+            SessionFrame::Session(SessionEvent::SessionError {
+                session_id: SessionId::from_str("s1"),
+                message: message.into(),
+                retryable: true,
+            })
+        };
+        let mut state = ready(HostedState::Running);
+        feed(&mut state, 1, started());
+        feed(&mut state, 2, delta("t1", "Hello"));
+        feed(&mut state, 3, error("a setting failed"));
+        assert!(snapshot(&state).running_turn_id.is_some());
+
+        feed(&mut state, 3, error("turn failed (provider): no answer"));
+        let shown = snapshot(&state);
+        assert!(shown.running_turn_id.is_none() && shown.live_text.is_none());
+        assert!(shown.online && shown.can_submit);
+        assert!(
+            shown
+                .last_failure
+                .is_some_and(|text| text.starts_with("turn failed ("))
+        );
+        assert_eq!(root(&state), Some(MobileAgentState::Failed));
+        assert!(state.ended_turn().is_none());
+
+        assert!(matches!(
+            state.observe(&FrameEnvelope {
+                session_id: SessionId::from_str("s1"),
+                cursor: at(4),
+                frame: turn(TurnEvent::TurnFailed {
+                    turn_id: TurnId::from_str("t1"),
+                    reason: "no answer".into(),
+                    retryable: false,
+                }),
+            }),
+            super::FrameAction::RefreshTranscript
+        ));
+        assert_eq!(state.ended_turn(), Some(&TurnId::from_str("t1")));
+    }
+
+    #[test]
+    fn an_incomplete_approval_replay_does_not_block_stop() {
+        let mut state = SessionState::default();
+        let mut attachment = ack(HostedState::Running, at(0));
+        attachment.granted.steer = true;
+        attachment.granted.approve = true;
+        state.attached(&attachment, true);
+        feed(&mut state, 0, started());
+        feed(&mut state, 0, incomplete_notice());
+        feed(&mut state, 0, presence());
+        let shown = snapshot(&state);
+        assert!(shown.can_interrupt && !shown.can_approve);
+    }
+
+    #[test]
+    fn a_prompt_shows_once_after_a_reattach_during_its_reply() {
+        let mut state = ready(HostedState::Idle);
+        let session = SessionId::from_str("s1");
+        for client in ["one", "two"] {
+            state.echo_prompt(&session, at(0), client, "again".into(), Vec::new());
+        }
+        feed(&mut state, 1, started());
+        feed(&mut state, 2, delta("t1", "Hello"));
+        assert_eq!(rows(&state), ["mobile-one", "mobile-two"]);
+
+        state.recover_stream();
+        let head = Cursor {
+            durable: DURABLE + 2,
+            ..at(3)
+        };
+        state.attached(&ack(HostedState::Running, head), false);
+        feed_at(&mut state, DURABLE + 1, 0, stored_prompt("u1", "again"));
+        assert_eq!(rows(&state), ["u1", "mobile-two"]);
+        feed_at(&mut state, DURABLE + 2, 0, stored_prompt("u2", "again"));
+        feed_at(&mut state, DURABLE + 2, 1, started());
+        feed_at(&mut state, DURABLE + 2, 2, delta("t1", "Hello"));
+        feed_at(&mut state, DURABLE + 2, 3, presence());
+        assert_eq!(rows(&state), ["u1", "u2"]);
+        assert_eq!(snapshot(&state).live_text.as_deref(), Some("Hello"));
+    }
+
+    #[test]
+    fn a_replay_keeps_only_the_text_of_the_open_round() {
+        let mut state = ready(HostedState::Running);
+        let round = |state: &mut SessionState| {
+            feed(state, 1, started());
+            feed(state, 2, delta("t1", "First"));
+            feed(state, 3, answer("t1", "a1", "First"));
+            feed(state, 4, delta("t1", "Second"));
+        };
+        round(&mut state);
+        assert_eq!(snapshot(&state).live_text.as_deref(), Some("Second"));
+
+        reattach(&mut state, at(5));
+        round(&mut state);
+        feed(&mut state, 5, presence());
+        let shown = snapshot(&state);
+        assert_eq!(shown.live_text.as_deref(), Some("Second"));
+        assert_eq!(rows(&state), ["a1"]);
+        assert_eq!(shown.running_turn_id.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn a_replay_that_contains_the_end_leaves_no_running_turn() {
+        // The end is new to the phone.
+        let mut state = ready(HostedState::Running);
+        feed(&mut state, 1, started());
+        feed(&mut state, 2, delta("t1", "Hello"));
+        reattach(&mut state, at(4));
+        feed(&mut state, 1, started());
+        feed(&mut state, 2, delta("t1", "Hello"));
+        feed(&mut state, 3, aborted("t1"));
+        feed(&mut state, 4, presence());
+        let shown = snapshot(&state);
+        assert!(shown.online && shown.running_turn_id.is_none());
+        assert!(shown.live_text.is_none() && shown.last_turn_interrupted);
+        assert_eq!(root(&state), Some(MobileAgentState::Done));
+
+        // The cursor is already behind the end, but nothing named it yet.
+        let mut state = ready(HostedState::Running);
+        feed(&mut state, 9, job("w1"));
+        reattach(&mut state, at(9));
+        feed(&mut state, 1, started());
+        feed(&mut state, 2, delta("t1", "Hello"));
+        feed(&mut state, 3, aborted("t1"));
+        feed(&mut state, 9, presence());
+        let shown = snapshot(&state);
+        assert!(shown.running_turn_id.is_none() && shown.live_text.is_none());
+        assert_eq!(state.ended_turn(), Some(&TurnId::from_str("t1")));
+        assert_eq!(root(&state), Some(MobileAgentState::Done));
+    }
+
+    #[test]
+    fn a_finished_answer_from_the_host_ends_only_the_named_turn() {
+        let mut state = ready(HostedState::Running);
+        feed(&mut state, 1, started());
+        state.finish_turn(&TurnId::from_str("other"));
+        assert!(snapshot(&state).running_turn_id.is_some());
+        state.finish_turn(&TurnId::from_str("t1"));
+        let shown = snapshot(&state);
+        assert!(shown.running_turn_id.is_none() && !shown.online);
+        assert_eq!(root(&state), Some(MobileAgentState::Done));
+        state.attached(&ack(HostedState::Running, at(2)), true);
+        assert_eq!(root(&state), Some(MobileAgentState::Done));
+    }
+
+    #[test]
+    fn the_ended_turn_is_forgotten_with_its_history() {
+        let ended = || {
+            let mut state = ready(HostedState::Running);
+            feed(&mut state, 1, started());
+            feed(&mut state, 2, aborted("t1"));
+            assert!(state.ended_turn().is_some());
+            state
+        };
+        let mut state = ended();
+        state.resume(2);
+        assert!(state.ended_turn().is_none());
+
+        let mut state = ended();
+        feed(
+            &mut state,
+            3,
+            SessionFrame::Resync {
+                reason: "history changed".into(),
+                head: at(3),
+            },
+        );
+        assert!(state.ended_turn().is_none());
+
+        let mut state = ended();
+        let mut other = ack(HostedState::Idle, at(0));
+        other.session.session_id = SessionId::from_str("s2");
+        state.attached(&other, true);
+        assert!(state.ended_turn().is_none());
     }
 }

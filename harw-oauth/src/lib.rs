@@ -33,6 +33,8 @@
 //! ## Sicherheit
 //! Tokens tragen `secrecy::SecretString` und werden nur beim Schreiben in die
 //! 0600-Datei bzw. beim Setzen des Auth-Headers offengelegt — nie geloggt.
+//! Token-, Device- und Refresh-Anfragen gehen nur an `https` oder an `http`
+//! auf einem Loopback-Host und folgen keinem Redirect.
 //!
 //! # Examples
 //! ```rust,no_run
@@ -47,6 +49,7 @@
 #[cfg(unix)]
 pub mod chatgpt_plan;
 mod codex_refresh;
+mod endpoint;
 mod error;
 mod flow;
 #[cfg(unix)]

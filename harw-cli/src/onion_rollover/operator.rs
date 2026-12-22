@@ -37,13 +37,9 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    /// Offline recovery may select a supervised generation even before it
-    /// moves into the ordinary inventory. Never initialize a fresh mailbox.
-    pub(super) fn backup_storage(
-        &self,
-        anchor: Digest,
-        view: &View,
-    ) -> Result<Option<super::backup::Storage>> {
+    /// The stopped controller's mailbox, only while it still describes this
+    /// exact plan and journal. Never initialize a fresh mailbox.
+    fn offline(&self, anchor: Digest, view: &View) -> Result<State> {
         let directory = Directory(PrivateDirectory::open(&self.directory)?);
         let guard = directory.lock()?;
         if directory.online()?
@@ -58,6 +54,17 @@ impl Plan {
         {
             return Err("operator approval, generation or checkpoint changed");
         }
+        Ok(guard.state.clone())
+    }
+
+    /// Offline recovery may select a supervised generation even before it
+    /// moves into the ordinary inventory.
+    pub(super) fn backup_storage(
+        &self,
+        anchor: Digest,
+        view: &View,
+    ) -> Result<Option<super::backup::Storage>> {
+        self.offline(anchor, view)?;
         Ok(
             (self.generation == view.active.generation).then(|| super::backup::Storage {
                 locator: view.active.locator.clone(),
@@ -66,6 +73,14 @@ impl Plan {
                 nickname: self.nickname.clone(),
             }),
         )
+    }
+
+    /// Whether the controller recorded the end of the predecessor's retirement.
+    /// A plan for a later generation says nothing about it, the signed journals
+    /// alone decide then.
+    pub(super) fn retirement_settled(&self, anchor: Digest, view: &View) -> Result<bool> {
+        let state = self.offline(anchor, view)?;
+        Ok(self.generation != view.active.generation || state.settled_retirement(now_ms()?))
     }
 
     pub(super) fn backup_paths(&self) -> [&PathBuf; 3] {
@@ -143,6 +158,9 @@ struct State {
     abort_requested: bool,
     forced_retirement: bool,
     emergency: bool,
+    /// Failed idempotent exports that the controller still retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_exports: Option<String>,
 }
 
 impl State {
@@ -166,6 +184,11 @@ impl State {
             self.staged = view.staged;
             self.stage_until_ms = view.stage_until_ms;
         }
+    }
+
+    /// Older versions could report Retired with a confirmation missing.
+    fn settled_retirement(mut self, now: u64) -> bool {
+        self.phase == Phase::Retired && self.retirement_ready(now)
     }
 
     fn same_deployment(&self, next: &Self) -> bool {
@@ -286,6 +309,7 @@ impl Operator {
             abort_requested: false,
             forced_retirement: false,
             emergency: false,
+            pending_exports: None,
         };
         initial.observe(&view);
         if phase == Phase::Draining {

@@ -6,9 +6,11 @@ use std::sync::Arc;
 use harw_protocol::{
     FrameEnvelope, FrameSource, PortError, PortFuture, SessionPort,
     session_wire::{
-        ApprovalRespondParams, AttachAck, AttachParams, CreateParams, HelloAck, HelloParams,
-        HistoryParams, InterruptParams, RespondResult, SESSION_WIRE_MINOR, SessionSummary,
-        SetEffortParams, SetModeParams, SetModelParams, SubmitParams, SubmitResult,
+        ApprovalRespondParams, AttachAck, AttachParams, CreateParams, FileBeginParams,
+        FileChunkParams, FileFinishParams, FileReadParams, FileReadResult, FileUploadState,
+        HelloAck, HelloParams, HistoryParams, InterruptParams, MediaGetParams, MediaGetResult,
+        RespondResult, SESSION_WIRE_MINOR, SessionFileRef, SessionSummary, SetEffortParams,
+        SetModeParams, SetModelParams, SubmitParams, SubmitResult,
     },
 };
 use harw_tui::hosted::HostedConnector;
@@ -38,13 +40,15 @@ pub(super) async fn run(source: Arc<Source>, requested: Option<&str>) -> Result<
 pub(super) struct Line {
     source: Arc<Source>,
     port: Arc<dyn SessionPort>,
+    /// The one `session.hello` of this connection; the host refuses a second.
+    ack: HelloAck,
 }
 
 impl Line {
     pub(super) async fn open(source: Arc<Source>) -> Result<Self, PortError> {
         let port = source.connect().await?;
-        let line = Self { source, port };
-        let hello = line
+        source.verify()?;
+        let ack = port
             .hello(HelloParams {
                 client_label: "harw attach (local)".into(),
                 wire_minor: SESSION_WIRE_MINOR,
@@ -52,10 +56,11 @@ impl Line {
                 requested_caps: None,
             })
             .await?;
-        if !hello.granted.observe {
+        source.verify()?;
+        if !ack.granted.observe {
             return Err(PortError::Revoked);
         }
-        Ok(line)
+        Ok(Self { source, port, ack })
     }
 
     fn read<'a, T: Send + 'a>(
@@ -108,8 +113,9 @@ impl FrameSource for Frames {
 }
 
 impl SessionPort for Line {
-    fn hello(&self, p: HelloParams) -> PortFuture<'_, HelloAck> {
-        self.read(move |port| port.hello(p))
+    fn hello(&self, _: HelloParams) -> PortFuture<'_, HelloAck> {
+        let ack = self.ack.clone();
+        self.read(move |_| Box::pin(async move { Ok(ack) }))
     }
     fn list(&self) -> PortFuture<'_, Vec<SessionSummary>> {
         self.read(move |port| port.list())
@@ -155,6 +161,22 @@ impl SessionPort for Line {
         self.change("Close", Some(session.clone()), None, move |port| {
             port.close(session)
         })
+    }
+    // Staging is idempotent and reads change nothing: no receipt.
+    fn file_begin(&self, p: FileBeginParams) -> PortFuture<'_, FileUploadState> {
+        self.read(move |port| port.file_begin(p))
+    }
+    fn file_chunk(&self, p: FileChunkParams) -> PortFuture<'_, FileUploadState> {
+        self.read(move |port| port.file_chunk(p))
+    }
+    fn file_finish(&self, p: FileFinishParams) -> PortFuture<'_, SessionFileRef> {
+        self.read(move |port| port.file_finish(p))
+    }
+    fn file_read(&self, p: FileReadParams) -> PortFuture<'_, FileReadResult> {
+        self.read(move |port| port.file_read(p))
+    }
+    fn media_get(&self, p: MediaGetParams) -> PortFuture<'_, MediaGetResult> {
+        self.read(move |port| port.media_get(p))
     }
     fn respond(&self, p: ApprovalRespondParams) -> PortFuture<'_, RespondResult> {
         self.change("Approval", None, None, move |port| port.respond(p))

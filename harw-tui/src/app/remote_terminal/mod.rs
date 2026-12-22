@@ -12,7 +12,8 @@ use crossterm::event::{
 use futures_util::StreamExt as _;
 use harw_protocol::terminal::MAX_TERMINAL_DIMENSION;
 use harw_session_remote::terminal::{
-    Refusal, TerminalConnection, TerminalEvent, TerminalSize, TerminalSnapshot,
+    Disconnect, Refusal, TerminalConnection, TerminalError, TerminalEvent, TerminalRenewal,
+    TerminalSize, TerminalSnapshot,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -32,6 +33,18 @@ pub use workspace::{
     SavedTerminalOpen, TerminalConnectionFactory, TerminalOpenLookup, TerminalOpenRequest,
     TerminalSource,
 };
+
+/// What an unfinished renewal means for the terminal itself.
+const STILL_OPEN: &str = "The terminal normally stays open on its host for a limited time and can be attached again. Its generation may have changed, so read it with the terminal status command first";
+
+/// Explains a connection that ended at its planned limit.
+fn describe(error: TerminalError) -> String {
+    match error {
+        TerminalError::Disconnected(Disconnect::Renewal)
+        | TerminalError::OutcomeUnknown(Disconnect::Renewal) => format!("{error}. {STILL_OPEN}"),
+        _ => error.to_string(),
+    }
+}
 
 /// The session status and local input certainty when the surface closes normally.
 pub struct TerminalViewOutcome {
@@ -60,16 +73,26 @@ pub(crate) fn content_size(cols: u16, rows: u16) -> TerminalSize {
 /// Acquires exclusive raw terminal ownership until detach, exit, or I/O error.
 /// A nonzero offset resumes bytes into a fresh VT screen. `output_offset`
 /// advances after a frame applies the bytes, including while viewing scrollback.
-pub async fn run(
+///
+/// `dial` opens a fresh connection to the same host with all identity, route
+/// and grant checks. The attachment moves to it before the connection reaches
+/// its planned limit. `attached` then holds the new attachment generation.
+pub async fn run<F, Fut>(
     connection: &mut TerminalConnection,
-    attached: &TerminalSnapshot,
+    attached: &mut TerminalSnapshot,
     caption: &str,
     output_offset: &mut u64,
-) -> Result<TerminalViewOutcome, String> {
+    dial: F,
+) -> Result<TerminalViewOutcome, String>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<TerminalConnection, String>> + Send + 'static,
+{
     let size = local_size().map_err(|error| error.to_string())?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
     let mut terminate = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
     let mut hangup = signal(SignalKind::hangup()).map_err(|error| error.to_string())?;
+    let mut renewal = connection.renew_with(dial).map_err(describe)?;
     let mut guard = TerminalGuard::enter().map_err(|error| error.to_string())?;
     let _flush = FlushInput;
     let mut surface = Surface::new(
@@ -80,12 +103,18 @@ pub async fn run(
         *output_offset,
     );
     let outcome = tokio::select! {
-        result = surface.drive(&mut guard, connection, output_offset) => result,
+        result = surface.drive(&mut guard, connection, &mut renewal, attached, output_offset) => result,
         _ = interrupt.recv() => Err("local interrupt ended the attachment".into()),
         _ = terminate.recv() => Err("local termination ended the attachment".into()),
         _ = hangup.recv() => Err("local TTY hangup ended the attachment".into()),
     };
     outcome.map_err(|error| {
+        // The handover failed, or a local signal cancelled it midway.
+        let error = if surface.handing_over {
+            format!("{error}. {STILL_OPEN}")
+        } else {
+            error
+        };
         if connection.has_pending() {
             format!("{error}. The pending terminal operation remains unconfirmed")
         } else {
@@ -135,7 +164,7 @@ impl Action {
             Self::Resize(size) => connection.begin_resize(size).await,
             Self::Detach => connection.begin_detach().await,
         }
-        .map_err(|error| error.to_string())
+        .map_err(describe)
     }
 }
 
@@ -148,6 +177,7 @@ struct Surface {
     max_input: usize,
     notice: String,
     detach: bool,
+    handing_over: bool,
     parsed_offset: u64,
 }
 
@@ -168,6 +198,7 @@ impl Surface {
             max_input,
             notice: initial_notice(output_offset),
             detach: false,
+            handing_over: false,
             parsed_offset: output_offset,
         }
     }
@@ -176,14 +207,32 @@ impl Surface {
         &mut self,
         guard: &mut TerminalGuard,
         connection: &mut TerminalConnection,
+        renewal: &mut TerminalRenewal,
+        attached: &mut TerminalSnapshot,
         output_offset: &mut u64,
     ) -> Result<TerminalViewOutcome, String> {
         let mut events = EventStream::new();
         let mut in_flight = VecDeque::new();
         let mut paste_queued = false;
         loop {
-            self.send_standalone(connection, &mut in_flight, &mut paste_queued)
-                .await?;
+            // New input waits in the local queue until the handover is over. A
+            // requested detach needs no successor.
+            if renewal.is_prepared() && !self.detach && in_flight.is_empty() {
+                self.handing_over = true;
+                if let Some(snapshot) = connection
+                    .hand_over(renewal)
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
+                    *attached = snapshot;
+                }
+                self.handing_over = false;
+            }
+            // Without an attachment only the final events are left to read.
+            if connection.output_offset().is_some() && (self.detach || !renewal.is_prepared()) {
+                self.send_standalone(connection, &mut in_flight, &mut paste_queued)
+                    .await?;
+            }
             guard
                 .terminal()
                 .draw(|frame| self.draw(frame))
@@ -197,13 +246,14 @@ impl Surface {
                     self.on_local(event);
                     paste_queued |= is_paste && self.input.len() > queued;
                 }
+                () = renewal.prepare() => {}
                 event = connection.next_event() => {
                     let event = event.map_err(|error| match connection.partial_input_receipt() {
                         Some(receipt) => format!(
-                            "PTY confirmed {} of {} bytes through offset {}. Subsequent input is unconfirmed: {error}",
-                            receipt.consumed_bytes, receipt.requested_bytes, receipt.offset,
+                            "PTY confirmed {} of {} bytes through offset {}. Subsequent input is unconfirmed: {}",
+                            receipt.consumed_bytes, receipt.requested_bytes, receipt.offset, describe(error),
                         ),
-                        None => error.to_string(),
+                        None => describe(error),
                     })?;
                     let mut receipt = match &event {
                         TerminalEvent::InputConsumed { .. }
@@ -258,7 +308,7 @@ impl Surface {
                 connection
                     .send_immediate_resize(self.desired_size)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(describe)?;
             } else {
                 return Ok(());
             }
@@ -276,12 +326,9 @@ impl Surface {
             connection
                 .send_immediate_input(&self.input)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(describe)?;
         } else if in_flight.is_empty() {
-            connection
-                .send_input(&self.input)
-                .await
-                .map_err(|error| error.to_string())?;
+            connection.send_input(&self.input).await.map_err(describe)?;
         } else {
             return Ok(());
         }
@@ -618,6 +665,23 @@ mod tests {
         assert_eq!(first, "new");
         assert!(second.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn only_a_planned_limit_points_to_the_terminal_that_stays_open() {
+        for error in [
+            TerminalError::Disconnected(Disconnect::Renewal),
+            TerminalError::OutcomeUnknown(Disconnect::Renewal),
+        ] {
+            assert_eq!(describe(error), format!("{error}. {STILL_OPEN}"));
+        }
+        for error in [
+            TerminalError::Disconnected(Disconnect::Transport),
+            TerminalError::OutcomeUnknown(Disconnect::Denied),
+            TerminalError::Refused(Refusal::Stale),
+        ] {
+            assert_eq!(describe(error), error.to_string());
+        }
     }
 
     #[test]

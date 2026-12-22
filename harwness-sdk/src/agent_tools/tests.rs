@@ -37,6 +37,7 @@ struct ConfirmingPort {
     catalog: ScopedTools,
     confirmations: mpsc::Sender<Instant>,
     pending_call: Option<PendingCall>,
+    renewal: Arc<tokio::sync::Notify>,
 }
 
 struct PendingCall {
@@ -79,6 +80,12 @@ impl AgentToolPort for ConfirmingPort {
             }
             Ok(())
         })
+    }
+}
+
+impl RenewablePort for ConfirmingPort {
+    fn wait_for_renewal(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.renewal.notified())
     }
 }
 
@@ -138,6 +145,7 @@ fn confirming_port(
             catalog: ScopedTools { scope, tools },
             confirmations,
             pending_call: None,
+            renewal: Arc::default(),
         },
         target,
     ))
@@ -182,6 +190,29 @@ async fn scoped_source_confirms_while_the_embedding_executor_is_blocked() -> Tes
         confirmations.try_recv(),
         Err(mpsc::TryRecvError::Disconnected)
     ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_due_renewal_reaches_the_owner_and_leaves_the_session_usable() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let context = context(temp.path())?;
+    let (progress, _confirmations) = mpsc::channel();
+    let (wire, target) = confirming_port(&context, progress)?;
+    let due = wire.renewal.clone();
+    let session = context
+        .0
+        .admit(Box::pin(async move { Ok((wire, target)) }))
+        .await?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), session.wait_for_renewal())
+            .await
+            .is_err(),
+        "nothing is due yet"
+    );
+    due.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), session.wait_for_renewal()).await?;
+    assert_eq!(session.catalog()?.len(), 1);
     Ok(())
 }
 

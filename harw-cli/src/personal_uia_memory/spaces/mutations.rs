@@ -8,10 +8,16 @@ use std::{
 };
 
 use harw_memory::{learning_gate::looks_like_instruction, routing::federation::MAX_SELECTION};
+use harw_secrets::SecretRecord;
 
-use super::super::{GrantDetails, check_expiry, custody};
+use super::super::{
+    EXPIRY_REQUIRED, GrantDetails, MAX_TTL, check_expiry, check_owner_expiry, custody,
+};
 use super::model::{Grant, Origin, Profile, Record, Space, ValueRecord};
 use super::*;
+
+pub(super) const READ_ENDS_FIRST: &str =
+    "Die Lesefreigabe endet früher. Erneuere sie ohne Ablauf oder gib --expires-at an.";
 
 pub(super) struct Outcome {
     pub record_revision: Option<NonZeroU64>,
@@ -29,17 +35,70 @@ impl Outcome {
     }
 }
 
-fn conflict() -> HostError {
+pub(super) fn conflict() -> HostError {
     HostError::Busy(
         "Revisionskonflikt. Prüfe den aktuellen Datensatz vor einer neuen Änderung.".into(),
     )
 }
 
-fn increment(current: u64) -> Result<NonZeroU64, HostError> {
+pub(super) fn increment(current: u64) -> Result<NonZeroU64, HostError> {
     current
         .checked_add(1)
         .and_then(NonZeroU64::new)
         .ok_or_else(conflict)
+}
+
+/// A record is data for a model. Refuse text that reads like an instruction
+/// or that hides its direction.
+pub(super) fn check_text(body: &str) -> Result<(), HostError> {
+    if looks_like_instruction(body)
+        || body.chars().any(|c| {
+            matches!(c,
+        '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+        })
+    {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
+/// The exact expiry of a grant and the device grant it belongs to. Only a date
+/// within 24 hours can stand without a device grant.
+pub(super) fn space_expiry(
+    context: &Context<'_>,
+    mode: Mode,
+    requested: Option<&str>,
+) -> Result<(Timestamp, Option<NonZeroU64>), HostError> {
+    let requested = requested
+        .map(str::parse::<Timestamp>)
+        .transpose()
+        .map_err(|_| HostError::Protocol("RFC-3339-Ablaufzeitpunkt erforderlich.".into()))?;
+    let short = requested.filter(|date| date.duration_since(context.now) <= MAX_TTL);
+    let device = context.device_grant.filter(|_| mode == Mode::Hosted);
+    if short.is_none()
+        && let Some((revision, send)) = device
+    {
+        let expiry = requested.unwrap_or(send);
+        check_owner_expiry(context.now, expiry, send)?;
+        return Ok((expiry, Some(revision)));
+    }
+    let expiry = requested.ok_or_else(|| HostError::Denied(EXPIRY_REQUIRED.into()))?;
+    check_expiry(
+        context.now,
+        expiry,
+        context.send.map_or(Timestamp::MAX, |send| send.expires_at),
+    )?;
+    Ok((expiry, None))
+}
+
+/// A bound grant can outlast the dated read approval below it. Never shorten
+/// it silently.
+fn read_ends_first(device_grant: Option<NonZeroU64>) -> HostError {
+    if device_grant.is_some() {
+        HostError::Denied(READ_ENDS_FIRST.into())
+    } else {
+        unavailable()
+    }
 }
 
 impl State {
@@ -161,11 +220,7 @@ impl State {
                 derived_from,
             } => {
                 let body = body.ok_or_else(unavailable)?;
-                if looks_like_instruction(body) || body.chars().any(|c| matches!(c,
-                    '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}'))
-                {
-                    return Err(unavailable());
-                }
+                check_text(body)?;
                 let selected = selector.checked()?;
                 let mut outcome = self.prepare_write(
                     context,
@@ -182,14 +237,7 @@ impl State {
                     "digest": fact_digest, "retired_derived": retired, "requires_new_read_grants": true,
                 });
                 if commit {
-                    let scope = self.namespace.record_scope(&selected, revision)?;
-                    let bytes = custody::seal(
-                        context.instance,
-                        &self.namespace.purpose(),
-                        scope.as_bytes(),
-                        body.as_bytes(),
-                    )?;
-                    let sealed = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+                    let sealed = self.seal_body(context, &selected, revision, body)?;
                     self.clear_record_grants(&selected);
                     let space = self
                         .spaces
@@ -205,6 +253,7 @@ impl State {
                                 sealed,
                                 origins: std::mem::take(&mut outcome.origins),
                             }),
+                            author: None,
                         },
                     );
                 }
@@ -231,22 +280,20 @@ impl State {
                         "Bestätige die genaue Leserschaft und ggf. den Hintergrundkontakt.".into(),
                     ));
                 }
-                let expiry = expires_at.parse::<Timestamp>().map_err(|_| {
-                    HostError::Protocol("RFC-3339-Ablaufzeitpunkt erforderlich.".into())
-                })?;
-                check_expiry(
-                    context.now,
-                    expiry,
-                    context.send.map_or(Timestamp::MAX, |send| send.expires_at),
-                )?;
-                let grant = self.review_grant(context, scope, next, expiry)?;
+                let (expiry, device_grant) =
+                    space_expiry(context, self.namespace.mode, expires_at.as_deref())?;
+                let grant = self.review_grant(context, scope, next, expiry, device_grant)?;
                 let revision = grant.record_revision;
                 let retired = self.withdraw(context, scope)?;
                 self.grants.insert(key, grant);
                 Ok(Outcome {
                     record_revision: revision,
                     deadline: expiry,
-                    details: json!({"grant_revision":next, "retired_derived":retired, "expires_at":expiry}),
+                    details: with_term(
+                        json!({"grant_revision":next, "retired_derived":retired,
+                            "device_grant_revision":device_grant}),
+                        Some(expiry),
+                    ),
                 })
             }
             Action::Revoke(scope) => {
@@ -264,6 +311,7 @@ impl State {
             }
             Action::Read(_)
             | Action::Clients(_)
+            | Action::Shared(_)
             | Action::Status
             | Action::Inspect(_)
             | Action::Search { .. }
@@ -274,12 +322,30 @@ impl State {
         }
     }
 
+    pub(super) fn seal_body(
+        &self,
+        context: &Context<'_>,
+        selector: &RecordSelector,
+        revision: NonZeroU64,
+        body: &str,
+    ) -> Result<SecretRecord, HostError> {
+        let scope = self.namespace.record_scope(selector, revision)?;
+        let bytes = custody::seal(
+            context.instance,
+            &self.namespace.purpose(),
+            scope.as_bytes(),
+            body.as_bytes(),
+        )?;
+        serde_json::from_slice(&bytes).map_err(|_| unavailable())
+    }
+
     fn review_grant(
         &self,
         context: &Context<'_>,
         scope: &GrantScope,
         revision: NonZeroU64,
         expires_at: Timestamp,
+        device_grant: Option<NonZeroU64>,
     ) -> Result<Grant, HostError> {
         let space = self.online(&scope.space)?;
         if let Some(source) = &space.external {
@@ -295,6 +361,7 @@ impl State {
             record_revision: None,
             read_revision: None,
             disclosure: None,
+            device_grant,
         };
         if scope.right == Right::Write {
             return Ok(grant);
@@ -313,17 +380,15 @@ impl State {
                 self.open_body(context, &selector)?;
             }
             for origin in &value.origins {
-                if origin.author != context.identity
-                    || self.origin_deadline(origin, &selector.space, context.now)? < expires_at
-                {
-                    return Err(unavailable());
+                if self.origin_deadline(context, origin, &selector.space)? < expires_at {
+                    return Err(read_ends_first(device_grant));
                 }
             }
             return Ok(grant);
         }
         let (_, _, read, deadline) = self.read_right(context, &selector)?;
         if expires_at > deadline {
-            return Err(unavailable());
+            return Err(read_ends_first(device_grant));
         }
         grant.read_revision = Some(read.revision);
         if scope.right == Right::Derive {
@@ -405,7 +470,7 @@ impl State {
             fact: None,
             destination: None,
         };
-        let write = self.grant(&context.identity, &scope, context.now)?;
+        let write = self.grant(context, &scope)?;
         let mut plan = WritePlan {
             deadline: write.expires_at,
             origins: Vec::new(),
@@ -420,7 +485,7 @@ impl State {
             let (record, value, read, deadline) = self.read_right(context, &source)?;
             let mut derive = GrantScope::record(Right::Derive, &source);
             derive.destination = Some(selector.space.clone());
-            let transfer = self.grant(&context.identity, &derive, context.now)?;
+            let transfer = self.grant(context, &derive)?;
             if !value.origins.is_empty() || transfer.read_revision != Some(read.revision) {
                 return Err(unavailable());
             }

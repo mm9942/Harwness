@@ -18,7 +18,9 @@ use harw_session_host::{
     membership::{UserMembershipResolver, VerifiedUserMembership},
     uia_grants::AssistantMembershipGate,
 };
-use harw_types::{AuthStrength, DeviceId, NodeId, PrincipalKind, TenantId, TrustZone};
+use harw_types::{
+    AuthStrength, DeviceId, NodeId, PermissionTier, PrincipalKind, TenantId, TrustZone,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::AdminMembershipAction;
@@ -63,6 +65,36 @@ struct State {
 pub(crate) struct Registry {
     path: PathBuf,
     dir: File,
+}
+
+/// One enrolled device and the membership row of its exact current binding,
+/// as the guided setup reviews them. Serialized for comparison only.
+#[derive(PartialEq, Eq, Serialize)]
+pub(crate) struct MembershipView {
+    pub(crate) device: String,
+    pub(crate) node: String,
+    pub(crate) tenant: String,
+    /// The full pin of the public key in hexadecimal.
+    pub(crate) fingerprint: String,
+    pub(crate) tier: PermissionTier,
+    pub(crate) approve_optin: bool,
+    pub(crate) revision: u64,
+    pub(crate) row: MembershipRow,
+    /// Users with an active membership in this tenant, sorted.
+    pub(crate) users: Vec<String>,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MembershipRow {
+    Missing,
+    Active {
+        user: String,
+        issued: u64,
+    },
+    Revoked,
+    /// The device still has an active row for another node, tenant or key.
+    OtherBinding,
 }
 
 fn registry_error() -> String {
@@ -453,12 +485,95 @@ impl Registry {
         ))
     }
 
+    /// Read-only, also without a store or its lock file.
+    pub(crate) fn setup_view(&self, device: &DeviceId) -> Result<MembershipView> {
+        let _reader = self.read_lock().map_err(|error| error.to_string())?;
+        let (binding, record) = self.current_policy(device)?;
+        let state = self.load()?;
+        let row = match state.bindings.iter().find(|row| row.device == binding) {
+            Some(row) if row.revoked_revision.is_none() => MembershipRow::Active {
+                user: row.user.clone(),
+                issued: row.issued_revision,
+            },
+            Some(_) => MembershipRow::Revoked,
+            None if state
+                .bindings
+                .iter()
+                .any(|row| row.revoked_revision.is_none() && &row.device.device == device) =>
+            {
+                MembershipRow::OtherBinding
+            }
+            None => MembershipRow::Missing,
+        };
+        let mut users: Vec<String> = state
+            .bindings
+            .iter()
+            .filter(|row| row.revoked_revision.is_none() && row.device.tenant == binding.tenant)
+            .map(|row| row.user.clone())
+            .collect();
+        users.sort();
+        users.dedup();
+        Ok(MembershipView {
+            device: binding.device.as_str().to_owned(),
+            node: binding.node.as_str().to_owned(),
+            tenant: binding.tenant.as_str().to_owned(),
+            fingerprint: hex(&binding.fingerprint),
+            tier: record.tier,
+            approve_optin: record.approve_optin,
+            revision: state.revision,
+            row,
+            users,
+        })
+    }
+
+    /// Issues the reviewed membership only while nothing has changed since
+    /// the review. Without a user a new one is minted.
+    pub(crate) fn issue_for_setup(
+        &self,
+        home: &Path,
+        device: &DeviceId,
+        reviewed: &MembershipView,
+        user: Option<String>,
+    ) -> Result<(String, u64)> {
+        let expected = self.current_device(device)?;
+        if self.setup_view(device)? != *reviewed
+            || expected.node.as_str() != reviewed.node
+            || expected.tenant.as_str() != reviewed.tenant
+            || hex(&expected.fingerprint) != reviewed.fingerprint
+            || user
+                .as_ref()
+                .is_some_and(|user| !reviewed.users.contains(user))
+        {
+            return Err(policy_error());
+        }
+        let (user, revision) = self.issue_at(expected, user, Some(reviewed.revision))?;
+        super::audit::record(
+            home,
+            "device_membership_issue",
+            "cli",
+            serde_json::json!({"revision": revision}),
+        );
+        Ok((user, revision))
+    }
+
     fn issue(&self, expected: DeviceBinding, user: Option<String>) -> Result<(String, u64)> {
+        self.issue_at(expected, user, None)
+    }
+
+    fn issue_at(
+        &self,
+        expected: DeviceBinding,
+        user: Option<String>,
+        reviewed: Option<u64>,
+    ) -> Result<(String, u64)> {
         let _writer = self.lock()?;
         if self.current_device(&expected.device)? != expected {
             return Err(policy_error());
         }
         let mut state = self.load()?;
+        if reviewed.is_some_and(|revision| revision != state.revision) {
+            return Err("Mitgliedschaften seit der Prüfung geändert. Erneut prüfen.".into());
+        }
         if let Some(row) = state.bindings.iter().find(|row| row.device == expected) {
             if row.revoked_revision.is_none() && user.as_ref() == Some(&row.user) {
                 return Ok((row.user.clone(), state.revision));
@@ -903,8 +1018,6 @@ mod tests {
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
 
-    use harw_types::PermissionTier;
-
     use crate::test_support::{TestResult, ctx};
 
     fn issued_membership() -> TestResult<(
@@ -1018,6 +1131,56 @@ mod tests {
                 .is_err()
         );
         assert_eq!(writes, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn setup_reads_without_creating_files_and_issues_only_the_reviewed_state() -> TestResult {
+        let (directory, registry, rival, enrolled, member) = issued_membership()?;
+        let entries = || -> TestResult<usize> {
+            Ok(std::fs::read_dir(directory.path())
+                .map_err(ctx("list profile state"))?
+                .count())
+        };
+        let device = &enrolled.device;
+        let active = registry.setup_view(device).map_err(ctx("active view"))?;
+        assert!(
+            active.row
+                == MembershipRow::Active {
+                    user: member.user_id.clone(),
+                    issued: member.issued_revision,
+                }
+        );
+        assert_eq!(active.users, [member.user_id.clone()]);
+        assert_eq!(active.fingerprint, hex(&enrolled.fingerprint));
+        rival
+            .revoke(&enrolled, &member.user_id)
+            .map_err(ctx("revoke"))?;
+        let revoked = registry.setup_view(device).map_err(ctx("revoked view"))?;
+        assert!(revoked.row == MembershipRow::Revoked);
+        assert!(revoked.users.is_empty());
+
+        for file in [FILE, LOCK] {
+            std::fs::remove_file(directory.path().join(file)).map_err(ctx("start afresh"))?;
+        }
+        let before = entries()?;
+        let missing = registry.setup_view(device).map_err(ctx("missing view"))?;
+        assert!(missing.row == MembershipRow::Missing);
+        assert_eq!(missing.revision, 0);
+        assert_eq!(entries()?, before);
+
+        assert!(registry.issue_at(enrolled.clone(), None, Some(7)).is_err());
+        assert!(!directory.path().join(FILE).exists());
+        assert!(
+            registry
+                .issue_for_setup(directory.path(), device, &active, None)
+                .is_err()
+        );
+        assert!(!directory.path().join(FILE).exists());
+        let (_, revision) = registry
+            .issue_at(enrolled, None, Some(missing.revision))
+            .map_err(ctx("issue the reviewed state"))?;
+        assert_eq!(revision, missing.revision + 1);
         Ok(())
     }
 

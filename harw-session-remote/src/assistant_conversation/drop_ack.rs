@@ -51,7 +51,10 @@ use http::{HeaderValue, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
+    sync::Notify,
+};
 
 use crate::{
     AssistantSubmitStatusConnection, assistant_presentation::AssistantPresentationConnection,
@@ -168,6 +171,17 @@ struct Reader {
     submit_calls: Arc<AtomicUsize>,
     status_calls: Arc<AtomicUsize>,
     fault: Option<Arc<Fault>>,
+    hold: Option<Arc<Held>>,
+}
+
+/// Keeps a submission running until its exact stop, storing no receipt.
+#[derive(Default)]
+struct Held {
+    running: Mutex<Option<String>>,
+    started: Notify,
+    stop: Notify,
+    ended: Notify,
+    cancels: AtomicUsize,
 }
 
 fn request_proof() -> AssistantSubmitProof {
@@ -238,6 +252,13 @@ impl AssistantPresentationPort for Reader {
             {
                 return Err(PortError::Revoked);
             }
+            if let Some(hold) = &self.hold {
+                *hold.running.lock().map_err(|_| PortError::Revoked)? = Some(request.request_id);
+                hold.started.notify_one();
+                hold.stop.notified().await;
+                hold.ended.notify_one();
+                return Ok(AssistantSubmissionResponse::RefreshRequired);
+            }
 
             let user_message = ItemId::from_str("fixture-user-row");
             let assistant_message = ItemId::from_str("fixture-assistant-row");
@@ -282,6 +303,33 @@ impl AssistantPresentationPort for Reader {
                     }
                     write()
                 }),
+            })
+        })
+    }
+
+    fn submit_cancel_available(&self) -> bool {
+        self.hold.is_some()
+    }
+
+    fn submit_cancel(
+        &self,
+        request: AssistantSubmitCancelRequest,
+    ) -> PortFuture<'_, AssistantSubmitCancelReply> {
+        Box::pin(async move {
+            let hold = self.hold.as_ref().ok_or(PortError::NotFound)?;
+            hold.cancels.fetch_add(1, Ordering::SeqCst);
+            let stopped = request.instance_id == self.instance.key.instance_id
+                && request.config_revision == NonZeroU64::MIN
+                && hold
+                    .running
+                    .lock()
+                    .is_ok_and(|running| running.as_deref() == Some(request.request_id.as_str()));
+            if stopped {
+                hold.stop.notify_one();
+            }
+            Ok(AssistantSubmitCancelReply {
+                request_id: request.request_id,
+                stopped,
             })
         })
     }
@@ -390,6 +438,7 @@ struct Endpoint {
     submit_calls: Arc<AtomicUsize>,
     status_calls: Arc<AtomicUsize>,
     fault: Option<Arc<Fault>>,
+    hold: Option<Arc<Held>>,
 }
 
 impl tower_service::Service<Request<Incoming>> for Endpoint {
@@ -423,9 +472,14 @@ impl tower_service::Service<Request<Incoming>> for Endpoint {
             submit_calls: Arc::clone(&self.submit_calls),
             status_calls: Arc::clone(&self.status_calls),
             fault: self.fault.clone(),
+            hold: self.hold.clone(),
         });
         let epoch = self.instance.coordinator.epoch;
-        let limits = WsLimits::default();
+        // The limit of a listener with a mounted submission.
+        let limits = WsLimits {
+            max_in_flight: 2,
+            ..WsLimits::default()
+        };
         let upgraded = upgrade::upgrade_server_for(
             request,
             limits.tungstenite_config(),
@@ -564,6 +618,98 @@ fn selection(server: &LocalNode) -> TestResult<AssistantInstanceRef> {
 }
 
 #[tokio::test]
+async fn stop_passes_a_pending_submit_over_the_real_dispatcher() -> TestResult {
+    tokio::time::timeout(WAIT, stop_pending_submit()).await?
+}
+
+async fn stop_pending_submit() -> TestResult {
+    let (mut conversation, instance, hold) = held_conversation().await?;
+    let cancel = ConnectCancellation::new();
+    let intent = conversation.prepare_submit(&instance, NonZeroU64::MIN, MESSAGE)?;
+    let stop = AssistantSubmitStop::new();
+    let (outcome, stopped) = tokio::join!(
+        conversation.submit_prepared_with_stop(intent, &stop, &cancel),
+        async {
+            hold.started.notified().await;
+            stop.request();
+            stop.outcome().await
+        }
+    );
+    assert!(matches!(outcome?, AssistantSubmitOutcome::RefreshRequired));
+    assert!(stopped);
+    assert_eq!(hold.cancels.load(Ordering::SeqCst), 1);
+    assert!(conversation.can_stop_submit());
+    Ok(())
+}
+
+#[tokio::test]
+async fn losing_the_connection_does_not_stop_a_running_submit() -> TestResult {
+    tokio::time::timeout(WAIT, lose_running_submit()).await?
+}
+
+async fn lose_running_submit() -> TestResult {
+    let (mut conversation, instance, hold) = held_conversation().await?;
+    let cancel = ConnectCancellation::new();
+    let intent = conversation.prepare_submit(&instance, NonZeroU64::MIN, MESSAGE)?;
+    let stop = AssistantSubmitStop::new();
+    tokio::select! {
+        _ = conversation.submit_prepared_with_stop(intent, &stop, &cancel) => {
+            return Err("submit must stay pending".into());
+        }
+        () = hold.started.notified() => {}
+    }
+    drop(conversation);
+    assert!(!stop.outcome().await);
+    assert_eq!(hold.cancels.load(Ordering::SeqCst), 0);
+    // The turn is still running and ends only on its own.
+    hold.stop.notify_one();
+    hold.ended.notified().await;
+    Ok(())
+}
+
+/// A conversation with a reviewed newest page on a server that holds submits.
+async fn held_conversation() -> TestResult<(
+    AssistantConversationConnection,
+    AssistantInstanceRef,
+    Arc<Held>,
+)> {
+    let server = node("fixture-owner", 31)?;
+    let phone = node("fixture-phone-a", 32)?;
+    let transport = NodeTransportServer::new(
+        server.clone(),
+        Arc::new(pin(&[&phone])?),
+        ServerOptions::default(),
+    )?;
+    let instance = selection(&server)?;
+    let hold = Arc::new(Held::default());
+    let endpoint = Endpoint {
+        instance: instance.clone(),
+        receipt: PathBuf::new(),
+        submit_calls: Arc::new(AtomicUsize::new(0)),
+        status_calls: Arc::new(AtomicUsize::new(0)),
+        fault: None,
+        hold: Some(Arc::clone(&hold)),
+    };
+    let options = connect_options();
+    assert_eq!(options.limits.max_in_flight, 2);
+    let channel = connect(&phone, &server, &transport, endpoint, options).await?;
+    let mut conversation =
+        AssistantConversationConnection::new(AssistantHistoryConnection::new(channel));
+    assert!(conversation.can_stop_submit());
+    let page = conversation
+        .history(
+            &instance,
+            NonZeroU64::MIN,
+            None,
+            NonZeroU16::MIN,
+            &ConnectCancellation::new(),
+        )
+        .await?;
+    assert!(page.can_submit);
+    Ok((conversation, instance, hold))
+}
+
+#[tokio::test]
 async fn lost_assistant_submit_reply_is_recovered_once_for_the_original_authenticated_device()
 -> TestResult {
     tokio::time::timeout(WAIT, exercise()).await?
@@ -592,6 +738,7 @@ async fn exercise() -> TestResult {
         submit_calls: Arc::new(AtomicUsize::new(0)),
         status_calls: Arc::new(AtomicUsize::new(0)),
         fault: None,
+        hold: None,
     };
     let interactive = connect(
         &alice,
@@ -604,8 +751,9 @@ async fn exercise() -> TestResult {
         connect_options(),
     )
     .await?;
-    // This dispatcher supports history and submit, but no fragment reads.
+    // This dispatcher supports history and submit, but no fragment reads or stop.
     assert!(!interactive.has_feature(ASSISTANT_HISTORY_PART_FEATURE));
+    assert!(!interactive.has_feature(ASSISTANT_SUBMIT_CANCEL_FEATURE));
     let original_source = interactive.receipt_recovery_scope()?;
     let mut conversation =
         AssistantConversationConnection::new(AssistantHistoryConnection::new(interactive));

@@ -31,11 +31,13 @@ use tokio::sync::watch;
 use crate::{ListenerError, StreamIntake, UpgradeHandler, box_response, map_upgrade_error, status};
 
 mod admission;
+pub(crate) mod managed_status;
 pub(crate) use admission::ScopedPublication;
 pub use admission::{
     AuthenticatedCommitAck, CommitReceiptAction, CommitReceiptRequest, CommittedRoutes,
     RolloverAdmission, RolloverAdmissionOwner,
 };
+pub use managed_status::{GenesisOwnerStatusHandler, GenesisStatusPublication};
 
 const PROBE_BUDGET: Duration = Duration::from_secs(15);
 const AUTHORITY_KEY_BYTES: usize = 2592;

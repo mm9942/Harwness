@@ -11,6 +11,11 @@ use harw_protocol::items::{
 use harw_types::{ItemId, MessagePhase, ToolCallId};
 use serde::{Deserialize, Serialize};
 
+/// Fixed error item stored after a user message whose images were refused for
+/// good. [`ConversationHistory::to_model_messages`] stops sending the images of
+/// such a message. Clients match this exact text, so it must not change.
+pub const REJECTED_IMAGES_NOTICE: &str = "The provider rejected this message with its images. These images are not sent again with later messages.";
+
 /// Eine reduzierte, provider-neutrale Sicht auf ein History-Item, wie sie ein
 /// `ModelProvider` zum Aufbau seines Wire-Formats konsumiert.
 #[derive(Debug, Clone, PartialEq)]
@@ -206,6 +211,42 @@ impl ConversationHistory {
             TurnItem::ToolResult(result) => self.tool_image(result).is_some(),
             _ => false,
         })
+    }
+
+    /// Number of stored images in the last user message that still wait for an
+    /// answer: `0` once an assistant message or a tool call follows it. Images
+    /// by URL and images opened by tools do not count.
+    ///
+    /// Also `0` when [`REJECTED_IMAGES_NOTICE`] already follows the message.
+    /// Those images are no longer sent, so a later turn without a new user
+    /// message (a background result) is neither refused because of them nor
+    /// stores the notice a second time.
+    #[must_use]
+    pub fn unanswered_user_images(&self) -> usize {
+        let last_user = self
+            .items
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, item)| match item {
+                TurnItem::UserMessage(message) => Some((index, message)),
+                _ => None,
+            });
+        let Some((index, message)) = last_user else {
+            return 0;
+        };
+        let following = &self.items[index + 1..];
+        let answered = following
+            .iter()
+            .any(|item| matches!(item, TurnItem::AssistantMessage(_) | TurnItem::ToolCall(_)));
+        if answered || images_rejected(following) {
+            return 0;
+        }
+        message
+            .content
+            .iter()
+            .filter(|part| matches!(part, ContentPart::Media { .. }))
+            .count()
     }
 
     /// Eine Kopie, in der jedes gespeicherte Bild durch einen Hinweistext
@@ -415,7 +456,9 @@ impl ConversationHistory {
     /// kein Modell-Input. Gespeicherte Bilder (`ContentPart::Media`) einer
     /// User-Nachricht werden über die Prozess-Medienquelle aufgelöst und stehen
     /// in `images`; Bilder per URL und Bilder in Assistant-Nachrichten gehen
-    /// nie an das Modell und erscheinen nur als Platzhalter im Text.
+    /// nie an das Modell und erscheinen nur als Platzhalter im Text. Folgt einer
+    /// User-Nachricht der [`REJECTED_IMAGES_NOTICE`], bleiben ihre Bilder weg und
+    /// je Bild steht ein Hinweis in ihrem Text.
     #[must_use]
     pub fn to_model_messages(&self) -> Vec<ModelMessage> {
         self.messages_and_file_data_bytes().0
@@ -449,7 +492,7 @@ impl ConversationHistory {
         let mut file_bytes = 0u64;
         let mut pending_images = Vec::new();
         let mut pending_labels = Vec::new();
-        for item in &self.items {
+        for (index, item) in self.items.iter().enumerate() {
             // Keep every call/result pair contiguous, including parallel batches.
             if !matches!(item, TurnItem::ToolCall(_) | TurnItem::ToolResult(_))
                 && !pending_images.is_empty()
@@ -464,37 +507,48 @@ impl ConversationHistory {
                 pending_labels.clear();
             }
             match item {
-                TurnItem::UserMessage(m) => out.push(ModelMessage::User {
-                    text: {
-                        let mut text = flatten_text(&m.content);
-                        if !m.file_context.is_empty() {
-                            let literal = text.len();
-                            if !text.is_empty() {
-                                text.push_str("\n\n");
-                            }
-                            // Direct projections lack a session grant. Only
-                            // for_model() unwraps protected workspace data.
-                            let body = if crate::attachments::scoped(&m.file_context) {
-                                crate::attachments::WITHHELD
-                            } else {
-                                &m.file_context
-                            };
-                            crate::context_budget::append_user_file_data(&mut text, body);
-                            file_bytes = file_bytes.saturating_add((text.len() - literal) as u64);
-                        }
-                        text
-                    },
-                    images: m
+                TurnItem::UserMessage(m) => {
+                    let mut text = flatten_text(&m.content);
+                    let mut images = Vec::new();
+                    let rejected = m
                         .content
                         .iter()
-                        .filter_map(|part| match part {
-                            ContentPart::Media { media, detail } => {
-                                Some(crate::media::resolve_cached(media, *detail))
-                            }
-                            _ => None,
-                        })
-                        .collect(),
-                }),
+                        .any(|part| matches!(part, ContentPart::Media { .. }))
+                        && images_rejected(&self.items[index + 1..]);
+                    for part in &m.content {
+                        let ContentPart::Media { media, detail } = part else {
+                            continue;
+                        };
+                        if !rejected {
+                            images.push(crate::media::resolve_cached(media, *detail));
+                            continue;
+                        }
+                        // Before the file block: these notes are not file data.
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&format!(
+                            "[{} not sent again: the provider rejected this message]",
+                            media.describe()
+                        ));
+                    }
+                    if !m.file_context.is_empty() {
+                        let literal = text.len();
+                        if !text.is_empty() {
+                            text.push_str("\n\n");
+                        }
+                        // Direct projections lack a session grant. Only
+                        // for_model() unwraps protected workspace data.
+                        let body = if crate::attachments::scoped(&m.file_context) {
+                            crate::attachments::WITHHELD
+                        } else {
+                            &m.file_context
+                        };
+                        crate::context_budget::append_user_file_data(&mut text, body);
+                        file_bytes = file_bytes.saturating_add((text.len() - literal) as u64);
+                    }
+                    out.push(ModelMessage::User { text, images });
+                }
                 TurnItem::BackgroundResult(row) => {
                     if let Some(text) = Self::render_background_data(row) {
                         out.push(ModelMessage::BackgroundData { text });
@@ -798,9 +852,13 @@ impl ConversationHistory {
         }
 
         // Älteste nicht angeheftete Gruppe zuerst entfernen; angeheftete
-        // Zusammenfassungen bleiben immer stehen.
+        // Zusammenfassungen bleiben immer stehen. Der Hinweis auf abgelehnte
+        // Bilder bleibt ebenfalls: ohne ihn gingen die Bilder der behaltenen
+        // Nachricht erneut an den Provider.
         while used.saturating_add(after_bytes) > max_bytes {
-            let Some(position) = after.iter().position(|group| !group_is_pinned(group)) else {
+            let Some(position) = after.iter().position(|group| {
+                !group_is_pinned(group) && !group.iter().any(is_rejected_images_notice)
+            }) else {
                 break;
             };
             let removed = after.remove(position);
@@ -933,6 +991,28 @@ fn select_newest_first(
 /// [`crate::compaction::is_pinned_summary`]).
 fn group_is_pinned(group: &[TurnItem]) -> bool {
     group.iter().any(crate::compaction::is_pinned_summary)
+}
+
+/// `true` for the stored [`REJECTED_IMAGES_NOTICE`]; any other error item,
+/// even one quoting the text, is not the notice.
+fn is_rejected_images_notice(item: &TurnItem) -> bool {
+    matches!(item, TurnItem::Error(error) if error.message == REJECTED_IMAGES_NOTICE)
+}
+
+/// Whether the images of a user message were refused, judged by the items after
+/// it. Background results, reasoning and other errors may stand in between. The
+/// search ends at the next message or tool call, so a history prefix gives the
+/// same result as the full history.
+fn images_rejected(following: &[TurnItem]) -> bool {
+    following
+        .iter()
+        .take_while(|item| {
+            !matches!(
+                item,
+                TurnItem::UserMessage(_) | TurnItem::AssistantMessage(_) | TurnItem::ToolCall(_)
+            )
+        })
+        .any(is_rejected_images_notice)
 }
 
 /// Gruppiert Item-Indizes nach derselben Atomaritätsregel wie
@@ -2009,6 +2089,206 @@ mod tests {
             return Err(TestError::Missing("user item"));
         };
         assert!(flatten_content(&item.content).contains("image 64x48"));
+        Ok(())
+    }
+
+    // --- Abgelehnte Bilder ------------------------------------------------
+
+    fn stored_image(width: u32, height: u32) -> TestResult<harw_protocol::MediaRef> {
+        images()
+            .put(&tiny_png(width, height))
+            .map_err(|e| TestError::Unexpected(e.to_string()))
+    }
+
+    fn notice() -> TurnItem {
+        error_item(REJECTED_IMAGES_NOTICE)
+    }
+
+    fn error_item(message: &str) -> TurnItem {
+        TurnItem::Error(ErrorItem {
+            id: ItemId::new(),
+            message: message.to_owned(),
+            retryable: false,
+        })
+    }
+
+    fn background(body: &str) -> TestResult<TurnItem> {
+        use harw_types::background_result::{BackgroundResult, BackgroundSource};
+        let result = BackgroundResult::capture(
+            harw_types::SessionId::new(),
+            BackgroundSource::ChildCompletion {
+                child: harw_types::SessionId::new(),
+                handoff: None,
+            },
+            body.to_owned(),
+        )
+        .ok_or(TestError::Missing("background result"))?;
+        Ok(TurnItem::BackgroundResult(
+            harw_protocol::items::BackgroundResultItem {
+                turn: harw_types::TurnId::new(),
+                result,
+            },
+        ))
+    }
+
+    /// Text and images of every user message, in order.
+    fn user_views(history: &ConversationHistory) -> Vec<(String, Vec<crate::media::ModelImage>)> {
+        history
+            .to_model_messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                ModelMessage::User { text, images } => Some((text, images)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rejected_images_become_one_note_each_and_the_transcript_stays() -> TestResult {
+        for between in [None, Some(background("done")?)] {
+            let mut history = ConversationHistory::new();
+            history.push_user_message("compare", [stored_image(41, 31)?, stored_image(42, 32)?]);
+            history.extend(between);
+            history.push(notice());
+            let before = serde_json::to_string(&history)?;
+
+            let views = user_views(&history);
+            let [(text, images)] = views.as_slice() else {
+                return Err(TestError::Unexpected(format!("{views:?}")));
+            };
+            assert!(images.is_empty());
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 3, "{text}");
+            assert_eq!(lines[0], "compare");
+            for (line, size) in lines[1..].iter().zip(["41x31", "42x32"]) {
+                assert!(line.starts_with(&format!("[image {size} ")), "{line}");
+                assert!(
+                    line.ends_with("not sent again: the provider rejected this message]"),
+                    "{line}"
+                );
+            }
+            assert_eq!(serde_json::to_string(&history)?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_image_only_rejected_message_has_no_leading_newline() -> TestResult {
+        let mut history = ConversationHistory::new();
+        history.push_user_message("", [stored_image(43, 33)?]);
+        history.push(notice());
+        let views = user_views(&history);
+        let (text, images) = views.first().ok_or(TestError::Missing("user message"))?;
+        assert!(images.is_empty());
+        assert!(text.starts_with("[image 43x33 "), "{text}");
+        assert_eq!(text.lines().count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn notes_for_rejected_images_are_not_counted_as_file_data() -> TestResult {
+        let mut history = ConversationHistory::new();
+        history.push_attached_user_message(
+            "read",
+            [stored_image(44, 34)?],
+            Vec::new(),
+            "file body".to_owned(),
+        );
+        let (_, sent) = history.messages_and_file_data_bytes();
+        history.push(notice());
+        let (messages, rejected) = history.messages_and_file_data_bytes();
+        assert_eq!(rejected, sent);
+        let [ModelMessage::User { text, .. }] = messages.as_slice() else {
+            return Err(TestError::Unexpected(format!("{messages:?}")));
+        };
+        assert!(text.starts_with("read\n[image 44x34 "), "{text}");
+        assert!(text.contains("file body"));
+        Ok(())
+    }
+
+    #[test]
+    fn after_a_rejected_message_only_the_new_message_sends_its_image() -> TestResult {
+        let new = stored_image(46, 36)?;
+        let mut history = ConversationHistory::new();
+        history.push_user_message("old", [stored_image(45, 35)?]);
+        history.push(notice());
+        history.push_user_message("new", [new.clone()]);
+        assert_eq!(history.unanswered_user_images(), 1);
+        let views = user_views(&history);
+        let [(_, old_images), (text, new_images)] = views.as_slice() else {
+            return Err(TestError::Unexpected(format!("{views:?}")));
+        };
+        assert!(old_images.is_empty());
+        assert_eq!(text, "new");
+        let [image] = new_images.as_slice() else {
+            return Err(TestError::Unexpected(format!("{new_images:?}")));
+        };
+        assert_eq!(image.media, new);
+        assert!(image.bytes().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn without_the_exact_notice_images_are_still_sent() -> TestResult {
+        let quoted = format!("quoted: {REJECTED_IMAGES_NOTICE}");
+        for following in [
+            Vec::new(),
+            vec![error_item("The model request timed out.")],
+            vec![error_item(&quoted)],
+            vec![assistant("a square"), notice()],
+            vec![call("c1", "lookup"), result("c1"), notice()],
+            vec![user("next"), notice()],
+        ] {
+            let mut history = ConversationHistory::new();
+            history.push_user_message("look", [stored_image(47, 37)?]);
+            history.extend(following);
+            let views = user_views(&history);
+            let (text, images) = views.first().ok_or(TestError::Missing("user message"))?;
+            assert_eq!(text, "look");
+            assert_eq!(images.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unanswered_user_images_counts_only_images_waiting_for_an_answer() -> TestResult {
+        let mut history = ConversationHistory::new();
+        assert_eq!(history.unanswered_user_images(), 0);
+        history.push_user_text("text only");
+        assert_eq!(history.unanswered_user_images(), 0);
+        history.push_user_message("two", [stored_image(48, 38)?, stored_image(49, 39)?]);
+        assert_eq!(history.unanswered_user_images(), 2);
+        for (following, expected) in [
+            (background("done")?, 2),
+            (error_item("The model request timed out."), 2),
+            (assistant("two squares"), 0),
+            (call("c1", "lookup"), 0),
+            (notice(), 0),
+            (user("next"), 0),
+        ] {
+            let mut next = history.clone();
+            let kind = signature(&following);
+            next.push(following);
+            assert_eq!(next.unanswered_user_images(), expected, "{kind}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_tight_budget_keeps_the_notice_of_the_current_message() -> TestResult {
+        let mut history = ConversationHistory::new();
+        history.push_user_message("look", [stored_image(50, 40)?]);
+        history.push(notice());
+        history.push(background(&"result ".repeat(1_000))?);
+        let (tail, outcome) = history.tail_preserving_current_turn(16, 16);
+        let kept: Vec<&'static str> = tail.items().iter().map(signature).collect();
+        assert_eq!(kept, vec!["user", "error"]);
+        assert_eq!(outcome.items_dropped, 1);
+        assert!(
+            user_views(&tail)
+                .iter()
+                .all(|(_, images)| images.is_empty())
+        );
         Ok(())
     }
 }

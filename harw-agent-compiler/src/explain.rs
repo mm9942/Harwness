@@ -87,6 +87,7 @@ fn ir_path(field: &str) -> String {
     match field {
         "instructions_file" => "instructions.source".to_owned(),
         "delegation.targets" => "spawn.delegation_targets".to_owned(),
+        "delegation.pass_on_tools" => "spawn.pass_on_tools".to_owned(),
         other => other.to_owned(),
     }
 }

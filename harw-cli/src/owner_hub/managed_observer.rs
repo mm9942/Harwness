@@ -3,10 +3,10 @@
 use std::{
     collections::BTreeSet,
     fs::{File, Metadata},
-    io::Read,
+    io::{ErrorKind, Read},
     os::{fd::AsFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -28,10 +28,15 @@ use harw_session_remote::{
 };
 use harw_types::NodeId;
 use serde::Deserialize;
+use tokio::sync::oneshot;
 
 use super::{
-    ConfiguredOnion, decode_hex,
-    observer_floor::{HubObserverFloor, RECORD_LIMIT, SignedHubObserverCheckpoint},
+    ConfiguredOnion, Refusal, decode_hex,
+    genesis::{GenesisObserverSource, SignedHubGenesisProof},
+    observer_floor::{
+        HubObserverFloor, RECORD_LIMIT, SignedHubObserverCheckpoint, close_genesis,
+        require_genesis_open,
+    },
     plain_absolute, private_directory,
 };
 
@@ -39,6 +44,22 @@ const INVALID: &str = "Owner Hub: managed observer enrollment or retained route 
 const SOURCE_ERROR: &str = "Owner Hub: managed observer input is not a stable private file";
 const PROOF_ERROR: &str =
     "Owner Hub: managed Owner did not prove the independently signed successor";
+
+// Reason classes for the log. They name the refused step, never its inputs.
+const INPUT: &str = "input";
+const ENROLLMENT: &str = "enrollment";
+const CLIENT_HISTORY: &str = "client_history";
+const CHECKPOINT: &str = "checkpoint";
+const OWNER_PROOF: &str = "owner_proof";
+const RETAINED_FLOOR: &str = "retained_floor";
+const GENESIS_PROOF: &str = "genesis_proof";
+
+fn refusal(class: &'static str, message: impl Into<String>) -> Refusal {
+    Refusal {
+        class,
+        message: message.into(),
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +72,9 @@ pub(super) struct ConfiguredObserver {
     observer_public_key_hex: String,
     client_history_file: Option<PathBuf>,
     signed_checkpoint_file: PathBuf,
+    /// Operator opt-in for a first-generation route without a signed Commit.
+    #[serde(default)]
+    genesis_proof_file: Option<PathBuf>,
     runtime_directory: PathBuf,
     retention_directory: PathBuf,
     #[serde(default)]
@@ -70,8 +94,11 @@ pub(super) struct LinkContext<'a> {
 
 pub(super) struct SelectedObserver {
     pub(super) link: ConfiguredOwnerDirectLink,
-    pub(super) status: Arc<ObserverStatusSource>,
+    pub(super) status: Arc<dyn ManagedStatusSource>,
     pub(super) watched: Vec<Arc<WatchInput>>,
+    /// Resolves after the last reader released the retained floor or the
+    /// genesis evidence.
+    pub(super) lease: Option<oneshot::Receiver<()>>,
 }
 
 pub(super) struct ObserverStatusSource {
@@ -81,6 +108,9 @@ pub(super) struct ObserverStatusSource {
     client_scope: RouteScope,
     observer_key: Arc<[u8]>,
     watched: Vec<Arc<WatchInput>>,
+    // Fields drop in order. Keep this last, so its receiver resolves only
+    // after the floor lock is gone.
+    _lease: oneshot::Sender<()>,
 }
 
 impl ManagedStatusSource for ObserverStatusSource {
@@ -121,30 +151,44 @@ impl ConfiguredObserver {
         identity: NodeIdentity,
         pin: &DestinationProcessKeyPin,
         destinations: &mut BTreeSet<String>,
-    ) -> Result<SelectedObserver, String> {
-        self.check_enrollment(context, &identity)?;
+    ) -> Result<SelectedObserver, Refusal> {
+        self.check_enrollment(context, &identity)
+            .map_err(|message| refusal(ENROLLMENT, message))?;
         let (history, mut watched) = self.read_client_history(&identity, context.hub_locator)?;
-        let (bytes, watch) = WatchInput::read(&self.signed_checkpoint_file, RECORD_LIMIT)?;
+        if let Some(path) = self.genesis_proof_file.as_deref() {
+            let Some(record) = history.first_commit() else {
+                return self.select_genesis(path, identity, history, watched, destinations);
+            };
+            // End the genesis lane durably before acting on the Commit.
+            close_genesis(&self.retention_directory, &self.scope, record)
+                .map_err(|message| refusal(GENESIS_PROOF, message))?;
+        }
+        let (bytes, watch) = WatchInput::read(&self.signed_checkpoint_file, RECORD_LIMIT)
+            .map_err(|message| refusal(INPUT, message))?;
         watched.push(watch);
+        let invalid = || refusal(CHECKPOINT, INVALID);
         let candidate: SignedHubObserverCheckpoint =
-            serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
-        let observer_key = decode_hex(&self.observer_public_key_hex).ok_or(INVALID)?;
-        let candidate_id = candidate.verified_target(&self.scope, &observer_key, &history)?;
+            serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        let observer_key = decode_hex(&self.observer_public_key_hex).ok_or_else(invalid)?;
+        let candidate_id = candidate
+            .verified_target(&self.scope, &observer_key, &history)
+            .map_err(|message| refusal(CHECKPOINT, message))?;
         let locator: OnionLocator = candidate
             .checkpoint
             .owner_route
             .locator
             .parse()
-            .map_err(|_| INVALID)?;
+            .map_err(|_| invalid())?;
         if !destinations.insert(locator.to_string()) {
-            return Err(INVALID.into());
+            return Err(invalid());
         }
-        let candidate_link =
-            ConfiguredOwnerDirectLink::new_onion(locator, identity.clone()).map_err(|_| INVALID)?;
+        let candidate_link = ConfiguredOwnerDirectLink::new_onion(locator, identity.clone())
+            .map_err(|_| invalid())?;
 
+        let floor_refused = |message: &'static str| refusal(RETAINED_FLOOR, message);
         let transition = if self.provision_once {
             if candidate.checkpoint.prior.is_some() {
-                return Err(INVALID.into());
+                return Err(floor_refused(INVALID));
             }
             FloorTransition::Provision
         } else {
@@ -160,8 +204,11 @@ impl ConfiguredObserver {
             match open(candidate_id) {
                 Ok(floor) => FloorTransition::Keep(floor),
                 Err(_) => {
-                    let before = candidate.checkpoint.prior.ok_or(INVALID)?;
-                    FloorTransition::Advance(open(before)?, before)
+                    let before = candidate
+                        .checkpoint
+                        .prior
+                        .ok_or_else(|| floor_refused(INVALID))?;
+                    FloorTransition::Advance(open(before).map_err(floor_refused)?, before)
                 }
             }
         };
@@ -175,14 +222,14 @@ impl ConfiguredObserver {
             context.deadline,
         )
         .await
-        .map_err(|error| format!("{PROOF_ERROR} ({error})"))?;
-        if watched.iter().any(|input| !input.is_current()) {
-            return Err(SOURCE_ERROR.into());
-        }
+        .map_err(|error| refusal(OWNER_PROOF, format!("{PROOF_ERROR} ({error})")))?;
+        require_current(&watched)?;
         let floor = match transition {
             FloorTransition::Keep(floor) => floor,
             FloorTransition::Advance(floor, before) => {
-                floor.compare_and_set(before, &candidate, &history, &proof)?;
+                floor
+                    .compare_and_set(before, &candidate, &history, &proof)
+                    .map_err(floor_refused)?;
                 floor
             }
             FloorTransition::Provision => HubObserverFloor::provision(
@@ -193,18 +240,22 @@ impl ConfiguredObserver {
                 &candidate,
                 &history,
                 &proof,
-            )?,
+            )
+            .map_err(floor_refused)?,
         };
-        let current = floor.current(&history)?;
-        proof
-            .authorizes(&self.scope, &current)
-            .map_err(|error| format!("{PROOF_ERROR} after floor selection ({error})"))?;
-        if watched.iter().any(|input| !input.is_current()) {
-            return Err(SOURCE_ERROR.into());
-        }
-        let locator: OnionLocator = current.owner_route.locator.parse().map_err(|_| INVALID)?;
-        let link = ConfiguredOwnerDirectLink::new_onion(locator, identity).map_err(|_| INVALID)?;
+        let current = floor.current(&history).map_err(floor_refused)?;
+        proof.authorizes(&self.scope, &current).map_err(|error| {
+            refusal(
+                OWNER_PROOF,
+                format!("{PROOF_ERROR} after floor selection ({error})"),
+            )
+        })?;
+        require_current(&watched)?;
+        let locator: OnionLocator = current.owner_route.locator.parse().map_err(|_| invalid())?;
+        let link =
+            ConfiguredOwnerDirectLink::new_onion(locator, identity).map_err(|_| invalid())?;
         let watched: Vec<_> = watched.into_iter().map(Arc::new).collect();
+        let (lease, released) = oneshot::channel();
         let status = Arc::new(ObserverStatusSource {
             floor,
             history,
@@ -212,12 +263,89 @@ impl ConfiguredObserver {
             client_scope: self.client_scope.clone(),
             observer_key: observer_key.into(),
             watched: watched.clone(),
+            _lease: lease,
         });
         Ok(SelectedObserver {
             link,
             status,
             watched,
+            lease: Some(released),
         })
+    }
+
+    /// Admit the exact enrolled genesis route so the Hub can run before the
+    /// first Commit and react to it. This opens no floor and dials no Owner.
+    /// Its source serves only the separate genesis status lane, and only
+    /// while every input and the missing Commit stay as admitted here.
+    fn select_genesis(
+        &self,
+        path: &Path,
+        identity: NodeIdentity,
+        history: VerifiedHubClientHistory,
+        mut watched: Vec<WatchInput>,
+        destinations: &mut BTreeSet<String>,
+    ) -> Result<SelectedObserver, Refusal> {
+        let refused = |message: &'static str| refusal(GENESIS_PROOF, message);
+        if self.provision_once {
+            return Err(refused(INVALID));
+        }
+        require_genesis_open(&self.retention_directory).map_err(refused)?;
+        let (bytes, watch) =
+            WatchInput::read(path, RECORD_LIMIT).map_err(|message| refusal(INPUT, message))?;
+        watched.push(watch);
+        let signed: SignedHubGenesisProof =
+            serde_json::from_slice(&bytes).map_err(|_| refused(INVALID))?;
+        let observer_key =
+            decode_hex(&self.observer_public_key_hex).ok_or_else(|| refused(INVALID))?;
+        let locator = signed
+            .verify(&self.scope, &observer_key, &history)
+            .map_err(refused)?;
+        let proof_id = signed
+            .proof
+            .commitment(&self.scope)
+            .map_err(|_| refused(INVALID))?;
+        if !destinations.insert(locator.to_string()) {
+            return Err(refused(INVALID));
+        }
+        let link = ConfiguredOwnerDirectLink::new_onion(locator, identity)
+            .map_err(|_| refused(INVALID))?;
+        require_current(&watched)?;
+        tracing::info!(
+            "Owner Hub admitted a genesis route; its status lane ends with the first signed Commit"
+        );
+        let watched: Vec<_> = watched.into_iter().map(Arc::new).collect();
+        let (lease, released) = oneshot::channel();
+        let status = Arc::new(GenesisObserverSource {
+            signed,
+            proof_id,
+            scope: self.scope.clone(),
+            client_scope: self.client_scope.clone(),
+            observer_key: observer_key.into(),
+            history,
+            retention: self.retention_directory.clone(),
+            watched: watched.clone(),
+            closed: AtomicBool::new(false),
+            _lease: lease,
+        });
+        Ok(SelectedObserver {
+            link,
+            status,
+            watched,
+            // A renewal waits for the last genesis reader before the next
+            // admission can close the lane and act on the Commit.
+            lease: Some(released),
+        })
+    }
+
+    /// Every configured signed input whose replacement can change admission.
+    pub(super) fn input_paths(&self) -> impl Iterator<Item = &Path> {
+        [
+            self.client_history_file.as_deref(),
+            Some(self.signed_checkpoint_file.as_path()),
+            self.genesis_proof_file.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     fn check_enrollment(
@@ -248,11 +376,9 @@ impl ConfiguredObserver {
         let retention = &self.retention_directory;
         if !plain_absolute(retention)
             || !plain_absolute(&self.runtime_directory)
-            || self.signed_checkpoint_file.starts_with(retention)
-            || self
-                .client_history_file
-                .as_deref()
-                .is_some_and(|path| path.starts_with(retention))
+            || self.input_paths().any(|path| path.starts_with(retention))
+            // Without a history the first Commit could never close genesis.
+            || (self.genesis_proof_file.is_some() && self.client_history_file.is_none())
         {
             return Err(INVALID.into());
         }
@@ -276,18 +402,19 @@ impl ConfiguredObserver {
         &self,
         identity: &NodeIdentity,
         hub_locator: &OnionLocator,
-    ) -> Result<(VerifiedHubClientHistory, Vec<WatchInput>), String> {
-        let client_key = decode_hex(&self.client_authority_public_key_hex).ok_or(INVALID)?;
+    ) -> Result<(VerifiedHubClientHistory, Vec<WatchInput>), Refusal> {
+        let invalid = || refusal(CLIENT_HISTORY, INVALID);
+        let client_key = decode_hex(&self.client_authority_public_key_hex).ok_or_else(invalid)?;
         let client_fingerprint = harw_protocol::onion_rollover::digest(&client_key);
         self.scope
             .matches_client(&self.client_scope, client_fingerprint)
-            .map_err(|_| INVALID)?;
+            .map_err(|_| invalid())?;
         let authority = LocatorAuthority::from_trusted_key(
             self.client_scope.authority_id.clone(),
             self.client_scope.authority_version,
             client_key,
         )
-        .map_err(|_| INVALID)?;
+        .map_err(|_| invalid())?;
         let profile = ConnectionProfile::from_json(
             &serde_json::json!({
                 "version": 1,
@@ -298,18 +425,18 @@ impl ConfiguredObserver {
             })
             .to_string(),
         )
-        .map_err(|_| INVALID)?;
-        let genesis = profile.onion().ok_or(INVALID)?;
+        .map_err(|_| invalid())?;
+        let genesis = profile.onion().ok_or_else(invalid)?;
         if genesis.host() == hub_locator.host() || genesis.to_string() != self.client_genesis_onion
         {
-            return Err(INVALID.into());
+            return Err(invalid());
         }
         // Public Client recipient enrollment is needed only for read-only
         // replay. The Hub keeps its separately pinned authenticated identity.
         let recipient = NodeIdentity {
             node_id: NodeId::try_from_str(&self.client_scope.recipient_node)
-                .map_err(|_| INVALID)?,
-            public_key: decode_hex(&self.client_recipient_public_key_hex).ok_or(INVALID)?,
+                .map_err(|_| invalid())?,
+            public_key: decode_hex(&self.client_recipient_public_key_hex).ok_or_else(invalid)?,
             key_ref: String::new(),
         };
         let enrollment = RolloverEnrollment::from_trusted_profile(
@@ -319,30 +446,50 @@ impl ConfiguredObserver {
             authority,
             LocatorGeneration::FIRST,
         )
-        .map_err(|_| INVALID)?;
+        .map_err(|_| invalid())?;
         let mut watched = Vec::new();
         let bundle = if let Some(path) = self.client_history_file.as_deref() {
-            let (bytes, watch) = WatchInput::read(path, MAX_RECOVERY_BUNDLE_BYTES as u64)?;
+            let limit = MAX_RECOVERY_BUNDLE_BYTES as u64;
+            // Before the first Commit there may be no history yet. Only the
+            // genesis lane accepts that, and it watches for the first one.
+            let read = if self.genesis_proof_file.is_some() {
+                WatchInput::read_optional(path, limit)
+            } else {
+                WatchInput::read(path, limit).map(|(bytes, watch)| (Some(bytes), watch))
+            };
+            let (bytes, watch) = read.map_err(|message| refusal(INPUT, message))?;
             watched.push(watch);
-            Some(RecoveryBundle::from_json(&bytes).map_err(|_| INVALID)?)
+            bytes
+                .map(|bytes| RecoveryBundle::from_json(&bytes))
+                .transpose()
+                .map_err(|_| invalid())?
         } else {
             None
         };
         let history = enrollment
             .verify_hub_observer_history(bundle.as_ref())
-            .map_err(|_| INVALID)?;
+            .map_err(|_| invalid())?;
         Ok((history, watched))
     }
 }
 
-/// Keep only the identity of public signed inputs. Replacing or modifying an
-/// input after startup stops this Hub incarnation and its prepared connections.
-pub(super) struct WatchInput {
-    path: PathBuf,
-    stamp: FileStamp,
+fn require_current(watched: &[WatchInput]) -> Result<(), Refusal> {
+    if watched.iter().all(WatchInput::is_current) {
+        Ok(())
+    } else {
+        Err(refusal(INPUT, SOURCE_ERROR))
+    }
 }
 
-#[derive(PartialEq, Eq)]
+/// Keep only the identity of public signed inputs. Replacing or modifying an
+/// input after admission ends that activation and its prepared connections.
+/// An absent stamp watches for the file to appear.
+pub(super) struct WatchInput {
+    path: PathBuf,
+    stamp: Option<FileStamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileStamp {
     device: u64,
     inode: u64,
@@ -364,8 +511,8 @@ impl From<Metadata> for FileStamp {
 }
 
 impl WatchInput {
-    fn read(path: &Path, limit: u64) -> Result<(Vec<u8>, Self), &'static str> {
-        let (parent, file, stamp) = open_input(path)?;
+    pub(super) fn read(path: &Path, limit: u64) -> Result<(Vec<u8>, Self), &'static str> {
+        let (parent, file, stamp) = open_input(path)?.ok_or(SOURCE_ERROR)?;
         if stamp.len > limit {
             return Err(SOURCE_ERROR);
         }
@@ -389,44 +536,94 @@ impl WatchInput {
             bytes,
             Self {
                 path: path.into(),
-                stamp,
+                stamp: Some(stamp),
             },
         ))
     }
 
-    fn is_current(&self) -> bool {
-        open_input(&self.path).is_ok_and(|(_, _, stamp)| stamp == self.stamp)
+    /// Like `read`, but an absent file is a watched state of its own. An
+    /// unsafe or unreadable file still refuses.
+    pub(super) fn read_optional(
+        path: &Path,
+        limit: u64,
+    ) -> Result<(Option<Vec<u8>>, Self), &'static str> {
+        if observe(path)?.is_none() {
+            let absent = Self {
+                path: path.into(),
+                stamp: None,
+            };
+            return Ok((None, absent));
+        }
+        let (bytes, watch) = Self::read(path, limit)?;
+        Ok((Some(bytes), watch))
+    }
+
+    pub(super) fn is_current(&self) -> bool {
+        observe(&self.path) == Ok(self.stamp)
     }
 }
 
-fn open_input(path: &Path) -> Result<(File, File, FileStamp), &'static str> {
+/// `None` only when the file itself is absent in its private directory.
+fn observe(path: &Path) -> Result<Option<FileStamp>, &'static str> {
+    Ok(open_input(path)?.map(|(_, _, stamp)| stamp))
+}
+
+fn open_input(path: &Path) -> Result<Option<(File, File, FileStamp)>, &'static str> {
     if !plain_absolute(path) {
         return Err(SOURCE_ERROR);
     }
     let parent = private_directory(path.parent().ok_or(SOURCE_ERROR)?).ok_or(SOURCE_ERROR)?;
     let name = Path::new(path.file_name().ok_or(SOURCE_ERROR)?);
-    let file =
-        open_beneath(parent.as_fd(), name, OpenMode::read_only()).map_err(|_| SOURCE_ERROR)?;
+    let file = match open_beneath(parent.as_fd(), name, OpenMode::read_only()) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(SOURCE_ERROR),
+    };
     ensure_private_regular(&file).map_err(|_| SOURCE_ERROR)?;
     let metadata = file.metadata().map_err(|_| SOURCE_ERROR)?;
     if metadata.nlink() != 1 {
         return Err(SOURCE_ERROR);
     }
-    Ok((parent, file, FileStamp::from(metadata)))
+    Ok(Some((parent, file, FileStamp::from(metadata))))
+}
+
+/// State of every input before an admission attempt. An unsafe input is a
+/// state too, so repairing it counts as a change.
+pub(super) struct InputBaseline(Vec<(PathBuf, Option<Option<FileStamp>>)>);
+
+impl InputBaseline {
+    pub(super) fn capture(paths: &[PathBuf]) -> Self {
+        Self(
+            paths
+                .iter()
+                .map(|path| (path.clone(), observe(path).ok()))
+                .collect(),
+        )
+    }
+
+    fn is_current(&self) -> bool {
+        self.0
+            .iter()
+            .all(|(path, state)| observe(path).ok() == *state)
+    }
 }
 
 pub(super) async fn wait_for_change(inputs: Vec<Arc<WatchInput>>) {
     if inputs.is_empty() {
         std::future::pending::<()>().await;
     }
-    let inputs: Arc<[Arc<WatchInput>]> = inputs.into();
+    poll_while(move || inputs.iter().all(|input| input.is_current())).await;
+}
+
+pub(super) async fn wait_for_replacement(baseline: InputBaseline) {
+    poll_while(move || baseline.is_current()).await;
+}
+
+async fn poll_while(current: impl Fn() -> bool + Send + Sync + 'static) {
+    let current = Arc::new(current);
     loop {
-        let snapshot = Arc::clone(&inputs);
-        if !matches!(
-            tokio::task::spawn_blocking(move || snapshot.iter().all(|input| input.is_current()))
-                .await,
-            Ok(true)
-        ) {
+        let check = Arc::clone(&current);
+        if !matches!(tokio::task::spawn_blocking(move || check()).await, Ok(true)) {
             return;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -473,6 +670,100 @@ mod tests {
         std::os::unix::fs::symlink(&path, &symlink).map_err(ctx("create alias"))?;
         assert!(WatchInput::read(&path, 1).is_err());
         assert!(WatchInput::read(&symlink, 8).is_err());
+        Ok(())
+    }
+
+    fn write_private(path: &Path, bytes: &[u8]) -> TestResult {
+        fs::write(path, bytes).map_err(ctx("fixture file"))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(ctx("fixture mode"))
+    }
+
+    #[test]
+    fn absent_input_is_watched_and_an_unsafe_one_is_not_absent() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+        let path = temp.path().join("history.json");
+        let (bytes, absent) = WatchInput::read_optional(&path, 8).map_err(ctx("absent input"))?;
+        assert!(bytes.is_none() && absent.is_current());
+        assert!(WatchInput::read(&path, 8).is_err());
+
+        write_private(&path, b"{}")?;
+        assert!(!absent.is_current());
+        let (bytes, present) = WatchInput::read_optional(&path, 8).map_err(ctx("present input"))?;
+        assert!(bytes.as_deref() == Some(b"{}".as_slice()) && present.is_current());
+        fs::remove_file(&path).map_err(ctx("remove input"))?;
+        assert!(!present.is_current() && absent.is_current());
+
+        std::os::unix::fs::symlink(temp.path().join("missing"), &path)
+            .map_err(ctx("create dangling alias"))?;
+        assert!(WatchInput::read_optional(&path, 8).is_err());
+        assert!(!absent.is_current());
+        Ok(())
+    }
+
+    #[test]
+    fn baseline_notices_replacement_by_identical_bytes() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+        let path = temp.path().join("checkpoint.json");
+        let next = temp.path().join("next.json");
+        let paths = [path.clone(), temp.path().join("missing.json")];
+        write_private(&path, b"{}")?;
+        let baseline = InputBaseline::capture(&paths);
+        assert!(baseline.is_current());
+        write_private(&next, b"{}")?;
+        fs::rename(&next, &path).map_err(ctx("replace input"))?;
+        assert!(!baseline.is_current());
+        Ok(())
+    }
+
+    #[test]
+    fn enrollment_without_a_genesis_proof_keeps_that_lane_off() -> TestResult {
+        let digest = |value: u8| vec![value; 32];
+        let mut config = serde_json::json!({
+            "scope": {
+                "deployment": "deployment",
+                "client_scope": digest(1),
+                "client_authority_key": digest(2),
+                "owner_node": "owner",
+                "owner_transport_key": digest(3),
+                "owner_process_key": digest(4),
+                "hub_node": "hub",
+                "hub_transport_key": digest(5),
+                "hub_onion": "hub.onion:443",
+                "observer_authority_id": "observer",
+                "observer_authority_version": 1,
+                "observer_authority_key": digest(6),
+            },
+            "client_scope": {
+                "deployment": "deployment",
+                "service": "client",
+                "plane": "client",
+                "node": "owner",
+                "transport_fingerprint": digest(3),
+                "tenant": "tenant",
+                "recipient_node": "phone",
+                "recipient_fingerprint": digest(7),
+                "enrollment_revision": 1,
+                "policy_revision": 1,
+                "authority_id": "client",
+                "authority_version": 1,
+            },
+            "client_genesis_onion": "owner.onion:443",
+            "client_authority_public_key_hex": "00",
+            "client_recipient_public_key_hex": "00",
+            "observer_public_key_hex": "00",
+            "client_history_file": "/private/history.json",
+            "signed_checkpoint_file": "/private/checkpoint.json",
+            "runtime_directory": "/private/runtime",
+            "retention_directory": "/private/retention",
+        });
+        let observer: ConfiguredObserver =
+            serde_json::from_value(config.clone()).map_err(ctx("existing enrollment"))?;
+        assert!(observer.genesis_proof_file.is_none());
+        assert_eq!(observer.input_paths().count(), 2);
+        config["genesis_proof_file"] = "/private/genesis.json".into();
+        let observer: ConfiguredObserver =
+            serde_json::from_value(config).map_err(ctx("genesis enrollment"))?;
+        assert_eq!(observer.input_paths().count(), 3);
         Ok(())
     }
 }

@@ -36,8 +36,10 @@ use tokio::{
 
 use super::{build_fixture_with_default_provider_effort, fixture_builder};
 use crate::{
-    EntryKind, ModelSource, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture,
-    PersonalTurnLease, PersonalTurnMessage, PersonalUiaBinding, load_config_with_agents,
+    EntryKind, ModelSource, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnDisclosure,
+    PersonalTurnFuture, PersonalTurnLease, PersonalTurnMessage, PersonalUiaBinding,
+    load_config_with_agents,
+    personal_data::PersonalDataSection,
     personal_recall::{
         CurrentFactAccess, PersonalFactNamespace, PersonalRecallAuthority, PersonalRecallCheck,
         PersonalRecallCommitGate, PersonalRecallInput, PersonalRecallSendCheck,
@@ -853,5 +855,197 @@ async fn exercise_question(withdrawal: Withdrawal, question: &str) -> Result {
     #[cfg(target_os = "linux")]
     assert!(!observed_read(&denied_reads)?);
     assert_eq!(transcript.contains("Fixture reply."), committed);
+    Ok(())
+}
+
+fn data_section(
+    live: &Arc<AtomicBool>,
+    commit_allowed: bool,
+    expires_at: jiff::Timestamp,
+) -> PersonalDataSection {
+    let current = Arc::clone(live);
+    let committed = Arc::clone(live);
+    let gate: PersonalRecallCommitGate = Arc::new(move |append| {
+        if !commit_allowed || !committed.load(Ordering::Acquire) {
+            return Err(
+                harw_session_store::SessionStoreError::Io(std::io::Error::other(
+                    "fixture disclosure withdrawn",
+                ))
+                .into(),
+            );
+        }
+        append()
+    });
+    PersonalDataSection {
+        name: "memory",
+        body: PERMITTED.to_owned(),
+        current: Arc::new(move || current.load(Ordering::Acquire)),
+        commit: gate,
+        expires_at,
+    }
+}
+
+#[tokio::test]
+async fn personal_data_is_approved_again_at_http_send_reply_and_commit() -> Result {
+    for (withdrawal, commit_allowed) in [
+        (Withdrawal::BeforeDispatch, true),
+        (Withdrawal::Never, true),
+        (Withdrawal::AfterDispatch, true),
+        (Withdrawal::Never, false),
+    ] {
+        exercise_data(withdrawal, commit_allowed).await?;
+    }
+    Ok(())
+}
+
+async fn exercise_data(withdrawal: Withdrawal, commit_allowed: bool) -> Result {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let fixture = recall_fixture(&listener)?;
+    let (assembly, binding) = configured_personal_assembly(&fixture, "fixture-model")?;
+    let mut composer = assembly.new_personal_composer(binding)?;
+    let head = Cursor::start(1);
+    let purpose = PersonalTurnPurpose::Converse;
+    let question = "What is the approved marker?";
+    let message = PersonalTurnMessage {
+        id: ItemId::new(),
+        text: question.to_owned(),
+    };
+    let live = Arc::new(AtomicBool::new(true));
+    let section = data_section(&live, commit_allowed, jiff::Timestamp::MAX);
+    let data = composer
+        .prepare_data(head, purpose, &message, vec![section])
+        .await?;
+
+    // As above, the outer scope runs after queueing and always allows
+    // dispatch, so only the section's own check can withhold the request.
+    let transcript = Transcript::default();
+    let grant = Arc::clone(&live);
+    let turn = ExactRequestAdmission::with_scope(
+        move || {
+            if withdrawal == Withdrawal::BeforeDispatch {
+                grant.store(false, Ordering::Release);
+            }
+            true
+        },
+        composer.compose_with_disclosure(
+            &transcript,
+            head,
+            purpose,
+            message,
+            CancelToken::new(),
+            PersonalTurnDisclosure {
+                data: Some(data),
+                ..Default::default()
+            },
+        ),
+    );
+    let withheld = withdrawal == Withdrawal::BeforeDispatch;
+    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+        if withheld {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let _connection = accepted?;
+                    Err::<_, Box<dyn std::error::Error>>("withdrawn data reached transport".into())
+                },
+                result = turn => Ok(result),
+            }
+        } else {
+            let (result, received) = tokio::join!(
+                turn,
+                serve_once(&listener, withdrawal, &live, question, PERMITTED)
+            );
+            received?;
+            Ok(result)
+        }
+    })
+    .await??;
+    assert_eq!(transcript.send_checks.load(Ordering::Relaxed), 1);
+    if withheld {
+        assert!(matches!(
+            &outcome,
+            Err(CoreError::Model(ModelError::Auth { .. }))
+        ));
+    }
+    assert!(matches!(
+        listener.into_std()?.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    if let Err(error) = &outcome {
+        assert!(!error.to_string().contains(PERMITTED));
+    }
+    let committed = withdrawal == Withdrawal::Never && commit_allowed;
+    assert_eq!(matches!(outcome, Ok(TurnOutcome::Completed)), committed);
+    let rows = transcript
+        .rows
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(matches!(rows.first(), Some(TurnItem::UserMessage(_))));
+    let replies = rows
+        .iter()
+        .filter(|row| matches!(row, TurnItem::AssistantMessage(_)));
+    assert_eq!(replies.count(), usize::from(committed));
+    assert!(!serde_json::to_string(&*rows)?.contains(PERMITTED));
+    Ok(())
+}
+
+#[tokio::test]
+async fn personal_data_is_refused_before_anything_is_sent_or_stored() -> Result {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let fixture = recall_fixture(&listener)?;
+    let (assembly, binding) = configured_personal_assembly(&fixture, "fixture-model")?;
+    let mut composer = assembly.new_personal_composer(binding)?;
+    let head = Cursor::start(1);
+    let purpose = PersonalTurnPurpose::Converse;
+    let message = |id: &ItemId| PersonalTurnMessage {
+        id: id.clone(),
+        text: "What is the approved marker?".to_owned(),
+    };
+    let id = ItemId::new();
+    let live = Arc::new(AtomicBool::new(true));
+    let withdrawn = Arc::new(AtomicBool::new(false));
+    let section = || data_section(&live, true, jiff::Timestamp::MAX);
+    for sections in [
+        Vec::new(),
+        vec![data_section(&withdrawn, true, jiff::Timestamp::MAX)],
+        vec![data_section(&live, true, jiff::Timestamp::UNIX_EPOCH)],
+    ] {
+        let refused = composer
+            .prepare_data(head, purpose, &message(&id), sections)
+            .await;
+        assert!(matches!(refused, Err(CoreError::TurnRejected(_))));
+    }
+
+    // Prepared for another message, or the same section twice.
+    let transcript = Transcript::default();
+    for (composed, sections) in [
+        (ItemId::new(), vec![section()]),
+        (id.clone(), vec![section(), section()]),
+    ] {
+        let data = composer
+            .prepare_data(head, purpose, &message(&id), sections)
+            .await?;
+        let refused = composer
+            .compose_with_disclosure(
+                &transcript,
+                head,
+                purpose,
+                message(&composed),
+                CancelToken::new(),
+                PersonalTurnDisclosure {
+                    data: Some(data),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(refused, Err(CoreError::TurnRejected(_))));
+    }
+    assert_eq!(transcript.send_checks.load(Ordering::Acquire), 0);
+    assert!(
+        transcript
+            .rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
     Ok(())
 }

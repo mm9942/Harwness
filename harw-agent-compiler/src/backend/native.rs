@@ -89,26 +89,45 @@ pub fn package_name(binary: &str) -> String {
 /// as given, nothing records time or environment.
 #[must_use]
 pub fn native_crate(spec: &NativeSpec) -> NativeCrate {
-    let persona = Artifact::from_bytes(&spec.artifact)
+    let checks = Artifact::from_bytes(&spec.artifact)
         .ok()
         .and_then(|artifact| Bundle::from_artifact(&artifact).ok())
-        .is_some_and(|bundle| crate::artifact_out::requires_persona_ir(&bundle));
-    native_crate_with_persona(spec, persona)
+        .map(|bundle| IrChecks::of(&bundle))
+        .unwrap_or_default();
+    native_crate_with_checks(spec, checks)
 }
 
-fn native_crate_with_persona(spec: &NativeSpec, persona: bool) -> NativeCrate {
+/// The IR extensions the linked decoder must know, per bundle.
+#[derive(Debug, Clone, Copy, Default)]
+struct IrChecks {
+    persona: bool,
+    persona_fields: bool,
+    selection: bool,
+}
+
+impl IrChecks {
+    fn of(bundle: &Bundle) -> Self {
+        Self {
+            persona: crate::artifact_out::requires_persona_ir(bundle),
+            persona_fields: crate::artifact_out::requires_persona_fields_ir(bundle),
+            selection: crate::artifact_out::requires_selection_ir(bundle),
+        }
+    }
+}
+
+fn native_crate_with_checks(spec: &NativeSpec, checks: IrChecks) -> NativeCrate {
     let package = match spec.flavor {
         NativeFlavor::Runner => package_name(&spec.binary),
         NativeFlavor::Harw => spec.binary.clone(),
     };
     let (cargo_toml, main_rs) = match spec.flavor {
         NativeFlavor::Runner => (
-            runner_cargo_toml(spec, &package, persona),
-            runner_main_rs(spec, persona),
+            runner_cargo_toml(spec, &package, checks),
+            runner_main_rs(spec, checks),
         ),
         NativeFlavor::Harw => (
-            harw_cargo_toml(spec, &package, persona),
-            harw_main_rs(spec, persona),
+            harw_cargo_toml(spec, &package, checks),
+            harw_main_rs(spec, checks),
         ),
     };
     NativeCrate {
@@ -126,8 +145,8 @@ fn toml_path(path: &Path) -> String {
     toml::Value::String(path.display().to_string()).to_string()
 }
 
-fn runner_cargo_toml(spec: &NativeSpec, package: &str, persona: bool) -> String {
-    let persona_dependency = persona_dependency(spec, persona);
+fn runner_cargo_toml(spec: &NativeSpec, package: &str, checks: IrChecks) -> String {
+    let dsl_dependency = dsl_dependency(spec, checks);
     let runner_path = toml_path(&spec.harw_src.join("harw-agent-runner"));
     let artifact_path = toml_path(&spec.harw_src.join("harw-agent-artifact"));
     let msrv = native_transport_msrv(spec);
@@ -155,7 +174,7 @@ fn runner_cargo_toml(spec: &NativeSpec, package: &str, persona: bool) -> String 
          \n\
          [dependencies]\n\
          harw-agent-artifact = {{ path = {artifact_path} }}\n\
-         {persona_dependency}harw-agent-runner = {{ path = {runner_path}, default-features = false, features = [\n\
+         {dsl_dependency}harw-agent-runner = {{ path = {runner_path}, default-features = false, features = [\n\
          {features}\
          ] }}\n\
          \n\
@@ -172,9 +191,9 @@ fn runner_cargo_toml(spec: &NativeSpec, package: &str, persona: bool) -> String 
     )
 }
 
-fn runner_main_rs(spec: &NativeSpec, persona: bool) -> String {
+fn runner_main_rs(spec: &NativeSpec, checks: IrChecks) -> String {
     let verification = native_verification();
-    let persona_check = persona_source_check(persona);
+    let source_check = decoder_source_check(checks);
     format!(
         "//! `{binary}`: the agent {id} {version}, compiled by\n\
          //! `harw agent build --native` (harw {HARW_VERSION}).\n\
@@ -184,7 +203,7 @@ fn runner_main_rs(spec: &NativeSpec, persona: bool) -> String {
          \n\
          #![forbid(unsafe_code)]\n\
          \n\
-         {persona_check}fn main() -> std::process::ExitCode {{\n\
+         {source_check}fn main() -> std::process::ExitCode {{\n\
          {verification}\
          \x20   harw_agent_runner::run_embedded(include_bytes!(\"../{NATIVE_ARTIFACT_FILE}\"))\n\
          }}\n",
@@ -194,8 +213,8 @@ fn runner_main_rs(spec: &NativeSpec, persona: bool) -> String {
     )
 }
 
-fn harw_cargo_toml(spec: &NativeSpec, package: &str, persona: bool) -> String {
-    let persona_dependency = persona_dependency(spec, persona);
+fn harw_cargo_toml(spec: &NativeSpec, package: &str, checks: IrChecks) -> String {
+    let dsl_dependency = dsl_dependency(spec, checks);
     let cli_path = toml_path(&spec.harw_src.join("harw-cli"));
     let artifact_path = toml_path(&spec.harw_src.join("harw-agent-artifact"));
     let msrv = native_transport_msrv(spec);
@@ -222,7 +241,7 @@ fn harw_cargo_toml(spec: &NativeSpec, package: &str, persona: bool) -> String {
          \n\
          [dependencies]\n\
          harw-agent-artifact = {{ path = {artifact_path} }}\n\
-         {persona_dependency}# harw-cli with its default features: a normal harw.\n\
+         {dsl_dependency}# harw-cli with its default features: a normal harw.\n\
          harw-cli = {{ path = {cli_path}{transport_feature} }}\n\
          \n\
          [profile.release]\n\
@@ -245,9 +264,9 @@ fn native_transport_msrv(spec: &NativeSpec) -> &'static str {
     }
 }
 
-fn harw_main_rs(spec: &NativeSpec, persona: bool) -> String {
+fn harw_main_rs(spec: &NativeSpec, checks: IrChecks) -> String {
     let verification = native_verification();
-    let persona_check = persona_source_check(persona);
+    let source_check = decoder_source_check(checks);
     format!(
         "//! `{binary}`: a personalized harw (harw {HARW_VERSION}) with the\n\
          //! user-interface agent {id} {version} as its fixed root, compiled by\n\
@@ -259,7 +278,7 @@ fn harw_main_rs(spec: &NativeSpec, persona: bool) -> String {
          \n\
          #![forbid(unsafe_code)]\n\
          \n\
-         {persona_check}fn main() -> std::process::ExitCode {{\n\
+         {source_check}fn main() -> std::process::ExitCode {{\n\
          {verification}\
          \x20   harw_cli::run_with_embedded_uia(\n\
          \x20       include_bytes!(\"../{NATIVE_ARTIFACT_FILE}\"),\n\
@@ -273,8 +292,8 @@ fn harw_main_rs(spec: &NativeSpec, persona: bool) -> String {
     )
 }
 
-fn persona_dependency(spec: &NativeSpec, persona: bool) -> String {
-    if persona {
+fn dsl_dependency(spec: &NativeSpec, checks: IrChecks) -> String {
+    if checks.persona || checks.selection {
         let path = toml_path(&spec.harw_src.join("harw-agent-dsl"));
         format!("harw-agent-dsl = {{ path = {path} }}\n")
     } else {
@@ -283,13 +302,24 @@ fn persona_dependency(spec: &NativeSpec, persona: bool) -> String {
 }
 
 // A supplied older --harw-src can have the same version string while lacking
-// the Persona decoder. Bind code generation to the decoder's actual API.
-fn persona_source_check(persona: bool) -> &'static str {
-    if persona {
-        "const _: &str = harw_agent_dsl::ir_v2::PERSONA_IR_CAPABILITY;\n\n"
-    } else {
-        ""
+// the Persona decoder, its later fields or the selection fields. Bind code
+// generation to the decoder's actual API: such a checkout fails to build at the
+// constant. The later Persona fields imply `checks.persona`.
+fn decoder_source_check(checks: IrChecks) -> String {
+    let mut source = String::new();
+    if checks.persona {
+        source.push_str("const _: &str = harw_agent_dsl::ir_v2::PERSONA_IR_CAPABILITY;\n");
     }
+    if checks.persona_fields {
+        source.push_str("const _: &str = harw_agent_dsl::ir_v2::PERSONA_FIELDS_IR_CAPABILITY;\n");
+    }
+    if checks.selection {
+        source.push_str("const _: &str = harw_agent_dsl::ir_v2::SELECTION_IR_CAPABILITY;\n");
+    }
+    if !source.is_empty() {
+        source.push('\n');
+    }
+    source
 }
 
 fn native_verification() -> String {
@@ -496,8 +526,8 @@ impl NativeBackend<'_> {
         let cache = self.env.build_cache_dir();
         let crate_dir = cache.join(&key);
         let bundle = Bundle::from_artifact(artifact).map_err(CompileError::Bundle)?;
-        let persona = crate::artifact_out::requires_persona_ir(&bundle);
-        let generated = native_crate_with_persona(
+        let checks = IrChecks::of(&bundle);
+        let generated = native_crate_with_checks(
             &NativeSpec {
                 flavor,
                 home_name: home_name.map(str::to_owned),
@@ -509,7 +539,7 @@ impl NativeBackend<'_> {
                 transport: bundle.header.transport.map(|manifest| manifest.profile),
                 artifact: artifact.to_bytes(),
             },
-            persona,
+            checks,
         );
         progress(&format!(
             "generating {} in {}",
@@ -698,6 +728,67 @@ mod tests {
         assert!(main_rs.contains("harw_cli::run_with_embedded_uia"));
         assert!(!cargo_toml.contains("harw-agent-runner"));
         assert!(toml::from_str::<toml::Table>(&cargo_toml).is_ok());
+    }
+
+    /// `Cargo.toml` and `src/main.rs` for a bundle whose root has this IR.
+    fn generated(
+        flavor: NativeFlavor,
+        ir: serde_json::Value,
+    ) -> Result<(String, String), Box<dyn std::error::Error>> {
+        let mut input = spec();
+        input.flavor = flavor;
+        input.artifact = harw_agent_artifact::BundleBuilder::new(harw_agent_artifact::AgentInput {
+            id: "test.agent.demo@1".to_owned(),
+            name: "demo".to_owned(),
+            ir,
+            files: Vec::new(),
+            children: Vec::new(),
+        })
+        .build()?
+        .to_bytes();
+        let generated = native_crate(&input);
+        let cargo_toml = generated.text("Cargo.toml").ok_or("Cargo.toml")?;
+        let main_rs = generated.text("src/main.rs").ok_or("src/main.rs")?;
+        Ok((cargo_toml, main_rs))
+    }
+
+    #[test]
+    fn test_native_codegen_binds_the_decoder_to_the_fields_in_use()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const PERSONA: &str = "const _: &str = harw_agent_dsl::ir_v2::PERSONA_IR_CAPABILITY;\n";
+        const FIELDS: &str =
+            "const _: &str = harw_agent_dsl::ir_v2::PERSONA_FIELDS_IR_CAPABILITY;\n";
+        const SELECTION: &str = "const _: &str = harw_agent_dsl::ir_v2::SELECTION_IR_CAPABILITY;\n";
+        let persona = serde_json::json!({"persona": {"identity": {}}});
+        let selection = serde_json::json!({"spawn": {"pass_on_tools": ["shell.exec"]}});
+        let both = serde_json::json!({"persona": {"identity": {}}, "selection": {}});
+        let languages = serde_json::json!({"persona": {"by_language": {"de": {}}}});
+        let all = serde_json::json!({"persona": {"by_language": {"de": {}}}, "selection": {}});
+        for flavor in [NativeFlavor::Runner, NativeFlavor::Harw] {
+            for (ir, checks) in [
+                (&persona, PERSONA.to_owned()),
+                (&selection, SELECTION.to_owned()),
+                (&both, format!("{PERSONA}{SELECTION}")),
+                (&languages, format!("{PERSONA}{FIELDS}")),
+                (&all, format!("{PERSONA}{FIELDS}{SELECTION}")),
+            ] {
+                let (cargo_toml, main_rs) = generated(flavor, ir.clone())?;
+                let manifest: toml::Table = toml::from_str(&cargo_toml)?;
+                assert!(
+                    manifest["dependencies"].get("harw-agent-dsl").is_some(),
+                    "{cargo_toml}"
+                );
+                assert_eq!(cargo_toml.matches("harw-agent-dsl = ").count(), 1);
+                assert!(
+                    main_rs.contains(&format!("#![forbid(unsafe_code)]\n\n{checks}\nfn main()")),
+                    "{main_rs}"
+                );
+            }
+            let (cargo_toml, main_rs) = generated(flavor, serde_json::json!({"name": "demo"}))?;
+            assert!(!cargo_toml.contains("harw-agent-dsl"), "{cargo_toml}");
+            assert!(!main_rs.contains("IR_CAPABILITY"), "{main_rs}");
+        }
+        Ok(())
     }
 
     #[test]

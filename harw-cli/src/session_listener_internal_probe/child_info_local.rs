@@ -13,12 +13,16 @@ use std::{
     },
 };
 
+use harw_config::infrastructure_toml::InfrastructureSection;
 use harw_node_listener::internal_probe::{ChildInfoAttemptRegistration, InternalProbeIntake};
-use harw_protocol::e2ee::{child_info::SealedChildInfo, credential::MESSAGE_PUBLIC_KEY_BYTES};
+use harw_protocol::e2ee::{
+    child_info::SealedChildInfo,
+    credential::{EndpointKeyReference, MESSAGE_PUBLIC_KEY_BYTES},
+};
 use harw_session_driver::HarwCoreRuntime;
 use harw_session_host::SessionHost;
 use harw_session_remote::endpoint_credentials::{
-    ChildInfoTranscriptReference, SealedMessageSigner, SealedRecipientKey,
+    ChildInfoTranscriptReference, EndpointUse, SealedMessageSigner, SealedRecipientKey,
 };
 use harw_session_store::JobStore;
 use harw_types::{ContentDigest, WorkId};
@@ -60,6 +64,13 @@ struct Settings {
     /// Restrict this direct registration to receipts for one exact sealed wire.
     #[serde(default)]
     receipt_only: Option<ContentDigest>,
+    /// One exact AuthHub key that replaces `recipient-signing.seed`. Sealed
+    /// route only. The decryption key stays in `recipient-encryption.seed`.
+    #[serde(default)]
+    signing_key: Option<EndpointKeyReference>,
+    /// AuthHub access for `signing_key` and nothing else.
+    #[serde(default)]
+    infrastructure: Option<InfrastructureSection>,
     #[cfg(feature = "onion-child-info-broker")]
     #[serde(default)]
     broker: Option<BrokerSettings>,
@@ -79,6 +90,17 @@ impl Settings {
         }
         if settings.receipt_only.is_some() && settings.channels.is_some() {
             return Err("Internal attempt channels cannot extend receipt-only access".into());
+        }
+        if settings.signing_key.is_some() != settings.infrastructure.is_some()
+            || settings
+                .infrastructure
+                .as_ref()
+                .is_some_and(|section| section.auth_socket.is_none())
+        {
+            return Err("ChildInfo signing_key requires its own AuthHub socket".into());
+        }
+        if settings.signing_key.is_some() && settings.channels.is_some() {
+            return Err("Internal attempt channels require a signing seed file".into());
         }
         #[cfg(feature = "onion-child-info-broker")]
         if (settings.receipt_only.is_some() || settings.channels.is_some())
@@ -383,9 +405,36 @@ fn prepare_grant(
         read_pin(&directory.join("sender.credential"), 8192)?;
     let (recipient_credential_pin, recipient_credential) =
         read_pin(&directory.join("recipient.credential"), 8192)?;
-    let (signer_pin, signer_seed) = read_pin(&directory.join("recipient-signing.seed"), 32)?;
-
     let grant = settings.grant;
+    let signer_path = directory.join("recipient-signing.seed");
+    let (signer_pin, signer) = match (&settings.signing_key, &settings.infrastructure) {
+        (None, _) => {
+            let (pin, seed) = read_pin(&signer_path, 32)?;
+            let signer = SealedMessageSigner::from_seed(
+                grant.recipient.signing_version,
+                seed.as_slice()
+                    .try_into()
+                    .map_err(|_| "invalid ChildInfo signer seed")?,
+            )
+            .map_err(|_| "ChildInfo signer unavailable")?;
+            (Some(pin), signer)
+        }
+        (Some(reference), Some(infrastructure)) => {
+            // Two possible sources of one key would leave its custody unclear.
+            if !std::fs::symlink_metadata(&signer_path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err("ChildInfo signing_key excludes a signing seed file".into());
+            }
+            let signer = crate::admin::endpoint_credentials::service_signer(
+                reference,
+                grant.recipient.signing_version,
+                infrastructure,
+            )?;
+            (None, signer)
+        }
+        (Some(_), None) => return Err("ChildInfo signer unavailable".into()),
+    };
     #[cfg(feature = "onion-child-info-broker")]
     let (broker, broker_pin) = match settings.broker {
         Some(settings) => {
@@ -401,14 +450,7 @@ fn prepare_grant(
             .map_err(|_| "invalid ChildInfo issuer key")?,
         sender_credential: sender_credential.to_vec(),
         recipient_credential: recipient_credential.to_vec(),
-        signer: SealedMessageSigner::from_seed(
-            grant.recipient.signing_version,
-            signer_seed
-                .as_slice()
-                .try_into()
-                .map_err(|_| "invalid ChildInfo signer seed")?,
-        )
-        .map_err(|_| "ChildInfo signer unavailable")?,
+        signer,
     };
 
     let work_id =
@@ -430,6 +472,14 @@ fn prepare_grant(
         })
         .transpose()?;
     let jobs = JobStore::new(&settings.job_root);
+    let mut pins = vec![
+        config_pin,
+        sender_pin,
+        issuer_pin,
+        sender_credential_pin,
+        recipient_credential_pin,
+    ];
+    pins.extend(signer_pin);
     let mut owner = AttemptOwner {
         endpoint_approval: None,
         channels,
@@ -440,14 +490,7 @@ fn prepare_grant(
         jobs,
         commitment: settings.lease_commitment,
         settings_pin,
-        pins: vec![
-            config_pin,
-            sender_pin,
-            issuer_pin,
-            sender_credential_pin,
-            recipient_credential_pin,
-            signer_pin,
-        ],
+        pins,
         #[cfg(feature = "onion-child-info-broker")]
         broker_pin,
         withdrawn: AtomicBool::new(false),
@@ -463,6 +506,21 @@ fn prepare_grant(
         .map(PreparedRegistration::Direct);
     }
     owner.endpoint_approval = Some(maintenance::pin_pair(path, &grant, &direct)?);
+    if settings.signing_key.is_some() {
+        let now = u64::try_from(jiff::Timestamp::now().as_millisecond())
+            .map_err(|_| "ChildInfo clock unavailable")?;
+        let (_, recipient) = child_info_recipient::credentials_for(
+            &grant,
+            &direct.issuer,
+            &direct.sender_credential,
+            &direct.recipient_credential,
+            now,
+            EndpointUse::SealedControl,
+        )?;
+        if !direct.signer.matches_credential(&recipient) {
+            return Err("ChildInfo signing_key differs from the recipient credential".into());
+        }
+    }
     let (recipient_pin, recipient_seed) =
         read_pin(&directory.join("recipient-encryption.seed"), 32)?;
     owner.pins.push(recipient_pin);
@@ -528,6 +586,8 @@ fn directory_identity(path: &Path) -> Result<(u64, u64), String> {
 
 #[cfg(test)]
 mod tests {
+    use harw_protocol::e2ee::credential::EndpointKeyPurpose;
+
     use super::{ContentDigest, Settings};
 
     fn settings(options: &str) -> Result<Settings, String> {
@@ -588,6 +648,40 @@ role = {{ kind = "owner" }}
             assert!(settings(&format!("receipt_only = {invalid}")).is_err());
         }
         assert!(settings(&format!(r#"receipt_only = "{:064}""#, 0)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_signing_key_needs_its_version_an_auth_socket_and_the_sealed_route() -> Result<(), String> {
+        let digest = ContentDigest::of(b"public key");
+        let key = |purpose: &str, version: &str| {
+            format!(
+                "signing_key = {{ purpose = \"{purpose}\", key = \"owner\", \
+                 {version} public_key = \"{digest}\" }}\n"
+            )
+        };
+        let signing = "sealed-message-signing";
+        let valid = key(signing, "version = 1,");
+        let hub = "infrastructure = { auth_socket = \"/run/hub.sock\" }\n";
+        let mounted = settings(&format!("{valid}{hub}"))?;
+        assert!(mounted.signing_key.is_some_and(|key| {
+            key.admits(
+                EndpointKeyPurpose::SealedMessageSigning,
+                std::num::NonZeroU32::MIN,
+            )
+        }));
+        assert!(settings("")?.signing_key.is_none());
+        for refused in [
+            valid.clone(),
+            hub.to_owned(),
+            format!("{valid}infrastructure = {{}}\n"),
+            format!("{valid}{hub}channels = \"/private/channels.toml\"\n"),
+            format!("{}{hub}", key(signing, "")),
+            format!("{}{hub}", key("node-identity", "version = 1,")),
+            format!("{valid}{hub}recipient_key = \"owner\"\n"),
+        ] {
+            assert!(settings(&refused).is_err(), "{refused}");
+        }
         Ok(())
     }
 

@@ -48,6 +48,8 @@ pub const HARW_PROFILE_ENV: &str = "HARW_PROFILE";
 pub const DEFAULT_PROFILE: &str = "default";
 /// Verzeichnisname des Root-Space unter `$HOME`.
 pub const HOME_DIR_NAME: &str = ".harw";
+/// Verzeichnisname der isolierten Projektteile (siehe [`project_parts_dir`]).
+pub(crate) const PROJECT_PARTS_DIR: &str = "project-parts";
 
 /// Löst den Root-Space-Pfad auf, ohne ihn anzulegen.
 ///
@@ -535,6 +537,21 @@ pub fn profile_dir(home: &Path, name: &str) -> HomeResult<PathBuf> {
         });
     }
     Ok(home.join("profiles").join(name))
+}
+
+/// Projekt-Registry `<home>/project-registry.v1` (siehe
+/// [`crate::project_registry`]). Home-weit, damit kein Profil eine
+/// Isolationsentscheidung übersieht.
+#[must_use]
+pub fn project_registry_path(home: &Path) -> PathBuf {
+    home.join("project-registry.v1")
+}
+
+/// Verzeichnis der isolierten Projektteile unterhalb von `base` (Profil- oder
+/// Assistenten-Instanz-Verzeichnis): `<base>/project-parts/<PartId>`.
+#[must_use]
+pub fn project_parts_dir(base: &Path) -> PathBuf {
+    base.join(PROJECT_PARTS_DIR)
 }
 
 /// Wissensspeicher eines Profils (`<profile_dir>/knowledge`).

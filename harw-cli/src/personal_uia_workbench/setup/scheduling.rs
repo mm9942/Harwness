@@ -43,7 +43,7 @@ impl AssistantSchedulingProvider for Fleet {
     }
 }
 
-fn busy(entry: &Entry) -> bool {
+pub(super) fn busy(entry: &Entry) -> bool {
     entry.reservation.is_some()
         || entry
             .runs
@@ -138,6 +138,8 @@ fn stage(
                 due_at: *due_at,
                 timezone: time_zone.clone(),
                 expires_at: *end,
+                recurrence: None,
+                quiet_hours: None,
             };
             let approval =
                 standing_approval(scope, binding, &plan).map_err(|_| RejectedChange::Protected)?;

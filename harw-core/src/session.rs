@@ -239,6 +239,13 @@ pub struct AgentSession {
     /// freigeben, als die Basis trug (ein `forbidden` aus der Agent-Definition
     /// bleibt in jedem Modus verboten).
     base_activation: SessionActivation,
+    /// Werkzeuge, die diese Session an Kinder weitergeben darf, ohne sie
+    /// selbst aufzurufen (`[delegation] pass_on_tools`), geschnitten wie die
+    /// Basis. Sie stehen nie in [`Self::activation`] oder
+    /// [`Self::base_activation`], nur in der weitergebbaren Menge
+    /// ([`Self::delegable`]). Nicht persistiert: nach einem Neustart entsteht
+    /// der Wert aus der bestätigten Definition und der aktuellen Wurzel neu.
+    pass_on_tools: BTreeSet<String>,
     /// Basis-Sandbox: die Autorität, mit der der Spawn-Kontext angehängt
     /// wurde, vor jedem Modus-Schnitt. Dieselbe Rolle wie `base_activation`,
     /// eine Achse tiefer.
@@ -568,8 +575,9 @@ pub struct SessionHydration {
 // nach `SessionActivation`. Gemeinsam genutzt von `AgentSession::apply_mode`
 // (Schnitt mit der Basis wird zur aktuellen Aktivierung) und
 // `AgentSession::mode_ceiling` (derselbe Schnitt, ohne ihn zu speichern),
-// damit beide exakt dieselbe Modus-Seite sehen.
-fn mode_activation(mode: InteractionMode) -> SessionActivation {
+// damit beide exakt dieselbe Modus-Seite sehen. Der Kind-Controller prüft
+// damit die nötigen Werkzeuge eines Ziels gegen den Live-Modus.
+pub(crate) fn mode_activation(mode: InteractionMode) -> SessionActivation {
     let mut activation = SessionActivation::new(mode.tool_profile());
     if let Some(names) = mode.allowed_tools() {
         for name in names {
@@ -577,6 +585,20 @@ fn mode_activation(mode: InteractionMode) -> SessionActivation {
         }
     }
     activation
+}
+
+/// Die weitergebbare Menge: `activation` samt den Werkzeugen `pass_on`, die
+/// ihr Inhaber nur weitergeben darf. Für Schnitte an Kindern, nie als
+/// Aktivierung des Inhabers selbst.
+pub(crate) fn with_pass_on_tools<'a>(
+    activation: &SessionActivation,
+    pass_on: impl IntoIterator<Item = &'a String>,
+) -> SessionActivation {
+    let mut delegable = activation.clone();
+    for name in pass_on {
+        delegable.enable_tool(ToolName::new(name.as_str()));
+    }
+    delegable
 }
 
 impl AgentSession {
@@ -625,6 +647,7 @@ impl AgentSession {
             turn_event_tx: None,
             activation: SessionActivation::default(),
             base_activation: SessionActivation::default(),
+            pass_on_tools: BTreeSet::new(),
             base_sandbox: None,
             total_usage: TokenUsage::default(),
             mode: InteractionMode::default(),
@@ -673,6 +696,10 @@ impl AgentSession {
     /// anschließende `apply_mode`-Aufruf hält die Reihenfolge der
     /// Builder-Aufrufe egal; im Default-Modus [`InteractionMode::Chat`] ist
     /// der Schnitt die Identität.
+    ///
+    /// `[delegation] pass_on_tools` wird getrennt davon übernommen
+    /// ([`Self::delegable`]) und öffnet der Session selbst kein Werkzeug. Eine
+    /// UIA gibt nur weiter, was sie selbst hält; bei ihr bleibt die Liste leer.
     #[must_use]
     pub fn with_executable_agent_ir(mut self, executable: &ExecutableAgentIr) -> Self {
         let mut activation = SessionActivation::new(ToolProfile::Minimal);
@@ -690,6 +717,16 @@ impl AgentSession {
         }
 
         self.base_activation = activation;
+        self.pass_on_tools = if executable.role() == AgentRoleId::UserInterface {
+            BTreeSet::new()
+        } else {
+            executable
+                .spawn_contract()
+                .pass_on_tools()
+                .iter()
+                .cloned()
+                .collect()
+        };
         self.executable_snapshot_id = Some(executable.snapshot_id());
         self.apply_mode();
         self
@@ -1446,6 +1483,52 @@ impl AgentSession {
         let old_window = resolve(self.active_model.as_ref().map(ModelId::as_str));
         self.active_model = model;
         let window = resolve(self.active_model.as_ref().map(ModelId::as_str));
+        self.rescale_window(window, Some(old_window), reserve);
+    }
+
+    /// Übernimmt die vom Provider gemeldeten Grenzen des Modells, das diese
+    /// Session tatsächlich anspricht
+    /// ([`crate::model::ModelProvider::active_model_limits`]).
+    ///
+    /// # Beschreibung
+    /// Skaliert wie [`Self::set_active_model`] Policy, Ausgabereserve und
+    /// `max_history_bytes` (außer bei konfiguriertem Override) und merkt bei
+    /// einem kleineren Fenster eine Verdichtung vor. Ein Fenster von 0 gilt
+    /// als unbekannt und ändert nichts; gleiche Werte ebenso. Ohne Policy
+    /// wird keine angelegt. Aktives Modell und Werkzeugfläche bleiben
+    /// unberührt.
+    pub fn apply_model_limits(&mut self, limits: crate::model::ActiveModelLimits) {
+        let window = limits.window_tokens;
+        if window == 0 {
+            return;
+        }
+        let reserve = crate::context_budget::output_reserve_tokens(
+            window,
+            None,
+            limits.max_output_tokens,
+            limits.thinking,
+        );
+        if self.max_output_tokens == Some(reserve)
+            && self.auto_compact.is_some_and(|policy| {
+                policy.context_window_tokens() == window
+                    && policy.output_reserve_tokens() == reserve
+            })
+        {
+            return;
+        }
+        let old_window = self
+            .auto_compact
+            .map(|policy| policy.context_window_tokens())
+            .filter(|old| *old > 0);
+        self.max_output_tokens = Some(reserve);
+        self.rescale_window(window, old_window, Some(reserve));
+    }
+
+    /// Leitet Policy und History-Budget aus einem neuen Fenster ab — der
+    /// gemeinsame Teil von [`Self::set_active_model`] und
+    /// [`Self::apply_model_limits`]. `old_window = None`: kein Vergleich,
+    /// also keine vorgemerkte Verdichtung.
+    fn rescale_window(&mut self, window: u64, old_window: Option<u64>, reserve: Option<u64>) {
         if let Some(policy) = self.auto_compact {
             let policy = policy.rescaled(window);
             self.auto_compact = Some(match reserve {
@@ -1460,7 +1543,7 @@ impl AgentSession {
                 history.max(ContextBudget::conservative().max_history_bytes)
             }
         };
-        if window < old_window {
+        if old_window.is_some_and(|old| window < old) {
             self.pending_compaction = true;
         }
     }
@@ -1657,7 +1740,7 @@ impl AgentSession {
     /// aktuellen [`InteractionMode`] (Profil + Positivliste, siehe
     /// [`InteractionMode::tool_profile`] und [`InteractionMode::allowed_tools`])
     /// — dieselbe Modus-Seite, die `apply_mode` auch in [`Self::activation`]
-    /// einsetzt (beide nutzen dieselbe private `mode_activation`-Hilfsfunktion).
+    /// einsetzt (beide nutzen dieselbe `mode_activation`-Hilfsfunktion).
     /// Unmittelbar nach [`Self::set_mode`] liefern [`Self::activation`] und
     /// dieser Wert deshalb für jedes Werkzeug dasselbe Ergebnis. Ein
     /// Laufzeit-Toggle wie `/tools on <name>` oder `/tools profile <p>` darf
@@ -1678,9 +1761,47 @@ impl AgentSession {
         self.base_activation.intersect(&mode_activation(self.mode))
     }
 
+    /// Die Werkzeuge, die diese Session nur weitergeben darf
+    /// (`[delegation] pass_on_tools`), bereits mit der weitergebbaren Menge
+    /// ihres Elternteils geschnitten.
+    pub(crate) fn pass_on_tools(&self) -> &BTreeSet<String> {
+        &self.pass_on_tools
+    }
+
+    /// Die weitergebbare Menge ohne Modus-Schnitt: [`Self::base_activation`]
+    /// samt [`Self::pass_on_tools`].
+    pub(crate) fn delegable_base(&self) -> SessionActivation {
+        with_pass_on_tools(&self.base_activation, &self.pass_on_tools)
+    }
+
+    /// Die weitergebbare Menge im aktuellen Modus: [`Self::activation`] samt
+    /// den [`Self::pass_on_tools`], die der Modus zulässt.
+    ///
+    /// Ein zur Laufzeit abgeschaltetes Werkzeug (`/tools off`) wird nicht
+    /// weitergegeben, auch wenn es in der Liste steht.
+    pub(crate) fn delegable(&self) -> SessionActivation {
+        let mode = mode_activation(self.mode);
+        with_pass_on_tools(
+            &self.activation,
+            self.pass_on_tools.iter().filter(|name| {
+                let name = ToolName::new(name.as_str());
+                let switched_off = if self.base_activation.is_tool_enabled(&name) {
+                    !self.activation.is_tool_enabled(&name)
+                } else {
+                    self.activation.explicitly_denies_tool(&name)
+                        && !self.base_activation.explicitly_denies_tool(&name)
+                };
+                mode.is_tool_enabled(&name) && !switched_off
+            }),
+        )
+    }
+
     /// Verengt die Basis dauerhaft auf den Schnitt mit `ceiling`.
     ///
     /// # Beschreibung
+    /// Dieselbe Decke schneidet auch die Werkzeuge, die diese Session nur
+    /// weitergeben darf ([`Self::delegable`]).
+    ///
     /// Für Autoritätsgrenzen, die *jeden* späteren Modus-Wechsel überleben
     /// müssen — etwa den Schnitt einer Kind-Sitzung mit der Aktivierung ihres
     /// Elternteils (`ManagedAgentSpawner::admit`, Befund F-017/E1). Ein
@@ -1706,6 +1827,8 @@ impl AgentSession {
     /// kein Event — der Aufrufer entscheidet, ob ein Wechsel sichtbar wird.
     pub fn narrow_base_activation(&mut self, ceiling: &SessionActivation) {
         self.base_activation = self.base_activation.intersect(ceiling);
+        self.pass_on_tools
+            .retain(|name| ceiling.is_tool_enabled(&ToolName::new(name.as_str())));
         self.apply_mode();
     }
 
@@ -1949,6 +2072,12 @@ impl AgentSession {
     pub fn with_default_turn_limits(mut self, limits: crate::turn_loop::TurnLimits) -> Self {
         self.default_turn_limits = Some(limits);
         self
+    }
+
+    /// Nicht-konsumierende Variante von [`Self::with_default_turn_limits`].
+    /// `None` entfernt die Vorgabe; ein laufender Turn behält seine Grenzen.
+    pub fn set_default_turn_limits(&mut self, limits: Option<crate::turn_loop::TurnLimits>) {
+        self.default_turn_limits = limits;
     }
 
     /// Die Vorgabe-Grenzen dieser Session, falls gesetzt.
@@ -2544,17 +2673,23 @@ mod tests {
             .map(|name| format!("\"{name}\""))
             .collect::<Vec<_>>()
             .join(", ");
+        agent_ir(
+            "worker",
+            &format!("[tools]\nadmitted = [{admitted}]\nforbidden = [{forbidden}]"),
+        )
+    }
+
+    /// Lowert eine Test-Agent-IR der Organisationsrolle `role`.
+    fn agent_ir(role: &str, sections: &str) -> TestResult<ExecutableAgentIr> {
         let raw = parse_toml(&format!(
             r#"
 schema = "harwness.agent/v1"
 id = "harwness.agent.session-policy-test@1"
 version = "1.0.0"
-role = "worker"
+role = "{role}"
 specialization = "session-policy-test"
 
-[tools]
-admitted = [{admitted}]
-forbidden = [{forbidden}]
+{sections}
 "#
         ))
         .map_err(ctx("test agent definition must parse"))?;
@@ -2588,6 +2723,113 @@ forbidden = [{forbidden}]
         );
 
         assert_eq!(session.id(), &session_id);
+    }
+
+    /// Ein Orchestrator, der `fs.read` hält und `fs.write` nur weitergibt.
+    fn pass_on_session() -> TestResult<AgentSession> {
+        let ir = agent_ir(
+            "root-orchestrator",
+            r#"
+[tools]
+admitted = ["fs.read"]
+forbidden = ["fs.write"]
+
+[delegation]
+pass_on_tools = ["fs.write"]
+"#,
+        )?;
+        Ok(test_session().with_executable_agent_ir(&ir))
+    }
+
+    #[test]
+    fn a_pass_on_tool_is_delegable_but_never_the_sessions_own() -> TestResult {
+        let session = pass_on_session()?;
+        let write = ToolName::new("fs.write");
+
+        // `forbidden` und `pass_on_tools` zugleich: selbst nie, weitergeben ja.
+        assert!(!session.activation().is_tool_enabled(&write));
+        assert!(!session.base_activation().is_tool_enabled(&write));
+        assert!(session.activation().explicitly_denies_tool(&write));
+        for delegable in [session.delegable(), session.delegable_base()] {
+            assert!(delegable.is_tool_enabled(&write));
+            assert!(delegable.is_tool_enabled(&ToolName::new("fs.read")));
+            assert!(!delegable.is_tool_enabled(&ToolName::new("shell.exec")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_delegable_set_follows_a_mode_switch_and_returns() -> TestResult {
+        let mut session = pass_on_session()?;
+        let write = ToolName::new("fs.write");
+
+        session.set_mode(InteractionMode::Plan);
+        assert!(!session.delegable().is_tool_enabled(&write));
+        assert!(
+            session.delegable_base().is_tool_enabled(&write),
+            "die Basis kennt keinen Modus"
+        );
+
+        session.set_mode(InteractionMode::Work);
+        assert!(session.delegable().is_tool_enabled(&write));
+        assert!(!session.activation().is_tool_enabled(&write));
+        Ok(())
+    }
+
+    #[test]
+    fn narrowing_the_base_also_cuts_the_pass_on_tools() -> TestResult {
+        let mut session = pass_on_session()?;
+        let write = ToolName::new("fs.write");
+        let mut ceiling = SessionActivation::default();
+        ceiling.disable_tool(write.clone());
+
+        session.narrow_base_activation(&ceiling);
+
+        assert!(session.pass_on_tools().is_empty());
+        assert!(!session.delegable().is_tool_enabled(&write));
+        assert!(!session.delegable_base().is_tool_enabled(&write));
+        Ok(())
+    }
+
+    #[test]
+    fn a_tool_switched_off_at_runtime_is_not_passed_on() -> TestResult {
+        let ir = agent_ir(
+            "root-orchestrator",
+            r#"
+[tools]
+admitted = ["fs.write"]
+
+[delegation]
+pass_on_tools = ["fs.write", "shell.exec"]
+"#,
+        )?;
+        let mut session = test_session().with_executable_agent_ir(&ir);
+        for name in ["fs.write", "shell.exec"] {
+            let tool = ToolName::new(name);
+            assert!(session.delegable().is_tool_enabled(&tool), "{name}");
+            session.activation_mut().disable_tool(tool.clone());
+            assert!(!session.delegable().is_tool_enabled(&tool), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_user_interface_passes_on_only_what_it_holds() -> TestResult {
+        let ir = agent_ir(
+            "user-interface",
+            r#"
+[tools]
+admitted = ["fs.read"]
+
+[delegation]
+pass_on_tools = ["fs.write"]
+"#,
+        )?;
+        let session = test_session().with_executable_agent_ir(&ir);
+
+        assert!(session.pass_on_tools().is_empty());
+        assert_eq!(&session.delegable(), session.activation());
+        Ok(())
     }
 
     #[test]
@@ -2818,6 +3060,114 @@ forbidden = [{forbidden}]
         session.set_active_model(Some(ModelId::from("small")));
         assert_eq!(session.context_budget().max_history_bytes, before);
         assert!(!session.pending_compaction());
+    }
+
+    fn model_limits(window_tokens: u64) -> crate::model::ActiveModelLimits {
+        crate::model::ActiveModelLimits {
+            window_tokens,
+            max_output_tokens: None,
+            thinking: false,
+        }
+    }
+
+    fn policy_session(window_tokens: u64) -> AgentSession {
+        test_session().with_auto_compact(Some(
+            crate::auto_compact::AutoCompactPolicy::for_context_window(window_tokens),
+        ))
+    }
+
+    fn policy_window_and_reserve(session: &AgentSession) -> Option<(u64, u64)> {
+        session.auto_compact().map(|policy| {
+            (
+                policy.context_window_tokens(),
+                policy.output_reserve_tokens(),
+            )
+        })
+    }
+
+    #[test]
+    fn test_apply_model_limits_follows_a_larger_and_a_smaller_window() {
+        let mut session = policy_session(200_000).with_active_model(Some(ModelId::from("chat")));
+
+        session.apply_model_limits(model_limits(1_000_000));
+        assert_eq!(
+            policy_window_and_reserve(&session),
+            Some((1_000_000, 16_384))
+        );
+        assert_eq!(session.max_output_tokens(), Some(16_384));
+        assert_eq!(session.context_budget().max_history_bytes, 3_000_000);
+        assert!(!session.pending_compaction(), "größeres Fenster: kein Flag");
+
+        session.apply_model_limits(model_limits(16_384));
+        // 15 % von 16 384.
+        assert_eq!(policy_window_and_reserve(&session), Some((16_384, 2_457)));
+        assert_eq!(session.max_output_tokens(), Some(2_457));
+        assert_eq!(
+            session.context_budget().max_history_bytes,
+            ContextBudget::conservative().max_history_bytes
+        );
+        assert!(session.pending_compaction(), "kleineres Fenster: Flag");
+        assert_eq!(session.active_model(), Some(&ModelId::from("chat")));
+    }
+
+    #[test]
+    fn test_apply_model_limits_ignores_equal_and_unknown_windows() {
+        let mut session = policy_session(200_000);
+        session.apply_model_limits(model_limits(16_384));
+        session.set_pending_compaction(false);
+        session.context_budget.max_history_bytes = 77;
+
+        session.apply_model_limits(model_limits(16_384));
+        assert_eq!(session.context_budget().max_history_bytes, 77);
+        session.apply_model_limits(model_limits(0));
+        assert_eq!(session.context_budget().max_history_bytes, 77);
+        assert_eq!(policy_window_and_reserve(&session), Some((16_384, 2_457)));
+        assert!(!session.pending_compaction());
+    }
+
+    #[test]
+    fn test_apply_model_limits_keeps_configured_history_and_user_threshold() {
+        let mut session = test_session()
+            .with_auto_compact(Some(
+                crate::auto_compact::AutoCompactPolicy::for_context_window(200_000)
+                    .with_user_threshold_percent(Some(40)),
+            ))
+            .with_configured_max_history_bytes(Some(123_456));
+        session.apply_model_limits(model_limits(16_384));
+        assert_eq!(session.context_budget().max_history_bytes, 123_456);
+        assert_eq!(
+            session
+                .auto_compact()
+                .and_then(crate::auto_compact::AutoCompactPolicy::user_threshold_percent),
+            Some(40)
+        );
+    }
+
+    #[test]
+    fn test_apply_model_limits_creates_no_policy() {
+        let mut session = test_session();
+        session.apply_model_limits(model_limits(16_384));
+        assert!(session.auto_compact().is_none());
+        assert_eq!(session.max_output_tokens(), Some(2_457));
+        assert!(!session.pending_compaction());
+    }
+
+    #[test]
+    fn test_set_default_turn_limits_replaces_and_clears() {
+        let mut session = test_session();
+        let limits = crate::turn_loop::TurnLimits {
+            max_model_rounds: 3,
+            ..crate::turn_loop::TurnLimits::unlimited()
+        };
+        session.set_default_turn_limits(Some(limits));
+        assert_eq!(
+            session
+                .default_turn_limits()
+                .map(|limits| limits.max_model_rounds),
+            Some(3)
+        );
+        session.set_default_turn_limits(None);
+        assert!(session.default_turn_limits().is_none());
     }
 
     #[test]

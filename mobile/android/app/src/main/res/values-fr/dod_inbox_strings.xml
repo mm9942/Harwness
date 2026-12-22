@@ -11,6 +11,10 @@
     <string name="dod_inbox_filter_unconfirmed">Non confirmées</string>
     <string name="dod_inbox_filter_answered">Réponses reçues</string>
     <string name="dod_inbox_no_matches">Aucun résultat sur cette page.</string>
+    <string name="dod_findings_severity_other">Autre</string>
+    <string name="dod_findings_filter_shown">Entrées chargées affichées : %1$d sur %2$d.</string>
+    <string name="dod_findings_filter_hides">Le filtre masque toutes les entrées chargées (%1$d). La recherche porte uniquement sur les entrées chargées. D’autres pages peuvent contenir des constats correspondants.</string>
+    <string name="dod_findings_filter_reset">Réinitialiser la recherche et la gravité</string>
     <string name="dod_answer_allow">Autoriser ce cas</string>
     <string name="dod_answer_low">Traiter comme mineur</string>
     <string name="dod_answer_normal">Appliquer le triage habituel</string>

@@ -192,6 +192,7 @@ fn resolve_root(context: &ToolExecutionContext, root: Option<&str>) -> DepsToolR
                    liefert die kompakte Ebenenprojektion 'Ebene N: crate-a, crate-b'. 'root' \
                    ist optional und relativ zum Workspace-Root; Pfade außerhalb des Workspace \
                    werden abgelehnt. Nur lesend.",
+    model_description = "Returns the workspace's own Cargo dependency graph in leaf-first levels, as JSON (default) or text. Optional root must stay inside the workspace. Read-only.",
     permission = "read_workspace",
     parallel_safe
 )]

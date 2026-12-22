@@ -42,11 +42,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
@@ -64,15 +66,9 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import java.text.Normalizer
+import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.MobileProject
 import uniffi.harw_mobile_ffi.UiaProfile
-
-internal const val NoProjectsSupportText =
-    "Dieser Host kennt keine Projekte. Die Session bleibt ohne Projekt, der Titel wird aus der Nachricht abgeleitet."
-
-internal const val ServerCreatesNoProjectsText =
-    "Der Server legt Projekte nicht selbst an: Ein Projekt entsteht aus einem vorhandenen Ordner mit " +
-        "Projektwurzel auf dem Server. Die Session bleibt ohne Projekt."
 
 /** Ordner-/Projektname aus freiem Text: Kleinbuchstaben, Umlaute aufgeloest, Rest als `-`, max. 40 Zeichen. */
 internal fun slugify(text: String): String {
@@ -160,7 +156,7 @@ private fun HomeShortcutStack(
         val button = when (shortcut.action) {
             HomeAction.LocalAssistant -> HomeShortcutButton(
                 R.drawable.hero_sparkles,
-                stringResource(R.string.directory_assistant),
+                stringResource(R.string.unified_home_private_chats),
                 onClick = onLocalAssistant,
             )
             HomeAction.PersonalUia -> HomeShortcutButton(
@@ -422,7 +418,7 @@ internal fun NewChatScreen(
     onModel: (String?) -> Unit,
     onUia: (String?) -> Unit,
     onEdit: (String) -> Unit,
-    onAttach: (DraftImage) -> Unit,
+    onAttach: (DraftImage) -> DraftImageAdd,
     onDetach: (Int) -> Unit,
     onImageError: (String) -> Unit,
     onStartLocal: () -> Unit,
@@ -433,7 +429,6 @@ internal fun NewChatScreen(
     var agentsOpen by rememberSaveable { mutableStateOf(false) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val busy = targetState.creating
-    val localLabel by rememberLocalModelLabel(0, pendingSelection = draft.model.takeIf { draft.local })
     var refreshUias by remember(draft.draftId) { mutableIntStateOf(0) }
     val agents by key(draft.draftId, draft.projectKey, draft.uiaId, targetState.generation, refreshUias) {
         produceState<Pair<List<UiaProfile>, String?>?>(null) {
@@ -451,6 +446,10 @@ internal fun NewChatScreen(
             }
         }
     }
+    // The model that will really answer: the pick for this draft, or the one of its UIA.
+    val localLabel by rememberLocalModelLabel(
+        0, pendingSelection = draft.model.takeIf { draft.local }, newChat = true, uiaId = draft.uiaId ?: agents?.second,
+    )
     val uiaReady = draft.uiaReady(agents?.first)
     val missingUia = !uiaReady && agents != null
     val real = targetState.projects.filter { it.projectKey != NoProjectKey }
@@ -542,6 +541,8 @@ internal fun NewChatScreen(
                         onChanged = {},
                         canChange = { !connection.state.value.creating && connection.state.value.local },
                         pendingSelection = draft.model,
+                        newChat = true,
+                        uiaId = draft.uiaId ?: agents?.second,
                         onPick = { onModel(it); modelsOpen = false },
                     )
                 } else {
@@ -613,23 +614,85 @@ internal fun NewChatScreen(
             val current = window.newChat
             current?.draftId == draft.draftId && current.local == draft.local && !connection.state.value.creating
         }
+        val hasImages = draft.images.isNotEmpty()
+        val effectiveUia = draft.uiaId ?: agents?.second
+        val windowFocused = LocalWindowInfo.current.isWindowFocused
+        val phoneImageTarget by key(draft.draftId, draft.local) {
+            produceState<ChatImageTarget?>(null, hasImages, draft.model, effectiveUia, windowFocused) {
+                value = if (draft.local && hasImages) {
+                    readPhoneImageTarget(context, pending = draft.model, uiaId = effectiveUia)
+                } else null
+            }
+        }
+        val imageTarget = when {
+            !hasImages -> null
+            draft.local -> phoneImageTarget
+            else -> newServerChatImageTarget(manage, draft.model)
+        }
+        val imageScope = rememberCoroutineScope()
+        var imageWarning by remember(fileSlot, targetState.generation) { mutableStateOf<ChatImageTarget?>(null) }
+        var checkingImages by remember(fileSlot, targetState.generation) { mutableStateOf(false) }
+        val canSend = targetState.online && targetState.canCreate && !busy && draft.targets(targetState.local) && uiaReady &&
+            (draft.operatorCommandOwner == null || draft.operatorCommandOwner == ChatFileOwner.of(targetState))
+
+        // Checked once here, before the session exists; the queued first message is not checked again.
+        fun requestSend() {
+            if (checkingImages) return
+            if (!hasImages) {
+                onSend()
+            } else if (!draft.local) {
+                val target = newServerChatImageTarget(connection.state.value.manage, draft.model)
+                if (target.refusesImages) imageWarning = target else onSend()
+            } else {
+                val currentFiles = window.chatFiles[fileSlot]
+                checkingImages = true
+                imageScope.launch {
+                    try {
+                        val target = readPhoneImageTarget(context, pending = draft.model, uiaId = effectiveUia)
+                        if (window.newChat != draft || window.chatFiles[fileSlot] != currentFiles) return@launch
+                        if (target.refusesImages) {
+                            imageWarning = target
+                        } else {
+                            onSend()
+                        }
+                    } finally { checkingImages = false }
+                }
+            }
+        }
+        imageWarning?.let { target ->
+            val canChooseModel = draft.local || modelChipBlock(manage.support, true) == null
+            ChatImageWarningDialog(
+                target,
+                onChooseModel = if (canChooseModel) ({
+                    imageWarning = null
+                    modelsOpen = true
+                }) else null,
+                // A new chat has no settings sheet yet.
+                onOpenSettings = null,
+                onSendAnyway = if (target.canSendAnyway && canSend) ({
+                    imageWarning = null
+                    onSend()
+                }) else null,
+                onCancel = { imageWarning = null },
+            )
+        }
         PromptComposer(
             files = fileComposer,
             attachmentIdentity = listOf(fileSlot, targetState.generation),
             galleryOwnerCurrent = fileComposer.current,
             draft = SessionDraft(text = draft.text, images = draft.images, error = draft.error, sending = busy),
             enabled = !busy,
-            canSend = targetState.online && targetState.canCreate && !busy && draft.targets(targetState.local) && uiaReady &&
-                (draft.operatorCommandOwner == null || draft.operatorCommandOwner == ChatFileOwner.of(targetState)),
-            busy = busy,
+            canSend = canSend && !checkingImages,
+            busy = busy || checkingImages,
             hint = stringResource(R.string.directory_first_message),
             onEdit = onEdit,
             onReview = {},
-            onSend = onSend,
+            onSend = ::requestSend,
             onDiscard = {},
             onAttachImage = if (imagesSupported) onAttach else null,
             onDetachImage = onDetach,
             onImageError = onImageError,
+            beforeInput = { if (imageTarget != null) ChatImageTargetLine(imageTarget) },
         )
     }
 }

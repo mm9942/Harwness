@@ -28,6 +28,7 @@ pub(in crate::dod) fn evidence(source: &str) -> Result<wire::Snapshot, Box<dyn s
         sensor: Some("exec".into()),
         record_digest: Some(ticket.record_digest.clone()),
         containment: None,
+        attribution: None,
     });
     raw.assignments.push(AssignedIncident {
         finding_id: ticket.finding_id.clone(),

@@ -79,6 +79,7 @@ fn finding(sequence: u64, severity: &str) -> FindingRow {
         sensor: None,
         record_digest: Some(format!("{sequence:064x}")),
         containment: None,
+        attribution: None,
     }
 }
 
@@ -280,6 +281,7 @@ fn explicit_coverage_loss_is_stable_across_counter_changes() {
         readings_reported: true,
         errors_reported: true,
         reason: None,
+        detail: None,
     });
     page.expected_sensors = Some(vec!["net".into()]);
     let baseline = current(&page);

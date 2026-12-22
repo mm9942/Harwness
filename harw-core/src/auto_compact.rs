@@ -41,6 +41,13 @@
 //! begrenzt zusätzlich die akkumulierte Input-Nutzung großer Sessions
 //! (langlaufende Orchestrator-Sessions mit sehr großen Fenstern).
 //!
+//! Der Nutzer kann die Schwelle mit
+//! [`AutoCompactPolicy::with_user_threshold_percent`] in Prozent des Fensters
+//! **vorziehen** (30 bis 70 %), nie nach hinten schieben. Das Ziel einer
+//! regulären Verdichtung ([`AutoCompactPolicy::regular_target_tokens`]) ist
+//! `min(30 % Fenster, effektive Schwelle / 2)`, liegt also immer unter dem
+//! Auslöser.
+//!
 //! # Output-Reserve & fixer Overhead
 //!
 //! Das Fenster muss neben dem Verlauf auch die **Antwort** des Modells
@@ -52,7 +59,8 @@
 //! [`AutoCompactPolicy::with_fixed_overhead`] gilt deshalb:
 //!
 //! ```text
-//! Compact-Schwelle = min(70 % Fenster, 80 % · (Fenster − Reserve − Overhead))
+//! Compact-Schwelle   = min(70 % Fenster, 80 % · (Fenster − Reserve − Overhead))
+//! effektive Schwelle = min(Compact-Schwelle, Deckel, Nutzer-Prozent · Fenster)
 //! ```
 //!
 //! Ohne Reserve/Overhead (Default 0) ist der zweite Term 80 % des Fensters
@@ -117,6 +125,17 @@ const COMPACT_THRESHOLD_DEN: u64 = 10;
 /// Anteil des Fensters, ab dem ein Compact am Task-Ende lohnt (30 %).
 const TASK_END_THRESHOLD_NUM: u64 = 3;
 const TASK_END_THRESHOLD_DEN: u64 = 10;
+
+/// Ziel der regulären Auto-Verdichtung in Prozent des Fensters (wie
+/// [`crate::compaction::CompactionPlan::for_context_window`]).
+const REGULAR_TARGET_PERCENT: u64 = 30;
+
+/// Früheste vom Nutzer einstellbare Compact-Schwelle in Prozent des Fensters.
+pub const MIN_USER_THRESHOLD_PERCENT: u8 = 30;
+
+/// Späteste vom Nutzer einstellbare Compact-Schwelle in Prozent des Fensters
+/// (die relative Vorgabe selbst).
+pub const MAX_USER_THRESHOLD_PERCENT: u8 = 70;
 
 /// Anteil des nach Reserve und Overhead verfügbaren Input-Raums, ab dem ein
 /// Compact fällig ist (80 %).
@@ -194,7 +213,8 @@ pub const DEFAULT_ORCHESTRATOR_TURN_START_TARGET_TOKENS: u64 = 24_000;
 /// erlaubt und deaktiviert die Policy (alle Entscheidungen: `None`).
 ///
 /// Optional lässt sich zusätzlich eine feste Obergrenze
-/// (`with_absolute_ceiling`) und ein Ziel für harte Verdichtung am
+/// (`with_absolute_ceiling`), eine frühere Schwelle des Nutzers
+/// (`with_user_threshold_percent`) und ein Ziel für harte Verdichtung am
 /// Auftragsbeginn (`with_turn_start_target`) aufsetzen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -221,6 +241,11 @@ pub struct AutoCompactPolicy {
     /// Tool-Schemas) in Tokens. 0 = kein Overhead (bisheriges Verhalten).
     #[serde(default)]
     fixed_overhead_tokens: u64,
+    /// Vom Nutzer gewählte, frühere Compact-Schwelle in Prozent des Fensters.
+    /// `None` = Vorgabe. Nur über den Getter lesen: er begrenzt auch
+    /// deserialisierte Werte.
+    #[serde(default)]
+    user_threshold_percent: Option<u8>,
 }
 
 impl AutoCompactPolicy {
@@ -247,12 +272,14 @@ impl AutoCompactPolicy {
             turn_start_target_tokens: None,
             output_reserve_tokens: 0,
             fixed_overhead_tokens: 0,
+            user_threshold_percent: None,
         }
     }
 
     /// Dieselbe Policy für ein anderes Kontextfenster (z. B. nach einem
     /// Modellwechsel): Schwellen neu abgeleitet; feste Obergrenze,
-    /// Turn-Start-Ziel, Output-Reserve und fixer Overhead bleiben erhalten.
+    /// Turn-Start-Ziel, Output-Reserve, fixer Overhead und die Schwelle des
+    /// Nutzers bleiben erhalten.
     ///
     /// Hängt die Reserve vom Fenster ab (z. B. 15 % des Fensters), sollte der
     /// Aufrufer sie anschließend per [`Self::with_output_reserve`] neu setzen;
@@ -265,6 +292,7 @@ impl AutoCompactPolicy {
             .with_turn_start_target(self.turn_start_target_tokens)
             .with_output_reserve(self.output_reserve_tokens)
             .with_fixed_overhead(self.fixed_overhead_tokens)
+            .with_user_threshold_percent(self.user_threshold_percent)
     }
 
     /// Deaktivierte Policy (Fenster 0) — entscheidet immer `None`.
@@ -341,6 +369,30 @@ impl AutoCompactPolicy {
         self
     }
 
+    /// Setzt die vom Nutzer gewählte Compact-Schwelle.
+    ///
+    /// # Arguments
+    /// - `percent` (`Option<u8>`): Prozent des Fensters, begrenzt auf
+    ///   [`MIN_USER_THRESHOLD_PERCENT`]..=[`MAX_USER_THRESHOLD_PERCENT`].
+    ///   `None` stellt die Vorgabe wieder her. Die Schwelle wird damit nur
+    ///   früher erreicht, nie später.
+    ///
+    /// # Returns
+    /// Die angepasste Policy (Builder-Stil, konsumiert `self`).
+    #[must_use]
+    pub fn with_user_threshold_percent(mut self, percent: Option<u8>) -> Self {
+        self.user_threshold_percent = percent.map(clamp_user_threshold_percent);
+        self
+    }
+
+    /// Die vom Nutzer gewählte Compact-Schwelle in Prozent des Fensters
+    /// (begrenzt, auch für deserialisierte Werte); `None` = Vorgabe.
+    #[must_use]
+    pub fn user_threshold_percent(&self) -> Option<u8> {
+        self.user_threshold_percent
+            .map(clamp_user_threshold_percent)
+    }
+
     /// Die konfigurierte Output-Reserve in Tokens (0, falls nicht gesetzt).
     #[must_use]
     pub fn output_reserve_tokens(&self) -> u64 {
@@ -370,18 +422,49 @@ impl AutoCompactPolicy {
             / AVAILABLE_THRESHOLD_DEN
     }
 
-    /// Effektive Budget-Schwelle für [`CompactDecision::BudgetExceeded`]:
+    /// Budget-Schwelle ohne die Einstellung des Nutzers:
     /// `min(70 % Fenster, 80 % · (Fenster − Reserve − Overhead), Deckel)`.
-    ///
-    /// Das ist die Zahl, die `decide` tatsächlich vergleicht (z. B. für
-    /// die Anzeige „nächste Kompaktierung bei N").
     #[must_use]
-    pub fn effective_compact_threshold_tokens(&self) -> u64 {
+    pub fn default_compact_threshold_tokens(&self) -> u64 {
         let threshold = self.compact_threshold_tokens();
         match self.absolute_ceiling_tokens {
             Some(ceiling) => threshold.min(ceiling),
             None => threshold,
         }
+    }
+
+    /// Effektive Budget-Schwelle für [`CompactDecision::BudgetExceeded`]:
+    /// `min(Vorgabe, Nutzer-Prozent · Fenster)` mit der Vorgabe aus
+    /// [`Self::default_compact_threshold_tokens`].
+    ///
+    /// Das ist die Zahl, die `decide` tatsächlich vergleicht (z. B. für
+    /// die Anzeige „nächste Kompaktierung bei N").
+    #[must_use]
+    pub fn effective_compact_threshold_tokens(&self) -> u64 {
+        let default = self.default_compact_threshold_tokens();
+        match self.user_threshold_percent() {
+            Some(percent) => default.min(
+                self.context_window_tokens
+                    .saturating_mul(u64::from(percent))
+                    / 100,
+            ),
+            None => default,
+        }
+    }
+
+    /// Ziel einer regulären Verdichtung:
+    /// `min(30 % Fenster, effektive Schwelle / 2)`.
+    ///
+    /// Die Hälfte der Schwelle hält das Ziel auch bei sehr großen Fenstern
+    /// (fester Deckel) und bei einer früheren Schwelle des Nutzers unter dem
+    /// Auslöser.
+    #[must_use]
+    pub fn regular_target_tokens(&self) -> u64 {
+        (self
+            .context_window_tokens
+            .saturating_mul(REGULAR_TARGET_PERCENT)
+            / 100)
+            .min(self.effective_compact_threshold_tokens() / 2)
     }
 
     /// Obergrenze für die geschätzte Anfrage vor dem Senden:
@@ -471,7 +554,7 @@ impl AutoCompactPolicy {
     /// Relative Schwelle für [`CompactDecision::BudgetExceeded`]:
     /// `min(70 % Fenster, 80 % · (Fenster − Reserve − Overhead))`. Ohne
     /// Reserve/Overhead exakt 70 % des Fensters. Die optionale feste
-    /// Obergrenze ist hier nicht eingerechnet, siehe
+    /// Obergrenze und die Schwelle des Nutzers sind hier nicht eingerechnet, siehe
     /// [`Self::effective_compact_threshold_tokens`].
     #[must_use]
     pub fn compact_threshold_tokens(&self) -> u64 {
@@ -514,6 +597,11 @@ impl AutoCompactPolicy {
         }
         CompactDecision::None
     }
+}
+
+/// Begrenzt eine Nutzer-Schwelle auf den einstellbaren Bereich.
+fn clamp_user_threshold_percent(percent: u8) -> u8 {
+    percent.clamp(MIN_USER_THRESHOLD_PERCENT, MAX_USER_THRESHOLD_PERCENT)
 }
 
 #[cfg(test)]
@@ -795,14 +883,81 @@ mod tests {
         let parsed: AutoCompactPolicy = serde_json::from_str(json).map_err(ctx("deserialize"))?;
         assert_eq!(parsed, AutoCompactPolicy::for_context_window(200_000));
         assert_eq!(parsed.output_reserve_tokens(), 0);
+        assert_eq!(parsed.user_threshold_percent(), None);
         Ok(())
+    }
+
+    #[test]
+    fn user_threshold_only_lowers_the_effective_threshold() {
+        let policy = AutoCompactPolicy::for_context_window(200_000);
+        let earlier = policy.with_user_threshold_percent(Some(50));
+        assert_eq!(earlier.default_compact_threshold_tokens(), 140_000);
+        assert_eq!(earlier.effective_compact_threshold_tokens(), 100_000);
+        assert_eq!(earlier.compact_threshold_tokens(), 140_000);
+        assert_eq!(earlier.task_end_threshold_tokens(), 60_000);
+        assert_eq!(earlier.decide(100_000, false), CompactDecision::None);
+        assert_eq!(
+            earlier.decide(100_001, false),
+            CompactDecision::BudgetExceeded
+        );
+
+        // Reserve und Overhead lösen hier schon vor 70 % aus.
+        let reserved = AutoCompactPolicy::for_context_window(32_768)
+            .with_output_reserve(4_915)
+            .with_fixed_overhead(4_096)
+            .with_user_threshold_percent(Some(70));
+        assert_eq!(reserved.effective_compact_threshold_tokens(), 19_005);
+
+        // Ohne Einstellung gilt die Vorgabe.
+        let reset = earlier.with_user_threshold_percent(None);
+        assert_eq!(reset, policy);
+        assert_eq!(reset.effective_compact_threshold_tokens(), 140_000);
+    }
+
+    #[test]
+    fn user_threshold_is_clamped_and_survives_rescaling() -> TestResult {
+        let policy = AutoCompactPolicy::for_context_window(200_000);
+        let low = policy.with_user_threshold_percent(Some(10));
+        assert_eq!(low.user_threshold_percent(), Some(30));
+        let high = policy.with_user_threshold_percent(Some(90));
+        assert_eq!(high.user_threshold_percent(), Some(70));
+        assert_eq!(high.effective_compact_threshold_tokens(), 140_000);
+
+        let rescaled = policy
+            .with_user_threshold_percent(Some(40))
+            .rescaled(16_384);
+        assert_eq!(rescaled.user_threshold_percent(), Some(40));
+        assert_eq!(rescaled.effective_compact_threshold_tokens(), 6_553);
+
+        // Gespeicherte Werte umgehen den Builder und werden trotzdem begrenzt.
+        let json = r#"{"contextWindowTokens":200000,"compactThresholdTokens":140000,"taskEndThresholdTokens":60000,"userThresholdPercent":5}"#;
+        let parsed: AutoCompactPolicy = serde_json::from_str(json).map_err(ctx("deserialize"))?;
+        assert_eq!(parsed.user_threshold_percent(), Some(30));
+        assert_eq!(parsed.effective_compact_threshold_tokens(), 60_000);
+        Ok(())
+    }
+
+    #[test]
+    fn regular_target_stays_below_the_trigger() {
+        let small = AutoCompactPolicy::for_context_window(16_384);
+        assert_eq!(small.regular_target_tokens(), 4_915);
+        let medium = AutoCompactPolicy::for_context_window(200_000);
+        assert_eq!(medium.regular_target_tokens(), 60_000);
+        // 30 % wären 600 000 und lägen über dem Deckel.
+        let large = AutoCompactPolicy::for_context_window(2_000_000)
+            .with_absolute_ceiling(Some(DEFAULT_ABSOLUTE_CEILING_TOKENS));
+        assert_eq!(large.regular_target_tokens(), 250_000);
+        let early = medium.with_user_threshold_percent(Some(30));
+        assert_eq!(early.regular_target_tokens(), 30_000);
+        assert_eq!(AutoCompactPolicy::disabled().regular_target_tokens(), 0);
     }
 
     #[test]
     fn policy_serde_roundtrip() -> TestResult {
         let policy = AutoCompactPolicy::for_context_window(200_000)
             .with_output_reserve(16_384)
-            .with_fixed_overhead(4_096);
+            .with_fixed_overhead(4_096)
+            .with_user_threshold_percent(Some(45));
         let json = serde_json::to_string(&policy).map_err(ctx("serialize"))?;
         let parsed: AutoCompactPolicy = serde_json::from_str(&json).map_err(ctx("deserialize"))?;
         assert_eq!(policy, parsed);

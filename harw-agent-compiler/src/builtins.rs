@@ -75,6 +75,17 @@ pub struct RoleDefaults {
     pub generic_uia_worker_base: &'static str,
     /// Write tools a generic writing worker may admit in addition.
     pub generic_worker_write_tools: &'static [&'static str],
+    /// Built-in role that bounds a root orchestrator without a built-in root
+    /// role in its chain.
+    pub generic_root_orchestrator_base: &'static str,
+    /// Tools a generic child orchestrator may state in
+    /// `delegation.pass_on_tools` beyond its base. A limit: it grants nothing.
+    pub generic_orchestrator_pass_on_tools: &'static [&'static str],
+    /// Definition ID of the one generic writing worker that may hold the
+    /// extra tools.
+    pub test_engineer_definition_id: &'static str,
+    /// Its extra tools: held, never passed on; a limit, not a grant.
+    pub test_engineer_extra_tools: &'static [&'static str],
 }
 
 impl RoleDefaults {
@@ -88,6 +99,10 @@ impl RoleDefaults {
         generic_child_orchestrator_base: "",
         generic_uia_worker_base: "",
         generic_worker_write_tools: &[],
+        generic_root_orchestrator_base: "",
+        generic_orchestrator_pass_on_tools: &[],
+        test_engineer_definition_id: "",
+        test_engineer_extra_tools: &[],
     };
 }
 

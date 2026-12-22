@@ -35,6 +35,14 @@
 //! [`ReviewLevel::UserRequired`] (Commit nur mit `user_confirmed = true`),
 //! ein leeres [`ReviewLevel::Uia`].
 //!
+//! # Projektgedächtnis (Plan 24)
+//! Mit [`ToolMemory`] ([`SkillProposalToolProvider::with_project_memory`])
+//! liegen die Vorschläge eines isolierten Projekts unter `skills` seines
+//! Anteils. `skills.commit_proposal` bleibt registriert, lehnt dort aber immer
+//! ab: Skills eines isolierten Projekts kommen nicht ins Profil. Hat die
+//! Sitzung aus einem freigegebenen Anteil eines anderen Projekts gelesen, sind
+//! Vorschlag und Commit gesperrt.
+//!
 //! # Eval-Hook (Datenmodell, Läufer folgt später)
 //! `proposal.json` kann einen Eval-Plan tragen: [`SkillEvalCase`] (realistische
 //! Prompts mit [`SkillEvalAssertion`]s) und eine [`SkillBenchmark`]-
@@ -83,6 +91,7 @@ use harw_tools::{AdditionalProperties, FunctionToolSpec, JsonSchema, JsonSchemaT
 use serde::{Deserialize, Serialize};
 
 use crate::agent_definition_tools::DefinitionWriteMode;
+use crate::memory_tools::{ToolMemory, guarded};
 
 // ---------------------------------------------------------------------------
 // Konstanten
@@ -1953,6 +1962,7 @@ impl ToolExecutor for SkillsValidateExecutor {
 
 struct SkillsProposeExecutor {
     store: Option<SkillProposalStore>,
+    memory: Option<ToolMemory>,
     ceiling: SkillAuthorCeiling,
 }
 
@@ -1996,18 +2006,34 @@ impl SkillsProposeExecutor {
     }
 }
 
+impl SkillsProposeExecutor {
+    fn run_checked(&self, session: &str, call: &ToolCall) -> ToolOutput {
+        guarded(
+            self.memory.as_ref(),
+            "skills.propose",
+            |memory| {
+                memory.check_write()?;
+                memory.refuse_after_released_read(session)?;
+                memory.require_active_part()
+            },
+            || self.run(call),
+        )
+    }
+}
+
 impl ToolExecutor for SkillsProposeExecutor {
     fn execute<'a>(
         &'a self,
-        _context: &'a ToolExecutionContext,
+        context: &'a ToolExecutionContext,
         call: &'a ToolCall,
     ) -> ToolExecutorFuture<'a> {
-        Box::pin(async move { Ok(self.run(call)) })
+        Box::pin(async move { Ok(self.run_checked(context.session_id().as_str(), call)) })
     }
 }
 
 struct SkillsListProposalsExecutor {
     store: Option<SkillProposalStore>,
+    memory: Option<ToolMemory>,
 }
 
 impl SkillsListProposalsExecutor {
@@ -2045,18 +2071,30 @@ impl SkillsListProposalsExecutor {
     }
 }
 
+impl SkillsListProposalsExecutor {
+    fn run_checked(&self) -> ToolOutput {
+        guarded(
+            self.memory.as_ref(),
+            "skills.list_proposals",
+            ToolMemory::check_read,
+            || self.run(),
+        )
+    }
+}
+
 impl ToolExecutor for SkillsListProposalsExecutor {
     fn execute<'a>(
         &'a self,
         _context: &'a ToolExecutionContext,
         _call: &'a ToolCall,
     ) -> ToolExecutorFuture<'a> {
-        Box::pin(async move { Ok(self.run()) })
+        Box::pin(async move { Ok(self.run_checked()) })
     }
 }
 
 struct SkillsCommitProposalExecutor {
     store: Option<SkillProposalStore>,
+    memory: Option<ToolMemory>,
     ceiling: SkillAuthorCeiling,
 }
 
@@ -2113,18 +2151,39 @@ impl SkillsCommitProposalExecutor {
     }
 }
 
+impl SkillsCommitProposalExecutor {
+    fn run_checked(&self, session: &str, call: &ToolCall) -> ToolOutput {
+        guarded(
+            self.memory.as_ref(),
+            "skills.commit_proposal",
+            |memory| {
+                memory.check_write()?;
+                if memory.is_isolated() {
+                    return Err(
+                        "Skills eines isolierten Projekts werden nicht ins Profil übernommen"
+                            .to_owned(),
+                    );
+                }
+                memory.refuse_after_released_read(session)
+            },
+            || self.run(call),
+        )
+    }
+}
+
 impl ToolExecutor for SkillsCommitProposalExecutor {
     fn execute<'a>(
         &'a self,
-        _context: &'a ToolExecutionContext,
+        context: &'a ToolExecutionContext,
         call: &'a ToolCall,
     ) -> ToolExecutorFuture<'a> {
-        Box::pin(async move { Ok(self.run(call)) })
+        Box::pin(async move { Ok(self.run_checked(context.session_id().as_str(), call)) })
     }
 }
 
 struct SkillsRejectProposalExecutor {
     store: Option<SkillProposalStore>,
+    memory: Option<ToolMemory>,
 }
 
 impl SkillsRejectProposalExecutor {
@@ -2149,13 +2208,27 @@ impl SkillsRejectProposalExecutor {
     }
 }
 
+impl SkillsRejectProposalExecutor {
+    fn run_checked(&self, call: &ToolCall) -> ToolOutput {
+        guarded(
+            self.memory.as_ref(),
+            "skills.reject_proposal",
+            |memory| {
+                memory.check_write()?;
+                memory.require_active_part()
+            },
+            || self.run(call),
+        )
+    }
+}
+
 impl ToolExecutor for SkillsRejectProposalExecutor {
     fn execute<'a>(
         &'a self,
         _context: &'a ToolExecutionContext,
         call: &'a ToolCall,
     ) -> ToolExecutorFuture<'a> {
-        Box::pin(async move { Ok(self.run(call)) })
+        Box::pin(async move { Ok(self.run_checked(call)) })
     }
 }
 
@@ -2189,6 +2262,7 @@ pub struct SkillProposalToolProvider {
     store: Option<SkillProposalStore>,
     mode: DefinitionWriteMode,
     ceiling: Option<SkillAuthorCeiling>,
+    memory: Option<ToolMemory>,
 }
 
 impl SkillProposalToolProvider {
@@ -2211,7 +2285,20 @@ impl SkillProposalToolProvider {
             store: profile_skills_dir.map(SkillProposalStore::new),
             mode,
             ceiling,
+            memory: None,
         }
+    }
+
+    /// Bindet das aufgelöste Projektgedächtnis der Sitzung; `None` ändert
+    /// nichts. Ein isoliertes Projekt legt Vorschläge danach in seinem Anteil
+    /// ab, nie unter `<profil>/skills`.
+    #[must_use]
+    pub fn with_project_memory(mut self, memory: Option<ToolMemory>) -> Self {
+        if let Some(skills) = memory.as_ref().and_then(ToolMemory::part_skills) {
+            self.store = Some(SkillProposalStore::new(skills));
+        }
+        self.memory = memory;
+        self
     }
 
     fn decides(&self) -> bool {
@@ -2237,22 +2324,26 @@ impl ToolProvider for SkillProposalToolProvider {
             "skills.validate" => Some(Arc::new(SkillsValidateExecutor)),
             "skills.list_proposals" => Some(Arc::new(SkillsListProposalsExecutor {
                 store: self.store.clone(),
+                memory: self.memory.clone(),
             })),
             "skills.propose" => self.ceiling.clone().map(|ceiling| {
                 Arc::new(SkillsProposeExecutor {
                     store: self.store.clone(),
+                    memory: self.memory.clone(),
                     ceiling,
                 }) as Arc<dyn ToolExecutor>
             }),
             "skills.commit_proposal" if self.decides() => self.ceiling.clone().map(|ceiling| {
                 Arc::new(SkillsCommitProposalExecutor {
                     store: self.store.clone(),
+                    memory: self.memory.clone(),
                     ceiling,
                 }) as Arc<dyn ToolExecutor>
             }),
             "skills.reject_proposal" if self.decides() => {
                 Some(Arc::new(SkillsRejectProposalExecutor {
                     store: self.store.clone(),
+                    memory: self.memory.clone(),
                 }))
             }
             _ => None,
@@ -2730,6 +2821,7 @@ mod tests {
         let author = ceiling(&["fs.read", "shell.exec"], &[]);
         let propose = SkillsProposeExecutor {
             store: Some(SkillProposalStore::new(temp.path().join("skills"))),
+            memory: None,
             ceiling: author.clone(),
         };
         let proposed = json_of(propose.run(&call(
@@ -2763,6 +2855,7 @@ mod tests {
 
         let commit = SkillsCommitProposalExecutor {
             store: Some(SkillProposalStore::new(temp.path().join("skills"))),
+            memory: None,
             ceiling: author,
         };
         let committed = json_of(commit.run(&call(
@@ -2776,6 +2869,56 @@ mod tests {
                 .join("skills/release-notes/skill.toml")
                 .is_file()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn an_isolated_project_keeps_its_proposals_and_never_commits() -> TestResult {
+        use crate::memory_tools::fixture::{Reads, World, error_of};
+        let world = World::new()?;
+        let record = world.isolate("garden", Reads::default(), false)?;
+        let profile_skills = world.profile().join("skills");
+        let author = ceiling(&["fs.read", "shell.exec"], &[]);
+        let provider = SkillProposalToolProvider::new(
+            Some(profile_skills.clone()),
+            DefinitionWriteMode::Commit,
+            Some(author.clone()),
+        )
+        .with_project_memory(Some(world.memory("garden")?));
+        assert_eq!(provider.tools().len(), 5);
+
+        let propose = SkillsProposeExecutor {
+            store: provider.store.clone(),
+            memory: provider.memory.clone(),
+            ceiling: author.clone(),
+        };
+        let proposed = json_of(propose.run_checked(
+            "s",
+            &call(
+                "skills.propose",
+                serde_json::json!({
+                    "skill_toml": GOOD_TOML,
+                    "instructions": "Fasse Commits zusammen.",
+                }),
+            ),
+        ))?;
+        assert_eq!(proposed["ok"], serde_json::json!(true), "{proposed}");
+        assert!(world.part_dir(&record)?.join("skills").is_dir());
+
+        let commit = SkillsCommitProposalExecutor {
+            store: provider.store.clone(),
+            memory: provider.memory.clone(),
+            ceiling: author,
+        };
+        let refused = error_of(commit.run_checked(
+            "s",
+            &call(
+                "skills.commit_proposal",
+                serde_json::json!({ "proposal_id": proposed["proposal_id"] }),
+            ),
+        ))?;
+        assert!(refused.contains("nicht ins Profil"), "{refused}");
+        assert!(!profile_skills.exists());
         Ok(())
     }
 }

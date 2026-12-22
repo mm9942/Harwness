@@ -85,6 +85,11 @@ impl Checkpoint {
             && serde_json::to_vec(&checkpoint).is_ok_and(|encoded| encoded.as_slice() == bytes)
     }
 
+    fn instance_id(bytes: &[u8], profile: ContentDigest, device: ContentDigest) -> Option<String> {
+        let checkpoint = Self::decode(bytes, profile, device).ok()?;
+        Some(checkpoint.instance.key.instance_id.as_str().to_owned())
+    }
+
     fn permits_epoch_reauthorization(&self, instance: &AssistantInstanceRef) -> bool {
         instance.key == self.instance.key
             && instance.coordinator.node == self.instance.coordinator.node
@@ -141,6 +146,26 @@ impl MobileCore {
         {
             let _ = (expected_profile, document);
             false
+        }
+    }
+
+    /// Recorded assistant of a document for exactly this profile and device,
+    /// also while a lookup is pending. Local inspection only: this opens no
+    /// visit and grants nothing.
+    pub fn personal_uia_recovery_instance_id(
+        &self,
+        expected_profile: ServerProfile,
+        document: Vec<u8>,
+    ) -> Option<String> {
+        #[cfg(feature = "onion")]
+        {
+            let profile = profile_digest(&expected_profile).ok()?;
+            Checkpoint::instance_id(&document, profile, device_digest(&self.local))
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = (expected_profile, document);
+            None
         }
     }
 
@@ -406,13 +431,26 @@ mod tests {
             profile,
             device
         ));
+        let recorded = Some("fixture-assistant");
+        assert_eq!(
+            Checkpoint::instance_id(&bytes, profile, device).as_deref(),
+            recorded
+        );
+        for (document, profile, device) in [
+            (&bytes[..], ContentDigest::of(b"other profile"), device),
+            (&bytes[..], profile, ContentDigest::of(b"other device")),
+            (&bytes[..bytes.len() - 1], profile, device),
+        ] {
+            assert_eq!(Checkpoint::instance_id(document, profile, device), None);
+        }
         let mut protected = Checkpoint::decode(&bytes, profile, device)?;
         protected.pending = Some("opaque-lookup".into());
-        assert!(!Checkpoint::selection_only(
-            &serde_json::to_vec(&protected)?,
-            profile,
-            device
-        ));
+        let pending = serde_json::to_vec(&protected)?;
+        assert!(!Checkpoint::selection_only(&pending, profile, device));
+        assert_eq!(
+            Checkpoint::instance_id(&pending, profile, device).as_deref(),
+            recorded
+        );
         let missing = std::str::from_utf8(&bytes)?.replace(",\"pending\":null", "");
         assert!(!Checkpoint::selection_only(
             missing.as_bytes(),

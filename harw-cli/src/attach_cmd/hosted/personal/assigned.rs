@@ -157,6 +157,7 @@ impl Chat {
             ));
             output.push(public_row(row, index, expiry));
         }
+        report.view.options.extend(self.defense_row());
         report.json["data"] = json!({
             "current_guidance": output, "observed_unix": visit.as_of_unix, "read_only": true,
         });

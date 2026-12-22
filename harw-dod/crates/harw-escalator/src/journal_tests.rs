@@ -51,6 +51,7 @@ fn entry(digest: ContentDigest, nonce: u8) -> Result<Entry, Box<dyn std::error::
             expires_at: 170,
             action: Action::Freeze,
             original: None,
+            original_isolation: None,
         },
         policy_digest: ContentDigest::of(b"policy"),
         requester_uid: peer,
@@ -313,5 +314,177 @@ fn test_thaw_has_an_independent_one_shot_identity_and_retains_its_freeze_until_r
     assert!(restarted.prepare(200_000, 199_999, Action::Freeze)?);
     assert!(restarted.entries()?.is_empty());
     assert!(!restarted.prepare(120, 100, Action::Freeze)?);
+    Ok(())
+}
+
+fn key(digest: ContentDigest, action: Action) -> JournalKey {
+    JournalKey { digest, action }
+}
+
+fn isolate_entry(digest: ContentDigest, nonce: u8) -> Result<Entry, Box<dyn std::error::Error>> {
+    let mut row = entry(digest, nonce)?;
+    row.proposal.action = Action::IsolateNetwork;
+    row.proposal.hold_secs = 0;
+    row.authorization.action = WardenAction::IsolateNetwork {
+        cgroup: row.authorization.target.path.clone(),
+    };
+    row.authorization.stage = EscalationStage::Escalated;
+    row.authorization.hold_secs = None;
+    row.authorization.irreversible_ack = true;
+    Ok(row)
+}
+
+fn lift_entry(isolation: &Entry, nonce: u8) -> Result<Entry, Box<dyn std::error::Error>> {
+    let digest = isolation.proposal.record_digest.parse()?;
+    let mut row = entry(digest, nonce)?;
+    row.proposal.action = Action::LiftIsolation;
+    row.proposal.hold_secs = 0;
+    row.proposal.original_isolation = Some(crate::wire::OriginalIsolation {
+        approval_digest: isolation.proposal.digest.clone(),
+        nonce: thaw_binding::nonce_hex(&isolation.authorization.nonce),
+        issued_at: isolation.authorization.issued_at,
+        receipt: isolation.outcome,
+        target_present: true,
+    });
+    row.authorization.action = WardenAction::LiftIsolation {
+        cgroup: row.authorization.target.path.clone(),
+    };
+    row.authorization.stage = EscalationStage::Escalated;
+    row.authorization.hold_secs = None;
+    Ok(row)
+}
+
+#[test]
+fn test_isolation_is_retained_until_a_recorded_lift_and_only_a_proven_no_effect_lift_restarts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::create()?;
+    let digest = ContentDigest::of(b"isolated");
+    let isolate = key(digest, Action::IsolateNetwork);
+    let lift = key(digest, Action::LiftIsolation);
+    let journal = dir.open()?;
+    let isolation = isolate_entry(digest, 42)?;
+    journal.begin(isolate, &isolation)?;
+    let target = isolation.authorization.target.clone();
+    assert!(!journal.isolation_outstanding(&target)?);
+    journal.mark_submission(isolate)?;
+    // An unknown outcome may have cut the network and never expires.
+    assert!(journal.isolation_outstanding(&target)?);
+    assert!(journal.prepare(9_000_000, 8_999_999, Action::Freeze)?);
+    assert!(journal.get(isolate)?.is_some());
+
+    let mut another = target.clone();
+    another.kernel_id = CgroupKernelId::new(4243)?;
+    assert!(!journal.isolation_outstanding(&another)?);
+
+    for outcome in [Outcome::Denied, Outcome::NoEffect] {
+        journal.begin(lift, &lift_entry(&isolation, 43)?)?;
+        journal.mark_submission(lift)?;
+        journal.finish(lift, outcome)?;
+        assert!(journal.prepare(9_000_000, 100, Action::LiftIsolation)?);
+        assert!(journal.get(lift)?.is_some());
+        assert!(journal.isolation_outstanding(&target)?);
+    }
+    let mut stranger = lift_entry(&isolation, 44)?;
+    stranger.requester_uid += 1;
+    assert_eq!(
+        journal.begin(lift, &stranger).err().map(|e| e.kind()),
+        Some(io::ErrorKind::AlreadyExists)
+    );
+    journal.begin(lift, &lift_entry(&isolation, 45)?)?;
+    journal.mark_submission(lift)?;
+    assert_eq!(
+        journal
+            .begin(lift, &lift_entry(&isolation, 46)?)
+            .err()
+            .map(|e| e.kind()),
+        Some(io::ErrorKind::AlreadyExists)
+    );
+    assert!(journal.isolation_outstanding(&target)?);
+    journal.finish(lift, Outcome::ObservedIsolationLifted)?;
+    assert!(!journal.isolation_outstanding(&target)?);
+    assert!(journal.prepare(9_000_000, 8_999_999, Action::Freeze)?);
+    assert!(journal.entries()?.is_empty());
+    assert!(journal.retired_unresolved(&isolation.spool_id, 1002, Action::IsolateNetwork)?);
+    Ok(())
+}
+
+#[test]
+fn test_a_failed_lift_is_never_sent_again() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::create()?;
+    let journal = dir.open()?;
+    let isolation = isolate_entry(ContentDigest::of(b"failed-lift"), 1)?;
+    let lift = key(ContentDigest::of(b"failed-lift"), Action::LiftIsolation);
+    journal.begin(lift, &lift_entry(&isolation, 2)?)?;
+    journal.mark_submission(lift)?;
+    journal.finish(lift, Outcome::RecordedFailure)?;
+    assert_eq!(
+        journal
+            .begin(lift, &lift_entry(&isolation, 3)?)
+            .err()
+            .map(|e| e.kind()),
+        Some(io::ErrorKind::AlreadyExists)
+    );
+    Ok(())
+}
+
+#[test]
+fn test_replay_fence_covers_every_action_that_starts_from_a_finding()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::create()?;
+    let journal = dir.open()?;
+    let digest = ContentDigest::of(b"retired");
+    journal.begin(freeze_key(digest), &entry(digest, 1)?)?;
+    journal.finish(freeze_key(digest), Outcome::Denied)?;
+    assert!(journal.prepare(2000, 1999, Action::Freeze)?);
+    for action in [
+        Action::Freeze,
+        Action::IsolateNetwork,
+        Action::KillProcessTree,
+    ] {
+        assert!(!journal.prepare(120, 100, action)?);
+        assert!(journal.prepare(120, 101, action)?);
+    }
+    for action in [Action::Thaw, Action::LiftIsolation] {
+        assert!(journal.prepare(120, 100, action)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_an_entry_without_the_signed_acknowledgement_is_rejected()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::create()?;
+    let journal = dir.open()?;
+    let digest = ContentDigest::of(b"unacknowledged");
+    let mut row = isolate_entry(digest, 1)?;
+    row.authorization.irreversible_ack = false;
+    journal.begin(key(digest, Action::IsolateNetwork), &row)?;
+    assert!(journal.get(key(digest, Action::IsolateNetwork)).is_err());
+
+    let digest = ContentDigest::of(b"unexpected acknowledgement");
+    let mut row = entry(digest, 2)?;
+    row.authorization.irreversible_ack = true;
+    journal.begin(freeze_key(digest), &row)?;
+    assert!(journal.get(freeze_key(digest)).is_err());
+    Ok(())
+}
+
+#[test]
+fn test_only_a_hold_from_another_observation_of_the_same_cgroup_conflicts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::create()?;
+    let journal = dir.open()?;
+    let digest = ContentDigest::of(b"held");
+    let held = entry(digest, 1)?;
+    journal.begin(freeze_key(digest), &held)?;
+    journal.mark_submission(freeze_key(digest))?;
+    journal.finish(freeze_key(digest), Outcome::ObservedFrozen)?;
+    let same = held.authorization.target.clone();
+    assert!(!journal.conflicting_hold(&same)?);
+    let mut later = same.clone();
+    later.first_seen = Timestamp::from_second(110)?;
+    assert!(journal.conflicting_hold(&later)?);
+    later.kernel_id = CgroupKernelId::new(4243)?;
+    assert!(!journal.conflicting_hold(&later)?);
     Ok(())
 }

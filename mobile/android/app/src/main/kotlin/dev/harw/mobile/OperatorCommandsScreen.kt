@@ -63,7 +63,7 @@ internal class OperatorCommandsVisit(
     private var savedKeys by mutableStateOf(saved.getStringSet("profiles", null).orEmpty().toSet())
     var sources by mutableStateOf<List<ServerProfile>>(emptyList())
         private set
-    var sourceNotice by mutableStateOf<String?>(null)
+    var sourceNotice by mutableStateOf<Int?>(null)
         private set
 
     private class Selection(val pin: ServerProfile, parent: CoroutineScope) {
@@ -113,11 +113,11 @@ internal class OperatorCommandsVisit(
         private set
     var receiptBusy by mutableStateOf(false)
         private set
-    var catalogNotice by mutableStateOf<String?>(null)
+    var catalogNotice by mutableStateOf<Int?>(null)
         private set
-    var runNotice by mutableStateOf<String?>(null)
+    var runNotice by mutableStateOf<Int?>(null)
         private set
-    var receiptNotice by mutableStateOf<String?>(null)
+    var receiptNotice by mutableStateOf<Int?>(null)
         private set
 
     init {
@@ -129,7 +129,7 @@ internal class OperatorCommandsVisit(
                 val before = selection
                 if (before != null && !access.current(before.pin)) {
                     clearSelection()
-                    sourceNotice = "The selected source pin changed. Select a current pin."
+                    sourceNotice = R.string.fleet_screen_source_pin_changed
                 }
                 refreshSources()
             }
@@ -145,7 +145,7 @@ internal class OperatorCommandsVisit(
             }
         } catch (error: Exception) {
             if (error is CancellationException) throw error
-            if (authorized()) sourceNotice = "Could not read the pinned command sources."
+            if (authorized()) sourceNotice = R.string.fleet_screen_sources_unreadable
         }
     }
 
@@ -218,14 +218,14 @@ internal class OperatorCommandsVisit(
         val source = next.source
         if (source == null || next.pinLease == null || !selectedCurrent(next)) {
             clearSelection()
-            sourceNotice = "The selected command source is unavailable."
+            sourceNotice = R.string.fleet_screen_source_unavailable
             return
         }
         next.scope.launch {
             source.awaitRetired()
             if (selection === next && !closed) {
                 clearSelection()
-                sourceNotice = "The command route changed. Select a source to recover saved receipts."
+                sourceNotice = R.string.fleet_screen_route_changed
             }
         }
         next.scope.launch { refreshReceipts(next, source) }
@@ -251,7 +251,7 @@ internal class OperatorCommandsVisit(
                 }
                 expected.catalog = catalog
                 profiles = catalog.profiles()
-                if (profiles.isEmpty()) catalogNotice = "No fixed execution profiles are granted. Saved receipts are still available."
+                if (profiles.isEmpty()) catalogNotice = R.string.fleet_screen_no_profiles
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (selectedCurrent(expected)) {
@@ -453,21 +453,21 @@ internal class OperatorCommandsVisit(
     }
 }
 
-private fun commandError(error: Exception): String = when (error) {
-    is MobileCommandException.OnionRequired -> "Select a pinned source while the phone's Onion connection is active."
-    is MobileCommandException.ForeignSource -> "The pinned command source or enrolled identity changed."
-    is MobileCommandException.SourceChanged -> "The selected source changed."
-    is MobileCommandException.Denied -> "This source did not grant the command operation."
-    is MobileCommandException.Revoked -> "The source withdrew command access."
-    is MobileCommandException.StreamDenied -> "The source withdrew stream access. Use the saved receipt to check the outcome."
-    is MobileCommandException.Busy -> "The command service is busy."
-    is MobileCommandException.Invalid -> "The selected command profile or operation is no longer available."
-    is MobileCommandException.ProfileChanged -> "The reviewed profile changed. Refresh profiles and review the current command."
-    is MobileCommandException.Storage -> "The command receipt could not be saved or read."
-    is MobileCommandException.Unresolved -> "The original outcome is still unresolved. Keep its saved receipt."
-    is MobileCommandException.OutcomeUnknown -> "Outcome unknown. Use the saved receipt at the original pinned source."
-    is MobileCommandException.Protocol -> "The command service returned an invalid response."
-    else -> "The command service is unavailable."
+private fun commandError(error: Exception): Int = when (error) {
+    is MobileCommandException.OnionRequired -> R.string.fleet_screen_error_onion_required
+    is MobileCommandException.ForeignSource -> R.string.fleet_screen_error_foreign_source
+    is MobileCommandException.SourceChanged -> R.string.shell_selection_changed
+    is MobileCommandException.Denied -> R.string.fleet_screen_error_denied
+    is MobileCommandException.Revoked -> R.string.fleet_screen_error_revoked
+    is MobileCommandException.StreamDenied -> R.string.fleet_screen_error_stream_denied
+    is MobileCommandException.Busy -> R.string.fleet_screen_error_busy
+    is MobileCommandException.Invalid -> R.string.fleet_screen_error_invalid
+    is MobileCommandException.ProfileChanged -> R.string.fleet_screen_error_profile_changed
+    is MobileCommandException.Storage -> R.string.fleet_screen_error_storage
+    is MobileCommandException.Unresolved -> R.string.fleet_screen_error_unresolved
+    is MobileCommandException.OutcomeUnknown -> R.string.fleet_screen_error_outcome_unknown
+    is MobileCommandException.Protocol -> R.string.fleet_screen_error_protocol
+    else -> R.string.fleet_screen_error_unavailable
 }
 
 private val CommandWord = Regex("[A-Za-z0-9_@%+=:,./-]+")
@@ -487,13 +487,13 @@ internal fun OperatorCommandsScreen(visit: OperatorCommandsVisit, onBack: () -> 
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Pinned Onion source", style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.shell_source), style = MaterialTheme.typography.titleMedium)
             for (pin in visit.sources) {
                 val label = "${visibleOperatorCommandArgument(serverProfileLabel(pin.label))} · ${pin.serverNodeId}"
                 if (pin === visit.selected) Text(label, style = MaterialTheme.typography.titleSmall)
                 else OutlinedButton(onClick = { visit.select(pin) }) { Text(label) }
             }
-            visit.sourceNotice?.let { Text(it) }
+            visit.sourceNotice?.let { Text(stringResource(it)) }
             if (visit.selected == null) return@Column
 
             HorizontalDivider()
@@ -533,11 +533,11 @@ internal fun OperatorCommandsScreen(visit: OperatorCommandsVisit, onBack: () -> 
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Fixed profiles", style = MaterialTheme.typography.titleMedium)
-                TextButton(onClick = visit::loadCatalog, enabled = !visit.catalogBusy && !visit.runBusy) { Text("Refresh") }
+                Text(stringResource(R.string.fleet_screen_fixed_profiles), style = MaterialTheme.typography.titleMedium)
+                TextButton(onClick = visit::loadCatalog, enabled = !visit.catalogBusy && !visit.runBusy) { Text(stringResource(R.string.overview_refresh)) }
             }
-            if (visit.catalogBusy) Text("Loading profiles…")
-            visit.catalogNotice?.let { Text(it) }
+            if (visit.catalogBusy) Text(stringResource(R.string.fleet_screen_loading_profiles))
+            visit.catalogNotice?.let { Text(stringResource(it)) }
             for (profile in visit.profiles) {
                 OutlinedButton(onClick = { command = profile.id }) { Text(visibleOperatorCommandArgument(profile.commandLine())) }
             }
@@ -545,30 +545,30 @@ internal fun OperatorCommandsScreen(visit: OperatorCommandsVisit, onBack: () -> 
             val active = visit.runReceipt
             if (active != null || visit.runNotice != null || visit.runBusy) {
                 HorizontalDivider()
-                Text("Run", style = MaterialTheme.typography.titleMedium)
+                Text(stringResource(R.string.fleet_screen_run), style = MaterialTheme.typography.titleMedium)
                 if (active != null) {
                     Text("${active.profile} · ${active.id.take(16)}")
                     visit.runStatus?.let { CommandStatus(it) }
                     if (visit.runStatus != null) ReceiptButtons(active, visit)
                 }
-                if (visit.runBusy && visit.runStatus == null) Text("Checking the reviewed profile and requesting execution…")
-                visit.runNotice?.let { Text(it) }
+                if (visit.runBusy && visit.runStatus == null) Text(stringResource(R.string.fleet_screen_checking_run))
+                visit.runNotice?.let { Text(stringResource(it)) }
             }
             visit.display?.let { output ->
                 CommandOutput("stdout", output.stdout, output.stdoutTruncated)
                 CommandOutput("stderr", output.stderr, output.stderrTruncated)
                 if (output.stdout.isNotEmpty() || output.stderr.isNotEmpty()) {
                     OutlinedButton(onClick = { visit.share(createDraft) }, enabled = !visit.runBusy) {
-                        Text("Review in new chat · ${visit.chatNode}")
+                        Text(stringResource(R.string.fleet_screen_review_in_chat, visit.chatNode))
                     }
                 }
             }
 
             HorizontalDivider()
-            Text("Saved receipts", style = MaterialTheme.typography.titleMedium)
-            visit.receiptNotice?.let { Text(it) }
+            Text(stringResource(R.string.fleet_screen_saved_receipts), style = MaterialTheme.typography.titleMedium)
+            visit.receiptNotice?.let { Text(stringResource(it)) }
             visit.receiptStatus?.let { CommandStatus(it) }
-            if (visit.receipts.isEmpty()) Text("No saved receipts for this source.")
+            if (visit.receipts.isEmpty()) Text(stringResource(R.string.fleet_screen_no_receipts))
             for (receipt in visit.receipts) {
                 Text("${receipt.profile} · ${receipt.cwd} · ${receipt.id.take(16)}")
                 ReceiptButtons(receipt, visit)
@@ -578,22 +578,22 @@ internal fun OperatorCommandsScreen(visit: OperatorCommandsVisit, onBack: () -> 
     visit.runApproval?.let { approval ->
         AlertDialog(
             onDismissRequest = visit::clearRunApproval,
-            title = { Text("Run ${approval.profile.id}?") },
+            title = { Text(stringResource(R.string.fleet_screen_run_title, approval.profile.id)) },
             text = { Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
-                Text("Source: ${approval.pin.serverNodeId}")
+                Text(stringResource(R.string.fleet_screen_source, approval.pin.serverNodeId))
                 ProfileDetails(approval.profile)
             } },
-            dismissButton = { TextButton(onClick = visit::clearRunApproval) { Text("Back") } },
-            confirmButton = { Button(onClick = { visit.run(approval) }) { Text("Run on this source") } },
+            dismissButton = { TextButton(onClick = visit::clearRunApproval) { Text(stringResource(R.string.common_back)) } },
+            confirmButton = { Button(onClick = { visit.run(approval) }) { Text(stringResource(R.string.fleet_screen_run_confirm)) } },
         )
     }
     visit.cancelApproval?.let { approval ->
         AlertDialog(
             onDismissRequest = visit::clearCancelApproval,
-            title = { Text("Request cancellation?") },
+            title = { Text(stringResource(R.string.fleet_screen_cancel_title)) },
             text = { Text("${approval.receipt.profile} · ${approval.receipt.id.take(16)}\n${approval.pin.serverNodeId}") },
-            dismissButton = { TextButton(onClick = visit::clearCancelApproval) { Text("Back") } },
-            confirmButton = { Button(onClick = { visit.cancel(approval) }) { Text("Cancel this run") } },
+            dismissButton = { TextButton(onClick = visit::clearCancelApproval) { Text(stringResource(R.string.common_back)) } },
+            confirmButton = { Button(onClick = { visit.cancel(approval) }) { Text(stringResource(R.string.fleet_screen_cancel_confirm)) } },
         )
     }
 }
@@ -604,35 +604,45 @@ private fun ProfileDetails(profile: MobileCommandProfile) {
         (profile.id == "owner-root" || profile.id.startsWith("owner-root-"))) {
         Text(stringResource(R.string.owner_host_command_notice), color = MaterialTheme.colorScheme.error)
     }
-    Text("Account: ${profile.account}\nWorkspace: ${profile.cwd}")
-    Text("Exact arguments", style = MaterialTheme.typography.labelLarge)
+    Text(stringResource(R.string.fleet_screen_account_workspace, profile.account, profile.cwd))
+    Text(stringResource(R.string.fleet_screen_exact_arguments), style = MaterialTheme.typography.labelLarge)
     profile.argv.forEach { arg -> Text("\"${visibleOperatorCommandArgument(arg)}\"", fontFamily = FontFamily.Monospace) }
 }
 
 @Composable
 private fun ReceiptButtons(receipt: MobileCommandReceipt, visit: OperatorCommandsVisit) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = { visit.receiptStatus(receipt) }, enabled = !visit.receiptBusy) { Text("Status") }
-        OutlinedButton(onClick = { visit.requestCancel(receipt) }, enabled = !visit.receiptBusy) { Text("Cancel run") }
+        OutlinedButton(onClick = { visit.receiptStatus(receipt) }, enabled = !visit.receiptBusy) { Text(stringResource(R.string.shell_status)) }
+        OutlinedButton(onClick = { visit.requestCancel(receipt) }, enabled = !visit.receiptBusy) { Text(stringResource(R.string.fleet_screen_cancel_run)) }
     }
 }
 
 @Composable
 private fun CommandStatus(status: MobileCommandStatus) {
-    val state = status.state.name.lowercase().replace('_', ' ').replaceFirstChar { it.uppercase() }
-    val exit = status.exitCode?.let { " · exit $it" }.orEmpty()
-    val signal = status.signal?.let { " · signal $it" }.orEmpty()
+    val state = stringResource(when (status.state) {
+        MobileCommandState.PENDING -> R.string.fleet_screen_state_pending
+        MobileCommandState.RUNNING -> R.string.fleet_screen_state_running
+        MobileCommandState.CANCELLING -> R.string.fleet_screen_state_cancelling
+        MobileCommandState.EXITED -> R.string.fleet_screen_state_exited
+        MobileCommandState.CANCELLED -> R.string.fleet_screen_state_cancelled
+        MobileCommandState.REVOKED -> R.string.fleet_screen_state_revoked
+        MobileCommandState.TIMED_OUT -> R.string.fleet_screen_state_timed_out
+        MobileCommandState.REFUSED -> R.string.fleet_screen_state_refused
+        MobileCommandState.OUTCOME_UNKNOWN -> R.string.fleet_screen_state_outcome_unknown
+    })
+    val exit = status.exitCode?.let { " · " + stringResource(R.string.fleet_screen_command_exit, it.toString()) }.orEmpty()
+    val signal = status.signal?.let { " · " + stringResource(R.string.fleet_screen_command_signal, it.toString()) }.orEmpty()
     Text("${status.receipt.profile} · ${status.receipt.id.take(16)} · $state$exit$signal")
     if (status.stdoutTruncated || status.stderrTruncated) {
         val channels = listOfNotNull("stdout".takeIf { status.stdoutTruncated }, "stderr".takeIf { status.stderrTruncated })
-        Text("Truncated at source · ${channels.joinToString()}")
+        Text(stringResource(R.string.fleet_screen_truncated_source, channels.joinToString()))
     }
 }
 
 @Composable
 private fun CommandOutput(channel: String, text: String, truncated: Boolean) {
     if (text.isEmpty() && !truncated) return
-    Text(if (truncated) "$channel (truncated)" else channel, style = MaterialTheme.typography.titleSmall)
+    Text(if (truncated) stringResource(R.string.fleet_screen_output_truncated, channel) else channel, style = MaterialTheme.typography.titleSmall)
     Text(
         text, fontFamily = FontFamily.Monospace,
         modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp).verticalScroll(rememberScrollState()),

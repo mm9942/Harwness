@@ -63,6 +63,7 @@ use time::{Duration, OffsetDateTime};
 
 use crate::error::{MemoryError, MemoryResult};
 use crate::facts::{Fact, FactScope, FactStore, find_repo_specific_reference, redact};
+use crate::project_part::{Origin, OriginLabel, labelled_sources};
 use crate::types::Signal;
 
 /// Ein Signal zusammen mit dem Zeitpunkt seiner Aufzeichnung — siehe
@@ -116,7 +117,7 @@ fn identity(signal: &Signal) -> &str {
 
 /// Liefert den Freitext-Anteil eines Signals, der in den aggregierten
 /// WARM-Inhalt übernommen wird.
-fn detail(signal: &Signal) -> &str {
+pub(crate) fn detail(signal: &Signal) -> &str {
     match signal {
         Signal::Correction { text, .. } => text,
         Signal::Reflection { lesson, .. } => lesson,
@@ -352,7 +353,8 @@ pub fn global_promotion_rejection(fact: &Fact) -> Option<String> {
 /// nichts schreiben; Namenskollision mit anderem Inhalt → Suffix `-2`, `-3`,
 /// …), Frist erneut prüfen und **direkt** in den Ziel-Store schreiben (keine
 /// Zwischenablage). Der Quellfakt bleibt unverändert; `sources` werden nicht
-/// übernommen, nur der Herkunftsvermerk.
+/// übernommen, nur der Herkunftsvermerk. Kennt `project_store` sein Projekt
+/// ([`FactStore::with_origin`]), kommt dessen Herkunftslabel hinzu.
 ///
 /// # Errors
 /// [`GlobalPromotionError`]: `NotFound`, `Rejected`, `Deadline` (global
@@ -405,6 +407,10 @@ pub fn promote_fact_to_global(
         // Commit-Punkt.
         deadline.check("promote-write")?;
         let label = project_label.replace(['/', '\\'], "_");
+        let origin = Origin::Project(match project_store.origin_label() {
+            Some(OriginLabel::Project(id)) => Some(id.clone()),
+            Some(OriginLabel::General) | None => None,
+        });
         let fact = Fact {
             name: target,
             description: source.description.clone(),
@@ -413,11 +419,14 @@ pub fn promote_fact_to_global(
             created: now,
             updated: now,
             confidence: source.confidence,
-            sources: vec![format!("{PROMOTED_FROM_PREFIX}{label}/{}", source.name)],
+            sources: labelled_sources(
+                &[format!("{PROMOTED_FROM_PREFIX}{label}/{}", source.name)],
+                &origin,
+            ),
             tags: source.tags.clone(),
             body: source.body.clone(),
         };
-        global.write(&fact)?;
+        global.write_with_provenance(&fact, &origin)?;
         Ok(GlobalPromotion {
             fact,
             already_present: false,
@@ -727,6 +736,42 @@ mod global_tests {
         )
         .map_err(ctx("again"))?;
         assert!(again.already_present);
+        Ok(())
+    }
+
+    #[test]
+    fn promotion_from_a_known_project_carries_its_label() -> TestResult {
+        let proj = root("label-p")?;
+        let glob = root("label-g")?;
+        let id = crate::project_part::ProjectId::parse(&"a".repeat(32)).map_err(ctx("id"))?;
+        let ps = FactStore::open(proj.path(), FactScope::Project)
+            .map_err(ctx("open"))?
+            .with_origin(OriginLabel::Project(id.clone()));
+        ps.write(&mk("pref", "d", "Kurz halten.", FactScope::Project, &[]))
+            .map_err(ctx("write"))?;
+        let done = promote_fact_to_global(
+            &ps,
+            glob.path(),
+            "pref",
+            "myrepo",
+            OffsetDateTime::now_utc(),
+            Deadline::default_deletion(),
+        )
+        .map_err(ctx("promote"))?;
+        let gs = FactStore::open(glob.path(), FactScope::Global).map_err(ctx("open g"))?;
+        let read = gs
+            .read("pref")
+            .map_err(ctx("read"))?
+            .ok_or(TestError::Missing("global fact"))?;
+        assert_eq!(
+            read.sources,
+            vec![
+                "promoted_from:myrepo/pref".to_owned(),
+                format!("project:{id}")
+            ]
+        );
+        assert_eq!(done.fact.sources, read.sources);
+        assert_eq!(gs.origin_of(&read, |_| false), Origin::Project(Some(id)));
         Ok(())
     }
 

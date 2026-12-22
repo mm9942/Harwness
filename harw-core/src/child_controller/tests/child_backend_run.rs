@@ -41,6 +41,8 @@ enum Script {
     Converse,
     /// Wartet auf `spec.cancel` und endet `Cancelled`.
     AwaitCancel,
+    /// Wartet auf `spec.cancel` und liefert dann dieses Ergebnis.
+    ReturnAfterCancel(ChildRunOutcome),
     /// Checks the model route offered by the real controller for this run.
     InspectModelExport {
         allowed: bool,
@@ -114,6 +116,10 @@ impl ChildBackend for FakeBackend {
                         None,
                         None,
                     )
+                }
+                Some(Script::ReturnAfterCancel(outcome)) => {
+                    spec.cancel.cancelled().await;
+                    outcome
                 }
                 Some(Script::InspectProjectExport { allowed }) => {
                     let export = io.project_export();
@@ -685,5 +691,148 @@ async fn the_continuation_token_is_stored_for_the_next_run() -> TestResult {
     );
     // Verbraucht: ohne neues Token keine weitere Fortsetzung.
     assert_eq!(fixture.spawner.take_backend_resume(&fixture.child), None);
+    Ok(())
+}
+
+/// Vom Backend gemeldeter Verbrauch der Tests unten.
+const MEASURED: ChildUsage = ChildUsage {
+    tokens: 40,
+    tool_calls: 2,
+    wall_time_ms: 7,
+};
+
+fn measured(status: ChildRunStatus, usage: ChildUsage) -> ChildRunOutcome {
+    ChildRunOutcome {
+        usage,
+        ..outcome(status, None, None)
+    }
+}
+
+/// (g) Auch ein gescheiterter Lauf wird genau einmal angerechnet; ein
+/// weiterer Lauf bringt nur seinen eigenen Verbrauch dazu.
+#[tokio::test]
+async fn a_failed_backend_run_keeps_its_measured_usage_once() -> TestResult {
+    let second = ChildUsage {
+        tokens: 5,
+        tool_calls: 1,
+        wall_time_ms: 3,
+    };
+    let fixture = backend_fixture(
+        vec![
+            Script::Return(measured(
+                ChildRunStatus::Failed {
+                    reason: "provider timeout".to_owned(),
+                },
+                MEASURED,
+            )),
+            Script::Return(measured(ChildRunStatus::Completed, second)),
+        ],
+        None,
+    )?;
+    let spawner = &fixture.spawner;
+    spawner.begin_root_order(&fixture.parent, RootOrderLimits::default());
+    let store = InMemoryStateStore::new();
+    let failed = spawner
+        .run_child_with_budget(
+            &fixture.child,
+            &store,
+            None,
+            TurnInput::default(),
+            AgentBudget::default(),
+        )
+        .await;
+    assert!(failed.is_err(), "a failed run must not succeed");
+    assert_eq!(consumed_of(spawner, &fixture.child)?, MEASURED);
+    assert_eq!(spawner.root_order_tokens_used(&fixture.parent), 40);
+
+    let completed = spawner
+        .run_child_with_budget(
+            &fixture.child,
+            &store,
+            None,
+            TurnInput::default(),
+            AgentBudget::default(),
+        )
+        .await
+        .map_err(|error| TestError::Unexpected(error.to_string()))?;
+    assert_eq!(completed.usage, second);
+    assert_eq!(
+        consumed_of(spawner, &fixture.child)?,
+        MEASURED.saturating_add(second)
+    );
+    assert_eq!(spawner.root_order_tokens_used(&fixture.parent), 45);
+    Ok(())
+}
+
+/// (g) Ebenso ein abgebrochener Lauf.
+#[tokio::test]
+async fn a_cancelled_backend_run_keeps_its_measured_usage_once() -> TestResult {
+    let fixture = backend_fixture(
+        vec![Script::ReturnAfterCancel(measured(
+            ChildRunStatus::Cancelled {
+                reason: "parent".to_owned(),
+            },
+            MEASURED,
+        ))],
+        None,
+    )?;
+    let spawner = &fixture.spawner;
+    spawner.begin_root_order(&fixture.parent, RootOrderLimits::default());
+    let store = InMemoryStateStore::new();
+    let run = spawner.run_child_with_budget(
+        &fixture.child,
+        &store,
+        None,
+        TurnInput::default(),
+        AgentBudget::default(),
+    );
+    let cancel = async {
+        for _ in 0..500 {
+            if !fixture.backend.specs().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        spawner.request_cancellation(&fixture.child)
+    };
+    let (result, cancelled) = tokio::join!(run, cancel);
+    assert!(cancelled);
+    assert!(result.is_err(), "a cancelled run must not succeed");
+    assert_eq!(consumed_of(spawner, &fixture.child)?, MEASURED);
+    assert_eq!(spawner.root_order_tokens_used(&fixture.parent), 40);
+    Ok(())
+}
+
+/// (g) Nach Ablauf des Zeitbudgets wird das Ergebnis verworfen, der
+/// gemeldete Verbrauch nicht.
+#[tokio::test]
+async fn a_backend_run_past_its_wall_time_keeps_its_measured_usage_once() -> TestResult {
+    let fixture = backend_fixture(
+        vec![Script::ReturnAfterCancel(measured(
+            ChildRunStatus::Completed,
+            MEASURED,
+        ))],
+        None,
+    )?;
+    let spawner = &fixture.spawner;
+    spawner.begin_root_order(&fixture.parent, RootOrderLimits::default());
+    let result = spawner
+        .run_child_with_budget(
+            &fixture.child,
+            &InMemoryStateStore::new(),
+            None,
+            TurnInput::default(),
+            AgentBudget {
+                max_wall_time_ms: Some(50),
+                ..AgentBudget::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, Err(ChildRunError::BudgetExhausted(_))),
+        "{result:?}"
+    );
+    assert_eq!(consumed_of(spawner, &fixture.child)?, MEASURED);
+    assert_eq!(spawner.root_order_tokens_used(&fixture.parent), 40);
     Ok(())
 }

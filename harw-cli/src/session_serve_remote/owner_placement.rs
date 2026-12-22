@@ -69,6 +69,9 @@ struct HubPinFile {
     process_public_key_hex: String,
     #[serde(default)]
     managed_status: bool,
+    /// Separate opt-in for the lane that ends at the first Client Commit.
+    #[serde(default)]
+    genesis_status: bool,
     #[serde(default)]
     report_assignments: Vec<ReportAssignmentConfig>,
 }
@@ -237,6 +240,7 @@ pub(crate) fn check_static_recovery_pin(
     let owner = NodeId::try_from_str(&expected.node_id).map_err(|_| invalid)?;
     let hub = NodeId::try_from_str(&pin.node_id).map_err(|_| invalid)?;
     if pin.managed_status
+        || pin.genesis_status
         || pin.loopback_address.is_some()
         || owner == hub
         || pin.owner_epoch.get() != expected.owner_epoch
@@ -269,8 +273,7 @@ pub(crate) fn check_static_recovery_pin(
     if !independent_proof_keys(&keys, &hub, hub_key, process_key)
         || !devices.rejected.is_empty()
         || devices
-            .records
-            .iter()
+            .known()
             .any(|row| !row.revoked && row.node_id == hub)
     {
         return Err(invalid.into());
@@ -294,6 +297,7 @@ pub(super) struct ConfiguredPlacementAuthority {
     owner_epoch: NonZeroU64,
     ingress: OwnerProofIngress,
     managed_status: bool,
+    genesis_status: bool,
     assignments: Vec<ReportAssignment>,
     #[cfg(all(target_os = "linux", feature = "onion"))]
     observer: Option<Arc<observer::ConfiguredObserver>>,
@@ -302,14 +306,16 @@ pub(super) struct ConfiguredPlacementAuthority {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum OwnerStatusMode {
     Static,
-    Managed,
+    /// At least one signed lane is configured. Each lane still checks its
+    /// own opt-in.
+    Signed,
     Disabled,
 }
 
-fn owner_status_mode(managed: bool, observer_ready: bool) -> OwnerStatusMode {
-    match (managed, observer_ready) {
+fn owner_status_mode(signed: bool, observer_ready: bool) -> OwnerStatusMode {
+    match (signed, observer_ready) {
         (false, _) => OwnerStatusMode::Static,
-        (true, true) => OwnerStatusMode::Managed,
+        (true, true) => OwnerStatusMode::Signed,
         (true, false) => OwnerStatusMode::Disabled,
     }
 }
@@ -447,6 +453,7 @@ impl ConfiguredPlacementAuthority {
                 owner_epoch: pin.owner_epoch,
                 ingress,
                 managed_status: pin.managed_status,
+                genesis_status: pin.genesis_status,
                 assignments,
                 #[cfg(all(target_os = "linux", feature = "onion"))]
                 observer,
@@ -483,7 +490,12 @@ impl ConfiguredPlacementAuthority {
 
     #[cfg(all(target_os = "linux", feature = "onion"))]
     pub(super) fn managed_status_selected(&self) -> bool {
-        self.status_mode() == OwnerStatusMode::Managed
+        self.managed_status && self.status_mode() == OwnerStatusMode::Signed
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(super) fn genesis_status_selected(&self) -> bool {
+        self.genesis_status && self.status_mode() == OwnerStatusMode::Signed
     }
 
     fn status_mode(&self) -> OwnerStatusMode {
@@ -492,7 +504,7 @@ impl ConfiguredPlacementAuthority {
             self.ingress == OwnerProofIngress::OnionOnly && self.observer.is_some();
         #[cfg(not(all(target_os = "linux", feature = "onion")))]
         let observer_ready = false;
-        owner_status_mode(self.managed_status, observer_ready)
+        owner_status_mode(self.managed_status || self.genesis_status, observer_ready)
     }
 
     pub(super) fn reporter(&self, pin: Arc<OwnerProcessPin>) -> Option<ConfiguredOwnerReporter> {
@@ -522,7 +534,7 @@ impl ConfiguredPlacementAuthority {
         }
         if self.status_mode() == OwnerStatusMode::Disabled {
             tracing::warn!(
-                "Managed Owner Status disabled because its protected observer policy or Onion listener is unavailable"
+                "Signed Owner Status disabled because its protected observer policy or Onion listener is unavailable"
             );
             return Ok(None);
         }
@@ -802,7 +814,7 @@ impl DirectOwnerPlacementAuthority for ConfiguredPlacementAuthority {
 
     #[cfg(all(target_os = "linux", feature = "onion"))]
     fn supports_managed_status(&self) -> bool {
-        self.status_mode() == OwnerStatusMode::Managed
+        self.managed_status_selected()
     }
 
     #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -817,7 +829,7 @@ impl DirectOwnerPlacementAuthority for ConfiguredPlacementAuthority {
         ),
     > {
         Box::pin(async move {
-            if self.status_mode() != OwnerStatusMode::Managed {
+            if !self.managed_status_selected() {
                 return Err(unavailable());
             }
             let observer = self.observer.as_ref().ok_or_else(unavailable)?;
@@ -827,6 +839,37 @@ impl DirectOwnerPlacementAuthority for ConfiguredPlacementAuthority {
                 return Err(unavailable());
             }
             observer::confirm_managed_snapshot(&self.gate, observer, &selected).await?;
+            Ok(answer)
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    fn supports_genesis_status(&self) -> bool {
+        self.genesis_status_selected()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    fn lookup_genesis(
+        &self,
+        id: OwnerPlacementLookupId,
+    ) -> PortFuture<
+        '_,
+        (
+            CurrentOwnerPlacement,
+            harw_protocol::onion_rollover::hub_observer::genesis_status::GenesisStatusStamp,
+        ),
+    > {
+        Box::pin(async move {
+            if !self.genesis_status_selected() {
+                return Err(unavailable());
+            }
+            let observer = self.observer.as_ref().ok_or_else(unavailable)?;
+            let selected = observer::read_genesis_snapshot(&self.gate, observer).await?;
+            let answer = self.client.lookup_genesis(id).await?;
+            if selected.genesis_stamp(observer)? != answer.1 {
+                return Err(unavailable());
+            }
+            observer::confirm_genesis_snapshot(&self.gate, observer, &selected).await?;
             Ok(answer)
         })
     }
@@ -858,7 +901,7 @@ mod tests {
             .map_err(ctx("managed Hub pin TOML"))?;
         assert_eq!(
             owner_status_mode(opted_in.managed_status, true),
-            OwnerStatusMode::Managed
+            OwnerStatusMode::Signed
         );
         assert_eq!(
             owner_status_mode(opted_in.managed_status, false),
@@ -866,6 +909,32 @@ mod tests {
         );
         assert!(
             toml::from_str::<HubPinFile>(&format!("{base}\nmanaged_status = 'true'\n")).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn genesis_status_is_a_separate_opt_in_that_is_off_by_default() -> TestResult {
+        let base = r#"
+            node_id = "hub"
+            public_key_hex = "pin"
+            owner_epoch = 1
+            process_public_key_hex = "process-pin"
+        "#;
+        let original: HubPinFile = toml::from_str(base).map_err(ctx("legacy Hub pin TOML"))?;
+        assert!(!original.genesis_status);
+        let managed: HubPinFile = toml::from_str(&format!("{base}\nmanaged_status = true\n"))
+            .map_err(ctx("managed Hub pin TOML"))?;
+        assert!(!managed.genesis_status);
+        let opted_in: HubPinFile = toml::from_str(&format!("{base}\ngenesis_status = true\n"))
+            .map_err(ctx("genesis Hub pin TOML"))?;
+        assert!(opted_in.genesis_status);
+        assert!(!opted_in.managed_status);
+        let signed = opted_in.managed_status || opted_in.genesis_status;
+        assert_eq!(owner_status_mode(signed, true), OwnerStatusMode::Signed);
+        assert_eq!(owner_status_mode(signed, false), OwnerStatusMode::Disabled);
+        assert!(
+            toml::from_str::<HubPinFile>(&format!("{base}\ngenesis_status = 'true'\n")).is_err()
         );
         Ok(())
     }

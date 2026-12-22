@@ -17,6 +17,7 @@ use harw_protocol::{
 use harw_session_remote::endpoint_credentials::{
     EndpointUse, SealedMessageSigner, VerifiedEndpointCredential,
 };
+use harw_types::ContentDigest;
 
 use super::{
     ChildInfoOwner, Grant, GrantDeadline, Recipient, channels, credentials_for, validate_grant,
@@ -99,6 +100,10 @@ pub(in crate::session_listener::internal_probe) fn register<O: ChildInfoOwner>(
 }
 
 impl<O: ChildInfoOwner> InternalSealedChildInfoHandler for Handler<O> {
+    fn tenant_scope(&self) -> Option<ContentDigest> {
+        Some(self.0.grant.tenant_scope())
+    }
+
     fn allows_route(&self, route: Route) -> bool {
         self.0
             .owner

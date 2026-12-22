@@ -63,8 +63,7 @@ impl PolicyCurrent {
                 .is_ok_and(|scan| {
                     scan.rejected.is_empty()
                         && scan
-                            .records
-                            .iter()
+                            .known()
                             .all(|row| !self.agent_nodes.contains(&row.node_id))
                 });
         if !current {
@@ -135,10 +134,7 @@ impl MountedLeases {
                 || node_key_fingerprint(&client.public_key) == Some(key)
                 || human_keys.contains_key(row.node.as_str())
                 || human_keys.values().any(|known| known == &key)
-                || devices
-                    .records
-                    .iter()
-                    .any(|device| device.node_id == row.node)
+                || devices.known().any(|device| device.node_id == row.node)
                 || !callers.insert(row.node.clone())
                 || !keys.insert(key)
             {

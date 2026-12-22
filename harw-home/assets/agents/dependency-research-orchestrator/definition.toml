@@ -4,7 +4,8 @@
 #
 # Benutzerdefinierter Child-Orchestrator auf `child-orchestrator-base@1`:
 # die Basis besitzt Werkzeuge, Tiefe (`max_depth = 1`) und Budget; hier
-# stehen nur Identität, Skills und die namentlichen Delegationsziele.
+# stehen nur Identität, Skills, die namentlichen Delegationsziele,
+# Auswahldaten und Weitergabewerkzeuge.
 
 schema = "harwness.agent/v1"
 id = "harwness.agent.dependency-research-orchestrator@1"
@@ -27,4 +28,23 @@ targets = [
   "researcher-deps",
   "dependency-researcher",
   "researcher-web",
+]
+# Nur zur Weitergabe an Kinder: der Orchestrator selbst kann diese Werkzeuge nie
+# aufrufen (für seine eigenen Aufrufe gelten nur `admitted` und `forbidden`).
+pass_on_tools = [
+  "fsread.ls", "fsread.stat", "fsread.find", "fsread.du",
+  "fsread.df", "fsread.wc", "fsread.head", "fsread.tail",
+  "fsread.cat", "fsread.file", "fsread.tree", "fsread.readlink",
+  "fsread.realpath", "fsread.hash", "fsread.diff", "fsread.json",
+  "git.status", "git.diff", "git.log", "git.show", "git.branch", "git.blame",
+  "web.search", "web.fetch", "web.docs_rs", "web.crates_io",
+]
+
+[selection]
+task_kinds = ["dependency-research"]
+keywords = [
+  "abhängigkeit", "abhängigkeiten", "dependency", "dependencies", "upgrade",
+  "update", "version", "versionen", "versions", "kompatibilität", "compatibility",
+  "lizenz", "lizenzen", "license", "licenses", "advisory", "cve", "crate", "npm",
+  "pypi", "paket", "package",
 ]

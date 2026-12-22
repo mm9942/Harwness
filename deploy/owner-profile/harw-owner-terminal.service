@@ -12,6 +12,8 @@ RuntimeDirectoryMode=0700
 UMask=0077
 ExecStart=@RELEASE@/harw-terminal-launcher --config /etc/harw-owner-profile/terminal-launcher.json
 Restart=on-failure
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=500
 
 [Install]
 WantedBy=multi-user.target

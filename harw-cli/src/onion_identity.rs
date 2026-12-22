@@ -38,6 +38,43 @@ pub(crate) fn backup_dir(onion_dir: &Path) -> PathBuf {
     onion_dir.with_file_name(name)
 }
 
+/// The published address of a fixed identity, without opening a key file or
+/// taking its lock. `None` only if neither the identity nor its backup names
+/// one. A partial or differing pair is never reported as either.
+#[cfg(all(unix, feature = "onion"))]
+pub(crate) fn public_locator(onion_dir: &Path) -> Result<Option<String>, String> {
+    use std::io::{ErrorKind, Read as _};
+
+    use harw_fsutil::{OpenMode, open_nofollow};
+
+    const INVALID: &str = "Onion locator and its backup are incomplete or differ";
+    let read = |dir: &Path| -> Result<Option<String>, String> {
+        let file = match open_nofollow(&dir.join("locator"), OpenMode::read_only()) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(INVALID.into()),
+        };
+        if !file.metadata().map_err(|_| INVALID)?.is_file() {
+            return Err(INVALID.into());
+        }
+        let mut text = String::new();
+        file.take(129)
+            .read_to_string(&mut text)
+            .map_err(|_| INVALID)?;
+        let raw = text.strip_suffix('\n').unwrap_or(&text);
+        let locator: harw_onion::OnionLocator = raw.parse().map_err(|_| INVALID)?;
+        if text.len() > 128 || locator.to_string() != raw {
+            return Err(INVALID.into());
+        }
+        Ok(Some(raw.to_owned()))
+    };
+    let live = read(onion_dir)?;
+    if live != read(&backup_dir(onion_dir))? {
+        return Err(INVALID.into());
+    }
+    Ok(live)
+}
+
 #[cfg(all(test, unix, feature = "onion"))]
 pub(crate) fn private_dirs(path: &Path) -> Result<(), String> {
     use std::{fs, os::unix::fs::PermissionsExt as _};

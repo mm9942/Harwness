@@ -1,4 +1,4 @@
-//! Verification half of the draft endpoint credential protocol.
+//! Verification and offline issuing of the draft endpoint credential protocol.
 //! Inputs describing pins and enrollment come from authenticated local policy.
 
 use core::num::NonZeroU32;
@@ -47,11 +47,13 @@ pub use child_info_receipt::{
     sign_child_info_receipt, sign_committed_child_info_receipt, sign_rejected_child_info_receipt,
 };
 #[cfg(unix)]
+pub use issuing::{AttemptIssue, EndpointIssue, EndpointIssuer};
+#[cfg(unix)]
 pub use replay::{
     ChildInfoEvidence, ChildInfoJournal, ChildInfoJournalReview, ChildInfoRejection,
     ChildInfoTranscriptReference, EndpointApproval, EndpointApprovalPin, EndpointApprovalReview,
     PendingChildInfo, SealedDeliveryCheckpoint, SealedDeliveryError, SealedDeliveryLedger,
-    SealedDeliveryStore,
+    SealedDeliveryStore, SealedQueueStatus,
 };
 #[cfg(unix)]
 pub use sealed::{
@@ -59,6 +61,13 @@ pub use sealed::{
     SealedControlPlaintext, SealedRecipientKey, authenticate_sealed_control,
     prepare_sealed_control,
 };
+
+/// Synchronous signing with one version-pinned message key held elsewhere.
+/// Implementations return no detail on failure and never select another version.
+#[cfg(unix)]
+pub trait SealedMessageKey: Send + Sync {
+    fn sign(&self, transcript: &[u8]) -> Option<Vec<u8>>;
+}
 
 /// Scope of a pinned endpoint issuer and its admitted records.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -272,6 +281,241 @@ fn enrollment_matches(
         && now_ms >= credential.not_before_ms
         && now_ms < expected.valid_until_ms.min(credential.not_after_ms)
         && digest == expected.credential_digest
+}
+
+/// Issuing half. It signs only records that it builds itself from typed
+/// fields. There is no way to have other bytes signed.
+#[cfg(unix)]
+mod issuing {
+    use core::num::{NonZeroU32, NonZeroU64};
+
+    use aws_lc_rs::signature::{
+        KeyPair as _, ML_DSA_65, ML_DSA_65_SIGNING, ParsedPublicKey, PqdsaKeyPair,
+    };
+    use crypt_guard::pq_hpke::{Kem, RecipientPublicKey};
+    use harw_protocol::e2ee::{
+        SEALED_CONTROL_SIGNATURE_BYTES, SealedControlPlane,
+        credential::{
+            EndpointCredential, EndpointPurposes, EndpointRole,
+            MAX_ENDPOINT_CREDENTIAL_LIFETIME_MS, MESSAGE_PUBLIC_KEY_BYTES,
+            RECIPIENT_PUBLIC_KEY_BYTES, SignedEndpointCredential, issuer_scope_commitment,
+        },
+    };
+    use harw_types::{ContentDigest, NodeId, SessionId, WorkId};
+
+    use super::{EndpointCredentialError, EndpointScope};
+
+    /// Dedicated issuer key for exactly one name, version and scope.
+    pub struct EndpointIssuer {
+        issuer: String,
+        version: NonZeroU32,
+        deployment: String,
+        tenant: String,
+        plane: SealedControlPlane,
+        key: PqdsaKeyPair,
+        public_key: [u8; MESSAGE_PUBLIC_KEY_BYTES],
+    }
+
+    /// Public facts of one endpoint, resolved by the owner's enrollment.
+    pub struct EndpointIssue<'a> {
+        pub logical_id: &'a str,
+        pub node_id: &'a NodeId,
+        pub transport_fingerprint: [u8; 32],
+        pub role: EndpointRole,
+        pub recipient_version: NonZeroU32,
+        pub recipient_public_key: &'a [u8],
+        pub signing_version: NonZeroU32,
+        pub signing_public_key: &'a [u8],
+        pub purposes: EndpointPurposes,
+        pub not_before_ms: u64,
+        pub not_after_ms: u64,
+        pub enrollment_revision: NonZeroU64,
+        pub policy_revision: NonZeroU64,
+        pub serial: NonZeroU64,
+    }
+
+    /// Public facts of one leased job attempt and its fresh runtime keys.
+    pub struct AttemptIssue<'a> {
+        pub child: &'a SessionId,
+        pub instance: &'a str,
+        pub work_id: &'a WorkId,
+        pub attempt: NonZeroU32,
+        pub owner_epoch: NonZeroU64,
+        pub lease_until_ms: u64,
+        pub now_ms: u64,
+        pub node_id: &'a NodeId,
+        pub transport_fingerprint: [u8; 32],
+        pub recipient_version: NonZeroU32,
+        pub recipient_public_key: &'a [u8],
+        pub signing_version: NonZeroU32,
+        pub signing_public_key: &'a [u8],
+        pub purposes: EndpointPurposes,
+        pub enrollment_revision: NonZeroU64,
+        pub policy_revision: NonZeroU64,
+        pub serial: NonZeroU64,
+    }
+
+    impl EndpointIssuer {
+        /// Restore the issuer from its private derivation input. Custody and
+        /// zeroization of the input stay with the caller.
+        pub fn from_seed(
+            scope: EndpointScope<'_>,
+            issuer: &str,
+            version: NonZeroU32,
+            seed: &[u8; 32],
+        ) -> Result<Self, EndpointCredentialError> {
+            use EndpointCredentialError::Invalid;
+            // The issuer name follows the same identifier rules as the scope.
+            for name in [scope.deployment, issuer] {
+                issuer_scope_commitment(name, scope.tenant, scope.plane).map_err(|_| Invalid)?;
+            }
+            let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed).map_err(|_| Invalid)?;
+            let public_key: [u8; MESSAGE_PUBLIC_KEY_BYTES] =
+                key.public_key().as_ref().try_into().map_err(|_| Invalid)?;
+            Ok(Self {
+                issuer: issuer.to_owned(),
+                version,
+                deployment: scope.deployment.to_owned(),
+                tenant: scope.tenant.to_owned(),
+                plane: scope.plane,
+                key,
+                public_key,
+            })
+        }
+
+        /// Public verification material for the consumers' issuer pin.
+        #[must_use]
+        pub fn public_key(&self) -> &[u8; MESSAGE_PUBLIC_KEY_BYTES] {
+            &self.public_key
+        }
+
+        /// Issue one signed record of bounded lifetime for this exact scope.
+        pub fn issue(
+            &self,
+            request: &EndpointIssue<'_>,
+        ) -> Result<Vec<u8>, EndpointCredentialError> {
+            use EndpointCredentialError::{Invalid, NotAdmitted};
+            let lifetime = request
+                .not_after_ms
+                .checked_sub(request.not_before_ms)
+                .filter(|lifetime| *lifetime != 0)
+                .ok_or(Invalid)?;
+            let purposes = request.purposes.bits();
+            if lifetime > MAX_ENDPOINT_CREDENTIAL_LIFETIME_MS
+                || (purposes & EndpointPurposes::INNER_STREAM != 0
+                    && purposes != EndpointPurposes::INNER_STREAM)
+            {
+                return Err(NotAdmitted);
+            }
+            let signing_public_key: [u8; MESSAGE_PUBLIC_KEY_BYTES] =
+                request.signing_public_key.try_into().map_err(|_| Invalid)?;
+            let recipient_public_key: [u8; RECIPIENT_PUBLIC_KEY_BYTES] = request
+                .recipient_public_key
+                .try_into()
+                .map_err(|_| Invalid)?;
+            ParsedPublicKey::new(&ML_DSA_65, &signing_public_key).map_err(|_| Invalid)?;
+            RecipientPublicKey::from_bytes(Kem::MlKem1024P384, &recipient_public_key)
+                .map_err(|_| Invalid)?;
+            let issuer_key = ContentDigest::of(&self.public_key);
+            let message_key = ContentDigest::of(&signing_public_key);
+            if message_key == issuer_key
+                || message_key.as_bytes() == &request.transport_fingerprint
+                || issuer_key.as_bytes() == &request.transport_fingerprint
+            {
+                return Err(NotAdmitted);
+            }
+            self.sign(&EndpointCredential {
+                issuer: self.issuer.clone(),
+                issuer_version: u64::from(self.version.get()),
+                deployment: self.deployment.clone(),
+                tenant: self.tenant.clone(),
+                plane: self.plane,
+                logical_id: request.logical_id.to_owned(),
+                node_id: request.node_id.as_str().to_owned(),
+                transport_fingerprint: request.transport_fingerprint,
+                role: request.role.clone(),
+                recipient_version: u64::from(request.recipient_version.get()),
+                recipient_public_key,
+                signing_version: u64::from(request.signing_version.get()),
+                signing_public_key,
+                purposes: request.purposes,
+                not_before_ms: request.not_before_ms,
+                not_after_ms: request.not_after_ms,
+                enrollment_revision: request.enrollment_revision.get(),
+                policy_revision: request.policy_revision.get(),
+                serial: request.serial.get(),
+            })
+        }
+
+        /// Issue the runtime record of one leased attempt. The record ends
+        /// with the lease at the latest.
+        pub fn issue_for_attempt(
+            &self,
+            attempt: &AttemptIssue<'_>,
+        ) -> Result<Vec<u8>, EndpointCredentialError> {
+            if self.plane != SealedControlPlane::AgentInternal
+                || attempt.lease_until_ms <= attempt.now_ms
+            {
+                return Err(EndpointCredentialError::NotAdmitted);
+            }
+            self.issue(&EndpointIssue {
+                logical_id: attempt.child.as_str(),
+                node_id: attempt.node_id,
+                transport_fingerprint: attempt.transport_fingerprint,
+                role: EndpointRole::Runtime {
+                    instance: attempt.instance.to_owned(),
+                    work_id: attempt.work_id.as_str().to_owned(),
+                    attempt: attempt.attempt.get(),
+                    owner_epoch: attempt.owner_epoch.get(),
+                },
+                recipient_version: attempt.recipient_version,
+                recipient_public_key: attempt.recipient_public_key,
+                signing_version: attempt.signing_version,
+                signing_public_key: attempt.signing_public_key,
+                purposes: attempt.purposes,
+                not_before_ms: attempt.now_ms,
+                not_after_ms: attempt.lease_until_ms.min(
+                    attempt
+                        .now_ms
+                        .saturating_add(MAX_ENDPOINT_CREDENTIAL_LIFETIME_MS),
+                ),
+                enrollment_revision: attempt.enrollment_revision,
+                policy_revision: attempt.policy_revision,
+                serial: attempt.serial,
+            })
+        }
+
+        /// Sign, encode and check the finished record like a reader would.
+        fn sign(
+            &self,
+            credential: &EndpointCredential,
+        ) -> Result<Vec<u8>, EndpointCredentialError> {
+            use EndpointCredentialError::Invalid;
+            let transcript = credential
+                .issuer_signature_transcript()
+                .map_err(|_| Invalid)?;
+            let mut signature = [0; SEALED_CONTROL_SIGNATURE_BYTES];
+            if self
+                .key
+                .sign(&transcript, &mut signature)
+                .map_err(|_| Invalid)?
+                != signature.len()
+            {
+                return Err(Invalid);
+            }
+            let record =
+                SignedEndpointCredential::encode(credential, &signature).map_err(|_| Invalid)?;
+            let signed = SignedEndpointCredential::decode(&record).map_err(|_| Invalid)?;
+            if signed.credential() != credential {
+                return Err(Invalid);
+            }
+            ParsedPublicKey::new(&ML_DSA_65, &self.public_key)
+                .map_err(|_| Invalid)?
+                .verify_sig(&signed.issuer_signature_transcript(), signed.signature())
+                .map_err(|_| Invalid)?;
+            Ok(record)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -991,6 +1235,206 @@ mod tests {
             authenticate_sealed_control(&bytes, &sender, &recipient, &context, 120).err(),
             Some(EndpointCredentialError::Invalid),
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    struct IssueFixture {
+        issuer: EndpointIssuer,
+        node: NodeId,
+        child: harw_types::SessionId,
+        work: harw_types::WorkId,
+        signing: Vec<u8>,
+        recipient: Vec<u8>,
+        purposes: EndpointPurposes,
+    }
+
+    #[cfg(unix)]
+    impl IssueFixture {
+        fn new(plane: SealedControlPlane) -> TestResult<Self> {
+            let scope = EndpointScope {
+                deployment: "deployment",
+                tenant: "tenant",
+                plane,
+            };
+            Ok(Self {
+                issuer: EndpointIssuer::from_seed(
+                    scope,
+                    "credential-issuer",
+                    NonZeroU32::MIN,
+                    &[0x11; 32],
+                )?,
+                node: NodeId::try_from_str("runtime-node")?,
+                child: harw_types::SessionId::new(),
+                work: harw_types::WorkId::try_from_str("work")?,
+                signing: SealedMessageSigner::from_seed(NonZeroU32::MIN, &[0x22; 32])?
+                    .public_key()
+                    .to_vec(),
+                recipient: SealedRecipientKey::from_seed(NonZeroU32::MIN, &[0x42; 32])?
+                    .public_key()
+                    .to_vec(),
+                purposes: EndpointPurposes::from_bits(EndpointPurposes::SEALED_CONTROL)
+                    .map_err(|_| "purpose")?,
+            })
+        }
+
+        fn endpoint(&self) -> EndpointIssue<'_> {
+            EndpointIssue {
+                logical_id: self.child.as_str(),
+                node_id: &self.node,
+                transport_fingerprint: [0x44; 32],
+                role: EndpointRole::Owner { epoch: 5 },
+                recipient_version: NonZeroU32::MIN,
+                recipient_public_key: &self.recipient,
+                signing_version: NonZeroU32::MIN,
+                signing_public_key: &self.signing,
+                purposes: self.purposes,
+                not_before_ms: 100,
+                not_after_ms: 200,
+                enrollment_revision: core::num::NonZeroU64::MIN,
+                policy_revision: core::num::NonZeroU64::MIN,
+                serial: core::num::NonZeroU64::MIN,
+            }
+        }
+
+        fn attempt(&self, lease_until_ms: u64) -> AttemptIssue<'_> {
+            AttemptIssue {
+                child: &self.child,
+                instance: "instance",
+                work_id: &self.work,
+                attempt: NonZeroU32::MIN,
+                owner_epoch: core::num::NonZeroU64::MIN,
+                lease_until_ms,
+                now_ms: 100,
+                node_id: &self.node,
+                transport_fingerprint: [0x44; 32],
+                recipient_version: NonZeroU32::MIN,
+                recipient_public_key: &self.recipient,
+                signing_version: NonZeroU32::MIN,
+                signing_public_key: &self.signing,
+                purposes: self.purposes,
+                enrollment_revision: core::num::NonZeroU64::MIN,
+                policy_revision: core::num::NonZeroU64::MIN,
+                serial: core::num::NonZeroU64::MIN,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issued_records_verify_and_never_outlive_the_attempt_lease() -> TestResult {
+        use harw_protocol::e2ee::credential::MAX_ENDPOINT_CREDENTIAL_LIFETIME_MS;
+
+        let fixture = IssueFixture::new(SealedControlPlane::AgentInternal)?;
+        let verify = |record: &[u8]| -> TestResult<EndpointCredential> {
+            let credential = SignedEndpointCredential::decode(record)
+                .map_err(|_| "issued record")?
+                .credential()
+                .clone();
+            let expected = sealed_enrollment(&credential, &fixture.node, record);
+            let pin = EndpointIssuerPin::from_public_key(
+                expected.scope,
+                "credential-issuer",
+                NonZeroU32::MIN,
+                fixture.issuer.public_key(),
+            )?;
+            pin.verify(record, &expected, EndpointUse::SealedControl, 120)?;
+            assert!(
+                pin.verify(record, &expected, EndpointUse::Direct, 120)
+                    .is_err()
+            );
+            Ok(credential)
+        };
+        verify(&fixture.issuer.issue(&fixture.endpoint())?)?;
+
+        let attempt = verify(&fixture.issuer.issue_for_attempt(&fixture.attempt(190))?)?;
+        assert_eq!((attempt.not_before_ms, attempt.not_after_ms), (100, 190));
+        assert_eq!(attempt.logical_id, fixture.child.as_str());
+        assert!(matches!(
+            &attempt.role,
+            EndpointRole::Runtime { work_id, attempt: 1, owner_epoch: 1, .. } if work_id == "work"
+        ));
+        let long = verify(
+            &fixture
+                .issuer
+                .issue_for_attempt(&fixture.attempt(u64::MAX))?,
+        )?;
+        assert_eq!(long.not_after_ms, 100 + MAX_ENDPOINT_CREDENTIAL_LIFETIME_MS);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issuing_refuses_expired_overlong_shared_and_malformed_inputs() -> TestResult {
+        use EndpointCredentialError::{Invalid, NotAdmitted};
+        use harw_protocol::e2ee::credential::MAX_ENDPOINT_CREDENTIAL_LIFETIME_MS;
+
+        let fixture = IssueFixture::new(SealedControlPlane::AgentInternal)?;
+        let issuer = &fixture.issuer;
+        for lease in [0, 99, 100] {
+            assert_eq!(
+                issuer.issue_for_attempt(&fixture.attempt(lease)),
+                Err(NotAdmitted)
+            );
+        }
+        let client = IssueFixture::new(SealedControlPlane::Client)?;
+        assert_eq!(
+            client.issuer.issue_for_attempt(&client.attempt(190)),
+            Err(NotAdmitted)
+        );
+
+        let refused = |change: &dyn Fn(&mut EndpointIssue<'_>)| {
+            let mut request = fixture.endpoint();
+            change(&mut request);
+            issuer.issue(&request).err()
+        };
+        assert_eq!(
+            refused(&|request| {
+                request.not_after_ms = 101 + MAX_ENDPOINT_CREDENTIAL_LIFETIME_MS;
+            }),
+            Some(NotAdmitted)
+        );
+        assert_eq!(
+            refused(&|request| request.not_after_ms = request.not_before_ms),
+            Some(Invalid)
+        );
+        assert_eq!(
+            refused(&|request| {
+                request.transport_fingerprint =
+                    *ContentDigest::of(request.signing_public_key).as_bytes();
+            }),
+            Some(NotAdmitted)
+        );
+        assert_eq!(
+            refused(&|request| {
+                request.transport_fingerprint =
+                    *ContentDigest::of(fixture.issuer.public_key()).as_bytes();
+            }),
+            Some(NotAdmitted)
+        );
+        let mixed = EndpointPurposes::from_bits(
+            EndpointPurposes::INNER_STREAM | EndpointPurposes::SEALED_CONTROL,
+        )
+        .map_err(|_| "purpose")?;
+        assert_eq!(
+            refused(&|request| request.purposes = mixed),
+            Some(NotAdmitted)
+        );
+
+        let shared = EndpointIssue {
+            signing_public_key: issuer.public_key(),
+            ..fixture.endpoint()
+        };
+        assert_eq!(issuer.issue(&shared), Err(NotAdmitted));
+        // The right length alone does not make a KEM key.
+        let malformed = vec![0xff; RECIPIENT_PUBLIC_KEY_BYTES];
+        for recipient_public_key in [&malformed[..], &fixture.recipient[1..]] {
+            let request = EndpointIssue {
+                recipient_public_key,
+                ..fixture.endpoint()
+            };
+            assert_eq!(issuer.issue(&request), Err(Invalid));
+        }
         Ok(())
     }
 

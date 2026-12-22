@@ -41,6 +41,14 @@ const API_OPENAI_RESPONSES: &str = "openai-responses";
 const API_OPENAI_CHAT: &str = "openai-chat";
 const API_LOCAL_GGUF: &str = "local-gguf";
 
+/// Whether the model of a chat accepts images, as far as the app can tell without asking it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileImageInput {
+    Supported,
+    Unsupported,
+    Unknown,
+}
+
 /// Suggested defaults for a provider family.
 #[uniffi::export]
 pub fn provider_defaults(kind: ProviderKind) -> ProviderDefaults {
@@ -604,6 +612,41 @@ impl ProviderStore {
         crate::uia::chat_model(&self.home, &session_id)
     }
 
+    /// Model the next reply uses: chat binding, else the choice of the chat's
+    /// UIA. None means the device default. For display only.
+    pub fn effective_chat_model(
+        &self,
+        session_id: Option<String>,
+        uia_id: Option<String>,
+    ) -> Result<Option<String>, MobileError> {
+        crate::uia::chat_model_setup(&self.home, session_id.as_deref(), uia_id.as_deref())
+            .map(|(model, _)| model)
+    }
+
+    /// Image input of the model the next reply uses. A new chat uses `selection`, an existing one
+    /// its own model. An on-device model is `Unknown`: its projector decides. Reads only saved
+    /// settings, no secrets and no network.
+    pub fn chat_image_input(
+        &self,
+        session_id: Option<String>,
+        selection: Option<String>,
+    ) -> Result<MobileImageInput, MobileError> {
+        let model = match (session_id.as_deref(), selection) {
+            (None, Some(selection)) => Some(selection),
+            (session_id, _) => crate::uia::chat_model_setup(&self.home, session_id, None)?.0,
+        };
+        let route = match model {
+            Some(model) => Some(validated_chat_route(&self.home, &model)?),
+            None => self.home.active_route()?,
+        };
+        match route {
+            Some((route, model)) if route != LOCAL_ROUTE_ID && !model.is_empty() => {
+                route_image_input(&self.home, &route, &model)
+            }
+            _ => Ok(MobileImageInput::Unknown),
+        }
+    }
+
     /// Validate a draft or existing chat selection without changing any defaults.
     pub fn validate_chat_model(&self, selection: String) -> Result<(), MobileError> {
         validated_chat_route(&self.home, &selection).map(|_| ())
@@ -1133,6 +1176,89 @@ pub(crate) fn validated_chat_route(
     Ok((route.to_owned(), model.to_owned()))
 }
 
+/// The layered configuration of the app home, as a chat uses it.
+fn route_config(home: &AppHome) -> Result<harw_config::ResolvedConfig, MobileError> {
+    let layers = harw_home::config_layers_report_at(home.home(), home.workspace())
+        .map_err(|e| MobileError::Internal {
+            detail: e.to_string(),
+        })?
+        .layers;
+    let mut config = harw_config::discover_config(&layers).map_err(|e| MobileError::Internal {
+        detail: e.to_string(),
+    })?;
+    // Checked app route references may also appear in layered configuration.
+    // Do not let an overlay attach a saved destination-bound key elsewhere.
+    config.providers.retain(|id, provider| {
+        !matches!(provider.auth.as_ref(), Some(SecretRef::Secrets(slot))
+            if slot.starts_with(crate::secrets::ROUTE_SLOT_PREFIX)
+                && route_secret_slot(id, provider).is_none())
+    });
+    Ok(config)
+}
+
+/// Only an explicit declaration or a bundled entry with image input decides.
+fn route_image_input(
+    home: &AppHome,
+    route: &str,
+    model: &str,
+) -> Result<MobileImageInput, MobileError> {
+    let config = route_config(home)?;
+    let provider = config.providers.get(route).ok_or_else(unknown_route)?;
+    let entries = config
+        .models
+        .values()
+        .filter(|entry| {
+            entry.provider == route
+                && (entry.id == model || entry.aliases.iter().any(|alias| alias == model))
+        })
+        .collect::<Vec<_>>();
+    if entries
+        .iter()
+        .any(|entry| entry.capabilities.image_input == Some(false))
+    {
+        return Ok(MobileImageInput::Unsupported);
+    }
+    let declared = entries.iter().any(|entry| {
+        entry.capabilities.image_input == Some(true)
+            || entry.input_types.iter().any(|input| input == "image")
+    });
+    // A bundled entry without image input is no proof against the model.
+    let bundled = || {
+        entries.iter().all(|entry| entry.input_types.is_empty())
+            && bundled_image_input(route, &provider.base_url, model)
+    };
+    Ok(if declared || bundled() {
+        MobileImageInput::Supported
+    } else {
+        MobileImageInput::Unknown
+    })
+}
+
+/// Whether the bundled catalogue lists `model` with image input for this route or for the
+/// official endpoint behind it.
+#[cfg(feature = "local-host")]
+fn bundled_image_input(route: &str, base_url: &str, model: &str) -> bool {
+    let official = match base_url.trim_end_matches('/') {
+        "https://api.openai.com/v1" => Some("openai"),
+        "https://api.anthropic.com/v1" => Some("anthropic"),
+        _ => None,
+    };
+    harw_model_catalog::descriptor::bootstrap_descriptors()
+        .iter()
+        .any(|entry| {
+            let provider = entry.provider.as_str();
+            entry.model.as_str() == model
+                && entry.capabilities.image_input
+                && (provider == route || Some(provider) == official)
+        })
+}
+
+/// The catalogue is only linked together with the on-device host.
+#[cfg(not(feature = "local-host"))]
+fn bundled_image_input(_route: &str, _base_url: &str, _model: &str) -> bool {
+    false
+}
+
 /// Parses a route file and keeps it only when the app manages it.
 fn read_route_file(path: &std::path::Path, stem: &str) -> Option<ProviderToml> {
     let meta = std::fs::metadata(path).ok()?;
@@ -1310,21 +1436,7 @@ pub(crate) fn build_model_provider_for_route(
             detail: "no active model".into(),
         });
     }
-    let layers = harw_home::config_layers_report_at(home.home(), home.workspace())
-        .map_err(|e| MobileError::Internal {
-            detail: e.to_string(),
-        })?
-        .layers;
-    let mut config = harw_config::discover_config(&layers).map_err(|e| MobileError::Internal {
-        detail: e.to_string(),
-    })?;
-    // Checked app route references may also appear in layered configuration.
-    // Do not let an overlay attach a saved destination-bound key elsewhere.
-    config.providers.retain(|id, provider| {
-        !matches!(provider.auth.as_ref(), Some(SecretRef::Secrets(slot))
-            if slot.starts_with(crate::secrets::ROUTE_SLOT_PREFIX)
-                && route_secret_slot(id, provider).is_none())
-    });
+    let mut config = route_config(home)?;
     let active = config
         .providers
         .get(&selection.0)
@@ -1567,6 +1679,107 @@ mod tests {
         let files = dir.path().to_str().ok_or("non-utf8 temp path")?.to_owned();
         let store = ProviderStore::new(files, keystore.clone())?;
         Ok((dir, keystore, store))
+    }
+
+    /// One route `mine`; each model file gets `declared` appended.
+    fn image_store(
+        base_url: &str,
+        models: &[(&str, &str)],
+    ) -> Result<StoreFixture, Box<dyn std::error::Error + Send + Sync>> {
+        let (dir, keystore, store) = store()?;
+        let (first, _) = models.first().ok_or("no model")?;
+        store.import_route(
+            route("mine", ProviderKind::OpenAiCompatible, base_url, first),
+            Vec::new(),
+        )?;
+        store.set_route_models(
+            "mine".into(),
+            models.iter().map(|(id, _)| (*id).to_owned()).collect(),
+        )?;
+        for (id, declared) in models {
+            let path = store.model_file("mine", id);
+            let source = std::fs::read_to_string(&path)?;
+            std::fs::write(&path, format!("{source}{declared}\n"))?;
+        }
+        Ok((dir, keystore, store))
+    }
+
+    #[test]
+    fn image_input_follows_the_model_the_chat_uses() -> TestResult {
+        use MobileImageInput::{Supported, Unknown, Unsupported};
+
+        let (_dir, _keystore, store) = image_store(
+            "https://images.example.com/v1",
+            &[
+                ("blind", "[capabilities]\nimage_input = false"),
+                ("seeing", "[capabilities]\nimage_input = true"),
+                ("listed", "input_types = [\"text\", \"image\"]"),
+                ("text-only", "input_types = [\"text\"]"),
+                ("plain", ""),
+            ],
+        )?;
+        // No route is active yet.
+        assert_eq!(store.chat_image_input(None, None)?, Unknown);
+        for (model, expected) in [
+            ("blind", Unsupported),
+            ("seeing", Supported),
+            ("listed", Supported),
+            ("text-only", Unknown),
+            ("plain", Unknown),
+        ] {
+            assert_eq!(
+                store.chat_image_input(None, Some(format!("mine/{model}")))?,
+                expected,
+                "{model}"
+            );
+        }
+        assert!(
+            store
+                .chat_image_input(None, Some("mine/removed".into()))
+                .is_err()
+        );
+
+        // An existing chat uses its own model, not the passed selection.
+        store.set_chat_model("sess-bound".into(), Some("mine/blind".into()))?;
+        let passed = || Some("mine/seeing".to_owned());
+        assert_eq!(
+            store.chat_image_input(Some("sess-bound".into()), passed())?,
+            Unsupported
+        );
+        assert_eq!(
+            store.chat_image_input(Some("sess-free".into()), passed())?,
+            Unknown
+        );
+        store.activate_route("mine".into(), "listed".into())?;
+        assert_eq!(
+            store.chat_image_input(Some("sess-free".into()), None)?,
+            Supported
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "local-host")]
+    #[test]
+    fn a_bundled_entry_counts_only_for_its_provider_and_without_a_declaration() -> TestResult {
+        use MobileImageInput::{Supported, Unknown};
+
+        let official = "https://api.openai.com/v1";
+        for (base_url, model, expected) in [
+            (official, "gpt-5.4", Supported),
+            (official, "gpt-5.2", Unknown),
+            ("https://images.example.com/v1", "gpt-5.4", Unknown),
+        ] {
+            let (_dir, _keystore, store) = image_store(
+                base_url,
+                &[("gpt-5.4", ""), ("gpt-5.2", "input_types = [\"text\"]")],
+            )?;
+            assert_eq!(
+                store.chat_image_input(None, Some(format!("mine/{model}")))?,
+                expected,
+                "{model} at {base_url}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

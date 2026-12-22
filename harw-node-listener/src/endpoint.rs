@@ -6,16 +6,17 @@ use std::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use harw_onion::OnionPublication;
 use harw_protocol::{
     PortError, PortFuture,
     endpoint::{
-        DiagnosticOperation, DiagnosticResult, DiagnosticViewer, EndpointDelivery,
-        EndpointDescriptor, EndpointKind, EndpointRef, EndpointRequest, EndpointResponse,
-        INVITATION_SECS, MAX_ENDPOINTS, context,
+        DiagnosticDomain, DiagnosticOperation, DiagnosticResult, DiagnosticRights,
+        DiagnosticViewer, EndpointDelivery, EndpointDescriptor, EndpointDescriptorV2,
+        EndpointFeature, EndpointKind, EndpointPresence, EndpointRef, EndpointRequest,
+        EndpointResponse, GrantTerms, INVITATION_SECS, MAX_ENDPOINTS, context,
     },
 };
 use harw_session_host::{HostConnection, membership::VerifiedUserMembership as Member};
@@ -23,6 +24,7 @@ use harw_session_ws::{
     dispatch::CarrierDecisionGate,
     response_guard::{PrivateResponse, PrivateResponseGuard},
 };
+use harw_types::NodeId;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{ClientStreamScope, identity::IdentityMapper};
@@ -52,7 +54,12 @@ pub trait ServerDiagnostics: Send + Sync {
         false
     }
 
-    fn descriptor(&self, viewer: &Member, route_epoch: u64) -> Option<EndpointDescriptor>;
+    /// The descriptor and the exact terms of the same local grant.
+    fn descriptor(
+        &self,
+        viewer: &Member,
+        route_epoch: u64,
+    ) -> Option<(EndpointDescriptor, GrantTerms)>;
     fn query<'a>(
         &'a self,
         viewer: &'a Member,
@@ -64,6 +71,7 @@ pub trait ServerDiagnostics: Send + Sync {
 
 const MAX_OFFERS: usize = 32;
 const MAX_INVITES: usize = 32;
+const MAX_SHADOWS: usize = 32;
 const MAX_PENDING: usize = 2;
 const POLL: Duration = Duration::from_secs(3);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(12);
@@ -73,6 +81,9 @@ const QUERIES_PER_SECOND: u8 = 4;
 #[derive(Default)]
 pub(super) struct Relay {
     pub(super) server: OnceLock<Arc<dyn ServerDiagnostics>>,
+    /// The listener's own transport identity. Without it no verified
+    /// identity or presence is reported.
+    pub(super) issuer: OnceLock<NodeId>,
     state: Mutex<Registry>,
 }
 
@@ -80,6 +91,7 @@ pub(super) struct Relay {
 struct Registry {
     invites: Vec<Invitation>,
     grants: Vec<Arc<Grant>>,
+    shadows: Vec<Arc<Shadow>>,
 }
 
 #[derive(Clone)]
@@ -92,6 +104,7 @@ struct Invitation {
 
 struct Grant {
     descriptor: EndpointDescriptor,
+    terms: GrantTerms,
     viewer: Member,
     target: Member,
     owner: Weak<Carrier>,
@@ -104,6 +117,26 @@ struct Meter {
     heartbeat: Instant,
     window: Instant,
     queries: u8,
+    /// The owner polls. False after an offer or an announced restart.
+    started: bool,
+    /// Suspended or revoked by the owner. This grant never returns.
+    ended: bool,
+    /// The owner can withdraw explicitly, so a mere loss leaves a status.
+    /// Closing the visit is the only revocation of an older owner.
+    tracked: bool,
+    /// Wall clock of the last heartbeat, if it was readable.
+    seen_ms: Option<u64>,
+}
+
+/// The status of a share which is no longer reachable. It grants nothing,
+/// is never queried and never outlives the original grant.
+struct Shadow {
+    descriptor: EndpointDescriptor,
+    viewer: Member,
+    target: Member,
+    expires: Instant,
+    presence: EndpointPresence,
+    seen_ms: u64,
 }
 
 struct Pending {
@@ -132,7 +165,7 @@ fn remember_lease(
     use harw_protocol::endpoint::CaptureState;
     let (withdrawal, left) = match (&pending.operation, result) {
         (
-            Op::StartCapture { id, .. },
+            Op::StartCapture { id, .. } | Op::StartCaptureV2 { id, .. },
             Reply::Capture {
                 state: CaptureState::Active,
                 remaining_secs,
@@ -169,6 +202,18 @@ fn remember_lease(
     Ok(())
 }
 
+/// An offer of either version, reduced to what the relay needs.
+struct Proposal {
+    code: u64,
+    viewer: DiagnosticViewer,
+    runtime_epoch: u64,
+    grant_revision: u64,
+    domain: DiagnosticDomain,
+    terms: GrantTerms,
+    duration_secs: u16,
+    v2: bool,
+}
+
 struct Published {
     grant: Arc<Grant>,
     inbox: mpsc::Receiver<Pending>,
@@ -191,6 +236,8 @@ struct Carrier {
 pub(super) struct Binding {
     relay: Arc<Relay>,
     carrier: Arc<Carrier>,
+    /// This visit negotiated presence and has used it.
+    tracked: AtomicBool,
     published: tokio::sync::Mutex<Option<Published>>,
 }
 
@@ -208,6 +255,98 @@ fn viewer(member: &Member) -> DiagnosticViewer {
         key_fingerprint: member.key_fingerprint,
         membership_revision: member.issued_revision,
     }
+}
+
+fn wall_ms() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .filter(|elapsed| *elapsed != 0)
+}
+
+/// The descriptor with its remaining time, while there is any.
+fn remaining(
+    descriptor: &EndpointDescriptor,
+    expires: Instant,
+    now: Instant,
+) -> Option<EndpointDescriptor> {
+    let mut endpoint = descriptor.clone();
+    endpoint.remaining_secs =
+        u16::try_from(expires.saturating_duration_since(now).as_secs()).ok()?;
+    endpoint.valid().then_some(endpoint)
+}
+
+/// Identity comes only from the verified member and this listener's own
+/// node, never from an offer. A server grant is bound to the viewer's user.
+fn describe(
+    issuer: &NodeId,
+    member: &Member,
+    endpoint: &EndpointDescriptor,
+    protocol: u16,
+    presence: EndpointPresence,
+    observed_at: u64,
+    rights: DiagnosticRights,
+) -> Option<EndpointDescriptorV2> {
+    let server = endpoint.kind == EndpointKind::Server;
+    let mut features = vec![
+        EndpointFeature::Snapshot,
+        EndpointFeature::Subscribe,
+        EndpointFeature::Capture,
+    ];
+    if server {
+        features.push(EndpointFeature::Inspect);
+    } else if protocol >= 2 {
+        features.push(EndpointFeature::Presence);
+    }
+    let rights = if presence == EndpointPresence::Reachable {
+        rights
+    } else {
+        DiagnosticRights::default()
+    };
+    let row = EndpointDescriptorV2 {
+        target: endpoint.target.clone(),
+        kind: endpoint.kind,
+        domain: endpoint.domain,
+        tenant: member.tenant.clone(),
+        issuer: issuer.clone(),
+        owner: member.user_id.clone(),
+        device: (!server).then(|| member.device.clone()),
+        protocol,
+        features,
+        presence,
+        observed_at,
+        remaining_secs: endpoint.remaining_secs,
+        rights,
+    };
+    row.valid().then_some(row)
+}
+
+fn describe_server(
+    issuer: &NodeId,
+    viewer: &Member,
+    endpoint: &EndpointDescriptor,
+    terms: &GrantTerms,
+) -> Option<EndpointDescriptorV2> {
+    describe(
+        issuer,
+        viewer,
+        endpoint,
+        2,
+        EndpointPresence::Reachable,
+        wall_ms()?,
+        terms.rights,
+    )
+}
+
+fn capabilities(row: EndpointDescriptorV2, terms: GrantTerms) -> Option<DiagnosticResult> {
+    row.allows(&DiagnosticOperation::Capabilities)
+        .then_some(DiagnosticResult::Capabilities {
+            protocol: row.protocol,
+            features: row.features,
+            terms,
+            remaining_secs: row.remaining_secs,
+        })
 }
 
 fn same_owner(first: &Member, second: &Member) -> bool {
@@ -299,7 +438,90 @@ impl Invitation {
 impl Registry {
     fn purge(&mut self, now: Instant) {
         self.invites.retain(|i| i.live(now));
-        self.grants.retain(|g| g.live(now));
+        self.shadows.retain(|shadow| now < shadow.expires);
+        let mut lost = Vec::new();
+        self.grants.retain(|grant| {
+            let live = grant.live(now);
+            if !live {
+                lost.extend(grant.lost(now));
+            }
+            live
+        });
+        for shadow in lost {
+            self.remember(shadow);
+        }
+    }
+
+    fn remember(&mut self, shadow: Shadow) {
+        self.shadows
+            .retain(|old| old.viewer != shadow.viewer || old.target != shadow.target);
+        if self.shadows.len() >= MAX_SHADOWS {
+            self.shadows.remove(0);
+        }
+        self.shadows.push(Arc::new(shadow));
+    }
+
+    /// The share is over. Only its status stays, and a new invitation and
+    /// review are required for another one.
+    fn suspend(&mut self, index: usize) -> Result<(), PortError> {
+        let grant = self.grants.remove(index);
+        let seen_ms = {
+            let mut meter = grant.meter.lock().map_err(|_| PortError::Revoked)?;
+            meter.ended = true;
+            wall_ms().or(meter.seen_ms)
+        };
+        if let Some(seen_ms) = seen_ms {
+            self.remember(grant.shadow(EndpointPresence::Suspended, seen_ms));
+        }
+        Ok(())
+    }
+
+    /// An explicit revocation leaves nothing behind for any viewer.
+    fn withdraw(&mut self, owner: &Member, target: &EndpointRef) {
+        self.grants.retain(|grant| {
+            let revoked = grant.target == *owner && grant.descriptor.target == *target;
+            if revoked && let Ok(mut meter) = grant.meter.lock() {
+                meter.ended = true;
+            }
+            !revoked
+        });
+        self.shadows
+            .retain(|shadow| shadow.target != *owner || shadow.descriptor.target != *target);
+    }
+}
+
+impl Shadow {
+    fn visible(
+        &self,
+        viewer: &Member,
+        carrier: &Carrier,
+        now: Instant,
+    ) -> Option<EndpointDescriptor> {
+        // The route epoch is unique for each publisher launch.
+        if self.viewer != *viewer
+            || self.descriptor.target.route_epoch != carrier.route_epoch()
+            || !carrier.live()
+            || !carrier.connection.endpoint_member_current(&self.target)
+        {
+            return None;
+        }
+        remaining(&self.descriptor, self.expires, now)
+    }
+
+    fn described(
+        &self,
+        issuer: &NodeId,
+        endpoint: &EndpointDescriptor,
+    ) -> Option<EndpointDescriptorV2> {
+        describe(
+            issuer,
+            &self.target,
+            endpoint,
+            2,
+            self.presence,
+            self.seen_ms,
+            DiagnosticRights::default(),
+        )
     }
 }
 
@@ -308,10 +530,73 @@ impl Grant {
         self.expires > now
             && !self.queue.is_closed()
             && self.owner.upgrade().is_some_and(|source| source.live())
-            && self
-                .meter
-                .lock()
-                .is_ok_and(|meter| now.saturating_duration_since(meter.heartbeat) < HEARTBEAT)
+            && self.meter.lock().is_ok_and(|meter| {
+                !meter.ended && now.saturating_duration_since(meter.heartbeat) < HEARTBEAT
+            })
+    }
+
+    fn started(&self) -> bool {
+        self.meter.lock().is_ok_and(|meter| meter.started)
+    }
+
+    /// An older owner cannot parse a command with limits and would lose its
+    /// whole share.
+    fn understands(&self, operation: &DiagnosticOperation) -> bool {
+        !matches!(operation, DiagnosticOperation::StartCaptureV2 { .. })
+            || self.meter.lock().is_ok_and(|meter| meter.tracked)
+    }
+
+    fn shadow(&self, presence: EndpointPresence, seen_ms: u64) -> Shadow {
+        Shadow {
+            descriptor: self.descriptor.clone(),
+            viewer: self.viewer.clone(),
+            target: self.target.clone(),
+            expires: self.expires,
+            presence,
+            seen_ms,
+        }
+    }
+
+    /// What remains of a grant which died without its owner's word.
+    fn lost(&self, now: Instant) -> Option<Shadow> {
+        let seen_ms = {
+            let meter = self.meter.lock().ok()?;
+            if !meter.tracked || meter.ended || now >= self.expires {
+                return None;
+            }
+            meter.seen_ms?
+        };
+        // With a live carrier only the heartbeat lapsed.
+        let presence = if self.owner.upgrade().is_some_and(|source| source.live()) {
+            EndpointPresence::Unknown
+        } else {
+            EndpointPresence::Offline
+        };
+        Some(self.shadow(presence, seen_ms))
+    }
+
+    fn described(
+        &self,
+        issuer: &NodeId,
+        endpoint: &EndpointDescriptor,
+    ) -> Option<EndpointDescriptorV2> {
+        let (tracked, started, seen_ms) = {
+            let meter = self.meter.lock().ok()?;
+            (meter.tracked, meter.started, meter.seen_ms?)
+        };
+        describe(
+            issuer,
+            &self.target,
+            endpoint,
+            if tracked { 2 } else { 1 },
+            if started {
+                EndpointPresence::Reachable
+            } else {
+                EndpointPresence::Starting
+            },
+            seen_ms,
+            self.terms.rights,
+        )
     }
 
     fn visible(&self, viewer: &Member, carrier: &Carrier) -> Option<EndpointDescriptor> {
@@ -326,10 +611,7 @@ impl Grant {
         {
             return None;
         }
-        let mut endpoint = self.descriptor.clone();
-        endpoint.remaining_secs =
-            u16::try_from(self.expires.saturating_duration_since(now).as_secs()).ok()?;
-        endpoint.valid().then_some(endpoint)
+        remaining(&self.descriptor, self.expires, now)
     }
 
     fn admit_query(&self, now: Instant) -> bool {
@@ -341,6 +623,24 @@ impl Grant {
 }
 
 impl Meter {
+    /// The offer itself is a verified exchange with the owner.
+    fn new(now: Instant, tracked: bool) -> Self {
+        Self {
+            heartbeat: now,
+            window: now,
+            queries: 0,
+            started: false,
+            ended: false,
+            tracked,
+            seen_ms: wall_ms(),
+        }
+    }
+
+    fn beat(&mut self, now: Instant) {
+        self.heartbeat = now;
+        self.seen_ms = wall_ms().or(self.seen_ms);
+    }
+
     fn admit(&mut self, now: Instant) -> bool {
         if now.saturating_duration_since(self.window) >= Duration::from_secs(1) {
             self.window = now;
@@ -361,24 +661,38 @@ impl Relay {
         Ok(state)
     }
 
-    fn server_source(&self, member: &Member, route_epoch: u64) -> Option<EndpointDescriptor> {
+    fn server_source(
+        &self,
+        member: &Member,
+        route_epoch: u64,
+    ) -> Option<(EndpointDescriptor, GrantTerms)> {
         self.server
             .get()?
             .descriptor(member, route_epoch)
-            .filter(|endpoint| {
+            .filter(|(endpoint, terms)| {
                 endpoint.valid()
+                    && terms.valid()
+                    && endpoint.allow_capture == terms.rights.capture
                     && endpoint.kind == EndpointKind::Server
                     && endpoint.target.route_epoch == route_epoch
             })
     }
 }
 
+/// The evidence behind one directory row.
+enum Source {
+    Server(EndpointDescriptor, GrantTerms),
+    Grant(Arc<Grant>),
+    Shadow(Arc<Shadow>),
+}
+
 #[derive(Default)]
 struct DeliveryProof {
     grants: Vec<Arc<Grant>>,
+    shadows: Vec<Arc<Shadow>>,
     peers: Vec<Member>,
     invitation: Option<Invitation>,
-    server: Option<EndpointDescriptor>,
+    server: Option<(EndpointDescriptor, GrantTerms)>,
     requester: Option<Weak<Carrier>>,
 }
 
@@ -411,13 +725,24 @@ impl DeliveryProof {
         {
             return false;
         }
-        if let Some(expected) = &self.server {
+        // A revocation or a newer share removes the status before delivery.
+        if !self.shadows.is_empty()
+            && !relay.directory(now).is_ok_and(|state| {
+                self.shadows.iter().all(|shadow| {
+                    now < shadow.expires && state.shadows.iter().any(|row| Arc::ptr_eq(row, shadow))
+                })
+            })
+        {
+            return false;
+        }
+        if let Some((expected, terms)) = &self.server {
             return relay
                 .server_source(member, carrier.route_epoch())
-                .is_some_and(|current| {
+                .is_some_and(|(current, current_terms)| {
                     expected.target == current.target
                         && expected.domain == current.domain
                         && expected.allow_capture == current.allow_capture
+                        && *terms == current_terms
                 });
         }
         true
@@ -452,6 +777,7 @@ impl Binding {
                 retired: AtomicBool::new(false),
             }),
             relay,
+            tracked: AtomicBool::new(false),
             published: tokio::sync::Mutex::new(None),
         })
     }
@@ -500,6 +826,185 @@ impl Binding {
         Ok(PrivateResponse { value, guard })
     }
 
+    /// Reachable rows come first, so a size limit drops a mere status.
+    fn directory_v2(
+        &self,
+        member: &Member,
+        now: Instant,
+        proof: &mut DeliveryProof,
+    ) -> Result<EndpointResponse, PortError> {
+        let issuer = self.relay.issuer.get().ok_or(PortError::NotFound)?;
+        self.tracked.store(true, Ordering::Release);
+        let mut rows = Vec::new();
+        let mut sources = Vec::new();
+        if let Some((endpoint, terms)) =
+            self.relay.server_source(member, self.carrier.route_epoch())
+            && let Some(row) = describe_server(issuer, member, &endpoint, &terms)
+        {
+            rows.push(row);
+            sources.push(Source::Server(endpoint, terms));
+        }
+        let (grants, shadows) = {
+            let state = self.relay.directory(now)?;
+            (state.grants.clone(), state.shadows.clone())
+        };
+        let mut starting = Vec::new();
+        for grant in grants {
+            let Some(row) = grant
+                .visible(member, &self.carrier)
+                .and_then(|endpoint| grant.described(issuer, &endpoint))
+            else {
+                continue;
+            };
+            if row.presence == EndpointPresence::Reachable {
+                rows.push(row);
+                sources.push(Source::Grant(grant));
+            } else {
+                starting.push((row, Source::Grant(grant)));
+            }
+        }
+        for (row, source) in starting {
+            rows.push(row);
+            sources.push(source);
+        }
+        for shadow in shadows {
+            if let Some(row) = shadow
+                .visible(member, &self.carrier, now)
+                .and_then(|endpoint| shadow.described(issuer, &endpoint))
+            {
+                rows.push(row);
+                sources.push(Source::Shadow(shadow));
+            }
+        }
+        let response = EndpointResponse::directory_v2(viewer(member), rows);
+        let EndpointResponse::DirectoryV2 { endpoints, .. } = &response else {
+            return Err(PortError::NotFound);
+        };
+        for source in sources.into_iter().take(endpoints.len()) {
+            match source {
+                Source::Server(endpoint, terms) => proof.server = Some((endpoint, terms)),
+                Source::Grant(grant) => proof.include(&grant, &grant.target),
+                Source::Shadow(shadow) => {
+                    proof.peers.push(shadow.target.clone());
+                    proof.shadows.push(shadow);
+                }
+            }
+        }
+        Ok(response)
+    }
+
+    /// A share's own word about itself. A concurrent poll may hold the
+    /// published share, so this touches only the registry.
+    fn announce(
+        &self,
+        member: &Member,
+        target: EndpointRef,
+        presence: EndpointPresence,
+        now: Instant,
+        proof: &mut DeliveryProof,
+    ) -> Result<EndpointResponse, PortError> {
+        let own = Arc::downgrade(&self.carrier);
+        let mut directory = self.relay.directory(now)?;
+        let index = directory
+            .grants
+            .iter()
+            .position(|row| {
+                row.descriptor.target == target && row.target == *member && row.owner.ptr_eq(&own)
+            })
+            .ok_or(PortError::NotFound)?;
+        match presence {
+            EndpointPresence::Starting => {
+                let grant = Arc::clone(&directory.grants[index]);
+                {
+                    let mut meter = grant.meter.lock().map_err(|_| PortError::Revoked)?;
+                    meter.started = false;
+                    meter.tracked = true;
+                    meter.beat(now);
+                }
+                proof.include(&grant, &grant.viewer);
+            }
+            EndpointPresence::Suspended => directory.suspend(index)?,
+            _ => return Err(PortError::NotFound),
+        }
+        Ok(EndpointResponse::Announced { target, presence })
+    }
+
+    /// Publish one reviewed share of this visit's own device.
+    fn offer(
+        &self,
+        member: &Member,
+        offer: Proposal,
+        now: Instant,
+        proof: &mut DeliveryProof,
+    ) -> Result<EndpointResponse, PortError> {
+        let mut local = self.published.try_lock().map_err(|_| PortError::NotFound)?;
+        if local.is_some() {
+            return Err(PortError::NotFound);
+        }
+        let mut directory = self.relay.directory(now)?;
+        if directory.grants.len() >= MAX_OFFERS
+            || directory.grants.iter().any(|row| row.target == *member)
+        {
+            return Err(PortError::NotFound);
+        }
+        let index = directory
+            .invites
+            .iter()
+            .position(|row| {
+                row.admits(now, offer.code, member, &self.carrier)
+                    && viewer(&row.viewer) == offer.viewer
+            })
+            .ok_or(PortError::NotFound)?;
+        let invite = directory.invites.remove(index);
+        if !self
+            .carrier
+            .connection
+            .endpoint_member_current(&invite.viewer)
+        {
+            return Err(PortError::NotFound);
+        }
+        let descriptor = EndpointDescriptor {
+            target: EndpointRef {
+                node: member.node.clone(),
+                runtime_epoch: offer.runtime_epoch,
+                grant_revision: offer.grant_revision,
+                route_epoch: self.carrier.route_epoch(),
+            },
+            kind: EndpointKind::Android,
+            domain: offer.domain,
+            allow_capture: offer.terms.rights.capture,
+            remaining_secs: offer.duration_secs,
+        };
+        let (queue, inbox) = mpsc::channel(MAX_PENDING);
+        let grant = Arc::new(Grant {
+            descriptor: descriptor.clone(),
+            terms: offer.terms,
+            viewer: invite.viewer,
+            target: member.clone(),
+            owner: Arc::downgrade(&self.carrier),
+            expires: now + Duration::from_secs(u64::from(offer.duration_secs)),
+            queue,
+            meter: Mutex::new(Meter::new(
+                now,
+                offer.v2 || self.tracked.load(Ordering::Acquire),
+            )),
+        });
+        proof.include(&grant, &grant.viewer);
+        directory.shadows.retain(|shadow| shadow.target != *member);
+        directory.grants.push(grant.clone());
+        *local = Some(Published {
+            grant,
+            inbox,
+            in_flight: None,
+            leases: Vec::new(),
+            withdrawing: None,
+            sequence: 0,
+        });
+        Ok(EndpointResponse::Offered {
+            endpoint: descriptor,
+        })
+    }
+
     pub(super) async fn exchange(
         &self,
         request: EndpointRequest,
@@ -513,11 +1018,11 @@ impl Binding {
         let value = match request {
             EndpointRequest::Discover => {
                 let mut endpoints = Vec::new();
-                if let Some(endpoint) = self
+                if let Some((endpoint, terms)) = self
                     .relay
                     .server_source(&member, self.carrier.route_epoch())
                 {
-                    proof.server = Some(endpoint.clone());
+                    proof.server = Some((endpoint.clone(), terms));
                     endpoints.push(endpoint);
                 }
                 let grants = self.relay.directory(now)?.grants.clone();
@@ -534,6 +1039,15 @@ impl Binding {
                     viewer: viewer(&member),
                     endpoints,
                 }
+            }
+            EndpointRequest::DiscoverV2 => self.directory_v2(&member, now, &mut proof)?,
+            EndpointRequest::Announce { target, presence } => {
+                self.announce(&member, target, presence, now, &mut proof)?
+            }
+            EndpointRequest::Withdraw { target } => {
+                // Another visit of the same member may revoke a lost share.
+                self.relay.directory(now)?.withdraw(&member, &target);
+                EndpointResponse::Withdrawn { target }
             }
             EndpointRequest::Invite { code } => {
                 let mut directory = self.relay.directory(now)?;
@@ -568,78 +1082,45 @@ impl Binding {
             }
             EndpointRequest::Offer {
                 code,
-                viewer: exact,
+                viewer,
                 runtime_epoch,
                 grant_revision,
                 domain,
                 allow_capture,
                 duration_secs,
             } => {
-                let mut local = self.published.try_lock().map_err(|_| PortError::NotFound)?;
-                if local.is_some() {
-                    return Err(PortError::NotFound);
-                }
-                let mut directory = self.relay.directory(now)?;
-                if directory.grants.len() >= MAX_OFFERS
-                    || directory.grants.iter().any(|row| row.target == member)
-                {
-                    return Err(PortError::NotFound);
-                }
-                let index = directory
-                    .invites
-                    .iter()
-                    .position(|row| {
-                        row.admits(now, code, &member, &self.carrier)
-                            && viewer(&row.viewer) == exact
-                    })
-                    .ok_or(PortError::NotFound)?;
-                let invite = directory.invites.remove(index);
-                if !self
-                    .carrier
-                    .connection
-                    .endpoint_member_current(&invite.viewer)
-                {
-                    return Err(PortError::NotFound);
-                }
-                let descriptor = EndpointDescriptor {
-                    target: EndpointRef {
-                        node: member.node.clone(),
-                        runtime_epoch,
-                        grant_revision,
-                        route_epoch: self.carrier.route_epoch(),
-                    },
-                    kind: EndpointKind::Android,
+                let proposal = Proposal {
+                    code,
+                    viewer,
+                    runtime_epoch,
+                    grant_revision,
                     domain,
-                    allow_capture,
-                    remaining_secs: duration_secs,
+                    terms: GrantTerms::legacy(allow_capture),
+                    duration_secs,
+                    v2: false,
                 };
-                let (queue, inbox) = mpsc::channel(MAX_PENDING);
-                let grant = Arc::new(Grant {
-                    descriptor: descriptor.clone(),
-                    viewer: invite.viewer,
-                    target: member.clone(),
-                    owner: Arc::downgrade(&self.carrier),
-                    expires: now + Duration::from_secs(u64::from(duration_secs)),
-                    queue,
-                    meter: Mutex::new(Meter {
-                        heartbeat: now,
-                        window: now,
-                        queries: 0,
-                    }),
-                });
-                proof.include(&grant, &grant.viewer);
-                directory.grants.push(grant.clone());
-                *local = Some(Published {
-                    grant,
-                    inbox,
-                    in_flight: None,
-                    leases: Vec::new(),
-                    withdrawing: None,
-                    sequence: 0,
-                });
-                EndpointResponse::Offered {
-                    endpoint: descriptor,
-                }
+                self.offer(&member, proposal, now, &mut proof)?
+            }
+            EndpointRequest::OfferV2 {
+                code,
+                viewer,
+                runtime_epoch,
+                grant_revision,
+                domain,
+                terms,
+                duration_secs,
+            } => {
+                let proposal = Proposal {
+                    code,
+                    viewer,
+                    runtime_epoch,
+                    grant_revision,
+                    domain,
+                    terms,
+                    duration_secs,
+                    v2: true,
+                };
+                self.offer(&member, proposal, now, &mut proof)?
             }
             EndpointRequest::Poll { target, completed } => {
                 self.poll(&member, target, completed, &mut proof).await?
@@ -683,11 +1164,11 @@ impl Binding {
         {
             return Err(PortError::Revoked);
         }
-        grant
-            .meter
-            .lock()
-            .map_err(|_| PortError::Revoked)?
-            .heartbeat = now;
+        {
+            let mut meter = grant.meter.lock().map_err(|_| PortError::Revoked)?;
+            meter.beat(now);
+            meter.started = true;
+        }
         proof.include(grant, &grant.viewer);
         match (completed, local.in_flight.take(), local.withdrawing.take()) {
             (None, None, None) => {}
@@ -760,13 +1241,30 @@ impl Binding {
         if target.route_epoch != self.carrier.route_epoch() {
             return Err(PortError::NotFound);
         }
-        if let Some(endpoint) = self.relay.server_source(member, target.route_epoch)
+        // Rights are answered here from verified evidence, never by a phone
+        // or by the server's own source.
+        let rights_only = matches!(operation, DiagnosticOperation::Capabilities);
+        if let Some((endpoint, terms)) = self.relay.server_source(member, target.route_epoch)
             && endpoint.target == *target
         {
-            if !endpoint.allows(&operation) {
+            if rights_only {
+                let issuer = self.relay.issuer.get().ok_or(PortError::NotFound)?;
+                let result = describe_server(issuer, member, &endpoint, &terms)
+                    .and_then(|row| capabilities(row, terms.clone()))
+                    .ok_or(PortError::NotFound)?;
+                proof.server = Some((endpoint, terms));
+                return Ok(result);
+            }
+            let granted = terms.allows(&operation);
+            let allowed = endpoint.allows_under(&terms, &operation);
+            proof.server = Some((endpoint, terms));
+            // A v1 row cannot state every missing right, so this is an answer.
+            if !granted {
+                return Ok(DiagnosticResult::Unavailable);
+            }
+            if !allowed {
                 return Err(PortError::NotFound);
             }
-            proof.server = Some(endpoint);
             let source = self.relay.server.get().ok_or(PortError::NotFound)?;
             let socket = Arc::downgrade(&self.carrier);
             let viewer = member.clone();
@@ -797,23 +1295,35 @@ impl Binding {
             .find(|row| row.descriptor.target == *target && row.viewer == *member)
             .cloned()
             .ok_or(PortError::NotFound)?;
-        if !grant
+        let endpoint = grant
             .visible(member, &self.carrier)
-            .is_some_and(|source| source.allows(&operation))
-        {
+            .ok_or(PortError::NotFound)?;
+        proof.include(&grant, &grant.target);
+        if !grant.admit_query(now) || !grant.started() {
+            return Ok(DiagnosticResult::Busy);
+        }
+        if rights_only {
+            let issuer = self.relay.issuer.get().ok_or(PortError::NotFound)?;
+            return grant
+                .described(issuer, &endpoint)
+                .and_then(|row| capabilities(row, grant.terms.clone()))
+                .ok_or(PortError::NotFound);
+        }
+        if !grant.terms.allows(&operation) || !grant.understands(&operation) {
+            return Ok(DiagnosticResult::Unavailable);
+        }
+        if !endpoint.allows_under(&grant.terms, &operation) {
             return Err(PortError::NotFound);
         }
-        proof.include(&grant, &grant.target);
         let (reply, receiver) = oneshot::channel();
-        if !grant.admit_query(now)
-            || grant
-                .queue
-                .try_send(Pending {
-                    requester: Arc::downgrade(&self.carrier),
-                    operation,
-                    reply,
-                })
-                .is_err()
+        if grant
+            .queue
+            .try_send(Pending {
+                requester: Arc::downgrade(&self.carrier),
+                operation,
+                reply,
+            })
+            .is_err()
         {
             return Ok(DiagnosticResult::Busy);
         }
@@ -827,8 +1337,205 @@ impl Binding {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harw_protocol::endpoint::CaptureState;
-    use harw_types::{DeviceId, NodeId, TenantId};
+    use harw_protocol::endpoint::{CapturePurpose, CaptureState};
+    use harw_types::{DeviceId, TenantId};
+
+    fn member(name: &str, key: u8) -> Result<Member, Box<dyn std::error::Error>> {
+        Ok(Member {
+            tenant: TenantId::try_from_str("tenant")?,
+            user_id: "owner".into(),
+            device: DeviceId::try_from_str(format!("{name}-device"))?,
+            node: NodeId::try_from_str(format!("{name}-node"))?,
+            key_fingerprint: [key; 32],
+            issued_revision: 10,
+        })
+    }
+
+    // Without a carrier the owner counts as gone.
+    fn grant(
+        viewer: &Member,
+        target: &Member,
+        meter: Meter,
+        expires: Instant,
+    ) -> Result<Arc<Grant>, Box<dyn std::error::Error>> {
+        Ok(Arc::new(Grant {
+            descriptor: EndpointDescriptor {
+                target: EndpointRef {
+                    node: target.node.clone(),
+                    runtime_epoch: 1,
+                    grant_revision: 2,
+                    route_epoch: 3,
+                },
+                kind: EndpointKind::Android,
+                domain: DiagnosticDomain::Stream,
+                allow_capture: true,
+                remaining_secs: 60,
+            },
+            terms: GrantTerms::legacy(true),
+            viewer: viewer.clone(),
+            target: target.clone(),
+            owner: Weak::new(),
+            expires,
+            queue: mpsc::channel(MAX_PENDING).0,
+            meter: Mutex::new(meter),
+        }))
+    }
+
+    #[test]
+    fn only_a_tracked_loss_leaves_a_status_until_the_original_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(60);
+        let (viewer, phone) = (member("laptop", 1)?, member("phone", 2)?);
+        let meter = |tracked, ended| Meter {
+            seen_ms: Some(77),
+            ended,
+            ..Meter::new(now, tracked)
+        };
+        for (tracked, ended) in [(false, false), (true, true), (false, true)] {
+            let mut registry = Registry::default();
+            registry
+                .grants
+                .push(grant(&viewer, &phone, meter(tracked, ended), expires)?);
+            registry.purge(now);
+            assert!(registry.grants.is_empty() && registry.shadows.is_empty());
+        }
+        let mut registry = Registry::default();
+        registry
+            .grants
+            .push(grant(&viewer, &phone, meter(true, false), expires)?);
+        registry.purge(now);
+        assert!(registry.grants.is_empty());
+        let shadow = registry.shadows.first().ok_or("status")?.clone();
+        assert_eq!(shadow.presence, EndpointPresence::Offline);
+        assert_eq!(shadow.seen_ms, 77);
+        assert_eq!(shadow.expires, expires);
+        let issuer = NodeId::try_from_str("gateway")?;
+        let endpoint = remaining(&shadow.descriptor, shadow.expires, now).ok_or("time")?;
+        let row = shadow.described(&issuer, &endpoint).ok_or("row")?;
+        assert_eq!(row.rights, DiagnosticRights::default());
+        assert_eq!(row.observed_at, 77);
+        assert_eq!(row.device.as_ref(), Some(&phone.device));
+        assert_eq!(row.owner, phone.user_id);
+        registry.purge(expires);
+        assert!(registry.shadows.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn statuses_are_replaced_bounded_and_withdrawn() -> Result<(), Box<dyn std::error::Error>> {
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(60);
+        let (viewer, phone) = (member("laptop", 1)?, member("phone", 2)?);
+        let source = grant(&viewer, &phone, Meter::new(now, true), expires)?;
+        let mut registry = Registry::default();
+        registry.remember(source.shadow(EndpointPresence::Unknown, 1));
+        registry.remember(source.shadow(EndpointPresence::Offline, 2));
+        assert_eq!(registry.shadows.len(), 1);
+        assert_eq!(registry.shadows[0].seen_ms, 2);
+        for index in 0..MAX_SHADOWS {
+            let other = member(&format!("phone-{index}"), 3)?;
+            let row = grant(&viewer, &other, Meter::new(now, true), expires)?;
+            registry.remember(row.shadow(EndpointPresence::Offline, 3));
+        }
+        assert_eq!(registry.shadows.len(), MAX_SHADOWS);
+        assert!(registry.shadows.iter().all(|row| row.target != phone));
+
+        registry.grants.push(source.clone());
+        registry.suspend(0)?;
+        assert!(registry.grants.is_empty());
+        assert!(registry.shadows.iter().any(|row| {
+            row.target == phone
+                && row.presence == EndpointPresence::Suspended
+                && row.expires == expires
+        }));
+        assert!(source.meter.lock().is_ok_and(|meter| meter.ended));
+        registry.withdraw(&viewer, &source.descriptor.target);
+        assert!(registry.shadows.iter().any(|row| row.target == phone));
+        registry.withdraw(&phone, &source.descriptor.target);
+        assert!(registry.shadows.iter().all(|row| row.target != phone));
+
+        let source = grant(&viewer, &phone, Meter::new(now, true), expires)?;
+        registry.grants.push(source.clone());
+        registry.withdraw(&phone, &source.descriptor.target);
+        registry.purge(now);
+        assert!(registry.grants.is_empty());
+        assert!(registry.shadows.iter().all(|row| row.target != phone));
+        assert!(source.lost(now).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_share_is_starting_until_its_first_poll() -> Result<(), Box<dyn std::error::Error>> {
+        let now = Instant::now();
+        let (viewer, phone) = (member("laptop", 1)?, member("phone", 2)?);
+        let source = grant(
+            &viewer,
+            &phone,
+            Meter::new(now, true),
+            now + Duration::from_secs(60),
+        )?;
+        let issuer = NodeId::try_from_str("gateway")?;
+        let row = source
+            .described(&issuer, &source.descriptor)
+            .ok_or("starting")?;
+        assert_eq!(row.presence, EndpointPresence::Starting);
+        assert!(!source.started());
+        assert!(capabilities(row, source.terms.clone()).is_none());
+        source.meter.lock().map_err(|_| "meter")?.started = true;
+        let row = source
+            .described(&issuer, &source.descriptor)
+            .ok_or("reachable")?;
+        assert_eq!(row.presence, EndpointPresence::Reachable);
+        assert!(row.features.contains(&EndpointFeature::Presence));
+        assert!(matches!(
+            capabilities(row, source.terms.clone()),
+            Some(DiagnosticResult::Capabilities { terms, .. }) if terms.rights.capture
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_row_states_the_exact_terms_and_limits_need_a_current_owner()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = Instant::now();
+        let (viewer, phone) = (member("laptop", 1)?, member("phone", 2)?);
+        let start = DiagnosticOperation::StartCaptureV2 {
+            id: 1,
+            purpose: CapturePurpose::Slow,
+            duration_secs: 5,
+            max_events: 10,
+            max_bytes: 1280,
+        };
+        for tracked in [false, true] {
+            let source = grant(
+                &viewer,
+                &phone,
+                Meter::new(now, tracked),
+                now + Duration::from_secs(60),
+            )?;
+            assert_eq!(source.understands(&start), tracked);
+            assert!(source.understands(&DiagnosticOperation::Status));
+        }
+        let mut source = Arc::into_inner(grant(
+            &viewer,
+            &phone,
+            Meter {
+                started: true,
+                ..Meter::new(now, true)
+            },
+            now + Duration::from_secs(60),
+        )?)
+        .ok_or("shared")?;
+        source.terms.rights.subscribe = false;
+        let row = source
+            .described(&NodeId::try_from_str("gateway")?, &source.descriptor)
+            .ok_or("reachable")?;
+        assert_eq!(row.rights, source.terms.rights);
+        assert!(!row.rights.subscribe && row.rights.capture);
+        assert!(row.allows(&start));
+        Ok(())
+    }
 
     #[test]
     fn exact_owner_keeps_device_node_key_and_membership_separate()
@@ -884,11 +1591,7 @@ mod tests {
     #[test]
     fn query_limit_has_no_effect_on_target_heartbeat() {
         let now = Instant::now();
-        let mut meter = Meter {
-            heartbeat: now,
-            window: now,
-            queries: 0,
-        };
+        let mut meter = Meter::new(now, false);
         for _ in 0..QUERIES_PER_SECOND {
             assert!(meter.admit(now));
         }
@@ -920,6 +1623,14 @@ mod tests {
         });
         remember_lease(&mut leases, &start, &active, now)?;
         remember_lease(&mut leases, &start, &active, now + Duration::from_secs(1))?;
+        let limited = pending(Op::StartCaptureV2 {
+            id: 8,
+            purpose: CapturePurpose::Stalled,
+            duration_secs: 31,
+            max_events: 10,
+            max_bytes: 1280,
+        });
+        remember_lease(&mut leases, &limited, &active, now + Duration::from_secs(1))?;
         assert_eq!(leases.len(), 1);
         assert_eq!(leases[0].expires, now + Duration::from_secs(31));
         let subscribe = pending(Op::Subscribe {

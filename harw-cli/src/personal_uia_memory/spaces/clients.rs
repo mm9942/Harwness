@@ -1,7 +1,9 @@
 //! Explicit enrollment for a single authenticated Owner device. The channel
 //! sees hosted direct user facts and individually approved read-only project
 //! projections. Sensitive destinations still require independent grants.
+//! Spaces shared between assistants need their own switch in the enrollment.
 
+mod assistants;
 mod mutation;
 mod project;
 mod projection;
@@ -37,9 +39,10 @@ pub(super) enum Command {
         #[arg(long, value_delimiter = ',', requires = "view")]
         #[serde(skip_serializing_if = "Vec::is_empty")]
         project_records: Vec<String>,
-        /// Absoluter RFC-3339-Ablauf in höchstens 24 Stunden.
+        /// Absoluter RFC-3339-Ablauf, spätestens mit der Gerätefreigabe. Ohne Angabe gilt die
+        /// Freigabe bis zum Ende der aktuellen Gerätefreigabe.
         #[arg(long)]
-        expires_at: String,
+        expires_at: Option<String>,
         /// Einzelne, zum Lesen freigegebene Fakten anzeigen.
         #[arg(long)]
         view: bool,
@@ -55,6 +58,10 @@ pub(super) enum Command {
         /// Eigene Lese-, Inferenz- und Kontaktfreigaben einzeln zurückziehen.
         #[arg(long)]
         revoke: bool,
+        /// Gemeinsame Speicher und Freigaben zwischen eigenen Assistenten verwalten.
+        #[arg(long)]
+        #[serde(skip_serializing_if = "model::is_false")]
+        manage_shared: bool,
     },
     /// Einzelne Gerätefreigabe eines Projektfakts zurückziehen.
     Unproject(Selector),
@@ -76,6 +83,8 @@ pub(super) struct Enrollment {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     projects: Vec<project::Project>,
     access: AssistantMemoryAccess,
+    #[serde(default, skip_serializing_if = "model::is_false")]
+    manage_shared: bool,
 }
 
 impl Enrollment {
@@ -108,14 +117,34 @@ impl Enrollment {
     }
 
     fn details(&self) -> Value {
-        json!({
-            "sharing_revision":self.revision, "grant_revision":self.grant_revision,
-            "epoch":self.epoch, "expires_at":self.expires_at, "spaces":self.spaces,
-            "access":self.access, "metadata":true, "external_sources":!self.projects.is_empty(),
-            "project_records":self.projects, "project_writes":false,
-            "disclosure_grants":false, "automatic_sync":false,
-        })
+        let mut details = with_term(
+            json!({
+                "sharing_revision":self.revision, "grant_revision":self.grant_revision,
+                "epoch":self.epoch, "spaces":self.spaces,
+                "access":self.access, "metadata":true, "external_sources":!self.projects.is_empty(),
+                "project_records":self.projects, "project_writes":false,
+                "disclosure_grants":false, "automatic_sync":false,
+            }),
+            Some(self.expires_at),
+        );
+        if self.manage_shared {
+            details["manage_shared"] = json!(true);
+        }
+        details
     }
+}
+
+/// One expiry for the enrollment and its project pins. The recipient is the
+/// Owner device itself, so its own grant is the only limit.
+fn share_expiry(context: &Context<'_>, requested: Option<&str>) -> Result<Timestamp, HostError> {
+    let grant = context.send.ok_or(HostError::Revoked)?;
+    let expiry = requested
+        .map(str::parse::<Timestamp>)
+        .transpose()
+        .map_err(|_| unavailable())?
+        .unwrap_or(grant.expires_at);
+    super::super::check_owner_expiry(context.now, expiry, grant.expires_at)?;
+    Ok(expiry)
 }
 
 impl State {
@@ -154,13 +183,13 @@ impl State {
                 forget,
                 select,
                 revoke,
+                manage_shared,
             } => {
                 let grant = context.send.ok_or(HostError::Revoked)?;
                 if project_records.len() != projects.len() {
                     return Err(unavailable());
                 }
-                let expires_at = expires_at.parse::<Timestamp>().map_err(|_| unavailable())?;
-                super::super::check_expiry(context.now, expires_at, grant.expires_at)?;
+                let expires_at = share_expiry(context, expires_at.as_deref())?;
                 let mut spaces = spaces.clone();
                 spaces.sort_unstable();
                 let enrollment = Enrollment {
@@ -180,13 +209,17 @@ impl State {
                         select: *select,
                         revoke: *revoke,
                     },
+                    manage_shared: *manage_shared,
                 };
                 if !enrollment.permitted_sources(self) {
                     return Err(unavailable());
                 }
-                // A new membership must never inherit the old key's policy.
+                // A new membership must never inherit the old key's policy. A
+                // policy of an earlier coordinator epoch can never work again.
                 self.clients.retain(|_, row| {
-                    context.now < row.expires_at && !row.identity.same_device(&context.identity)
+                    context.now < row.expires_at
+                        && Some(row.epoch) == context.source_epoch
+                        && !row.identity.same_device(&context.identity)
                 });
                 if self.clients.len() >= MAX_CLIENTS {
                     return Err(unavailable());

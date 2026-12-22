@@ -5,6 +5,9 @@ bpf_target = "bpfel"
 vmlinux_btf = "/sys/kernel/btf/vmlinux"
 wire_abi_version = 2
 
+# `attach` names the kernel hook, not the mechanism: exec and exit are BTF
+# tracepoint programs (ELF section `tp_btf/...`), tcp_* are fentry programs.
+# None of them needs tracefs.
 [objects]
 exec = { source = "src/exec.bpf.c", program = "dod_sched_process_exec", attach = "sched:sched_process_exec" }
 exit = { source = "src/exit.bpf.c", program = "dod_sched_process_exit", attach = "sched:sched_process_exit" }

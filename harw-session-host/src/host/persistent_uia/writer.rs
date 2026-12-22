@@ -10,9 +10,23 @@ mod interaction;
 pub use interaction::{
     AssistantInteractionCheck, AssistantInteractionHorizon, AssistantInteractionReceipt,
 };
+mod live;
 mod receipt;
 pub use activity::AssistantJobStatusProvider;
-pub use delivery::{AssistantDeliveryGuard, AssistantDeliveryScope, AssistantInboxDeliveryGuard};
+pub use delivery::{
+    AssistantApprovalsProvider, AssistantAttachmentCapabilityProvider,
+    AssistantAttachmentPutProvider, AssistantAttachmentReadProvider, AssistantAutomationProvider,
+    AssistantCapabilitiesProvider, AssistantChatSettingsProvider, AssistantContactProvider,
+    AssistantConversationVisit, AssistantCooperationProvider, AssistantDefenseProvider,
+    AssistantDeliveryGuard, AssistantDeliveryScope, AssistantDevicesProvider,
+    AssistantHistoryV2Details, AssistantHistoryV2Provider, AssistantHistoryV2Query,
+    AssistantHistoryV2Read, AssistantInboxDeliveryGuard, AssistantIntentsProvider,
+    AssistantLearningControlProvider, AssistantNotebook2Provider, AssistantNoticesProvider,
+    AssistantPersonaEditorProvider, AssistantPolicyProvider, AssistantProvisioningProvider,
+    AssistantResultDecisionProvider, AssistantSessionControlProvider, AssistantSubmitV2Provider,
+    AssistantThreadsProvider, AssistantTopicsProvider, AssistantTurnLiveProvider,
+    AssistantWatchesProvider, AssistantWorkControlProvider, AssistantWorkListProvider,
+};
 pub use delivery::{
     AssistantLearningProvider, AssistantMemoryProvider, AssistantOutreachProvider,
     AssistantPlanningProvider, AssistantSchedulingProvider,

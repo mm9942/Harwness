@@ -435,6 +435,10 @@ struct Handler<O> {
 }
 
 impl<O: ChildInfoOwner> InternalSealedChildInfoHandler for Handler<O> {
+    fn tenant_scope(&self) -> Option<ContentDigest> {
+        Some(self.receiver.grant.tenant_scope())
+    }
+
     fn accept<'a>(
         &'a self,
         peer: &'a InternalPeerAdmission,
@@ -641,6 +645,16 @@ impl Grant {
             tenant: &self.tenant,
             plane: SealedControlPlane::AgentInternal,
         }
+    }
+
+    /// Names the tenant for the shared intake budget without exposing it.
+    pub(super) fn tenant_scope(&self) -> ContentDigest {
+        let mut scope = b"harw:sealed-intake:tenant:v1\0".to_vec();
+        for part in [&self.deployment, &self.tenant] {
+            scope.extend_from_slice(&(part.len() as u64).to_be_bytes());
+            scope.extend_from_slice(part.as_bytes());
+        }
+        ContentDigest::of(&scope)
     }
 
     pub(super) fn context(&self) -> SealedControlContext<'_> {

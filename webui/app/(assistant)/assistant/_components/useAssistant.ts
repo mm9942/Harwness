@@ -3,9 +3,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
-  appendPart, directory, isToken, readPage,
+  appendPart, directory, isToken, readLifecycle, readPage,
   type Action, type Activity, type Cycle, type Entry, type Failure,
-  type History, type Session, type Settings,
+  type History, type Lifecycle, type Session, type Settings,
 } from "@/lib/assistant";
 import { readManagement, type Management } from "@/lib/assistantManagement";
 import { readNotebook, type Notebook } from "@/lib/assistantNotebook";
@@ -28,11 +28,12 @@ export type State = {
   incidents?: Incidents;
   history?: History;
   settings?: Settings;
-  lifecycle?: { paused: boolean; review: string };
+  lifecycle?: Lifecycle;
   persona?: { name: string; revision: string };
   cycle?: Cycle;
   activity?: Activity;
   expanded?: boolean;
+  domains?: Record<string, unknown>;
 };
 
 function download(document: string, name: string) {
@@ -310,7 +311,7 @@ export function useAssistant() {
             next.cycle = undefined;
             break;
           case "lifecycle":
-            next.lifecycle = data as State["lifecycle"];
+            next.lifecycle = readLifecycle(data);
             next.settings = undefined;
             next.cycle = undefined;
             break;
@@ -339,6 +340,9 @@ export function useAssistant() {
             next.cycle = undefined;
             command = { action: "activity" };
             break;
+          case "domain":
+            next.domains = { ...next.domains, [sent.domain]: data };
+            break;
           case "mark_read":
           case "refresh":
           case "logout":
@@ -349,7 +353,7 @@ export function useAssistant() {
     } catch {
       if (!controller.signal.aborted) {
         window.clearTimeout(notebookLimit.current);
-        const effect = changingNote.current || ["send", "start_cycle", "apply_settings", "apply_lifecycle", "mark_read"].includes(action.action)
+        const effect = changingNote.current || ["send", "start_cycle", "apply_settings", "apply_lifecycle", "mark_read", "domain"].includes(action.action)
           || (action.action === "endpoint" && ["start_capture", "stop_capture"].includes(action.operation.op));
         update({ notice: effect || changingManagement.current ? "unknown" : "offline" });
       }

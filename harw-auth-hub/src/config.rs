@@ -28,7 +28,22 @@
 //! [crypto_worker]                                # optional
 //! queue_bound = 128            # > 0
 //! request_timeout_secs = 30    # > 0; omitted keeps the built-in default
+//!
+//! [endpoint_key_review]                          # optional, default: none
+//! policy_review = "<64 lowercase hex digits>"  # digest of the policy review
+//! tcb_review = "<64 lowercase hex digits>"     # digest of the TCB review
+//! purposes = ["sealed-message-signing"]
 //! ```
+//!
+//! # Endpoint key review
+//!
+//! Keys that issue endpoint credentials, sign sealed messages or open them
+//! (`endpoint-credential-issuer`, `sealed-message-signing`,
+//! `sealed-message-recipient`) are disabled by default. `[endpoint_key_review]`
+//! enables exactly the listed purposes. The two digests record which policy and
+//! TCB review the operator relies on. The hub cannot check the reviews
+//! themselves, only that both were recorded. A grant that names such a
+//! namespace without this record parses and stays without effect.
 //!
 //! # Operation groups
 //!
@@ -63,6 +78,7 @@ use crypt_guard_hyper::BearerTokens;
 use crypt_guard_service::{
     KeyNamespace, NamespacePolicy, OpSet, Principal as CgPrincipal, SecretBytes,
 };
+use harw_dod_encrypt::HarwKeyPurpose;
 use serde::Deserialize;
 
 use crate::crypto_worker::CryptoWorkerConfig;
@@ -132,6 +148,8 @@ struct RawConfig {
     key_store: Option<RawKeyStore>,
     #[serde(default)]
     crypto_worker: Option<RawCryptoWorker>,
+    #[serde(default)]
+    endpoint_key_review: Option<RawEndpointKeyReview>,
 }
 
 /// `kind = "memory" | "sealed"` in `[key_store]`.
@@ -161,6 +179,17 @@ struct RawCryptoWorker {
     queue_bound: Option<u64>,
     #[serde(default)]
     request_timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEndpointKeyReview {
+    #[serde(default)]
+    policy_review: Option<String>,
+    #[serde(default)]
+    tcb_review: Option<String>,
+    #[serde(default)]
+    purposes: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -257,6 +286,9 @@ pub struct HubConfig {
     pub key_store: KeyStoreConfig,
     /// Crypto worker thread configuration.
     pub worker: CryptoWorkerConfig,
+    /// Endpoint key purposes with a recorded review. Empty unless
+    /// `[endpoint_key_review]` lists them.
+    pub reviewed_purposes: Vec<HarwKeyPurpose>,
 }
 
 impl HubConfig {
@@ -268,7 +300,8 @@ impl HubConfig {
     /// [`HubError::ConfigParse`] for invalid TOML, unknown fields or unknown
     /// op groups; [`HubError::ConfigInvalid`] for semantic errors (relative
     /// paths, duplicate uids or token files, invalid principal or namespace
-    /// names, empty `ops`, nothing configured at all).
+    /// names, empty `ops`, an incomplete endpoint key review, nothing
+    /// configured at all).
     pub fn from_toml_str(text: &str) -> Result<Self, HubError> {
         let raw: RawConfig =
             toml::from_str(text).map_err(|error| HubError::ConfigParse(error.to_string()))?;
@@ -357,6 +390,7 @@ impl HubConfig {
 
         let key_store = key_store(raw.key_store)?;
         let worker = crypto_worker(raw.crypto_worker)?;
+        let reviewed_purposes = reviewed_purposes(raw.endpoint_key_review)?;
 
         Ok(Self {
             socket_path,
@@ -364,6 +398,7 @@ impl HubConfig {
             bearer_tokens,
             key_store,
             worker,
+            reviewed_purposes,
         })
     }
 
@@ -629,6 +664,49 @@ fn crypto_worker(raw: Option<RawCryptoWorker>) -> Result<CryptoWorkerConfig, Hub
     })
 }
 
+fn reviewed_purposes(raw: Option<RawEndpointKeyReview>) -> Result<Vec<HarwKeyPurpose>, HubError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let (Some(policy), Some(tcb)) = (&raw.policy_review, &raw.tcb_review) else {
+        return Err(invalid(
+            "endpoint_key_review requires policy_review and tcb_review".to_owned(),
+        ));
+    };
+    if !valid_review_digest(policy) || !valid_review_digest(tcb) || policy == tcb {
+        return Err(invalid(
+            "endpoint_key_review needs two different non-zero digests of 64 lowercase hex digits"
+                .to_owned(),
+        ));
+    }
+    if raw.purposes.is_empty() {
+        return Err(invalid(
+            "endpoint_key_review.purposes must not be empty".to_owned(),
+        ));
+    }
+    let mut purposes: Vec<HarwKeyPurpose> = Vec::with_capacity(raw.purposes.len());
+    for label in &raw.purposes {
+        let purpose = HarwKeyPurpose::from_label(label)
+            .filter(|purpose| purpose.requires_review() && !purposes.contains(purpose))
+            .ok_or_else(|| {
+                invalid(
+                    "endpoint_key_review.purposes must name each endpoint key purpose at most once"
+                        .to_owned(),
+                )
+            })?;
+        purposes.push(purpose);
+    }
+    Ok(purposes)
+}
+
+fn valid_review_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && digest.bytes().any(|b| b != b'0')
+}
+
 fn grants(raw: Vec<RawGrant>) -> Result<Vec<Grant>, HubError> {
     raw.into_iter()
         .map(|grant| {
@@ -657,6 +735,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use crypt_guard_service::{OpKind, OpSet, Principal as CgPrincipal};
+    use harw_dod_encrypt::HarwKeyPurpose;
 
     use super::{HubConfig, read_token_file};
     use crate::error::HubError;
@@ -1121,6 +1200,86 @@ mod tests {
         let text = format!("{MINIMAL}\n[crypto_worker]\nthreads = 4\n");
         assert!(matches!(
             HubConfig::from_toml_str(&text),
+            Err(HubError::ConfigParse(_))
+        ));
+    }
+
+    fn review(policy: &str, tcb: &str, purposes: &str) -> Result<HubConfig, HubError> {
+        HubConfig::from_toml_str(&format!(
+            "{MINIMAL}\n[endpoint_key_review]\npolicy_review = \"{policy}\"\n\
+             tcb_review = \"{tcb}\"\npurposes = {purposes}\n"
+        ))
+    }
+
+    #[test]
+    fn endpoint_key_purposes_need_a_recorded_review() -> TestResult {
+        let absent = HubConfig::from_toml_str(MINIMAL).map_err(ctx("parse"))?;
+        assert!(absent.reviewed_purposes.is_empty());
+        // A grant alone is accepted and enables nothing.
+        let granted = MINIMAL.replace("\"app\"", "\"harw.sealed-message-signing\"");
+        let granted = HubConfig::from_toml_str(&granted).map_err(ctx("parse grant"))?;
+        assert!(granted.reviewed_purposes.is_empty());
+
+        let (policy, tcb) = ("1a".repeat(32), "2b".repeat(32));
+        let config = review(
+            &policy,
+            &tcb,
+            r#"["sealed-message-signing", "endpoint-credential-issuer"]"#,
+        )
+        .map_err(ctx("parse review"))?;
+        assert_eq!(
+            config.reviewed_purposes,
+            [
+                HarwKeyPurpose::SealedMessageSigning,
+                HarwKeyPurpose::EndpointCredentialIssuer
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_endpoint_key_reviews_are_rejected() {
+        let (policy, tcb) = ("1a".repeat(32), "2b".repeat(32));
+        let signing = r#"["sealed-message-signing"]"#;
+        let (short, upper, zero) = ("1a".repeat(31), "1A".repeat(32), "0".repeat(64));
+        for (policy, tcb, purposes) in [
+            (short.as_str(), tcb.as_str(), signing),
+            (upper.as_str(), tcb.as_str(), signing),
+            (zero.as_str(), tcb.as_str(), signing),
+            (policy.as_str(), zero.as_str(), signing),
+            (policy.as_str(), "", signing),
+            (policy.as_str(), policy.as_str(), signing),
+            (policy.as_str(), tcb.as_str(), "[]"),
+            (policy.as_str(), tcb.as_str(), r#"["node-identity"]"#),
+            (policy.as_str(), tcb.as_str(), r#"["unknown"]"#),
+            (
+                policy.as_str(),
+                tcb.as_str(),
+                r#"["sealed-message-signing", "sealed-message-signing"]"#,
+            ),
+        ] {
+            assert!(
+                matches!(
+                    review(policy, tcb, purposes),
+                    Err(HubError::ConfigInvalid(_))
+                ),
+                "{policy} {tcb} {purposes}"
+            );
+        }
+        for missing in [
+            format!("policy_review = \"{policy}\"\npurposes = {signing}"),
+            format!("tcb_review = \"{tcb}\"\npurposes = {signing}"),
+            format!("policy_review = \"{policy}\"\ntcb_review = \"{tcb}\""),
+        ] {
+            let text = format!("{MINIMAL}\n[endpoint_key_review]\n{missing}\n");
+            assert!(matches!(
+                HubConfig::from_toml_str(&text),
+                Err(HubError::ConfigInvalid(_))
+            ));
+        }
+        let unknown = format!("{MINIMAL}\n[endpoint_key_review]\nenabled = true\n");
+        assert!(matches!(
+            HubConfig::from_toml_str(&unknown),
             Err(HubError::ConfigParse(_))
         ));
     }

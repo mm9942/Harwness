@@ -157,6 +157,7 @@ impl Deployment {
             enrollment_revision: NonZeroU64::MIN,
             policy_revision: NonZeroU64::MIN,
             peer_registry_digest: ContentDigest::of(&registry),
+            additional: Vec::new(),
         };
         let service = "fixture-agent-internal";
         let genesis = spec(root, "agent-first", service, OnionPlane::Internal, 1, 12)?;
@@ -454,5 +455,89 @@ fn installed_internal_controller_requires_exact_registry_and_retained_anchor() -
     );
     drop(controller);
     assert!(setup.load(registry, None).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_supervised_controller_shows_its_single_recipient_as_not_observed() -> TestResult {
+    let dir = private_root()?;
+    let (gateway, _) = identity("fixture-gateway")?;
+    let setup = Deployment::configure(&dir.path().canonicalize()?, &gateway, true)?;
+    let (_controller, _) = setup.controller()?;
+    let status = setup.operator.as_ref().ok_or("missing operator")?.status()?;
+    let rows = status["recipients"].as_array().ok_or("unknown recipients")?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["state"], "not_observed");
+    assert!(rows[0]["last_seen_ms"].is_null());
+    assert!(!status["recipient_roster_digest"].is_null());
+    assert!(!json!(rows).to_string().contains("internal-peer"));
+    Ok(())
+}
+
+#[test]
+fn a_retired_internal_identity_is_refused_before_its_storage_opens() -> TestResult {
+    use crate::onion_rollover::retention::{self, Policy};
+
+    let (gateway, _) = identity("fixture-gateway")?;
+    for retired_candidate in [true, false] {
+        let dir = private_root()?;
+        let setup = Deployment::provision(&dir.path().canonicalize()?, &gateway)?;
+        let first = setup
+            .genesis
+            .config
+            .expected_locator
+            .as_ref()
+            .ok_or("missing genesis")?;
+        let first = RouteVersion {
+            generation: 1,
+            locator: first.to_string(),
+        };
+        let next = RouteVersion {
+            generation: 2,
+            locator: setup.next()?.to_string(),
+        };
+        let (controller, _) = setup.controller()?;
+        assert!(controller.has_candidate());
+        let journal = controller.journal.directory();
+        if retired_candidate {
+            // A held key is still usable. Only an archived or deleted one is not.
+            retention::hold(journal, setup.anchor, &first, [1; 32])?;
+            controller.primary_spec(&setup.genesis)?;
+            retention::begin(journal, setup.anchor, &next, [2; 32], Policy::Archive)?;
+        } else {
+            retention::begin(journal, setup.anchor, &first, [1; 32], Policy::Delete)?;
+            assert!(controller.primary_spec(&setup.genesis).is_err());
+        }
+        drop(controller);
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&setup.config)?)?;
+        config["provision"] = false.into();
+        config["retained_checkpoint"] = json!(checkpoint(
+            setup.anchor,
+            setup.anchor,
+            setup.anchor,
+            1,
+            None
+        ));
+        write_atomic(
+            &setup.config,
+            &serde_json::to_vec(&config)?,
+            AtomicWriteOptions::private(),
+        )?;
+        if retired_candidate {
+            let (controller, _) = setup.controller()?;
+            assert!(!controller.has_candidate());
+        } else {
+            assert_eq!(
+                setup
+                    .load(
+                        *setup.policy.peer_registry_digest.as_bytes(),
+                        Some(&setup.config)
+                    )
+                    .err(),
+                Some("this Onion identity was retired and cannot be used again")
+            );
+        }
+    }
     Ok(())
 }

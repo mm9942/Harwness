@@ -1616,6 +1616,23 @@ const MODEL_REMOTE: RemotePolicy = RemotePolicy {
     ],
     denied_tokens: NO_DENIED,
 };
+/// Führt der Session-Host an der gehosteten Sitzung aus.
+const COMPACT_REMOTE: RemotePolicy = RemotePolicy {
+    path: "/compact",
+    verbs: &[RemoteVerb::steer(&["-"], RemoteEffect::Staged)],
+    denied_tokens: NO_DENIED,
+};
+/// Führt der Session-Host an der gehosteten Sitzung aus.
+const BUDGET_REMOTE: RemotePolicy = RemotePolicy {
+    path: "/budget",
+    verbs: &[
+        RemoteVerb::read(&["-"]),
+        RemoteVerb::read(&["show", "-"]),
+        RemoteVerb::control(&["set", "*"], RemoteEffect::Staged),
+        RemoteVerb::control(&["reset", "-"], RemoteEffect::Staged),
+    ],
+    denied_tokens: NO_DENIED,
+};
 
 /// Alle Policies; Reihenfolge egal, Pfade eindeutig. `/models`, `/jobs`, `/settings`, `/provider` liegen bei ihren Ops;
 /// `/provider-concurrency` und `/uia-provider` sind nicht remote.
@@ -1635,6 +1652,8 @@ pub static REMOTE_POLICIES: &[&RemotePolicy] = &[
     &MODE_REMOTE,
     &EFFORT_REMOTE,
     &MODEL_REMOTE,
+    &COMPACT_REMOTE,
+    &BUDGET_REMOTE,
     &crate::models::REMOTE,
     &crate::jobs::REMOTE,
     &crate::settings::REMOTE,
@@ -2057,6 +2076,31 @@ mod tests {
                     assert!(verb.stepup, "{} {:?}", policy.path, verb.form);
                     assert_eq!(verb.cap, RemoteCap::Control);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_and_budget_need_their_capability_and_exact_form() {
+        let all = adapters();
+        for (line, grants) in [
+            ("/compact", [false, true, true]),
+            ("/compact x", [false, false, false]),
+            ("/budget", [true, true, true]),
+            ("/budget show", [true, true, true]),
+            ("/budget show x", [false, false, false]),
+            ("/budget set rounds=5", [false, false, true]),
+            ("/budget reset", [false, false, true]),
+            ("/budget reset x", [false, false, false]),
+            ("/budget foo", [false, false, false]),
+        ] {
+            for (grant, allowed) in [OBSERVER, OPERATOR, FULL].iter().zip(grants) {
+                assert_eq!(
+                    resolve_remote(&all, line, grant).is_ok(),
+                    allowed,
+                    "{line} mit {:?}",
+                    grant.tier
+                );
             }
         }
     }

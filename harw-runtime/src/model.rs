@@ -474,6 +474,13 @@ impl ModelProvider for AdmittedPersonalWorkModel {
     fn pacing_wait(&self) -> Option<std::time::Duration> {
         self.backend.pacing_wait()
     }
+
+    fn active_model_limits(
+        &self,
+        session: &harw_types::SessionId,
+    ) -> Option<harw_core::ActiveModelLimits> {
+        self.backend.active_model_limits(session)
+    }
 }
 
 /// Build the exact Personal UIA assembly model, including trusted overrides.
@@ -586,6 +593,13 @@ impl ModelProvider for ExactPersonalUiaModel {
 
     fn pacing_wait(&self) -> Option<std::time::Duration> {
         self.backend.pacing_wait()
+    }
+
+    fn active_model_limits(
+        &self,
+        session: &harw_types::SessionId,
+    ) -> Option<harw_core::ActiveModelLimits> {
+        self.backend.active_model_limits(session)
     }
 }
 
@@ -995,6 +1009,13 @@ impl ModelProvider for UiaDefaultRouteProvider {
     /// UIA-Standardroute selbst kennt keine Limits.
     fn pacing_wait(&self) -> Option<std::time::Duration> {
         self.inner.pacing_wait()
+    }
+
+    fn active_model_limits(
+        &self,
+        session: &harw_types::SessionId,
+    ) -> Option<harw_core::ActiveModelLimits> {
+        self.inner.active_model_limits(session)
     }
 }
 

@@ -94,6 +94,9 @@ impl NetworkReadback {
 pub enum DefenseAction {
     Freeze,
     Thaw,
+    IsolateNetwork,
+    LiftIsolation,
+    KillProcessTree,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +110,30 @@ pub enum DefenseOutcome {
     NoEffect,
     Unresolved,
     RetiredUnresolved,
+    ObservedIsolated,
+    ObservedIsolationLifted,
+    ObservedProcessesGone,
+}
+
+impl DefenseOutcome {
+    /// Whether this outcome can belong to `action`. An observed state fits only
+    /// the action that aims at it, every other outcome fits all actions.
+    #[must_use]
+    pub fn fits(self, action: DefenseAction) -> bool {
+        match self {
+            Self::ObservedFrozen => action == DefenseAction::Freeze,
+            Self::ObservedThawed => action == DefenseAction::Thaw,
+            Self::ObservedIsolated => action == DefenseAction::IsolateNetwork,
+            Self::ObservedIsolationLifted => action == DefenseAction::LiftIsolation,
+            Self::ObservedProcessesGone => action == DefenseAction::KillProcessTree,
+            Self::Denied
+            | Self::RecordedExecution
+            | Self::RecordedFailure
+            | Self::NoEffect
+            | Self::Unresolved
+            | Self::RetiredUnresolved => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +160,18 @@ pub struct DefenseAudit {
     pub rows: Vec<DefenseAuditRow>,
 }
 
+/// Readers of version 1 know only Freeze and Thaw. A report without a newer
+/// action keeps its exact old bytes.
+fn required_version(rows: &[DefenseAuditRow]) -> u8 {
+    let newer = rows.iter().any(|row| match row.action {
+        DefenseAction::Freeze | DefenseAction::Thaw => false,
+        DefenseAction::IsolateNetwork
+        | DefenseAction::LiftIsolation
+        | DefenseAction::KillProcessTree => true,
+    });
+    if newer { 2 } else { 1 }
+}
+
 impl DefenseAudit {
     #[must_use]
     pub fn capture(written_unix: i64, retired: bool, mut rows: Vec<DefenseAuditRow>) -> Self {
@@ -141,7 +180,7 @@ impl DefenseAudit {
         rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.order()));
         rows.truncate(MAX_DEFENSE_AUDIT_ROWS);
         Self {
-            schema_version: 1,
+            schema_version: required_version(&rows),
             written_unix,
             truncated: retired || rows.len() != total,
             rows,
@@ -150,7 +189,7 @@ impl DefenseAudit {
 
     #[must_use]
     pub fn validate_at(&self, as_of_unix: i64) -> bool {
-        if self.schema_version != 1
+        if self.schema_version != required_version(&self.rows)
             || !(0..=as_of_unix).contains(&self.written_unix)
             || self.rows.len() > MAX_DEFENSE_AUDIT_ROWS
             || !self
@@ -163,11 +202,7 @@ impl DefenseAudit {
         let mut keys = BTreeSet::new();
         self.rows.iter().all(|row| {
             (0..=self.written_unix).contains(&row.issued_unix)
-                && !matches!(
-                    (row.action, row.outcome),
-                    (DefenseAction::Freeze, DefenseOutcome::ObservedThawed)
-                        | (DefenseAction::Thaw, DefenseOutcome::ObservedFrozen)
-                )
+                && row.outcome.fits(row.action)
                 && keys.insert((row.record_digest, row.action))
         })
     }
@@ -210,6 +245,87 @@ mod tests {
         let mut duplicate = report;
         duplicate.rows[1] = duplicate.rows[0];
         assert!(!duplicate.validate_at(100));
+    }
+
+    fn row(issued_unix: i64, action: DefenseAction, outcome: DefenseOutcome) -> DefenseAuditRow {
+        DefenseAuditRow {
+            record_digest: ContentDigest::of(&issued_unix.to_le_bytes()),
+            issued_unix,
+            action,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn version_is_implied_by_the_retained_actions() -> Result<(), serde_json::Error> {
+        use DefenseAction::{Freeze, IsolateNetwork, KillProcessTree, LiftIsolation, Thaw};
+
+        let old = vec![
+            row(2, Thaw, DefenseOutcome::ObservedThawed),
+            row(1, Freeze, DefenseOutcome::ObservedFrozen),
+        ];
+        let report = DefenseAudit::capture(100, false, old.clone());
+        assert!(report.validate_at(100));
+        assert!(serde_json::to_string(&report)?.starts_with(r#"{"schema_version":1,"#));
+        let mut claimed = report;
+        claimed.schema_version = 2;
+        assert!(!claimed.validate_at(100));
+
+        for action in [IsolateNetwork, LiftIsolation, KillProcessTree] {
+            let mut rows = old.clone();
+            rows.push(row(3, action, DefenseOutcome::Unresolved));
+            let mut report = DefenseAudit::capture(100, false, rows);
+            assert!(report.validate_at(100));
+            assert!(serde_json::to_string(&report)?.starts_with(r#"{"schema_version":2,"#));
+            report.schema_version = 1;
+            assert!(!report.validate_at(100));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_observed_state_fits_only_its_own_action() {
+        let observed = [
+            (DefenseAction::Freeze, DefenseOutcome::ObservedFrozen),
+            (DefenseAction::Thaw, DefenseOutcome::ObservedThawed),
+            (
+                DefenseAction::IsolateNetwork,
+                DefenseOutcome::ObservedIsolated,
+            ),
+            (
+                DefenseAction::LiftIsolation,
+                DefenseOutcome::ObservedIsolationLifted,
+            ),
+            (
+                DefenseAction::KillProcessTree,
+                DefenseOutcome::ObservedProcessesGone,
+            ),
+        ];
+        for (action, own) in observed {
+            for (_, outcome) in observed {
+                let report = DefenseAudit::capture(100, false, vec![row(1, action, outcome)]);
+                assert_eq!(report.validate_at(100), outcome == own);
+            }
+            assert!(DefenseOutcome::RecordedExecution.fits(action));
+            assert!(DefenseOutcome::Unresolved.fits(action));
+        }
+    }
+
+    #[test]
+    fn a_full_report_of_the_longest_rows_stays_within_the_size_limit()
+    -> Result<(), serde_json::Error> {
+        let rows = (0..64).map(|age| {
+            row(
+                i64::MAX - age,
+                DefenseAction::KillProcessTree,
+                DefenseOutcome::ObservedProcessesGone,
+            )
+        });
+        let report = DefenseAudit::capture(i64::MAX, true, rows.collect());
+        assert_eq!(report.rows.len(), MAX_DEFENSE_AUDIT_ROWS);
+        assert!(report.validate_at(i64::MAX));
+        assert!(serde_json::to_vec(&report)?.len() as u64 <= MAX_DEFENSE_AUDIT_BYTES);
+        Ok(())
     }
 
     #[test]

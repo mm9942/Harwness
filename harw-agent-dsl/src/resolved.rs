@@ -82,7 +82,8 @@ pub struct ResolvedAgentDefinition {
     /// Auditpfad der Auflösung.
     pub trace: ResolutionTrace,
 
-    /// Persona declared on this definition, never imported from a base or mixin.
+    /// Persona declared on this definition. A base contributes only where
+    /// `[patch.persona]` asks for it, a mixin never does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persona: Option<PersonaDefinition>,
 

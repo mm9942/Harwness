@@ -27,6 +27,16 @@ impl Context<'_> {
         Ok(())
     }
 
+    /// The registry tier alone decides how long a policy may stand. Call only
+    /// under the current remote policy guard.
+    pub(super) fn owner_device(&self) -> Result<bool, HostError> {
+        let device = crate::personal_uia_grant::active_device(
+            self.target.remote_dir(),
+            self.target.member(),
+        )?;
+        Ok(device.tier == harw_types::PermissionTier::Owner)
+    }
+
     fn access(&self) -> Result<ReviewAccess, HostError> {
         let (base, config) = installed_persona_base(self.home, self.target, self.record)?;
         let mut access = ReviewAccess {

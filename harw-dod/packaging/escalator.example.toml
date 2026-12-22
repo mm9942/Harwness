@@ -14,3 +14,13 @@ approver_uid = 1002
 warden_uid = 983
 spool_gid = 984
 cgroup = "harw-d4-vm.slice/fixture.scope"
+# Optional human requests beyond the timed freeze. All of them are off here.
+# Each one also needs the matching action in the Warden's own policy.
+# Release an active timed freeze before its timer ends.
+allow_early_thaw = false
+# Cut the target's network until someone lifts it. Requires allow_isolation_lift.
+allow_network_isolation = false
+# Lift a network isolation that was approved through this Escalator.
+allow_isolation_lift = false
+# End every process of the target permanently. This cannot be undone.
+allow_process_tree_kill = false

@@ -82,6 +82,9 @@
 //! configured incarnation. The local host record is verified before
 //! sending; the Hub must still have the independently provisioned row.
 //! Omit the list to send no report. Nothing auto-assigns or migrates ownership.
+//! Optional `managed_status` and `genesis_status` select the signed status
+//! lanes. Both default to false. The second one serves only until the first
+//! signed Client Commit.
 //!
 //! # Isolated private remote writer (Linux, opt-in)
 //!
@@ -574,9 +577,9 @@ fn open_share(config: &RemoteServeConfig) -> Result<Option<SharedProfile>, Strin
 }
 
 /// Working directory of a shared session: the index's checked
-/// `project_root`/`cwd`. `None` (unknown, outside the known roots, lookup
-/// error) falls back to the factory's default `cwd`; the host itself refuses
-/// to continue such a session. Paths are never logged.
+/// `project_root`/`cwd`. `None` means no folder resolved: the factory then
+/// refuses a session that names one and keeps its default `cwd` only for a
+/// session that names none. Paths are never logged.
 fn workdir_resolver(index: Arc<dyn ProfileIndex>) -> SessionCwdResolver {
     Arc::new(move |id: &harw_types::SessionId| match index.workdir(id) {
         Ok(dir) => dir,
@@ -1712,8 +1715,7 @@ async fn start_remote_composed(
         .map_err(|error| format!("node transport: {error}"))?;
     #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
     if let Some(lane) = &readiness
-        && (!devices.rejected.is_empty()
-            || devices.records.iter().any(|row| &row.node_id == lane.hub()))
+        && (!devices.rejected.is_empty() || devices.known().any(|row| &row.node_id == lane.hub()))
     {
         return Err("the proof-only Hub must not appear in the session device registry".into());
     }
@@ -1884,6 +1886,8 @@ async fn start_remote_composed(
                 let selected_ingress = authority.ingress();
                 #[cfg(all(target_os = "linux", feature = "onion"))]
                 let managed_status = authority.managed_status_selected();
+                #[cfg(all(target_os = "linux", feature = "onion"))]
+                let genesis_status = authority.genesis_status_selected();
                 pending_owner_reporter = authority.reporter(Arc::clone(&pin));
                 host.install_direct_owner_placement_authority(Arc::new(authority))
                     .map_err(|_| {
@@ -1896,8 +1900,17 @@ async fn start_remote_composed(
                     node_listener
                 };
                 #[cfg(all(target_os = "linux", feature = "onion"))]
-                let node_listener = if managed_status {
-                    node_listener.with_managed_owner_status(pin, proof)
+                let node_listener = if managed_status || genesis_status {
+                    let node_listener = if genesis_status {
+                        node_listener.with_genesis_owner_status(Arc::clone(&pin), proof.clone())
+                    } else {
+                        node_listener
+                    };
+                    if managed_status {
+                        node_listener.with_managed_owner_status(pin, proof)
+                    } else {
+                        node_listener
+                    }
                 } else {
                     node_listener
                         .with_owner_observe_proof(proof, selected_ingress)

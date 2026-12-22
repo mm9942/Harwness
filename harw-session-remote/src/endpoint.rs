@@ -5,7 +5,7 @@ use std::time::Duration;
 use harw_protocol::{
     PortError,
     channel::MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
-    endpoint::{EndpointRequest, EndpointResponse, FEATURE, METHOD, context},
+    endpoint::{EndpointRequest, EndpointResponse, FEATURE, FEATURE_V2, METHOD, context},
 };
 
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
 };
 
 pub(crate) fn endpoint_features(features: &[String]) -> bool {
-    features == [FEATURE] || features == [context::FEATURE]
+    features == [FEATURE] || features == [FEATURE, FEATURE_V2] || features == [context::FEATURE]
 }
 
 pub(crate) fn context_options() -> ConnectOptions {
@@ -74,12 +74,16 @@ impl Drop for SessionContextConnection {
     }
 }
 
+/// The second name never travels in hello. The connection offers this exact
+/// pair by its carrier-specific minor and an older host acknowledges v1 only.
 pub(crate) fn connect_options() -> ConnectOptions {
-    read_connect_options(
+    let mut options = read_connect_options(
         "Harwness endpoint diagnostics",
         FEATURE,
         MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
-    )
+    );
+    options.features.push(FEATURE_V2.into());
+    options
 }
 
 pub struct EndpointConnection {
@@ -93,6 +97,12 @@ impl EndpointConnection {
             channel,
             visit: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Whether this visit negotiated verified identities and presence.
+    #[must_use]
+    pub fn supports_v2(&self) -> bool {
+        self.channel.has_feature(FEATURE_V2)
     }
 
     /// Retire the channel and cancel outstanding reverse polling.
@@ -115,18 +125,46 @@ impl EndpointConnection {
             .try_lock()
             .map_err(|_| PortError::Denied("endpoint visit in use".into()))?;
         self.channel.require_live()?;
-        if !request.valid() || !self.channel.has_feature(FEATURE) {
+        if !request.valid()
+            || !self.channel.has_feature(FEATURE)
+            || (request.requires_v2() && !self.supports_v2())
+        {
             return Err(PortError::NotFound);
         }
         let response: EndpointResponse = self
             .channel
             .call_channel(METHOD, &request, Duration::from_secs(20), cancellation)
             .await?;
-        if !response.valid_for(&request) {
+        // Only the authenticated peer itself may vouch for these identities.
+        let foreign = matches!(&response, EndpointResponse::DirectoryV2 { endpoints, .. }
+            if endpoints.iter().any(|row| &row.issuer != self.channel.authenticated_node()));
+        if foreign || !response.valid_for(&request) {
             self.close();
             return Err(PortError::Protocol("invalid diagnostic response".into()));
         }
         self.channel.require_live()?;
         Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_exact_optional_pair_selects_the_endpoint_channel() {
+        let options = connect_options();
+        assert_eq!(options.features, [FEATURE, FEATURE_V2]);
+        assert!(endpoint_features(&options.features));
+        assert!(endpoint_features(&[FEATURE.to_owned()]));
+        assert!(endpoint_features(&context_options().features));
+        for other in [
+            vec![FEATURE_V2.to_owned()],
+            vec![FEATURE_V2.to_owned(), FEATURE.to_owned()],
+            vec![context::FEATURE.to_owned(), FEATURE_V2.to_owned()],
+            Vec::new(),
+        ] {
+            assert!(!endpoint_features(&other));
+        }
     }
 }

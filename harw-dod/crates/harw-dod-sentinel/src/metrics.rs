@@ -96,7 +96,8 @@ harw_macros::metrics! {
     /// `sensor`; Kardinalität durch die feste, zur Konstruktionszeit
     /// übergebene Sensorenliste auf höchstens elf Werte begrenzt — siehe
     /// Moduldoku, Abschnitt "Kardinalität"). Ein übersprungener Abruf
-    /// (Sensor `Degraded`, oder `Retrying` vor seinem `next_attempt`) zählt
+    /// (Sensor `Degraded`, `Retrying` vor seinem `next_attempt` oder
+    /// `NotPresent` vor seinem `next_check`) zählt
     /// hier nicht mit — nur ein tatsächlicher `Sensor::poll`-Aufruf.
     SENSOR_POLLS_TOTAL: counter, unit = count, labels = ["sensor"], cardinality = bounded(11),
         name = "harw_sentinel_sensor_polls_total";

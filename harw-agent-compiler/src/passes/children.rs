@@ -50,11 +50,18 @@ pub trait ChildResolver {
 ///
 /// # Description
 /// "Child ≤ parent" covers what a parent passes down (DSL delegation
-/// capabilities): the role matrix (`can_spawn`), the remaining depth (a
-/// child's `max_depth` stays below the parent's), the token budget, the
-/// effort cap and the authority capabilities. Tool rights are *not*
+/// capabilities): the role matrix (`can_spawn`), the remaining depth, the
+/// token budget, the effort cap and the authority capabilities. Depth mirrors
+/// the runtime, which caps a child at min(inherited, depth + its own
+/// `max_depth`): a child stating a larger value is no conflict, only the
+/// family really embedded below the parent must fit its `max_depth`. Every
+/// child checked its own subtree when it compiled, so this holds for each
+/// ancestor's bound along the chain. Tool rights are *not*
 /// compared with the parent's own tools: an orchestrator deliberately holds
-/// fewer tools than the workers it starts. Each child's tools are bounded by
+/// fewer tools than the workers it starts. The one exception are the tools a
+/// child cannot work without (`selection.requires`): the parent must hold
+/// each of them or list it in `delegation.pass_on_tools`, because the child
+/// could not start otherwise. Each child's tools are bounded by
 /// its own base role (its own `RightsCheck`), and at runtime the runner
 /// grants min(child manifest, parent's live rights).
 ///
@@ -123,7 +130,8 @@ impl Pass for ChildClosure<'_> {
                     continue;
                 }
             };
-            for problem in child_problems(&unit.ir, &parent_rights, &child.ir) {
+            let levels = family_levels(unit.depth, &child.children);
+            for problem in child_problems(&unit.ir, &parent_rights, &child.ir, levels) {
                 diagnostics.push(
                     Diagnostic::new(
                         &codes::CHILD_EXCEEDS_PARENT,
@@ -163,9 +171,28 @@ impl Pass for ChildClosure<'_> {
     }
 }
 
-/// What a child claims beyond what the parent can pass down.
+/// Levels of children the family of a direct child takes below a parent at
+/// `unit_depth`: 1 for the child itself, more for its descendants `below`
+/// (their depths are absolute, below the compiled root).
+fn family_levels(unit_depth: u32, below: &[CompiledChild]) -> u32 {
+    below
+        .iter()
+        .map(|child| child.depth.saturating_sub(unit_depth))
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// What a child claims beyond what the parent can pass down. `levels` is the
+/// number of levels of children its embedded family takes below the parent
+/// (1 for a child without children).
 #[must_use]
-pub fn child_problems(parent: &AgentIr, parent_rights: &RightsSet, child: &AgentIr) -> Vec<String> {
+pub fn child_problems(
+    parent: &AgentIr,
+    parent_rights: &RightsSet,
+    child: &AgentIr,
+    levels: u32,
+) -> Vec<String> {
     let mut problems = Vec::new();
     if !can_spawn(parent.role, child.role) {
         problems.push(format!(
@@ -174,14 +201,14 @@ pub fn child_problems(parent: &AgentIr, parent_rights: &RightsSet, child: &Agent
         ));
     }
     let child_rights = RightsSet::claimed_by(child);
-    let depth = parent_rights
-        .max_depth
-        .zip(child_rights.max_depth)
-        .filter(|(parent_depth, child_depth)| child_depth >= parent_depth);
-    if let Some((parent_depth, child_depth)) = depth {
-        problems.push(format!(
-            "max_depth {child_depth} does not fit below the parent's remaining depth {parent_depth}"
-        ));
+    if let Some(parent_depth) = parent_rights.max_depth.filter(|depth| levels > *depth) {
+        problems.push(if parent_depth == 0 {
+            "the parent's max_depth 0 allows it no child".to_owned()
+        } else {
+            format!(
+                "its family needs {levels} levels of children, but the parent's max_depth is {parent_depth}"
+            )
+        });
     }
     let tokens = parent_rights
         .budget_tokens
@@ -224,5 +251,133 @@ pub fn child_problems(parent: &AgentIr, parent_rights: &RightsSet, child: &Agent
             ));
         }
     }
+    if let Some(selection) = &child.selection {
+        let missing: Vec<&str> = selection
+            .requires
+            .iter()
+            .filter(|tool| {
+                !parent_rights.tools.contains(*tool) && !parent.spawn.pass_on_tools.contains(tool)
+            })
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            problems.push(format!(
+                "required tools the parent neither holds nor may pass on: {}",
+                missing.join(", ")
+            ));
+        }
+    }
     problems
+}
+
+#[cfg(test)]
+mod tests {
+    use harw_agent_dsl::diagnostics::SourceFile;
+    use harw_agent_dsl::ids::DefinitionId;
+    use harw_agent_dsl::layers::DefinitionLayer;
+    use harw_agent_dsl::{LowerSources, compile_agent};
+
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn ir(role: &str, body: &str) -> TestResult<AgentIr> {
+        let files = [SourceFile::new(
+            DefinitionLayer::UserGlobal,
+            "agents/t/definition.toml",
+            format!(
+                "schema = \"harwness.agent/v1\"\nid = \"acme.agent.t@1\"\nversion = \"1.0.0\"\nrole = \"{role}\"\nspecialization = \"t\"\n\n{body}\n"
+            ),
+        )];
+        compile_agent(
+            &DefinitionId::parse("acme.agent.t@1")?,
+            &LowerSources::new(&files),
+            time::OffsetDateTime::UNIX_EPOCH,
+        )
+        .map_err(|diagnostics| diagnostics.to_string().into())
+    }
+
+    fn problems(parent: &str, child: &str) -> TestResult<Vec<String>> {
+        problems_at(parent, child, 1)
+    }
+
+    fn problems_at(parent: &str, child: &str, levels: u32) -> TestResult<Vec<String>> {
+        let parent = ir("child-orchestrator", parent)?;
+        let child = ir("worker", child)?;
+        Ok(child_problems(
+            &parent,
+            &RightsSet::claimed_by(&parent),
+            &child,
+            levels,
+        ))
+    }
+
+    fn below(depth: u32) -> CompiledChild {
+        CompiledChild {
+            name: "leaf".to_owned(),
+            id: "acme.agent.leaf@1".to_owned(),
+            role: harw_agent_dsl::roles::AgentRoleId::Worker,
+            parent: "t".to_owned(),
+            via: "delegation".to_owned(),
+            depth,
+            read_only: true,
+            snapshot: String::new(),
+        }
+    }
+
+    #[test]
+    fn test_family_levels_counts_from_the_parent() {
+        assert_eq!(family_levels(0, &[]), 1);
+        assert_eq!(family_levels(1, &[below(3)]), 2);
+    }
+
+    #[test]
+    fn test_depth_bounds_the_embedded_family_not_the_childs_statement() -> TestResult {
+        let child = "[spawn]\nmax_depth = 9\n";
+        assert_eq!(
+            problems_at("[spawn]\nmax_depth = 0\n", child, 1)?,
+            ["the parent's max_depth 0 allows it no child"]
+        );
+        assert!(problems_at("[spawn]\nmax_depth = 1\n", child, 1)?.is_empty());
+        assert_eq!(
+            problems_at("[spawn]\nmax_depth = 1\n", child, 2)?,
+            ["its family needs 2 levels of children, but the parent's max_depth is 1"]
+        );
+        assert!(problems_at("[spawn]\nmax_depth = 2\n", child, 2)?.is_empty());
+        Ok(())
+    }
+
+    const CHILD: &str = "[tools]\nadmitted = [\"fs.read\", \"shell.exec\", \"web.fetch\"]\n\n[selection]\nrequires = [\"fs.read\", \"shell.exec\"]\n";
+
+    #[test]
+    fn test_required_tool_the_parent_cannot_pass_on_is_a_problem() -> TestResult {
+        let expected = "required tools the parent neither holds nor may pass on: shell.exec";
+        for parent in [
+            "[tools]\nadmitted = [\"fs.read\"]\n",
+            // Forbidden for the parent itself and not on its list.
+            "[tools]\nadmitted = [\"fs.read\"]\nforbidden = [\"shell.exec\"]\n",
+        ] {
+            assert_eq!(problems(parent, CHILD)?, [expected]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_required_tool_is_satisfied_by_admitted_or_pass_on_tools() -> TestResult {
+        for parent in [
+            "[tools]\nadmitted = [\"fs.read\", \"shell.exec\"]\n",
+            "[tools]\nadmitted = [\"fs.read\"]\nforbidden = [\"shell.exec\"]\n\n[delegation]\npass_on_tools = [\"shell.exec\"]\n",
+        ] {
+            assert!(problems(parent, CHILD)?.is_empty(), "{parent}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_tools_without_a_requirement_are_not_compared() -> TestResult {
+        let child = "[tools]\nadmitted = [\"shell.exec\"]\n";
+        assert!(problems("", child)?.is_empty());
+        assert!(problems("", &format!("{child}\n[selection]\ngeneric = true\n"))?.is_empty());
+        Ok(())
+    }
 }

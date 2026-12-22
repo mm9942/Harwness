@@ -7,9 +7,11 @@
     <string name="private_library_assistant_description_missing">Zu diesem Bild ist keine Beschreibung mehr gespeichert. Es wurde nichts hinzugefügt.</string>
     <string name="private_library_assistant_draft_unavailable">Der private Entwurf ist nicht verfügbar oder zu lang. Es wurde nichts hinzugefügt.</string>
     <string name="private_library_assistant_draft_heading">Beschreibung aus meiner privaten Library (nur Text, kein Bild):</string>
-    <string name="private_library_assistant_photo_intro">Du kannst ein Bild an den privaten Assistenten auf diesem Gerät anhängen oder eine gespeicherte Beschreibung als reinen Text hinzufügen.</string>
+    <string name="private_library_assistant_photo_intro">Du kannst ein Bild an den privaten Assistenten anhängen oder eine gespeicherte Beschreibung als reinen Text hinzufügen.</string>
     <string name="private_library_assistant_attach_photo">Bild an privaten Assistenten anhängen</string>
     <string name="private_library_assistant_photo_consent">„%1$s“ an diesen Entwurf anhängen? Erst beim Senden sieht dein lokales Bildmodell dieses Bild. Es wird nichts hochgeladen.</string>
+    <string name="private_library_assistant_photo_consent_provider">„%1$s“ an diesen Entwurf anhängen? Diese Telefon-UIA antwortet über %2$s. Beim Senden verlässt dieses Bild dein Gerät und geht zusammen mit deiner Nachricht an %2$s. Vorher fragt Harw noch einmal nach.</string>
+    <string name="private_library_assistant_photo_consent_open">„%1$s“ an diesen Entwurf anhängen? Noch steht nicht fest, welches Modell antwortet. Liegt es bei einem Anbieter, geht das Bild erst dorthin, wenn du es beim Senden erlaubst.</string>
     <string name="private_library_assistant_stage_photo">An Entwurf anhängen</string>
     <string name="private_library_assistant_photo_draft">Angehängtes Bild: %1$s</string>
     <string name="private_library_assistant_remove_photo">Bild entfernen</string>

@@ -35,19 +35,19 @@
 //! - `reject <id>` — markiert den Vorschlag als `Rejected`.
 //!
 //! # Nebenläufigkeit
-//! Die Operation selbst ist zustandslos; das Backend
-//! (`Arc<harw_knowledge::KnowledgeStore>`) wird aus [`OpContext::service`]
-//! aufgelöst. `KnowledgeIndex::rebuild` liest die Store-Dateien synchron bei
-//! jedem Aufruf neu ein — dieselbe „immer frisch lesen"-Einfachheit wie
-//! `PlanStore`-Konsumenten in dieser Crate.
+//! Die Operation selbst ist zustandslos; das Backend kommt aus
+//! [`crate::knowledge_common::knowledge_store`] (isoliertes Projekt: der
+//! Speicher des eigenen Anteils). `KnowledgeIndex::rebuild` liest die
+//! Store-Dateien synchron bei jedem Aufruf neu ein — dieselbe „immer frisch
+//! lesen"-Einfachheit wie `PlanStore`-Konsumenten in dieser Crate.
 //!
 //! # Fehler
-//! - [`OpError::NotAvailable`] — kein Knowledge-Store im Kontext registriert.
+//! - [`OpError::NotAvailable`] — kein Knowledge-Store im Kontext registriert,
+//!   Projektgedächtnis nicht verfügbar oder die Unterhaltung enthält
+//!   freigegebenes Wissen eines anderen isolierten Projekts (`accept`/`reject`).
 //! - [`OpError::InvalidArguments`] — fehlende/unbekannte Subcommand-Argumente,
 //!   unbekannte oder unsichtbare Id.
 //! - [`OpError::Execution`] — Backend-Fehler (I/O, Serde, Sichtbarkeitsgrenzen).
-
-use std::sync::Arc;
 
 use harw_knowledge::KnowledgeStore;
 use harw_knowledge::artifact::{ArtifactId, ArtifactKind, KnowledgeArtifact, RecallQuery};
@@ -57,6 +57,9 @@ use harw_knowledge::memory::recall::{ListAllRanker, search_with};
 use harw_knowledge::visibility::VisibilityScope;
 use harw_macros::operation;
 use harw_operations::{OpContext, OpError, OpOutput};
+
+use crate::knowledge_common::knowledge_store;
+use crate::project_memory;
 
 /// Argument-Container für `/context-proposal`.
 ///
@@ -102,12 +105,17 @@ impl harw_operations::FromRawArgs for ContextProposalArgs {
     command(path = "/context-proposal", visibility = "channel_parity")
 )]
 async fn context_proposal(ctx: &OpContext, args: ContextProposalArgs) -> Result<OpOutput, OpError> {
-    let store = ctx
-        .service::<Arc<KnowledgeStore>>()
-        .cloned()
-        .ok_or_else(|| OpError::NotAvailable("kein Knowledge-Store im Kontext".to_owned()))?;
+    dispatch(ctx, &args).map_err(|error| project_memory::redact(ctx, error))
+}
+
+/// Verteilt auf die Subcommands.
+fn dispatch(ctx: &OpContext, args: &ContextProposalArgs) -> Result<OpOutput, OpError> {
+    let store = knowledge_store(ctx)?;
 
     let sub = args.sub.as_deref().unwrap_or("list");
+    if matches!(sub, "accept" | "reject") {
+        project_memory::resolve_learnable(ctx)?;
+    }
     match sub {
         "list" => render_list(&store),
         "view" => render_view(&store, &args.tail),

@@ -125,6 +125,7 @@ fn fixture() -> TestResult<(Authority, PeerReadGrant, ContributionRequest)> {
         expires_at: Timestamp::from_second(100)?,
         team_bytes: NonZeroU64::new(10).ok_or("test budget")?,
         revoked: false,
+        work: None,
     };
     let authority = Authority {
         current: scope.issuer.clone(),
@@ -146,6 +147,7 @@ fn fixture() -> TestResult<(Authority, PeerReadGrant, ContributionRequest)> {
         recipient: scope.recipient.clone(),
         grant_revision: scope.revision,
         artifact: scope.artifact,
+        work: None,
     };
     Ok((authority, scope, request))
 }

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_screen_settings">Paramètres de la conversation</string>
+    <string name="chat_screen_overview">Aperçu</string>
+    <string name="chat_screen_image_description">Description d\'image · %1$s</string>
+    <string name="chat_screen_image_mode_for_chat">Mode image pour cette conversation</string>
+    <string name="chat_screen_edit_image_device_api">Modifier l\'image · API de l\'appareil</string>
+    <string name="chat_screen_local_analysis_unavailable_title">Analyse par modèle local indisponible</string>
+    <string name="chat_screen_local_analysis_unavailable_body">Le moteur de modèles local n\'est pas connecté. Harw ne le démarre pas automatiquement.</string>
+    <string name="chat_screen_close">Fermer</string>
+    <string name="chat_screen_image_mode_read_failed">Impossible de lire le mode image</string>
+    <string name="chat_screen_image_mode_save_failed">Impossible d\'enregistrer le mode image</string>
+    <string name="chat_screen_gguf_image_input">Entrée d\'image GGUF</string>
+    <string name="chat_screen_direct_multimodal_switch">Multimodal direct · changer</string>
+    <string name="chat_screen_local_description_switch">Description d\'image locale · changer</string>
+    <string name="chat_screen_image_mode_reading">Lecture du mode image …</string>
+    <string name="chat_screen_fork_variant_unconfirmed">Modification acceptée. Cet hôte ne renvoie pas la nouvelle version de manière univoque.</string>
+    <string name="chat_screen_model_assignment_invalid">Attribution de modèle non valide</string>
+    <string name="chat_screen_work_opened">Ouverte : %1$s · Depuis la création : %2$d min %3$d s</string>
+    <string name="chat_screen_work_open">Ouvrir la session de travail</string>
+    <string name="chat_screen_work_creating">Création de la session de travail …</string>
+    <string name="chat_screen_work_create_empty">Créer une session de travail vide</string>
+    <string name="chat_screen_work_unavailable">L\'hôte local ne peut pas créer de session pour le moment.</string>
+    <string name="chat_screen_work_unconfirmed">La création n\'est pas confirmée. Vérifiez d\'abord l\'historique local des sessions ; aucune nouvelle tentative ne sera faite automatiquement.</string>
+    <string name="chat_screen_work_confirm_title">Créer une session de travail locale ?</string>
+    <string name="chat_screen_work_confirm_body">Cela ouvre une session Harw distincte et vide sur l\'hôte local. Elle ne fait pas partie de l\'historique privé. Aucun message ni brouillon n\'est repris et aucun modèle n\'est démarré.</string>
+    <string name="chat_screen_work_create_confirm">Créer vide</string>
+    <string name="chat_screen_cancel">Annuler</string>
+    <string name="chat_screen_local_session">Session locale</string>
+    <string name="chat_screen_file_name_unreadable">Impossible de lire le nom du fichier.</string>
+    <string name="chat_screen_transfer_running">Un téléchargement ou une importation est encore en cours.</string>
+    <string name="chat_screen_not_enough_space">Espace de stockage libre insuffisant.</string>
+    <string name="chat_screen_import_cancelled">Annulé.</string>
+    <string name="chat_screen_projector_failed">Impossible d\'importer le projecteur : %1$s</string>
+    <string name="chat_screen_error_generic">Erreur</string>
+    <string name="chat_screen_admin_response_too_large">La réponse du service d\'administration est trop volumineuse.</string>
+    <string name="chat_screen_admin_too_many_requests">Trop de requêtes ; réessayez plus tard.</string>
+    <string name="chat_screen_admin_rejected">Le service d\'administration a refusé la requête (HTTP %1$d).</string>
+</resources>

@@ -34,3 +34,4 @@ sysusers/harw.conf
 tmpfiles/harw.conf
 config/config.toml.example
 config/escalator.toml.example
+config/warden-isolation.conf.example

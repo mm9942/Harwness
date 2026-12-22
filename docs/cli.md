@@ -17,7 +17,7 @@ Working
   exec PROMPT…                                  One-shot request, no UI
   analyze [CRATE] [--workspace] [--order bottom-up|top-down]
           [--dry-run] [--max-parallel N]        Workspace dependency analysis
-  session list [--all] | show ID | resume ID    Saved sessions
+  session list [--all | --device ALIAS] | show ID | resume ID    Saved sessions
 
 Configuration
   config                                        Interactive menu (alias: settings)
@@ -44,7 +44,7 @@ Agents and knowledge
   uia discover --host ALIAS                     Personal UIAs visible to this device (Linux with Onion)
   uia provision-personal | configure-personal-model | grant-personal
       | revoke-personal | export-personal-reference | capabilities
-      | work | memory | persona | cycle-personal | team  (Linux with Onion)
+      | budget | work | memory | persona | cycle-personal | team  (Linux with Onion)
   knowledge index [build [--source docs|knowledge] [--force] | status]
             | memory [ARGS…] | proposals [ARGS…]
             | diary today | diary show … | diary search … | diary agents | diary note
@@ -63,7 +63,9 @@ Services
   channel connect telegram [--pair CODE]
 
 System
-  init | onboard | doctor [--config-dir DIR] | update
+  init | onboard | doctor [--config-dir DIR]
+  update [--check] [--channel stable|beta] [--yes] [--restart]
+      | update --rollback [--yes] [--restart] | update --dismiss
   dod status | doctor | sensors
       | findings [-n N] [--severity S] [--rule ID] [--since 24h] [--job ID]
       | config check [--config PATH] | config suggest [--drop-in]
@@ -205,6 +207,8 @@ notices; it does not translate completed historical content.
   host](setup/personal-uia-chat.md) or [diagnose a connection](setup/personal-uia-diagnosis.md).
 - [Pause, resume, retire or transfer](setup/personal-uia-lifecycle.md) a
   specific personal assistant with `harw uia lifecycle`.
+- [Limit the daily background work](#share-one-daily-budget) of all your
+  personal assistants with `harw uia budget`.
 - Review [personal memory spaces](guides/personal-memory-spaces.md),
   [corrections and learning](design/personal-uia-learning.md) and
   [opt-in contact](design/personal-uia-outreach.md) independently.
@@ -261,7 +265,9 @@ entries and owner mismatches still stop the entire check.
 
 `device_grant` reports `selection`, `history` or `messages` for the stored access.
 For `missing`, `expired`, `revoked` or `stale`, review the membership and decide
-whether to grant access again. Sending also needs `model_configured` and
+whether to grant access again. `owner_required` means that a grant until revocation is
+stored, but the device is not an active Owner device. Restore the Owner tier,
+or review a timed grant. Sending also needs `model_configured` and
 gateway steering permission. `runtime_verified` is always false. After mounting
 the configuration, verify the picker on the enrolled phone. No file is needed.
 
@@ -280,24 +286,44 @@ the same absolute expiry when confirming.
 | `configure-personal-model --device A --instance I --provider-id P --model-id M` | Record the approved route. Start or restart the gateway to mount the instance and route. |
 | `configure-personal-model --device A --instance I --from-profile` | Review a one-time copy of the gateway profile's UIA model. Confirm with the same flag, then start or restart the gateway. |
 | `configure-personal-model --device A --instance I --follow-profile [--allow-profile-provider P]` | Let this instance follow the saved UIA role within the approved provider destinations. Review and confirm on the gateway with the same arguments. |
-| `grant-personal --device A --instance I --expires-at TIME` | Grant discovery to this device until an absolute RFC 3339 timestamp within 24 hours. Include every intended permission on each grant. Add `--read-conversation` for history, both `--read-conversation --send-messages` for writing, and `--observe-activity` for job status as needed. Sending also requires gateway steering permission. |
-| `grant-personal --device A --instance I --until-revoked --read-conversation --send-messages` | Opt in to chat without a time limit for the registered Owner device `A` on this exact instance. This replaces the previous grant with discovery, conversation history and sending only. |
+| `grant-personal --device A --instance I [--until-revoked]` | Grant the selected permissions to the registered Owner device `A` on this exact instance until you revoke them. This is the default without `--expires-at`. Every permission flag is allowed. The grant replaces the previous one. |
+| `grant-personal --device A [--instance I] --expires-at TIME` | Grant access until an absolute RFC 3339 timestamp within 24 hours. Devices that are not Owner devices require this form. Without further flags it covers discovery only. Include every intended permission on each grant. Add `--read-conversation` for history, both `--read-conversation --send-messages` for writing, and `--observe-activity` for job status as needed. Sending also requires gateway steering permission. |
 | `revoke-personal --device A --instance I` | Revoke this device's grant on the selected instance. |
 | `capabilities --device A --instance I --purpose converse` | Read the configured conversation surface. `configured_conversation` reports stored model metadata only. |
 | `export-personal-reference --device A --instance I` | Optionally obtain an exact selector for diagnostics or an SDK client with a current grant. The selector conveys no authority. |
 
-For `--until-revoked`, use both chat flags and omit `--expires-at`. Activity,
-task delegation and Persona revision access require a timed grant. Check
+This example gives an Owner device every permission until you revoke it.
+Omit the flags you do not need.
+
+```sh
+harw uia grant-personal --device A --instance I \
+  --read-conversation --send-messages --observe-activity --delegate-tasks \
+  --read-persona-revision --configure --manage-lifecycle
+```
+
+`--configure`, `--manage-lifecycle` and `--delegate-tasks` still require an
+Owner device with `approve`. The CLI checks this at preview and commit. Check
 `"until_revoked": true` and `"expires_at": null` in the JSON preview and
 confirmed output. Verify the same fields under `grant` with
-`harw --json uia list --device A --instance I`. To end access, preview and
-confirm `revoke-personal` for the same device and instance. The CLI checks
-the active Owner at preview and commit. The resulting device grant has its own
-revision. Revoke it explicitly before handing over a device or changing its role.
-An enrollment change can narrow the available actions without deleting that
-grant. A new membership or key cannot inherit it. Existing v1 gateways accept
-the stored upper-bound timestamp. Older administration tools may display it
-as a date in year 9999.
+`harw --json uia list --device A --instance I`.
+
+To end access, preview and confirm `revoke-personal` for the same device and
+instance. A grant until revocation gives no access while the device is not an
+Owner device. `uia list` then reports `owner_required` and no permissions.
+The grant stays stored, so restoring the Owner tier makes an unrevoked
+grant usable again. Revoke it before you hand over a device or change its role.
+A new membership or key cannot inherit it.
+
+Approving a different model menu on the gateway ends only the `--configure`
+permission, but for every device. Without an approved model menu, that
+permission only shows the current model. It survives pause and resume and, with
+`--follow-profile`, a model change in the profile. It ends when you change the
+fixed route or the profile binding, or approve a model menu. In each case,
+review a new grant to restore it. A `--configure` grant issued without a menu
+by an earlier build also needs one new grant. An existing timed
+grant keeps its expiry. It becomes permanent only through a new confirmed
+grant. Existing v1 gateways accept the stored upper-bound timestamp. Older
+administration tools may display it as a date in year 9999.
 
 `--from-profile` and `--follow-profile` use the saved UIA role selection from the gateway profile
 (`uia_provider` and `uia_model`). Only when both fields are absent does it
@@ -337,6 +363,66 @@ Each section contains up to 16 KiB of UTF-8. This display limit is independent o
 the model's output budget. Reading never submits another prompt. An older gateway
 may offer only an excerpt. After a lost connection, open a fresh history page
 and check the latest messages before sending.
+
+### Share one daily budget
+
+All personal instances of one owner on this gateway can share one budget for
+background work. Without a configured pool nothing is limited. Run these
+commands on the gateway with an active Owner device:
+
+```text
+harw uia budget --device DEVICE [--instance I] status
+harw uia budget --device DEVICE [--instance I] set [LIMITS] [--confirm TOKEN]
+```
+
+`--instance` is needed only if you own several instances. It selects the
+instance used to check ownership and does not narrow the budget.
+
+`set` without `--confirm` shows a preview. Repeat the same arguments with the
+value of `confirmation` to apply it. `set` replaces **all** limits and quotas.
+An omitted limit no longer applies, and zero allows nothing. Without `--zone`
+the previous time zone stays. The first time, the zone of the gateway system applies.
+
+| Option of `set` | Effect |
+|---|---|
+| `--tokens N` | Tokens per day. |
+| `--cost-usd USD` | Cost per day. Requires `--max-cost-per-mtok-usd`. |
+| `--max-cost-per-mtok-usd USD` | Upper price per million tokens, used to reserve cost. |
+| `--wall-secs N` | Total run time of all jobs per day in seconds. |
+| `--concurrency N` | Jobs running at the same time. This is not a daily limit. |
+| `--zone ZONE` | IANA time zone for the change of day. |
+| `--reserve-tokens N`, `--reserve-cost-usd USD`, `--reserve-wall-secs N`, `--reserve-concurrency N` | Foreground share, which background work may not use. Each needs the matching limit, at least as high. |
+| `--quota INSTANCE:tokens=N,cost-usd=X,wall-secs=N,concurrency=N` | Additional limits of one instance. Name at least one. Repeat the option for each further instance. |
+
+This example allows two million tokens per day and three parallel jobs. One
+place stays free of background work, and `studio` gets at most 500,000 tokens:
+
+```sh
+harw uia budget --device A --instance studio set --zone Europe/Berlin \
+  --tokens 2000000 --concurrency 3 --reserve-concurrency 1 \
+  --quota studio:tokens=500000,concurrency=1
+```
+
+**Daily window.** A day is a calendar day in the selected zone. Work counts on
+the day on which it is settled. A quota applies in addition to the pool and
+is checked first.
+
+**Foreground share.** Chat is never refused. Its usage is not metered yet, and
+both commands report `chat_metered: false`. Today the share only holds
+background work back.
+
+**Accounting.** The largest possible use of a job is reserved before it starts.
+It is settled once after the job ends. Unknown use counts the full reservation.
+Measured cost is always unknown today, so the full cost reservation counts.
+The `*_unmeasured` fields count such jobs.
+
+The budget covers personal cycles, WorkDriver jobs and [scheduled research and
+setup checks](setup/personal-uia-lifecycle.md#limit-background-work-with-a-shared-budget).
+Team contributions are not covered yet. Work larger than a limit does not start.
+
+`status` shows today's use, `held` reservations and `waiting` jobs.
+`uncertain: true` marks a reservation whose process is gone. It stays charged
+until the job record settles it. Damaged budget state blocks new background work.
 
 ## Provider (`harw provider`)
 

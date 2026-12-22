@@ -466,13 +466,11 @@ impl MentionWorkspace {
         })
     }
 
-    fn read_text_capped(
-        &self,
-        resolved: &ResolvedFile,
-        max_bytes: usize,
-    ) -> Result<String, String> {
+    /// Opens `resolved` below the pinned root and checks that it is still the
+    /// selected version.
+    fn open_file(&self, resolved: &ResolvedFile) -> Result<fs::File, String> {
         #[cfg(unix)]
-        let mut file = {
+        let file = {
             use std::os::fd::AsFd;
             use std::os::unix::fs::MetadataExt;
             let current = fs::symlink_metadata(&self.canonical_root)
@@ -492,7 +490,7 @@ impl MentionWorkspace {
             .map_err(|error| format!("Dateipfad wurde verändert oder ist nicht lesbar: {error}"))?
         };
         #[cfg(not(unix))]
-        let mut file: fs::File = return Err(
+        let file: fs::File = return Err(
             "Sicheres descriptor-relatives Lesen ist auf dieser Plattform nicht verfügbar"
                 .to_owned(),
         );
@@ -510,6 +508,15 @@ impl MentionWorkspace {
         if !before.is_file() || FileVersion::of(&before) != resolved.version {
             return Err("Datei wurde nach der Auswahl verändert".to_owned());
         }
+        Ok(file)
+    }
+
+    fn read_text_capped(
+        &self,
+        resolved: &ResolvedFile,
+        max_bytes: usize,
+    ) -> Result<String, String> {
+        let mut file = self.open_file(resolved)?;
         let content = read_text_capped(&mut file, max_bytes)?;
         let after = file
             .metadata()
@@ -519,6 +526,57 @@ impl MentionWorkspace {
         }
         Ok(content)
     }
+}
+
+/// Why [`open_mention`] opened nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MentionError {
+    NotFound,
+    OutsideRoot,
+    Denied,
+    /// No regular file, changed, or not readable.
+    Unreadable,
+}
+
+/// A mentioned file, opened under the rules of this module.
+pub(crate) struct OpenedMention {
+    pub(crate) canonical: PathBuf,
+    /// Relative to the root, for display.
+    pub(crate) relative: String,
+    pub(crate) size: u64,
+    pub(crate) file: fs::File,
+    version: FileVersion,
+}
+
+impl OpenedMention {
+    /// Whether the opened file is still the version that was selected.
+    pub(crate) fn unchanged(&self) -> bool {
+        self.file
+            .metadata()
+            .is_ok_and(|metadata| FileVersion::of(&metadata) == self.version)
+    }
+}
+
+/// Opens the file `token` names below `root`. Reads no content.
+pub(crate) fn open_mention(token: &str, root: &Path) -> Result<OpenedMention, MentionError> {
+    let workspace = MentionWorkspace::open(root).map_err(|_| MentionError::Unreadable)?;
+    let resolved =
+        resolve_with_trim(token, &workspace.canonical_root).map_err(|error| match error {
+            ResolveError::NotFound => MentionError::NotFound,
+            ResolveError::OutsideRoot => MentionError::OutsideRoot,
+            ResolveError::Denied => MentionError::Denied,
+            ResolveError::NotRegularFile => MentionError::Unreadable,
+        })?;
+    let file = workspace
+        .open_file(&resolved)
+        .map_err(|_| MentionError::Unreadable)?;
+    Ok(OpenedMention {
+        canonical: resolved.canonical,
+        relative: resolved.relative,
+        size: resolved.version.len,
+        file,
+        version: resolved.version,
+    })
 }
 
 /// Gründe, warum ein Token nicht als Datei auflösbar ist.
@@ -547,7 +605,7 @@ impl ResolveError {
 const TRAILING_PUNCTUATION: &[char] = &[',', ';', ':', '!', '?', ')', '"', '\'', '.'];
 
 /// Liefert alle `@`-Tokens (ohne `@`) in Auftretensreihenfolge.
-fn mention_tokens(text: &str) -> Vec<&str> {
+pub(crate) fn mention_tokens(text: &str) -> Vec<&str> {
     text.split_whitespace()
         .filter_map(|word| word.strip_prefix('@'))
         .filter(|token| !token.is_empty())
@@ -555,7 +613,7 @@ fn mention_tokens(text: &str) -> Vec<&str> {
 }
 
 /// `true`, wenn das Token nach einem Pfad aussieht (enthält `/` oder `.`).
-fn looks_like_path(token: &str) -> bool {
+pub(crate) fn looks_like_path(token: &str) -> bool {
     token.contains('/') || token.contains('.')
 }
 

@@ -164,13 +164,12 @@ pub(crate) fn managed_backup_probe(
     let settings: Settings = toml::from_str(std::str::from_utf8(bytes).ok()?).ok()?;
     let registry =
         harw_protocol::onion_rollover::digest(&serde_json::to_vec(&settings.peers).ok()?);
+    let policy = settings.rollover_probe_policy?;
     if settings.node.as_str() != scope.node
         || settings.service_id != scope.service
         || settings.locator_generation != LocatorGeneration::FIRST.get()
         || !(1..=MAX_PEERS).contains(&settings.peers.len())
-        || !settings
-            .rollover_probe_policy?
-            .matches_scope(scope, registry)
+        || !policy.matches_scope(scope, registry)
     {
         return None;
     }
@@ -454,6 +453,11 @@ pub(super) async fn prepare(
     publisher.virtual_port = locator.port();
     publisher.expected_locator = Some(locator.clone());
     publisher.limits = internal_limits;
+    let enrolled = settings
+        .peers
+        .iter()
+        .map(|peer| peer.node.clone())
+        .collect::<Vec<_>>();
     let pins = settings
         .peers
         .into_iter()
@@ -516,6 +520,20 @@ pub(super) async fn prepare(
             &trial_spec,
             &settings.directory,
         )?;
+        if trial.is_some()
+            && let Some(policy) = &settings.rollover_probe_policy
+        {
+            let optional = enrolled
+                .iter()
+                .filter(|node| !policy.requires(node))
+                .count();
+            if optional != 0 {
+                tracing::warn!(
+                    optional,
+                    "enrolled Agent peers outside the rollover policy get no offer and lose the old address at the cutover"
+                );
+            }
+        }
         Ok::<_, String>((intake, trial))
     })
     .await

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="image_tool_separate_note">Outil distinct. Les images du chat vont toujours au modèle du chat.</string>
+    <string name="image_tool_gguf_mode_note">Direct dans le prompt du modèle : par message, autant de nouvelles images que le contexte du modèle local peut en contenir. Description : analyse locale de chaque image avant la réponse. S’applique uniquement aux chats GGUF locaux.</string>
+    <string name="image_tool_api_refused">Aucune description reçue ; aucun renvoi automatique. Réponse du fournisseur : %1$s</string>
+</resources>

@@ -25,10 +25,11 @@ use harw_protocol::{
     channel::{
         ASSISTANT_DISCOVERY_FEATURE, ASSISTANT_HISTORICAL_RECEIPT_FEATURE,
         ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_OBSERVATION_FEATURE,
-        ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
-        ASSISTANT_SUBMIT_STATUS_FEATURE, AssistantPresentationRequest, CLIENT_ASSISTANT_PATH,
-        CLIENT_ASSISTANT_SUBPROTOCOL, CLIENT_ONION_SERVICE, ONION_LOCATOR_GENERATION_HEADER,
-        ONION_PUBLICATION_GENERATION_HEADER, ONION_SERVICE_HEADER,
+        ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_PRESENTATION_FEATURE,
+        ASSISTANT_SUBMIT_CANCEL_FEATURE, ASSISTANT_SUBMIT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
+        AssistantPresentationRequest, CLIENT_ASSISTANT_PATH, CLIENT_ASSISTANT_SUBPROTOCOL,
+        CLIENT_ONION_SERVICE, ONION_LOCATOR_GENERATION_HEADER, ONION_PUBLICATION_GENERATION_HEADER,
+        ONION_SERVICE_HEADER,
     },
     methods::{
         METHOD_ASSISTANT_DISCOVERY, METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_HISTORY_PART,
@@ -161,6 +162,7 @@ impl Owner {
                 ASSISTANT_SUBMIT_FEATURE,
                 ASSISTANT_HISTORY_PART_FEATURE,
                 ASSISTANT_HISTORY_OBSERVATION_FEATURE,
+                ASSISTANT_SUBMIT_CANCEL_FEATURE,
             ];
         let reader = features.as_slice()
             == [
@@ -189,6 +191,13 @@ impl Owner {
             host_epoch: view.instance.coordinator.epoch.get(),
             granted,
         };
+        if chat {
+            // This older server cannot stop a running submission.
+            assert_eq!(
+                ack.features.pop().as_deref(),
+                Some(ASSISTANT_SUBMIT_CANCEL_FEATURE)
+            );
+        }
         if chat || reader {
             // This fixture returns the original page shape with no record times.
             assert_eq!(

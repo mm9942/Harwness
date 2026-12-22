@@ -34,7 +34,9 @@ use crate::sysinfo::{SysFreeTool, SysUnameTool, SysUptimeTool};
 use crate::top::SysTopTool;
 use crate::which::SysWhichTool;
 use harw_extension_api::approval_mode::ApprovalModeCell;
-use harw_tools::Permission;
+use harw_extension_api::contributors::ToolProvider;
+use harw_tools::{Permission, ToolExecutor, ToolName, ToolSpec};
+use std::sync::Arc;
 
 /// Name des gebündelten Skills aller `sys.*`-Werkzeuge.
 const SKILL: &str = "sys-tools";
@@ -84,7 +86,7 @@ impl SysToolProvider {
     }
 }
 
-harw_tools::tool_provider! {
+harw_tools::tool_provider_core! {
     impl for SysToolProvider as provider, parallel_safe: all {
         SysPsTool::NAME => {
             spec: SysPsTool::spec(),
@@ -158,6 +160,53 @@ harw_tools::tool_provider! {
             skill: SKILL,
             executor: SysWhichTool,
         },
+    }
+}
+
+/// Authored model help per tool name.
+const MODEL_HELP: &[(&str, Option<&str>)] = &[
+    (SysPsTool::NAME, SysPsTool::MODEL_DESCRIPTION),
+    (SysPgrepTool::NAME, SysPgrepTool::MODEL_DESCRIPTION),
+    (SysTopTool::NAME, SysTopTool::MODEL_DESCRIPTION),
+    (SysFreeTool::NAME, SysFreeTool::MODEL_DESCRIPTION),
+    (SysUptimeTool::NAME, SysUptimeTool::MODEL_DESCRIPTION),
+    (SysUnameTool::NAME, SysUnameTool::MODEL_DESCRIPTION),
+    (SysEnvTool::NAME, SysEnvTool::MODEL_DESCRIPTION),
+    (SysIdTool::NAME, SysIdTool::MODEL_DESCRIPTION),
+    (SysSsTool::NAME, SysSsTool::MODEL_DESCRIPTION),
+    (SysLsofTool::NAME, SysLsofTool::MODEL_DESCRIPTION),
+    (SysDateTool::NAME, SysDateTool::MODEL_DESCRIPTION),
+    (SysWhichTool::NAME, SysWhichTool::MODEL_DESCRIPTION),
+];
+
+// Written by hand (not via `tool_provider!`) because the `impl for` form of the
+// macro does not forward `model_tool_spec`.
+impl ToolProvider for SysToolProvider {
+    fn tools(&self) -> Vec<ToolSpec> {
+        self.tool_specs()
+    }
+
+    fn model_tool_spec(&self, name: &ToolName) -> Option<ToolSpec> {
+        // Only the top-level help changes; parameters stay those of the full spec.
+        let help = MODEL_HELP
+            .iter()
+            .find(|(tool, _)| *tool == name.as_str())
+            .and_then(|(_, help)| *help)?;
+        let mut spec = self
+            .tool_specs()
+            .into_iter()
+            .find(|spec| spec.name() == name.as_str())?;
+        let ToolSpec::Function(function) = &mut spec;
+        function.description = help.to_owned();
+        Some(spec)
+    }
+
+    fn executor(&self, name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
+        self.tool_executor(name.as_str())
+    }
+
+    fn parallel_safe(&self, name: &ToolName) -> bool {
+        Self::tool_parallel_safe(name.as_str())
     }
 }
 
@@ -438,6 +487,47 @@ mod tests {
                 "{name}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn every_tool_has_concise_model_help_with_the_same_contract() -> TestResult {
+        let provider = SysToolProvider::new();
+        for full in provider.tools() {
+            let name = ToolName::new(full.name());
+            let concise = provider
+                .model_tool_spec(&name)
+                .ok_or(TestError::Missing("model help"))?;
+            let ToolSpec::Function(original) = &full;
+            let ToolSpec::Function(projected) = &concise;
+            assert!(
+                projected.description.len() < original.description.len(),
+                "{}",
+                full.name()
+            );
+            assert!(
+                projected.description.contains("Read-only"),
+                "{}",
+                full.name()
+            );
+            assert!(
+                harw_tools::model_schema::authored_model_spec(&full, concise.clone()).is_ok(),
+                "{}",
+                full.name()
+            );
+        }
+        for scoped in ["sys.ps", "sys.pgrep", "sys.top"] {
+            let spec = provider
+                .model_tool_spec(&ToolName::new(scoped))
+                .ok_or(TestError::Missing("model help"))?;
+            let ToolSpec::Function(function) = spec;
+            assert!(function.description.contains("Full Access"), "{scoped}");
+        }
+        assert!(
+            provider
+                .model_tool_spec(&ToolName::new("sys.none"))
+                .is_none()
+        );
         Ok(())
     }
 

@@ -1,5 +1,4 @@
 //! General attachments use the attached session's port on both device and gateway.
-use std::io::SeekFrom;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -7,22 +6,22 @@ use std::time::Duration;
 use aws_lc_rs::digest::{Context, SHA256};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use harw_protocol::session_wire::{
-    FileBeginParams, FileChunkParams, FileFinishParams, FileReadParams, FileReadResult,
-    MAX_SESSION_FILE_BYTES, MAX_SUBMIT_FILES, SESSION_FILE_CHUNK_BYTES, SessionFileRef, features,
+    FileBeginParams, FileReadParams, FileReadResult, MAX_SESSION_FILE_BYTES, MAX_SUBMIT_FILES,
+    SESSION_FILE_CHUNK_BYTES, SessionFileRef, features,
 };
 use harw_types::{ItemId, SessionId};
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use super::cloud_library::MobileCloudLibraryScope;
 use super::{
-    CoreState, Link, MobileCore, SubmitRoute, parse_session_id, session_error, submit,
-    validate_images,
+    CoreState, Link, MobileCore, SubmitRoute, parse_session_id, prompt_images, session_error,
+    submit, validate_images,
 };
 use crate::{MobileError, PromptImage, ServerProfile, SessionCursor, SubmitReceipt};
 
-const FILE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const FILE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
 pub struct MobileChatFile {
@@ -102,11 +101,11 @@ pub struct MobileStagedChatFile {
     file: SessionFileRef,
 }
 
-fn invalid_transfer() -> MobileError {
+pub(super) fn invalid_transfer() -> MobileError {
     session_error("Dateiübertragung konnte nicht verifiziert werden.")
 }
 
-fn file_io(_: std::io::Error) -> MobileError {
+pub(super) fn file_io(_: std::io::Error) -> MobileError {
     session_error("Auf die lokale Datei konnte nicht zugegriffen werden.")
 }
 
@@ -190,78 +189,20 @@ impl MobileCore {
                 return Err(invalid_transfer());
             }
             let sha256 = hex::encode(digest.finish().as_ref());
-            scope.check(&shared.state(), &link, true)?;
-            let port = link.backend.port();
-            let begin = link
-                .domain_request_with_timeout(
-                    FILE_REQUEST_TIMEOUT,
-                    port.file_begin(FileBeginParams {
-                        session_id: scope.session.clone(),
-                        name: name.clone(),
-                        mime: mime.clone(),
-                        size_bytes,
-                        sha256: sha256.clone(),
-                    }),
-                )
-                .await?;
-            if begin.offset > size_bytes || begin.file_id.is_empty() {
-                return Err(invalid_transfer());
-            }
-            source
-                .seek(SeekFrom::Start(begin.offset))
-                .await
-                .map_err(file_io)?;
-            let mut offset = begin.offset;
-            while offset < size_bytes {
-                let n = (size_bytes - offset).min(buf.len() as u64) as usize;
-                source.read_exact(&mut buf[..n]).await.map_err(file_io)?;
-                scope.check(&shared.state(), &link, true)?;
-                let part = link
-                    .domain_request_with_timeout(
-                        FILE_REQUEST_TIMEOUT,
-                        port.file_chunk(FileChunkParams {
-                            session_id: scope.session.clone(),
-                            file_id: begin.file_id.clone(),
-                            offset,
-                            data_b64: STANDARD.encode(&buf[..n]),
-                        }),
-                    )
-                    .await?;
-                offset += n as u64;
-                if part.file_id != begin.file_id || part.offset < offset || part.offset > size_bytes
-                {
-                    return Err(invalid_transfer());
-                }
-                if part.offset > offset {
-                    // Another transfer of the same immutable file already wrote this suffix.
-                    offset = part.offset;
-                    source
-                        .seek(SeekFrom::Start(offset))
-                        .await
-                        .map_err(file_io)?;
-                }
-            }
-            scope.check(&shared.state(), &link, true)?;
-            let file = link
-                .domain_request_with_timeout(
-                    FILE_REQUEST_TIMEOUT,
-                    port.file_finish(FileFinishParams {
-                        session_id: scope.session.clone(),
-                        file_id: begin.file_id.clone(),
-                    }),
-                )
-                .await?;
-            let expected = SessionFileRef {
-                file_id: begin.file_id,
+            let current = || -> Result<Arc<Link>, MobileError> {
+                let state = shared.state();
+                let link = state.active()?;
+                scope.check(&state, &link, true)?;
+                Ok(link)
+            };
+            let params = FileBeginParams {
+                session_id: scope.session.clone(),
                 name,
                 mime,
                 size_bytes,
                 sha256,
             };
-            if file != expected {
-                return Err(invalid_transfer());
-            }
-            scope.check(&shared.state(), &link, true)?;
+            let file = prompt_images::upload(&mut source, params, &current).await?;
             Ok(Arc::new(MobileStagedChatFile { scope, file }))
         })
     }

@@ -5,8 +5,12 @@ fn main() -> std::process::ExitCode {
     use std::path::Path;
     use std::process::ExitCode;
 
+    use harw_types::ContentDigest;
+
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let usage = "usage: harw-dod-owner --socket PATH --decision-dir PATH --mode notify";
+    let usage = "usage: harw-dod-owner --socket PATH --decision-dir PATH --mode notify
+       harw-dod-owner handoff < CHECKPOINT
+       harw-dod-owner handoff --confirm DIGEST < CHECKPOINT";
     if args.len() == 1 && args[0] == "--help" {
         println!("{usage}");
         return ExitCode::SUCCESS;
@@ -20,6 +24,29 @@ fn main() -> std::process::ExitCode {
         return match harw_runtime::dod_watch::serve_notify_owner(Path::new(socket), Path::new(dir))
         {
             Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("harw-dod-owner: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    // Offline and explicit: the first form only previews, the second publishes.
+    let handoff = match args.as_slice() {
+        [action] if action == "handoff" => Some(None),
+        [action, flag, digest] if action == "handoff" && flag == "--confirm" => digest
+            .to_str()
+            .and_then(|text| text.parse::<ContentDigest>().ok())
+            .map(Some),
+        _ => None,
+    };
+    if let Some(confirm) = handoff {
+        let report = harw_runtime::dod_watch::handoff_owner(std::io::stdin().lock(), confirm)
+            .and_then(|report| Ok(serde_json::to_string(&report)?));
+        return match report {
+            Ok(report) => {
+                println!("{report}");
+                ExitCode::SUCCESS
+            }
             Err(error) => {
                 eprintln!("harw-dod-owner: {error}");
                 ExitCode::FAILURE

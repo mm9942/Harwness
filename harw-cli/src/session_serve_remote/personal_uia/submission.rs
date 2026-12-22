@@ -1,28 +1,29 @@
 use std::{num::NonZeroU64, path::Path, sync::Arc};
 
-use harw_core::cancel::CancelToken;
+use harw_core::{
+    CoreError, CoreResult, ModelError, TurnOutcome, cancel::CancelToken,
+    turn_loop::PersonalTurnPurpose,
+};
 use harw_local_host::{
     build_personal_uia_composer,
     personal_uia::{
-        PersonalForegroundDisclosure, PersonalForegroundMessage,
-        compose_personal_message_with_horizon_and_disclosure,
+        PersonalForegroundDisclosure, PersonalForegroundMessage, PersonalForegroundOutcome,
+        compose_personal_turn,
     },
 };
-use harw_node_listener::PersonalUiaSubmitPort;
 use harw_protocol::{
-    PortError, PortFuture,
-    uia::{
-        AssistantCapability, AssistantInstanceRef, AssistantSubmitOutcome, AssistantSubmitRequest,
-    },
+    PortError,
+    uia::{AssistantInstanceRef, AssistantProviderError},
 };
 use harw_runtime::{ModelSource, PersonalUiaComposer, SecretResolver};
 use harw_session_host::{
-    AssistantSubmitHorizon, HostConnection,
+    AssistantAdmission, AssistantSubmitHorizon, HostConnection,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
 use harw_types::ItemId;
 use tokio::sync::Mutex;
 
+use super::live::{self, TurnEnd};
 use crate::{personal_uia_memory::RecallDirectory, personal_uia_recall::ProcessorRoutePolicy};
 
 const HISTORY_BYTES: NonZeroU64 = NonZeroU64::new(16 * 1024 * 1024).unwrap();
@@ -51,10 +52,10 @@ pub(super) struct Submission {
     #[cfg(test)]
     dispatch: Option<DispatchSlot>,
     composer: Mutex<PersonalUiaComposer>,
-    catalog: Arc<PersonalUiaCatalog>,
-    record: PersonalUiaRecord,
-    recall_directory: RecallDirectory,
-    processor: Arc<ProcessorRoutePolicy>,
+    pub(super) catalog: Arc<PersonalUiaCatalog>,
+    pub(super) record: PersonalUiaRecord,
+    pub(super) recall_directory: RecallDirectory,
+    pub(super) processor: Arc<ProcessorRoutePolicy>,
     follow: Option<super::follow::RouteGuard>,
 }
 
@@ -145,176 +146,434 @@ impl Submission {
     }
 }
 
-impl PersonalUiaSubmitPort for Submission {
-    fn submit(
+/// One message with the choices of its submit version.
+pub(super) struct Message {
+    pub(super) request_id: String,
+    pub(super) text: String,
+    pub(super) config_revision: NonZeroU64,
+    pub(super) purpose: PersonalTurnPurpose,
+    /// Whether the message may teach a preference and start follow-ups.
+    pub(super) learn: bool,
+}
+
+impl Submission {
+    /// Compose the one running turn of this conversation. The caller has
+    /// admitted the sender. After an error the outcome is uncertain, so the
+    /// message must never be submitted again.
+    pub(super) async fn compose(
         &self,
         connection: Arc<HostConnection>,
+        admission: AssistantAdmission,
         horizon: AssistantSubmitHorizon,
-        request: AssistantSubmitRequest,
-    ) -> PortFuture<'_, AssistantSubmitOutcome> {
-        Box::pin(async move {
-            let admission = connection
-                .admit_persistent_uia(request.instance_id, AssistantCapability::SendMessage)
-                .await?;
-            if self.follow.is_some() && !self.ready(request.config_revision) {
-                return Ok(AssistantSubmitOutcome::RefreshRequired);
-            }
-            let horizon = if let Some(guard) = self.follow.clone() {
-                horizon.restrict(move || guard.inputs_current())
+        turn: live::Turn,
+        message: Message,
+        cancel: CancelToken,
+    ) -> Result<TurnEnd, PortError> {
+        // `turn` stays a parameter: an early return releases the composer
+        // before the next message can start.
+        let Message {
+            request_id,
+            text,
+            config_revision,
+            purpose,
+            learn,
+        } = message;
+        if self.follow.is_some() && !self.ready(config_revision) {
+            let end = if cancel.is_cancelled() {
+                TurnEnd::Stopped { user_message: None }
             } else {
-                horizon
+                TurnEnd::RefreshRequired
             };
-            let expected_head = connection
-                .resolve_persistent_uia_submit_horizon(&horizon)
-                .await?;
-            let mut composer = self
-                .composer
-                .try_lock()
-                .map_err(|_| PortError::Busy("personal UIA already composing".into()))?;
-            let binding = composer.binding();
-            if binding.instance != *admission.instance()
-                || binding.config_revision != request.config_revision
-            {
-                return Err(PortError::Revoked);
-            }
-            let purpose = crate::personal_uia_persona::checked_purpose(&request.text)
-                .ok_or_else(|| PortError::Protocol("invalid personal UIA purpose".into()))?;
-            let message = PersonalForegroundMessage {
-                expected_head,
-                purpose,
-                client_message_id: ItemId::try_from_str(request.request_id)
-                    .map_err(|_| PortError::Protocol("invalid personal UIA message ID".into()))?,
-                text: request.text,
-            };
-            let preference = crate::personal_uia_persona::learning::Signal::parse(
-                &message.text,
-                &message.client_message_id,
-            );
-            let recall = crate::personal_uia_recall::for_message(
-                &self.recall_directory,
-                &self.record,
-                &composer,
-                &connection,
-                &admission,
-                &message,
-            )?;
-            let persona = crate::personal_uia_recall::for_persona(
-                &self.recall_directory,
-                &self.record,
-                &composer,
-                &connection,
-                &admission,
-                &message,
-            )?;
-            // End all borrows of the non-Sync composer before blocking I/O.
-            let recall = match recall {
-                Some(input) => {
-                    let processor = Arc::clone(&self.processor);
-                    Some(
-                        tokio::task::spawn_blocking(move || input.open(processor))
-                            .await
-                            .map_err(|_| {
-                                PortError::Denied("personal recall unavailable".into())
-                            })??,
-                    )
-                }
-                None => None,
-            };
-            let persona = match persona {
-                Some(input) => {
-                    let processor = Arc::clone(&self.processor);
-                    Some(
-                        tokio::task::spawn_blocking(move || input.open_persona(processor))
-                            .await
-                            .map_err(|_| {
-                                PortError::Denied("personal persona disclosure unavailable".into())
-                            })??,
-                    )
-                }
-                None => None,
-            };
-            // Keep the full turn loop out of the nested task-local admission
-            // futures. Poll it on this task so every dispatch check still runs.
-            let turn = Box::pin(compose_personal_message_with_horizon_and_disclosure(
-                &mut composer,
-                Arc::clone(&connection),
-                horizon,
-                message,
-                HISTORY_BYTES,
-                CancelToken::new(),
-                PersonalForegroundDisclosure { recall, persona },
-            ));
-            #[cfg(test)]
-            let turn = async {
-                let probe = self
-                    .dispatch
-                    .as_ref()
-                    .and_then(|slot| slot.lock().ok()?.take());
-                if let Some(probe) = probe {
-                    harw_provider_http::ExactRequestAdmission::with_scope(
-                        move || {
-                            probe();
-                            true // Only the inner production checks can refuse the send.
-                        },
-                        turn,
-                    )
-                    .await
-                } else {
-                    turn.await
-                }
-            };
-            let result = if let Some(guard) = self.follow.clone() {
+            turn.finish(end.clone());
+            return Ok(end);
+        }
+        let horizon = if let Some(guard) = self.follow.clone() {
+            horizon.restrict(move || guard.inputs_current())
+        } else {
+            horizon
+        };
+        let expected_head = connection
+            .resolve_persistent_uia_submit_horizon(&horizon)
+            .await?;
+        let mut composer = self
+            .composer
+            .try_lock()
+            .map_err(|_| PortError::Busy("personal UIA already composing".into()))?;
+        let binding = composer.binding();
+        if binding.instance != *admission.instance() || binding.config_revision != config_revision {
+            return Err(PortError::Revoked);
+        }
+        let message = PersonalForegroundMessage {
+            expected_head,
+            purpose,
+            client_message_id: ItemId::try_from_str(request_id)
+                .map_err(|_| PortError::Protocol("invalid personal UIA message ID".into()))?,
+            text,
+        };
+        let preference = learn
+            .then(|| {
+                crate::personal_uia_persona::learning::Signal::parse(
+                    &message.text,
+                    &message.client_message_id,
+                )
+            })
+            .flatten();
+        let recall = crate::personal_uia_recall::for_message(
+            &self.recall_directory,
+            &self.record,
+            &composer,
+            &connection,
+            &admission,
+            &message,
+        )?;
+        let persona = crate::personal_uia_recall::for_persona(
+            &self.recall_directory,
+            &self.record,
+            &composer,
+            &connection,
+            &admission,
+            &message,
+        )?;
+        let directory = self.recall_directory.clone();
+        let record = self.record.clone();
+        let snapshot = tokio::task::spawn_blocking(move || directory.current_persona(&record).ok())
+            .await
+            .ok()
+            .flatten();
+        // An unreadable Persona leaves an ordinary turn neutral and nameless,
+        // because the owner may have changed the name. Replace the name on
+        // every submission so that no earlier one remains.
+        let name = snapshot
+            .as_ref()
+            .and_then(|snapshot| composer.display_name(&snapshot.fields))
+            .map(str::to_owned);
+        composer.name_next_turn(name.as_deref());
+        let turn_persona = snapshot.and_then(|snapshot| {
+            crate::personal_uia_recall::TurnPersona::read(&composer, message.purpose, snapshot)
+        });
+        let standing = crate::personal_uia_recall::for_standing(
+            &self.recall_directory,
+            &self.record,
+            &composer,
+            &connection,
+            &admission,
+            &message,
+        );
+        let sections = super::turn::prepare(self, &composer, &connection, &admission, &message);
+        let follow_ups = if learn {
+            super::turn::listen(self, &message)
+        } else {
+            Vec::new()
+        };
+        // End all borrows of the non-Sync composer before blocking I/O.
+        let recall = match recall {
+            Some(input) => {
                 let processor = Arc::clone(&self.processor);
-                let record = self.record.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || input.open(processor))
+                        .await
+                        .map_err(|_| PortError::Denied("personal recall unavailable".into()))??,
+                )
+            }
+            None => None,
+        };
+        // Only an explicit directive requires the Persona. Without one, a
+        // missing standing approval leaves the turn neutral.
+        let directed = persona.is_some();
+        let persona = match turn_persona {
+            Some(current) => {
+                let processor = Arc::clone(&self.processor);
+                tokio::task::spawn_blocking(move || {
+                    crate::personal_uia_recall::approved_persona(
+                        persona, standing, current, processor,
+                    )
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+            None => None,
+        };
+        if directed && persona.is_none() {
+            return Err(PortError::Denied(
+                "personal persona disclosure unavailable".into(),
+            ));
+        }
+        let data = super::turn::open(sections).await?;
+        // Stopped during preparation: nothing was sent or stored.
+        if cancel.is_cancelled() {
+            drop(composer);
+            let end = TurnEnd::Stopped { user_message: None };
+            turn.finish(end.clone());
+            return Ok(end);
+        }
+        composer.stream_next_turn(Some(turn.opener()));
+        // The user's message is durable before the model call. A stop keeps
+        // it in the transcript and only leaves out the reply.
+        //
+        // Keep the full turn loop out of the nested task-local admission
+        // futures. Poll it on this task so every dispatch check still runs.
+        let reply = Box::pin(compose_personal_turn(
+            &mut composer,
+            Arc::clone(&connection),
+            horizon,
+            message,
+            HISTORY_BYTES,
+            cancel.clone(),
+            PersonalForegroundDisclosure {
+                recall,
+                persona,
+                data,
+            },
+        ));
+        #[cfg(test)]
+        let reply = async {
+            let probe = self
+                .dispatch
+                .as_ref()
+                .and_then(|slot| slot.lock().ok()?.take());
+            if let Some(probe) = probe {
                 harw_provider_http::ExactRequestAdmission::with_scope(
                     move || {
-                        processor
-                            .load()
-                            .is_ok_and(|config| guard.matches(&record, &config))
+                        probe();
+                        true // Only the inner production checks can refuse the send.
                     },
-                    turn,
+                    reply,
                 )
                 .await
             } else {
-                turn.await
-            };
-            let catalog = Arc::clone(&self.catalog);
-            let instance = admission.instance().clone();
-            let current =
-                tokio::task::spawn_blocking(move || catalog.read_for_coordinator(&instance))
-                    .await
-                    .map_err(|_| {
-                        PortError::Transport("personal UIA config could not be verified".into())
-                    })??;
-            if current.as_ref() != Some(&self.record) {
-                return Err(PortError::Revoked);
+                reply.await
             }
-            connection.revalidate_persistent_uia(&admission).await?;
-            if !self.ready(request.config_revision) {
-                return Ok(AssistantSubmitOutcome::RefreshRequired);
-            }
-            drop(composer);
-            Ok(match result {
-                Ok(Some(receipt)) => {
-                    if let Some(preference) = preference {
-                        preference
-                            .after_commit(
-                                self.processor.spec().home.clone(),
-                                admission.clone(),
-                                request.config_revision,
-                                receipt.user_message.clone(),
-                                receipt.assistant_message.clone(),
-                            )
-                            .await;
-                        connection.revalidate_persistent_uia(&admission).await?;
-                    }
-                    AssistantSubmitOutcome::Completed {
-                        user_message: receipt.user_message,
-                        assistant_message: receipt.assistant_message,
-                    }
+        };
+        let outcome = if let Some(guard) = self.follow.clone() {
+            let processor = Arc::clone(&self.processor);
+            let record = self.record.clone();
+            harw_provider_http::ExactRequestAdmission::with_scope(
+                move || {
+                    processor
+                        .load()
+                        .is_ok_and(|config| guard.matches(&record, &config))
+                },
+                reply,
+            )
+            .await
+        } else {
+            reply.await
+        };
+        let catalog = Arc::clone(&self.catalog);
+        let instance = admission.instance().clone();
+        let current = tokio::task::spawn_blocking(move || catalog.read_for_coordinator(&instance))
+            .await
+            .map_err(|_| {
+                PortError::Transport("personal UIA config could not be verified".into())
+            })??;
+        if current.as_ref() != Some(&self.record) {
+            return Err(PortError::Revoked);
+        }
+        connection.revalidate_persistent_uia(&admission).await?;
+        let end = match outcome {
+            // A stored reply that is withheld here, or stored without its
+            // receipt, must not confirm a stop. The client reloads the history.
+            PersonalForegroundOutcome::Completed(receipt) if self.ready(config_revision) => {
+                TurnEnd::Committed {
+                    user_message: receipt.user_message,
+                    assistant_message: receipt.assistant_message,
                 }
-                _ => AssistantSubmitOutcome::RefreshRequired,
-            })
+            }
+            PersonalForegroundOutcome::Completed(_) | PersonalForegroundOutcome::Uncertain(_) => {
+                TurnEnd::RefreshRequired
+            }
+            PersonalForegroundOutcome::Unanswered { user_message, end } => unanswered(
+                self.record
+                    .model_route
+                    .as_ref()
+                    .map(|route| route.provider.as_str()),
+                user_message,
+                end,
+                cancel.is_cancelled(),
+            ),
+        };
+        drop(composer);
+        // From here on readers see the end and the next message can start.
+        turn.finish(end.clone());
+        if let TurnEnd::Committed {
+            user_message,
+            assistant_message,
+        } = &end
+            && (preference.is_some() || !follow_ups.is_empty())
+        {
+            let committed = super::turn::Committed {
+                home: self.processor.spec().home.clone(),
+                admission: admission.clone(),
+                config_revision,
+                user_message: user_message.clone(),
+                assistant_message: assistant_message.clone(),
+            };
+            if let Some(preference) = preference {
+                preference
+                    .after_commit(
+                        committed.home.clone(),
+                        committed.admission.clone(),
+                        committed.config_revision,
+                        committed.user_message.clone(),
+                        committed.assistant_message.clone(),
+                    )
+                    .await;
+            }
+            super::turn::after_commit(follow_ups, committed).await;
+            connection.revalidate_persistent_uia(&admission).await?;
+        }
+        Ok(end)
+    }
+}
+
+/// Name the end of a turn that certainly stored no reply. Everything that is
+/// not the provider's own answer stays inconclusive.
+fn unanswered(
+    provider: Option<&str>,
+    user_message: Option<ItemId>,
+    end: CoreResult<TurnOutcome>,
+    cancelled: bool,
+) -> TurnEnd {
+    let (status, retry_after_secs, message) = match end {
+        Ok(TurnOutcome::Cancelled { .. }) | Err(CoreError::Model(ModelError::Cancelled))
+            if cancelled =>
+        {
+            return TurnEnd::Stopped { user_message };
+        }
+        Ok(TurnOutcome::Refused { detail }) => (None, None, detail),
+        Ok(_) => (None, None, None),
+        Err(CoreError::Model(error)) => provider_answer(error),
+        Err(_) => return TurnEnd::RefreshRequired,
+    };
+    provider
+        .and_then(|provider| {
+            AssistantProviderError::new(
+                provider.to_owned(),
+                status,
+                retry_after_secs,
+                message.as_deref(),
+            )
+            .ok()
         })
+        .map_or(TurnEnd::RefreshRequired, |error| TurnEnd::Failed {
+            user_message,
+            error,
+        })
+}
+
+/// Status, retry time and text the provider itself gave. Credential, timeout,
+/// transport and local errors keep their text on this host.
+fn provider_answer(error: ModelError) -> (Option<u16>, Option<u64>, Option<String>) {
+    match error {
+        ModelError::RateLimited {
+            retry_after_secs,
+            message,
+        } => (Some(429), Some(retry_after_secs), Some(message)),
+        ModelError::Transient {
+            status: Some(status),
+            retry_after_secs,
+            message,
+        } => (Some(status), retry_after_secs, Some(message)),
+        ModelError::QuotaExceeded { message }
+        | ModelError::ContextLength { message }
+        | ModelError::RequestFailed(message) => (None, None, Some(message)),
+        ModelError::Refusal { detail } => (None, None, detail),
+        _ => (None, None, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use harw_core::cancel::CancelReason;
+
+    use super::*;
+
+    fn failed(error: ModelError) -> Option<AssistantProviderError> {
+        match unanswered(
+            Some("fixture"),
+            Some(ItemId::from_str("user-1")),
+            Err(CoreError::Model(error)),
+            false,
+        ) {
+            TurnEnd::Failed {
+                user_message: Some(_),
+                error,
+            } => Some(error),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_provider_answer_is_named_without_private_text() {
+        let text = || "limit reached".to_owned();
+        let limited = failed(ModelError::RateLimited {
+            retry_after_secs: 0,
+            message: text(),
+        });
+        assert!(limited.is_some_and(|error| {
+            error.provider == "fixture"
+                && error.status == Some(429)
+                && error.retry_after_secs == Some(0)
+                && error.message.as_deref() == Some("limit reached")
+        }));
+        let overloaded = failed(ModelError::Transient {
+            status: Some(529),
+            retry_after_secs: None,
+            message: text(),
+        });
+        assert!(overloaded.is_some_and(|error| {
+            error.status == Some(529) && error.retry_after_secs.is_none() && error.message.is_some()
+        }));
+        for private in [
+            ModelError::Auth { message: text() },
+            ModelError::Timeout { message: text() },
+            ModelError::Truncated { message: text() },
+            ModelError::Transient {
+                status: None,
+                retry_after_secs: None,
+                message: text(),
+            },
+            ModelError::EmptyResponse,
+        ] {
+            assert!(failed(private).is_some_and(|error| {
+                error.status.is_none()
+                    && error.retry_after_secs.is_none()
+                    && error.message.is_none()
+            }));
+        }
+    }
+
+    #[test]
+    fn only_a_requested_stop_is_confirmed_and_other_errors_stay_uncertain() {
+        let stop = || {
+            Ok(TurnOutcome::Cancelled {
+                reason: CancelReason::User,
+            })
+        };
+        let model = || Err(CoreError::Model(ModelError::Cancelled));
+        for end in [stop(), model()] {
+            assert!(matches!(
+                unanswered(Some("fixture"), None, end, true),
+                TurnEnd::Stopped { user_message: None }
+            ));
+        }
+        for end in [stop(), model(), Ok(TurnOutcome::Truncated)] {
+            assert!(matches!(
+                unanswered(Some("fixture"), None, end, false),
+                TurnEnd::Failed { .. }
+            ));
+        }
+        for cancelled in [false, true] {
+            let local = Err(CoreError::TurnRejected("fixture".into()));
+            assert!(matches!(
+                unanswered(Some("fixture"), None, local, cancelled),
+                TurnEnd::RefreshRequired
+            ));
+        }
+        assert!(matches!(
+            unanswered(None, None, Ok(TurnOutcome::Truncated), false),
+            TurnEnd::RefreshRequired
+        ));
     }
 }

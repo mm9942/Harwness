@@ -98,6 +98,13 @@ impl Backend {
             .is_some_and(|port| port.connection().peer_revoked())
     }
 
+    /// Largest request the remote connection sends; `None` for the on-device host.
+    pub(crate) fn max_message_bytes(&self) -> Option<usize> {
+        self.remote
+            .as_ref()
+            .map(|port| port.connection().max_message_bytes())
+    }
+
     pub(crate) async fn wait_for_peer_revocation(&self) {
         match &self.remote {
             Some(port) => port.connection().wait_for_peer_revocation().await,

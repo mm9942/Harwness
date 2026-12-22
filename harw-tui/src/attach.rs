@@ -7,7 +7,11 @@
 //! submitted as turns, and slash commands steer the session.
 //!
 //! Commands: `/approve [ID]`, `/once [ID]`, `/reject [ID]`,
-//! `/answer ID JSON`, `/interrupt`, `/continue`, `/help`, `/detach` (also `/quit`, `/q`, EOF).
+//! `/answer ID JSON`, `/interrupt`, `/continue`, `/attachments`, `/help`, `/detach`
+//! (also `/quit`, `/q`, EOF).
+//!
+//! A chat line that mentions files as `@path` uploads them first and is
+//! submitted once with them. Input that ends meanwhile waits for that.
 //!
 //! Live token deltas are not rendered; a finished item is printed when the
 //! host reports it (replay and live therefore look the same).
@@ -15,33 +19,52 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io::Write;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use harw_protocol::session_wire::{
-    ApprovalRespondParams, AttachAck, AttachParams, CreateParams, DEFAULT_TAIL_ITEMS,
-    InterruptParams, RespondResult, SubmitParams, SubmitResult,
+    ApprovalRespondParams, AttachAck, AttachParams, CreateParams, DEFAULT_TAIL_ITEMS, HelloParams,
+    InterruptParams, RespondResult, SESSION_WIRE_MINOR, SubmitImage, SubmitParams, SubmitResult,
 };
 use harw_protocol::{
     ApprovalKind, ApprovalRequest, ContentPart, Cursor, FrameEnvelope, FrameSource, PortError,
     SessionEvent, SessionFrame, SessionPort, StreamProfile, ToolCallResult, TurnEvent, TurnItem,
 };
+use harw_session_client::{ApprovalRequestIdentity, AttachmentGrants, PendingApprovalsV1};
 use harw_tool_plan::ask_user::{self, AskUserArgs};
 use harw_types::{ApprovalId, ItemId, ReviewDecision, SessionId};
 use ratatui::text::Line;
 use tokio::sync::mpsc;
 
+use crate::app::hosted::attachments::{
+    AttachmentCommand, Outcome, ShownAttachments, StepResult, Transfer, TransferNote, list_lines,
+    missing_text, resolve_mentions, save_target, usage_text,
+};
 #[cfg(all(unix, feature = "onion-operator-command"))]
 use crate::app::pinned_command::{CommandSourceFactory, LineCursor, Workspace};
 use crate::history_cell::{
     AssistantHistoryCell, HistoryCell, ReasoningHistoryCell, UserHistoryCell,
 };
+use crate::hosted::{ConnectionRenewal, HostedConnection, chat_features};
+use crate::i18n::{current_language, tr, tr_args};
 use crate::style::Theme;
 
 /// Render width when the terminal size is unknown.
 const RENDER_WIDTH: u16 = 100;
 /// Bound on consecutive re-attaches (resync/lagged) without any new frame.
 const MAX_REATTACH: u32 = 8;
+/// Bound on attaching to the successor of a renewed connection. The old
+/// connection waits meanwhile.
+const RENEWAL_ATTACH_TIMEOUT: Duration = Duration::from_secs(12);
+/// Bound on asking the host which attachments it takes.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(12);
+/// Percent between two progress lines of one upload.
+const PROGRESS_STEP: u8 = 25;
+const APPROVAL_CONFLICT: &str =
+    "! conflicting request with the same ID. Reopen this chat to review it.";
+const ROSTER_LOADING: &str = "! wait for this chat to finish loading its pending requests";
 
 /// Failures of the attach view.
 #[derive(Debug)]
@@ -183,20 +206,60 @@ pub async fn run_attach_with_dod(
 pub type AttachReconnectFuture =
     Pin<Box<dyn Future<Output = Result<Option<(Arc<dyn SessionPort>, u64)>, AttachError>> + Send>>;
 
-/// One managed desktop attachment and its exact successor selector.
+/// A freshly authenticated connection and its signed locator generation.
+pub struct AttachSuccessor {
+    pub connection: HostedConnection,
+    pub generation: u64,
+}
+
+/// The successor of one attachment, or `None` when there is no newer one.
+pub type AttachSuccessorFuture =
+    Pin<Box<dyn Future<Output = Result<Option<AttachSuccessor>, AttachError>> + Send>>;
+
+/// One desktop attachment and its exact successor selector.
 pub struct AttachReconnect {
     generation: u64,
-    connect: Box<dyn Fn(u64) -> AttachReconnectFuture + Send + Sync>,
+    /// `Some(previous)`: signed successor after a loss. `None`: fresh
+    /// handshake for a due renewal.
+    connect: Box<dyn Fn(Option<u64>) -> AttachSuccessorFuture + Send + Sync>,
+    renewal: Option<Arc<dyn ConnectionRenewal>>,
+    dial: Option<AttachSuccessorFuture>,
 }
 
 impl AttachReconnect {
+    /// Resume only after a loss and only on a newer signed generation.
     pub fn new(
         generation: u64,
         connect: impl Fn(u64) -> AttachReconnectFuture + Send + Sync + 'static,
     ) -> Self {
+        Self::renewable(generation, None, move |previous| {
+            let next = previous.map(&connect);
+            Box::pin(async move {
+                let Some(next) = next else {
+                    return Ok(None);
+                };
+                Ok(next.await?.map(|(port, generation)| AttachSuccessor {
+                    connection: HostedConnection {
+                        port,
+                        renewal: None,
+                    },
+                    generation,
+                }))
+            })
+        })
+    }
+
+    /// Also replace the connection in time when its `renewal` is due.
+    pub fn renewable(
+        generation: u64,
+        renewal: Option<Arc<dyn ConnectionRenewal>>,
+        connect: impl Fn(Option<u64>) -> AttachSuccessorFuture + Send + Sync + 'static,
+    ) -> Self {
         Self {
             generation,
             connect: Box::new(connect),
+            renewal,
+            dial: None,
         }
     }
 }
@@ -537,7 +600,7 @@ struct View<'a> {
     can_steer: bool,
     can_approve: bool,
     roster: ApprovalRoster,
-    pending: VecDeque<ApprovalRequest>,
+    pending: PendingApprovalsV1,
     notices: RecentNotices,
     keys: harw_session_client::IdempotencyKeys,
     #[cfg(all(unix, feature = "onion-operator-command"))]
@@ -605,24 +668,15 @@ impl View<'_> {
                 )?;
             }
             SessionFrame::ApprovalRequested(request) => {
-                if let Some(prior) = self.pending.iter_mut().find(|row| row.id == request.id) {
-                    if !matches!(
-                        (serde_json::to_value(&*prior), serde_json::to_value(request)),
-                        (Ok(previous), Ok(replay)) if previous == replay
-                    ) {
-                        // Keep a non-actionable entry until a resolution or a
-                        // new authenticated attachment replaces this view.
-                        prior.decisions.clear();
-                        writeln!(
-                            self.out,
-                            "! conflicting request with the same ID. Reopen this chat to review it."
-                        )?;
-                    }
-                } else if request.is_expired(jiff::Timestamp::now()) {
-                    writeln!(self.out, "-- approval {} expired", request.id.as_str())?;
-                } else {
-                    self.pending.push_back(request.clone());
+                let now = jiff::Timestamp::now();
+                if self.pending.observe(request.clone(), now) {
                     render_approval(request, self.out)?;
+                } else if self.pending.is_conflicting(&request.id) {
+                    // The entry stays without an answer until a resolution or
+                    // a new authenticated attachment replaces this view.
+                    writeln!(self.out, "{APPROVAL_CONFLICT}")?;
+                } else if request.is_expired(now) && self.pending.get(&request.id).is_none() {
+                    writeln!(self.out, "-- approval {} expired", request.id.as_str())?;
                 }
             }
             SessionFrame::ApprovalResolved {
@@ -630,7 +684,7 @@ impl View<'_> {
                 decision,
                 by,
             } => {
-                self.pending.retain(|request| &request.id != request_id);
+                self.pending.resolve(request_id);
                 writeln!(
                     self.out,
                     "approval {} resolved ({decision:?}) by {by}",
@@ -726,6 +780,7 @@ impl View<'_> {
                         self.out,
                         "/continue resumes an interrupted chat. Plain text sends a new message."
                     )?;
+                    writeln!(self.out, "{}", usage_text(current_language()))?;
                     #[cfg(all(unix, feature = "onion-operator-command"))]
                     if self.commands.is_some() {
                         writeln!(
@@ -798,37 +853,59 @@ impl View<'_> {
     }
 
     async fn submit(&mut self, line: &str) -> Result<(), AttachError> {
+        self.submit_with(line, Vec::new(), Vec::new())
+            .await
+            .map(|_| ())
+    }
+
+    /// Submits `line` once with uploaded attachments. `Ok(false)` means that
+    /// the host did not take it.
+    async fn submit_with(
+        &mut self,
+        line: &str,
+        images: Vec<SubmitImage>,
+        files: Vec<String>,
+    ) -> Result<bool, AttachError> {
         if !self.can_steer {
             writeln!(self.out, "! not allowed: this attachment is observe-only")?;
-            return Ok(());
+            return Ok(false);
         }
         let params = SubmitParams {
-            files: Vec::new(),
+            files,
             session_id: self.session.clone(),
             text: line.to_owned(),
             expect_head: self.head,
             client_msg_id: self.next_msg_id(),
             force: false,
-            images: Vec::new(),
+            images,
             rewind_before: None,
         };
-        match self.port.submit(params).await {
-            Ok(SubmitResult::Accepted { position }) if position > 0 => {
-                writeln!(self.out, "-- queued at position {position}")?;
+        let taken = match self.port.submit(params).await {
+            Ok(SubmitResult::Accepted { position }) => {
+                if position > 0 {
+                    writeln!(self.out, "-- queued at position {position}")?;
+                }
+                true
             }
-            Ok(SubmitResult::Accepted { .. }) => {}
             Ok(SubmitResult::Stale { head }) => {
                 self.head = head;
                 writeln!(
                     self.out,
                     "! session moved on; review the new output and send again"
                 )?;
+                false
             }
-            Ok(SubmitResult::QueueFull) => writeln!(self.out, "! queue full; try again later")?,
-            Ok(SubmitResult::Denied { reason }) => writeln!(self.out, "! denied: {reason}")?,
+            Ok(SubmitResult::QueueFull) => {
+                writeln!(self.out, "! queue full; try again later")?;
+                false
+            }
+            Ok(SubmitResult::Denied { reason }) => {
+                writeln!(self.out, "! denied: {reason}")?;
+                false
+            }
             Err(error) => return Err(error.into()),
-        }
-        Ok(())
+        };
+        Ok(taken)
     }
 
     async fn decide(
@@ -840,14 +917,14 @@ impl View<'_> {
             writeln!(self.out, "! not allowed: no approval capability")?;
             return Ok(());
         }
-        let mut matches = self
-            .pending
-            .iter()
-            .filter(|request| arg.is_none_or(|text| request.id.as_str().starts_with(text)));
-        let exact = arg.and_then(|text| self.pending.iter().find(|row| row.id.as_str() == text));
+        let exact = arg.and_then(|text| self.pending.get(&ApprovalId::from_str(text)));
         let request = if exact.is_some() {
             exact
         } else {
+            let mut matches = self
+                .pending
+                .live(jiff::Timestamp::now())
+                .filter(|request| arg.is_none_or(|text| request.id.as_str().starts_with(text)));
             let first = matches.next();
             if matches.next().is_some() {
                 writeln!(
@@ -859,8 +936,7 @@ impl View<'_> {
             first
         };
         let Some(request) = request else {
-            writeln!(self.out, "! no matching pending approval")?;
-            return Ok(());
+            return self.no_match("! no matching pending approval");
         };
         let id = request.id.clone();
         if request.kind.question_arguments().is_some() && decision != ReviewDecision::Rejected {
@@ -884,16 +960,8 @@ impl View<'_> {
             writeln!(self.out, "! usage: /answer ID JSON")?;
             return Ok(());
         };
-        let Some(request) = self
-            .pending
-            .iter()
-            .find(|request| request.id.as_str() == id)
-        else {
-            writeln!(
-                self.out,
-                "! no matching pending question; use its full request ID"
-            )?;
-            return Ok(());
+        let Some(request) = self.pending.get(&ApprovalId::from_str(id)) else {
+            return self.no_match("! no matching pending question; use its full request ID");
         };
         let Some(arguments) = request.kind.question_arguments() else {
             writeln!(
@@ -915,6 +983,16 @@ impl View<'_> {
         .await
     }
 
+    /// While the list is loading, for example after a renewal, a missing
+    /// request is not lost: the host has yet to replay it.
+    fn no_match(&mut self, message: &str) -> Result<(), AttachError> {
+        writeln!(self.out, "{message}")?;
+        if self.roster == ApprovalRoster::Loading {
+            writeln!(self.out, "{ROSTER_LOADING}")?;
+        }
+        Ok(())
+    }
+
     async fn send_decision(
         &mut self,
         id: ApprovalId,
@@ -923,10 +1001,7 @@ impl View<'_> {
     ) -> Result<(), AttachError> {
         match self.roster {
             ApprovalRoster::Loading => {
-                writeln!(
-                    self.out,
-                    "! wait for this chat to finish loading its pending requests"
-                )?;
+                writeln!(self.out, "{ROSTER_LOADING}")?;
                 return Ok(());
             }
             ApprovalRoster::Incomplete => {
@@ -938,19 +1013,30 @@ impl View<'_> {
             }
             ApprovalRoster::Ready => {}
         }
-        let Some(row) = self.pending.iter().find(|row| row.id == id) else {
+        let Some(row) = self.pending.get(&id) else {
             writeln!(self.out, "! no matching pending approval")?;
             return Ok(());
         };
-        if row.is_expired(jiff::Timestamp::now()) {
-            self.pending.retain(|row| row.id != id);
+        if self.pending.is_conflicting(&id) {
+            writeln!(self.out, "{APPROVAL_CONFLICT}")?;
+            return Ok(());
+        }
+        let now = jiff::Timestamp::now();
+        if row.is_expired(now) {
+            self.pending.discard(&id);
             writeln!(self.out, "-- approval expired")?;
             return Ok(());
         }
-        if !row.decisions.contains(&decision) {
+        let reserved = ApprovalRequestIdentity::from_request(row).and_then(|identity| {
+            let attempt = self
+                .pending
+                .begin_response(&id, decision, reason.is_some(), now)?;
+            Some((identity, attempt))
+        });
+        let Some((identity, attempt)) = reserved else {
             writeln!(self.out, "! that decision is unavailable for this request")?;
             return Ok(());
-        }
+        };
         match self
             .port
             .respond(ApprovalRespondParams {
@@ -961,17 +1047,18 @@ impl View<'_> {
             .await
         {
             Ok(RespondResult::Resolved) => {
-                self.pending.retain(|request| request.id != id);
+                self.pending.resolve_confirmed(identity);
             }
             Ok(RespondResult::AlreadyResolved { by }) => {
-                self.pending.retain(|request| request.id != id);
+                self.pending.resolve_confirmed(identity);
                 writeln!(self.out, "-- already resolved by {by}")?;
             }
             Ok(RespondResult::Expired) => {
-                self.pending.retain(|request| request.id != id);
+                self.pending.resolve_confirmed(identity);
                 writeln!(self.out, "-- approval expired")?;
             }
             Ok(RespondResult::Denied { reason }) | Err(PortError::Denied(reason)) => {
+                self.pending.release_attempt(&id, &attempt);
                 writeln!(
                     self.out,
                     "! denied: {}",
@@ -979,15 +1066,18 @@ impl View<'_> {
                 )?;
             }
             Err(PortError::NotFound) => {
-                self.pending.retain(|request| request.id != id);
+                self.pending.discard(&id);
                 writeln!(self.out, "-- this approval is no longer available")?;
             }
             Err(PortError::Busy(_)) => {
+                self.pending.release_attempt(&id, &attempt);
                 writeln!(
                     self.out,
                     "! decision busy. Check this request before trying again."
                 )?;
             }
+            // The outcome is uncertain. The attempt stays reserved until the
+            // roster of a new attachment settles it; it is never sent again.
             Err(error) => return Err(error.into()),
         }
         Ok(())
@@ -1085,7 +1175,7 @@ async fn attach_loop_inner(
         can_steer: ack.granted.steer,
         can_approve: ack.granted.approve,
         roster: ApprovalRoster::Loading,
-        pending: VecDeque::new(),
+        pending: PendingApprovalsV1::default(),
         notices: RecentNotices::new(),
         keys: harw_session_client::IdempotencyKeys::new("attach"),
         #[cfg(all(unix, feature = "onion-operator-command"))]
@@ -1104,28 +1194,448 @@ async fn attach_loop_inner(
 enum Event {
     Frame(Box<Result<Option<FrameEnvelope>, PortError>>),
     Line(Option<String>),
+    Renewed(Box<Result<Option<AttachSuccessor>, AttachError>>),
+    Transfer(StepResult),
     #[cfg(all(unix, feature = "onion-operator-command"))]
     CommandChanged,
+}
+
+/// Whether `line` is a decision that names no request.
+fn unnamed_decision(line: &str) -> bool {
+    line.trim()
+        .strip_prefix('/')
+        .is_some_and(|command| matches!(command.trim(), "approve" | "once" | "reject"))
+}
+
+/// The argument of an `/attachments` line.
+fn attachments_argument(line: &str) -> Option<&str> {
+    let command = line.trim().strip_prefix('/')?.trim_start();
+    let (name, argument) = command
+        .split_once(char::is_whitespace)
+        .unwrap_or((command, ""));
+    (name == "attachments").then_some(argument)
+}
+
+/// A running upload or save. An upload carries the line it belongs to and the
+/// head that line was written for.
+struct LineTransfer {
+    transfer: Transfer,
+    prompt: Option<(Cursor, String)>,
+}
+
+/// Attachment state of one line view.
+struct LineFiles {
+    /// The directory of the client, fixed at start.
+    root: Option<PathBuf>,
+    shown: ShownAttachments,
+    /// What the host granted on a connection, asked once for each.
+    offered: Option<(Arc<dyn SessionPort>, AttachmentGrants)>,
+    running: Option<LineTransfer>,
+    /// The next thing to act on, before anything else is read.
+    outcome: Option<Outcome>,
+    /// One chat line typed during an upload. It must not overtake it.
+    held: Option<String>,
+    /// The input ended; the view does too once the transfer is over.
+    ended: bool,
+    announced: Option<(String, u8)>,
+}
+
+impl LineFiles {
+    fn new() -> Self {
+        Self {
+            root: std::env::current_dir().ok(),
+            shown: ShownAttachments::default(),
+            offered: None,
+            running: None,
+            outcome: None,
+            held: None,
+            ended: false,
+            announced: None,
+        }
+    }
+
+    fn uploading(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.prompt.is_some())
+    }
+
+    /// Cancel-safe: the running step stays stored in the transfer.
+    async fn step(&mut self) -> StepResult {
+        match self.running.as_mut() {
+            Some(running) => running.transfer.next().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn advance(&mut self, result: StepResult) {
+        self.outcome = self
+            .running
+            .as_mut()
+            .map(|running| running.transfer.advance(result));
+    }
+
+    /// Moves a running transfer to the connection the view uses now and
+    /// releases the replaced one.
+    fn follow(&mut self, port: &Arc<dyn SessionPort>) {
+        if self
+            .offered
+            .as_ref()
+            .is_some_and(|(asked, _)| !Arc::ptr_eq(asked, port))
+        {
+            self.offered = None;
+        }
+        if self.outcome.is_none()
+            && let Some(running) = self.running.as_mut()
+            && !running.transfer.runs_on(port)
+        {
+            self.outcome = Some(running.transfer.rebind(Arc::clone(port)));
+        }
+    }
+
+    /// A port that cannot answer offers nothing. Never asked at start: an
+    /// in-process connection refuses a second hello.
+    async fn grants(&mut self, port: &Arc<dyn SessionPort>) -> AttachmentGrants {
+        if let Some((asked, grants)) = &self.offered
+            && Arc::ptr_eq(asked, port)
+        {
+            return *grants;
+        }
+        let hello = tokio::time::timeout(
+            HELLO_TIMEOUT,
+            port.hello(HelloParams {
+                client_label: "harw attach".into(),
+                wire_minor: SESSION_WIRE_MINOR,
+                features: chat_features(),
+                requested_caps: None,
+            }),
+        )
+        .await;
+        let grants = match hello {
+            Ok(Ok(ack)) => AttachmentGrants::from_features(&ack.features),
+            _ => AttachmentGrants::default(),
+        };
+        self.offered = Some((Arc::clone(port), grants));
+        grants
+    }
+
+    /// Takes a chat line that mentions files. `false` leaves the line to
+    /// [`View::on_input`].
+    async fn on_chat(&mut self, view: &mut View<'_>, line: &str) -> Result<bool, AttachError> {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('/') {
+            return Ok(false);
+        }
+        if self.uploading() {
+            self.held = Some(line.to_owned());
+            return Ok(true);
+        }
+        if !view.can_steer {
+            return Ok(false);
+        }
+        let language = current_language();
+        let found = match resolve_mentions(line, self.root.as_deref()) {
+            Ok(found) => found,
+            Err(refusal) => {
+                writeln!(view.out, "! {}", refusal.text(language))?;
+                return Ok(true);
+            }
+        };
+        for name in &found.missing {
+            writeln!(view.out, "! {}", missing_text(language, name))?;
+        }
+        if found.files.is_empty() {
+            return Ok(false);
+        }
+        let started = if self.running.is_some() {
+            Err(TransferNote::Busy)
+        } else {
+            let grants = self.grants(&view.port).await;
+            Transfer::upload(
+                Arc::clone(&view.port),
+                view.session.clone(),
+                grants,
+                found.files,
+            )
+        };
+        match started {
+            Ok(transfer) => self.begin(transfer, Some((view.head, line.to_owned()))),
+            Err(note) => {
+                writeln!(view.out, "! {}", note.text(language))?;
+                self.give_back(view, line)?;
+            }
+        }
+        Ok(true)
+    }
+
+    async fn on_command(&mut self, view: &mut View<'_>, argument: &str) -> Result<(), AttachError> {
+        let language = current_language();
+        match AttachmentCommand::parse(argument) {
+            AttachmentCommand::List => {
+                for line in list_lines(language, &self.shown) {
+                    writeln!(view.out, "-- {line}")?;
+                }
+            }
+            AttachmentCommand::Cancel => {
+                if self.running.is_some() {
+                    self.outcome = Some(Outcome::Ended(TransferNote::Cancelled));
+                }
+            }
+            AttachmentCommand::Save(number) => {
+                let found = save_target(language, &self.shown, number, self.root.as_deref());
+                let (shown, target) = match found {
+                    Ok(found) => found,
+                    Err(text) => {
+                        writeln!(view.out, "! {text}")?;
+                        return Ok(());
+                    }
+                };
+                let started = if self.running.is_some() {
+                    Err(TransferNote::Busy)
+                } else {
+                    let grants = self.grants(&view.port).await;
+                    Transfer::save(
+                        Arc::clone(&view.port),
+                        view.session.clone(),
+                        grants,
+                        shown,
+                        target,
+                    )
+                };
+                match started {
+                    Ok(transfer) => self.begin(transfer, None),
+                    Err(note) => writeln!(view.out, "! {}", note.text(language))?,
+                }
+            }
+            AttachmentCommand::Usage => writeln!(view.out, "! {}", usage_text(language))?,
+        }
+        Ok(())
+    }
+
+    fn begin(&mut self, mut transfer: Transfer, prompt: Option<(Cursor, String)>) {
+        self.announced = None;
+        self.outcome = Some(transfer.start());
+        self.running = Some(LineTransfer { transfer, prompt });
+    }
+
+    /// Acts on what the transfer reported. The message goes out once, after
+    /// its last file and only while the transcript is where it was written.
+    async fn settle(&mut self, view: &mut View<'_>, outcome: Outcome) -> Result<(), AttachError> {
+        match outcome {
+            Outcome::Running(None) => {}
+            Outcome::Running(Some(note)) => {
+                if self.announces(&note) {
+                    writeln!(view.out, "-- {}", note.text(current_language()))?;
+                }
+            }
+            Outcome::Uploaded { images, files } => {
+                let prompt = self.running.take().and_then(|running| running.prompt);
+                let Some((head, text)) = prompt else {
+                    return Ok(());
+                };
+                if view.head.generation != head.generation || view.head.is_durably_ahead_of(&head) {
+                    writeln!(
+                        view.out,
+                        "! {}",
+                        tr(
+                            "dialogs.attach_moved",
+                            "The session moved on during the upload. Review the new output before sending again."
+                        )
+                    )?;
+                    return self.give_back(view, &text);
+                }
+                match view.submit_with(&text, images, files).await {
+                    Ok(true) => {}
+                    Ok(false) => self.give_back(view, &text)?,
+                    Err(error) => {
+                        // The outcome is unknown, so only the line behind it
+                        // is certainly unsent.
+                        self.give_back_held(view)?;
+                        return Err(error);
+                    }
+                }
+            }
+            Outcome::Ended(note) => {
+                let prompt = self.running.take().and_then(|running| running.prompt);
+                let mark = if matches!(note, TransferNote::Saved { .. }) {
+                    "--"
+                } else {
+                    "!"
+                };
+                writeln!(view.out, "{mark} {}", note.text(current_language()))?;
+                if let Some((_, text)) = prompt {
+                    self.give_back(view, &text)?;
+                }
+            }
+            Outcome::Revoked => return Err(AttachError::Revoked),
+        }
+        Ok(())
+    }
+
+    /// One line per file and per quarter, not one per chunk.
+    fn announces(&mut self, note: &TransferNote) -> bool {
+        let TransferNote::Progress { name, percent } = note else {
+            return true;
+        };
+        let due = self.announced.as_ref().is_none_or(|(shown, last)| {
+            shown != name || *percent >= last.saturating_add(PROGRESS_STEP)
+        });
+        if due {
+            self.announced = Some((name.clone(), *percent));
+        }
+        due
+    }
+
+    /// Prints a line that was not sent, and the one that waited behind it.
+    fn give_back(&mut self, view: &mut View<'_>, text: &str) -> Result<(), AttachError> {
+        let text = crate::sanitize::sanitize_inline(text);
+        writeln!(
+            view.out,
+            "! {}",
+            tr_args(
+                "dialogs.attach_not_sent",
+                "Not sent: {text}",
+                &[("text", &text)]
+            )
+        )?;
+        self.give_back_held(view)
+    }
+
+    fn give_back_held(&mut self, view: &mut View<'_>) -> Result<(), AttachError> {
+        match self.held.take() {
+            Some(line) => {
+                let line = crate::sanitize::sanitize_inline(&line);
+                writeln!(
+                    view.out,
+                    "! {}",
+                    tr_args(
+                        "dialogs.attach_not_sent",
+                        "Not sent: {text}",
+                        &[("text", &line)]
+                    )
+                )?;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The view ends with an unfinished upload.
+    fn abandon(&mut self, view: &mut View<'_>, note: &TransferNote) -> Result<(), AttachError> {
+        match self.running.take().and_then(|running| running.prompt) {
+            Some((_, text)) => {
+                writeln!(view.out, "! {}", note.text(current_language()))?;
+                self.give_back(view, &text)
+            }
+            None => self.give_back_held(view),
+        }
+    }
+
+    /// One line per attachment below the message that carries it. Replay
+    /// repeats messages.
+    fn show(&mut self, view: &mut View<'_>, frame: &FrameEnvelope) -> Result<(), AttachError> {
+        if let SessionFrame::Turn(TurnEvent::ItemAdded {
+            item: TurnItem::UserMessage(message),
+            ..
+        }) = &frame.frame
+            && frame.session_id == view.session
+        {
+            for shown in self.shown.add(message) {
+                writeln!(view.out, "{}", shown.line(current_language()))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Drive frames and input until detach, error or end of stream.
 async fn pump(
     view: &mut View<'_>,
+    frames: Box<dyn FrameSource>,
+    input: &mut AttachInput,
+) -> Result<(), AttachError> {
+    let mut files = LineFiles::new();
+    let result = pump_with(view, frames, input, &mut files).await;
+    let note = if result.is_ok() {
+        TransferNote::Cancelled
+    } else {
+        TransferNote::Interrupted
+    };
+    // The reason why the view ended matters more than a failed last line.
+    let _ = files.abandon(view, &note);
+    result
+}
+
+/// Continue on a successor after an input whose result is unknown. Nothing is
+/// sent again.
+async fn after_lost_input(
+    view: &mut View<'_>,
+    input: &mut AttachInput,
+    error: AttachError,
+) -> Result<Box<dyn FrameSource>, AttachError> {
+    if !matches!(error, AttachError::Transport(_)) || input.reconnect.is_none() {
+        return Err(error);
+    }
+    let frames = reconnect_managed(view, input.reconnect.as_mut(), error).await?;
+    writeln!(
+        view.out,
+        "! Check the result of your last command before trying it again."
+    )?;
+    Ok(frames)
+}
+
+async fn pump_with(
+    view: &mut View<'_>,
     mut frames: Box<dyn FrameSource>,
     input: &mut AttachInput,
+    files: &mut LineFiles,
 ) -> Result<(), AttachError> {
     let mut reattaches = 0_u32;
     let mut discard_predecessor_input = false;
+    // A renewal replaced requests that were visible while input may have been
+    // typed. Set until a decision without an ID is refused: other lines may
+    // stand before it.
+    let mut roster_reloaded = false;
     loop {
+        // Every change of the connection is followed here, before the next
+        // step of a transfer.
+        files.follow(&view.port);
+        if let Some(outcome) = files.outcome.take() {
+            if let Err(error) = files.settle(view, outcome).await {
+                frames = after_lost_input(view, input, error).await?;
+                reattaches = 0;
+            }
+            continue;
+        }
+        if files.running.is_none() {
+            if let Some(line) = files.held.take() {
+                if !files.on_chat(view, &line).await?
+                    && let Err(error) = view.on_input(&line).await
+                {
+                    frames = after_lost_input(view, input, error).await?;
+                    reattaches = 0;
+                }
+                continue;
+            }
+            if files.ended {
+                return Ok(());
+            }
+        }
+        // A held line waits for the upload, and so does everything after it.
+        let listening = files.held.is_none() && !files.ended;
         #[cfg(not(all(unix, feature = "onion-operator-command")))]
         let event = tokio::select! {
             frame = frames.next() => Event::Frame(Box::new(frame)),
-            line = input.lines.recv() => Event::Line(line),
+            line = input.lines.recv(), if listening => Event::Line(line),
+            next = successor(input.reconnect.as_mut()) => Event::Renewed(Box::new(next)),
+            step = files.step() => Event::Transfer(step),
         };
         #[cfg(all(unix, feature = "onion-operator-command"))]
         let event = tokio::select! {
             frame = frames.next() => Event::Frame(Box::new(frame)),
-            line = input.lines.recv() => Event::Line(line),
+            line = input.lines.recv(), if listening => Event::Line(line),
+            next = successor(input.reconnect.as_mut()) => Event::Renewed(Box::new(next)),
+            step = files.step() => Event::Transfer(step),
             () = async {
                 match &view.commands {
                     Some(commands) => commands.changed().await,
@@ -1140,9 +1650,13 @@ async fn pump(
                     commands.write_line_updates(&mut view.command_cursor, view.out)?;
                 }
             }
+            Event::Transfer(step) => files.advance(step),
             Event::Frame(frame) => {
                 let handled = match *frame {
-                    Ok(Some(env)) => view.on_frame(&env),
+                    Ok(Some(env)) => match view.on_frame(&env) {
+                        Ok(Flow::Continue) => files.show(view, &env).map(|()| Flow::Continue),
+                        other => other,
+                    },
                     Ok(None) => Err(AttachError::StreamEnded),
                     Err(error) => Err(error.into()),
                 };
@@ -1172,7 +1686,7 @@ async fn pump(
                                 view.can_approve &= ack.granted.approve;
                                 view.head = ack.head;
                                 view.replay_cursor = ack.replay_from;
-                                view.pending.clear();
+                                view.pending.clear_visible();
                                 view.roster = ApprovalRoster::Loading;
                                 frames = new_frames;
                             }
@@ -1193,12 +1707,38 @@ async fn pump(
                     }
                 }
             }
-            Event::Line(None) => return Ok(()),
+            Event::Renewed(result) => {
+                // A line typed meanwhile was never sent, so it still goes to
+                // the renewed connection.
+                let shown = !view.pending.is_empty();
+                if let Some(next) = renew(view, input.reconnect.as_mut(), *result).await {
+                    frames = next;
+                    roster_reloaded |= shown;
+                }
+            }
+            // A piped message with files is still uploading: finish it first.
+            Event::Line(None) => files.ended = true,
             Event::Line(Some(line)) => {
                 if std::mem::take(&mut discard_predecessor_input) {
                     writeln!(
                         view.out,
                         "! Input from the prior view was discarded. Enter your command again."
+                    )?;
+                    if let Some(advance) = &input.advance {
+                        let _ = advance.send(());
+                    }
+                    continue;
+                }
+                // The new list may hold another request than the one meant.
+                if roster_reloaded && unnamed_decision(&line) {
+                    roster_reloaded = false;
+                    writeln!(
+                        view.out,
+                        "! {}",
+                        tr(
+                            "dialogs.approval_list_reloaded",
+                            "The pending requests were reloaded. Use the full request ID."
+                        )
                     )?;
                     if let Some(advance) = &input.advance {
                         let _ = advance.send(());
@@ -1223,18 +1763,22 @@ async fn pump(
                     }
                     continue;
                 }
-                match view.on_input(&line).await {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {}
-                    Err(error @ AttachError::Transport(_)) if input.reconnect.is_some() => {
-                        frames = reconnect_managed(view, input.reconnect.as_mut(), error).await?;
-                        writeln!(
-                            view.out,
-                            "! Check the result of your last command before trying it again."
-                        )?;
-                        reattaches = 0;
+                let taken = match attachments_argument(&line) {
+                    Some(argument) => {
+                        files.on_command(view, argument).await?;
+                        true
                     }
-                    Err(error) => return Err(error),
+                    None => files.on_chat(view, &line).await?,
+                };
+                if !taken {
+                    match view.on_input(&line).await {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(error) => {
+                            frames = after_lost_input(view, input, error).await?;
+                            reattaches = 0;
+                        }
+                    }
                 }
                 if let Some(advance) = &input.advance {
                     let _ = advance.send(());
@@ -1242,6 +1786,89 @@ async fn pump(
             }
         }
     }
+}
+
+/// Wait until the connection is due for renewal and dial its successor while
+/// the old one keeps working. Cancel-safe: the running dial is stored.
+async fn successor(
+    reconnect: Option<&mut AttachReconnect>,
+) -> Result<Option<AttachSuccessor>, AttachError> {
+    let Some(reconnect) = reconnect else {
+        return std::future::pending().await;
+    };
+    if reconnect.dial.is_none() {
+        match &reconnect.renewal {
+            Some(renewal) => renewal.due().await,
+            None => std::future::pending().await,
+        }
+        reconnect.dial = Some((reconnect.connect)(None));
+    }
+    let next = match reconnect.dial.as_mut() {
+        Some(dial) => dial.await,
+        None => std::future::pending().await,
+    };
+    reconnect.dial = None;
+    next
+}
+
+/// Continue the view on the dialled successor. On any failure the view stays
+/// on its old connection and the next attempt is postponed.
+async fn renew(
+    view: &mut View<'_>,
+    reconnect: Option<&mut AttachReconnect>,
+    result: Result<Option<AttachSuccessor>, AttachError>,
+) -> Option<Box<dyn FrameSource>> {
+    let reconnect = reconnect?;
+    let current = reconnect.renewal.clone()?;
+    let frames = continue_on(view, reconnect, current.connection(), result).await;
+    if frames.is_none() {
+        current.failed();
+    }
+    frames
+}
+
+async fn continue_on(
+    view: &mut View<'_>,
+    reconnect: &mut AttachReconnect,
+    current: usize,
+    result: Result<Option<AttachSuccessor>, AttachError>,
+) -> Option<Box<dyn FrameSource>> {
+    let AttachSuccessor {
+        connection: HostedConnection { port, renewal },
+        generation,
+    } = result.ok().flatten()?;
+    let renewal = renewal?;
+    // A shared channel answers with the old connection when its own candidate
+    // failed. A second attach there would replace the live subscription.
+    if generation < reconnect.generation || renewal.connection() == current {
+        return None;
+    }
+    let (ack, frames) = tokio::time::timeout(
+        RENEWAL_ATTACH_TIMEOUT,
+        reattach(&port, &view.session, view.replay_cursor),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    // On a new transcript generation the old stream reports the resync itself.
+    if ack.session.session_id != view.session
+        || ack.host_epoch != view.host_epoch
+        || !ack.granted.observe
+        || ack.head.generation != view.head.generation
+    {
+        return None;
+    }
+    // The shown head stays: the acknowledged one may cover output that the
+    // replayed frames have yet to deliver.
+    view.port = port;
+    view.replay_cursor = ack.replay_from;
+    view.can_steer &= ack.granted.steer;
+    view.can_approve &= ack.granted.approve;
+    view.pending.clear_visible();
+    view.roster = ApprovalRoster::Loading;
+    reconnect.generation = generation;
+    reconnect.renewal = Some(renewal);
+    Some(frames)
 }
 
 async fn reconnect_managed(
@@ -1258,7 +1885,13 @@ async fn reconnect_managed(
     let Some(reconnect) = reconnect else {
         return Err(error);
     };
-    let Some((port, generation)) = (reconnect.connect)(reconnect.generation).await? else {
+    // The successor of a lost connection is chosen by its signed generation.
+    reconnect.dial = None;
+    let Some(AttachSuccessor {
+        connection: HostedConnection { port, renewal },
+        generation,
+    }) = (reconnect.connect)(Some(reconnect.generation)).await?
+    else {
         return Err(error);
     };
     if generation <= reconnect.generation {
@@ -1279,9 +1912,10 @@ async fn reconnect_managed(
     view.replay_cursor = ack.replay_from;
     view.can_steer &= ack.granted.steer;
     view.can_approve &= ack.granted.approve;
-    view.pending.clear();
+    view.pending.clear_visible();
     view.roster = ApprovalRoster::Loading;
     reconnect.generation = generation;
+    reconnect.renewal = renewal;
     writeln!(
         view.out,
         "-- resumed this session on signed Onion generation {generation}"
@@ -1336,14 +1970,17 @@ async fn pick_session(
 mod tests {
     mod decisions;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use harw_protocol::session_wire::{
-        AttachAck, HelloAck, HelloParams, HistoryParams, SessionSummary, SetEffortParams,
-        SetModeParams, SetModelParams,
+        AttachAck, FileBeginParams, FileChunkParams, FileFinishParams, FileUploadState, HelloAck,
+        HistoryParams, SessionFileRef, SessionSummary, SetEffortParams, SetModeParams,
+        SetModelParams,
     };
     use harw_protocol::{ClientCaps, HostedState, PortFuture};
 
     use super::*;
+    use crate::hosted::RenewalWait;
 
     fn notice_event(
         recipient: &SessionId,
@@ -1458,6 +2095,44 @@ mod tests {
         responds: Mutex<Vec<ApprovalRespondParams>>,
         respond_error: Option<PortError>,
         detached: Mutex<u32>,
+        /// Granted by a hello; without any the port refuses it.
+        features: Vec<String>,
+        hellos: AtomicUsize,
+        staged: Arc<Mutex<Staged>>,
+        /// Chunks arrive here, but their answers never do.
+        chunk_arrived: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    /// The one upload a host holds. It outlives a connection.
+    #[derive(Default)]
+    struct Staged {
+        begin: Option<FileBeginParams>,
+        chunks: Vec<(u64, u64)>,
+        finished: usize,
+    }
+
+    impl Staged {
+        fn state(&self) -> FileUploadState {
+            FileUploadState {
+                file_id: "f-1".into(),
+                offset: self.chunks.iter().map(|(_, length)| length).sum(),
+            }
+        }
+    }
+
+    fn staged(fake: &Fake) -> Result<std::sync::MutexGuard<'_, Staged>, PortError> {
+        fake.staged
+            .lock()
+            .map_err(|_| PortError::Protocol("test files poisoned".into()))
+    }
+
+    fn offering() -> Fake {
+        Fake {
+            features: harw_session_client::attachment_features()
+                .map(str::to_owned)
+                .to_vec(),
+            ..Fake::default()
+        }
     }
 
     fn nope<T: Send + 'static>() -> PortFuture<'static, T> {
@@ -1466,7 +2141,54 @@ mod tests {
 
     impl SessionPort for Fake {
         fn hello(&self, _: HelloParams) -> PortFuture<'_, HelloAck> {
-            nope()
+            self.hellos.fetch_add(1, Ordering::SeqCst);
+            if self.features.is_empty() {
+                return nope();
+            }
+            Box::pin(async {
+                Ok(HelloAck {
+                    wire_minor: SESSION_WIRE_MINOR,
+                    features: self.features.clone(),
+                    host_epoch: 1,
+                    granted: ClientCaps::OPERATE,
+                })
+            })
+        }
+        fn file_begin(&self, p: FileBeginParams) -> PortFuture<'_, FileUploadState> {
+            Box::pin(async move {
+                let mut staged = staged(self)?;
+                staged.begin = Some(p);
+                Ok(staged.state())
+            })
+        }
+        fn file_chunk(&self, p: FileChunkParams) -> PortFuture<'_, FileUploadState> {
+            Box::pin(async move {
+                let state = {
+                    let encoded = p.data_b64.trim_end_matches('=').len() as u64;
+                    let mut staged = staged(self)?;
+                    staged.chunks.push((p.offset, encoded * 3 / 4));
+                    staged.state()
+                };
+                if let Some(arrived) = &self.chunk_arrived {
+                    arrived.notify_one();
+                    return std::future::pending().await;
+                }
+                Ok(state)
+            })
+        }
+        fn file_finish(&self, p: FileFinishParams) -> PortFuture<'_, SessionFileRef> {
+            Box::pin(async move {
+                let mut staged = staged(self)?;
+                staged.finished += 1;
+                let begin = staged.begin.clone().ok_or(PortError::NotFound)?;
+                Ok(SessionFileRef {
+                    file_id: p.file_id,
+                    name: begin.name,
+                    mime: begin.mime,
+                    size_bytes: begin.size_bytes,
+                    sha256: begin.sha256,
+                })
+            })
         }
         fn list(&self) -> PortFuture<'_, Vec<SessionSummary>> {
             let s = self.sessions.clone();
@@ -2011,6 +2733,430 @@ mod tests {
         Ok(())
     }
 
+    /// Due after one yield until its first failure, or never.
+    struct Schedule {
+        id: usize,
+        fires: bool,
+        failed: AtomicUsize,
+    }
+
+    fn schedule(id: usize, fires: bool) -> Arc<Schedule> {
+        Arc::new(Schedule {
+            id,
+            fires,
+            failed: AtomicUsize::new(0),
+        })
+    }
+
+    impl ConnectionRenewal for Schedule {
+        fn connection(&self) -> usize {
+            self.id
+        }
+        fn due(&self) -> RenewalWait<'_> {
+            Box::pin(async move {
+                if !self.fires || self.failed.load(Ordering::SeqCst) > 0 {
+                    std::future::pending::<()>().await;
+                }
+                tokio::task::yield_now().await;
+            })
+        }
+        fn failed(&self) {
+            self.failed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn renewal_resumes_the_shown_view_and_keeps_unsent_input()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session = SessionId::from_str("same-session");
+        let shown = Cursor {
+            generation: 1,
+            durable: 8,
+            live: 3,
+        };
+        let predecessor = Arc::new(Fake {
+            attach_head: Cursor {
+                durable: 4,
+                ..shown
+            },
+            attach_from: Cursor {
+                durable: 4,
+                ..shown
+            },
+            frames: Mutex::new(vec![FrameEnvelope {
+                session_id: session.clone(),
+                cursor: shown,
+                frame: SessionFrame::Heartbeat,
+            }]),
+            ..Fake::default()
+        });
+        let successor = Arc::new(Fake {
+            attach_head: Cursor {
+                durable: 15,
+                ..shown
+            },
+            attach_from: shown,
+            ..Fake::default()
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (advance, _reader) = std::sync::mpsc::channel();
+        let current = schedule(1, true);
+        let next = successor.clone();
+        let reconnect = AttachReconnect::renewable(0, Some(current.clone()), move |previous| {
+            assert_eq!(previous, None);
+            let tx = tx.clone();
+            let port = Arc::clone(&next) as Arc<dyn SessionPort>;
+            Box::pin(async move {
+                let _ = tx.send("typed during the renewal".into());
+                let _ = tx.send("/detach".into());
+                Ok(Some(AttachSuccessor {
+                    connection: HostedConnection {
+                        port,
+                        renewal: Some(schedule(2, false)),
+                    },
+                    generation: 0,
+                }))
+            })
+        });
+        let mut out = Vec::new();
+        let input = AttachInput {
+            lines: rx,
+            advance: Some(advance),
+            reconnect: Some(reconnect),
+            #[cfg(feature = "onion-dod")]
+            dod: None,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            attach_loop_inner(
+                predecessor.clone(),
+                Some(session),
+                input,
+                &mut out,
+                #[cfg(all(unix, feature = "onion-operator-command"))]
+                None,
+            ),
+        )
+        .await??;
+        assert!(
+            predecessor
+                .submits
+                .lock()
+                .map_err(|_| "submit lock")?
+                .is_empty()
+        );
+        let submits = successor.submits.lock().map_err(|_| "submit lock")?;
+        assert_eq!(submits.len(), 1);
+        assert_eq!(submits[0].text, "typed during the renewal");
+        assert_eq!(submits[0].expect_head, shown);
+        let attaches = successor.attaches.lock().map_err(|_| "attach lock")?;
+        assert_eq!(attaches.len(), 1);
+        assert_eq!(attaches[0].from, Some(shown));
+        assert_eq!(*successor.detached.lock().map_err(|_| "detach lock")?, 1);
+        assert_eq!(current.failed.load(Ordering::SeqCst), 0);
+        assert!(!String::from_utf8_lossy(&out).contains("discarded"));
+        Ok(())
+    }
+
+    fn pending_request(id: &str) -> ApprovalRequest {
+        let now = jiff::Timestamp::now();
+        ApprovalRequest {
+            id: ApprovalId::from_str(id),
+            work_id: harw_types::WorkId::new(),
+            kind: ApprovalKind::DynamicTool {
+                turn_id: harw_types::TurnId::new(),
+                tool_name: "fs.write".into(),
+                arguments: serde_json::json!({}),
+            },
+            summary: "Review the request".into(),
+            risk: harw_types::RiskLevel::Medium,
+            requested_at: now,
+            timeout_at: ApprovalRequest::default_timeout_at(now),
+            decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
+        }
+    }
+
+    fn control(session: &SessionId, frame: SessionFrame) -> FrameEnvelope {
+        FrameEnvelope {
+            session_id: session.clone(),
+            cursor: Cursor::default(),
+            frame,
+        }
+    }
+
+    fn approval_view<'a>(port: &Arc<Fake>, out: &'a mut Vec<u8>) -> View<'a> {
+        View {
+            port: port.clone(),
+            session: SessionId::from_str("same-session"),
+            head: Cursor::default(),
+            replay_cursor: Cursor::default(),
+            host_epoch: 1,
+            can_steer: true,
+            can_approve: true,
+            roster: ApprovalRoster::Ready,
+            pending: PendingApprovalsV1::default(),
+            notices: RecentNotices::new(),
+            keys: harw_session_client::IdempotencyKeys::new("attach"),
+            #[cfg(all(unix, feature = "onion-operator-command"))]
+            commands: None,
+            #[cfg(all(unix, feature = "onion-operator-command"))]
+            command_cursor: LineCursor::default(),
+            out,
+        }
+    }
+
+    #[tokio::test]
+    async fn renewal_reloads_a_pending_request_and_answers_it_once_on_the_successor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let predecessor = Arc::new(Fake::default());
+        let successor = Arc::new(Fake::default());
+        let mut out = Vec::new();
+        let mut view = approval_view(&predecessor, &mut out);
+        let session = view.session.clone();
+        let open = SessionFrame::ApprovalRequested(pending_request("review-a"));
+        let settled = pending_request("review-c");
+        let resolved = SessionFrame::ApprovalResolved {
+            request_id: settled.id.clone(),
+            decision: ReviewDecision::Approved,
+            by: "other client".into(),
+        };
+        let settled = SessionFrame::ApprovalRequested(settled);
+        for frame in [&open, &settled, &resolved] {
+            view.on_frame(&control(&session, frame.clone()))?;
+        }
+        assert_eq!(view.pending.len(), 1);
+
+        let mut reconnect = AttachReconnect::renewable(0, Some(schedule(1, false)), |_| {
+            Box::pin(async { Ok(None) })
+        });
+        let next = AttachSuccessor {
+            connection: HostedConnection {
+                port: successor.clone(),
+                renewal: Some(schedule(2, false)),
+            },
+            generation: 0,
+        };
+        assert!(
+            continue_on(&mut view, &mut reconnect, 1, Ok(Some(next)))
+                .await
+                .is_some()
+        );
+        assert!(view.pending.is_empty());
+        view.on_input("/approve review-a").await?;
+        assert!(
+            successor
+                .responds
+                .lock()
+                .map_err(|_| "respond lock")?
+                .is_empty()
+        );
+
+        let presence = SessionFrame::Presence {
+            attached: Vec::new(),
+        };
+        for frame in [open, settled, presence] {
+            view.on_frame(&control(&session, frame))?;
+        }
+        assert_eq!(view.pending.len(), 1);
+        assert_eq!(
+            view.pending.front().map(|request| request.id.as_str()),
+            Some("review-a")
+        );
+        view.on_input("/approve review-a").await?;
+        view.on_input("/approve review-a").await?;
+        assert!(
+            predecessor
+                .responds
+                .lock()
+                .map_err(|_| "respond lock")?
+                .is_empty()
+        );
+        let responds = successor.responds.lock().map_err(|_| "respond lock")?;
+        assert_eq!(responds.len(), 1);
+        assert_eq!(responds[0].request_id.as_str(), "review-a");
+        assert!(String::from_utf8_lossy(&out).contains(ROSTER_LOADING));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unnamed_decision_typed_during_a_renewal_answers_no_other_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session = SessionId::from_str("same-session");
+        let requested = |id| {
+            let request = SessionFrame::ApprovalRequested(pending_request(id));
+            control(&session, request)
+        };
+        let predecessor = Arc::new(Fake {
+            frames: Mutex::new(vec![requested("review-a")]),
+            ..Fake::default()
+        });
+        let presence = SessionFrame::Presence {
+            attached: Vec::new(),
+        };
+        let successor = Arc::new(Fake {
+            frames: Mutex::new(vec![requested("review-b"), control(&session, presence)]),
+            ..Fake::default()
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let next = successor.clone();
+        let reconnect = AttachReconnect::renewable(0, Some(schedule(1, true)), move |_| {
+            let tx = tx.clone();
+            let port = Arc::clone(&next) as Arc<dyn SessionPort>;
+            Box::pin(async move {
+                // A line before the decision must not use up the guard.
+                let _ = tx.send("typed during the renewal".into());
+                let _ = tx.send("/approve".into());
+                let _ = tx.send("/detach".into());
+                Ok(Some(AttachSuccessor {
+                    connection: HostedConnection {
+                        port,
+                        renewal: Some(schedule(2, false)),
+                    },
+                    generation: 0,
+                }))
+            })
+        });
+        let mut out = Vec::new();
+        let input = AttachInput {
+            lines: rx,
+            advance: None,
+            reconnect: Some(reconnect),
+            #[cfg(feature = "onion-dod")]
+            dod: None,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            attach_loop_inner(
+                predecessor.clone(),
+                Some(session.clone()),
+                input,
+                &mut out,
+                #[cfg(all(unix, feature = "onion-operator-command"))]
+                None,
+            ),
+        )
+        .await??;
+        for port in [&predecessor, &successor] {
+            assert!(port.responds.lock().map_err(|_| "respond lock")?.is_empty());
+        }
+        assert!(
+            String::from_utf8_lossy(&out)
+                .contains("The pending requests were reloaded. Use the full request ID.")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_decision_without_an_id_is_unnamed() {
+        for line in ["/approve", " / once ", "/reject\t"] {
+            assert!(unnamed_decision(line), "{line}");
+        }
+        for line in ["approve", "/approve review-a", "/answer", "/detach", ""] {
+            assert!(!unnamed_decision(line), "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answered_request_is_not_shown_again_by_a_replay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fake = Arc::new(Fake::default());
+        let mut out = Vec::new();
+        let mut view = approval_view(&fake, &mut out);
+        let session = view.session.clone();
+        let request = SessionFrame::ApprovalRequested(pending_request("review-a"));
+        view.on_frame(&control(&session, request.clone()))?;
+        view.on_input("/approve review-a").await?;
+        view.pending.clear_visible();
+        view.on_frame(&control(&session, request))?;
+        assert!(view.pending.is_empty());
+        assert_eq!(fake.responds.lock().map_err(|_| "respond lock")?.len(), 1);
+        let output = String::from_utf8_lossy(&out);
+        assert_eq!(output.matches("? approval review-a ").count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_renewal_keeps_the_view_on_its_connection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for case in [
+            "dial",
+            "no successor",
+            "same connection",
+            "older route",
+            "other epoch",
+            "other head generation",
+        ] {
+            let predecessor = Arc::new(Fake::default());
+            let successor = Arc::new(Fake {
+                attach_epoch: (case == "other epoch").then_some(2),
+                attach_head: Cursor::start(u32::from(case == "other head generation")),
+                ..Fake::default()
+            });
+            let (tx, rx) = mpsc::unbounded_channel();
+            let current = schedule(1, true);
+            let next = successor.clone();
+            let reconnect = AttachReconnect::renewable(4, Some(current.clone()), move |previous| {
+                assert_eq!(previous, None);
+                let _ = tx.send("next line".into());
+                let _ = tx.send("/detach".into());
+                let result = match case {
+                    "dial" => Err(AttachError::Revoked),
+                    "no successor" => Ok(None),
+                    _ => Ok(Some(AttachSuccessor {
+                        connection: HostedConnection {
+                            port: next.clone(),
+                            renewal: Some(schedule(
+                                if case == "same connection" { 1 } else { 2 },
+                                false,
+                            )),
+                        },
+                        generation: if case == "older route" { 3 } else { 4 },
+                    })),
+                };
+                Box::pin(async move { result })
+            });
+            let mut out = Vec::new();
+            let input = AttachInput {
+                lines: rx,
+                advance: None,
+                reconnect: Some(reconnect),
+                #[cfg(feature = "onion-dod")]
+                dod: None,
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                attach_loop_inner(
+                    predecessor.clone(),
+                    Some(SessionId::from_str("s1")),
+                    input,
+                    &mut out,
+                    #[cfg(all(unix, feature = "onion-operator-command"))]
+                    None,
+                ),
+            )
+            .await??;
+            let submits = predecessor.submits.lock().map_err(|_| "submit lock")?;
+            assert_eq!(submits.len(), 1, "{case}");
+            assert_eq!(submits[0].text, "next line", "{case}");
+            assert!(
+                successor
+                    .submits
+                    .lock()
+                    .map_err(|_| "submit lock")?
+                    .is_empty(),
+                "{case}"
+            );
+            let attached = matches!(case, "other epoch" | "other head generation");
+            assert_eq!(
+                successor.attaches.lock().map_err(|_| "attach lock")?.len(),
+                usize::from(attached),
+                "{case}"
+            );
+            assert_eq!(current.failed.load(Ordering::SeqCst), 1, "{case}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn several_sessions_without_choice_is_ambiguous() {
         let fake = Arc::new(Fake {
@@ -2068,6 +3214,202 @@ mod tests {
         assert_eq!(submits[0].text, "hello there");
         assert!(!submits[0].force);
         assert_eq!(fake.detached.lock().map(|n| *n).unwrap_or(0), 1);
+    }
+
+    // The tests of a package run in its directory, so its manifest is a file
+    // every client may mention.
+    const WITH_FILE: &str = "see @Cargo.toml";
+
+    fn submitted(fake: &Fake) -> Vec<(String, Vec<String>)> {
+        fake.submits
+            .lock()
+            .map(|calls| {
+                calls
+                    .iter()
+                    .map(|call| (call.text.clone(), call.files.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_piped_message_with_a_file_is_uploaded_and_sent_before_the_end()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fake = Arc::new(offering());
+        let (result, out) = drive(Arc::clone(&fake), Some("s1"), &[WITH_FILE, "then this"]).await;
+        assert!(result.is_ok(), "{out}");
+        assert_eq!(
+            submitted(&fake),
+            [
+                (WITH_FILE.to_owned(), vec!["f-1".to_owned()]),
+                ("then this".to_owned(), Vec::new()),
+            ]
+        );
+        assert_eq!(fake.hellos.load(Ordering::SeqCst), 1);
+        let staged = staged(&fake)?;
+        assert_eq!(
+            staged.state().offset,
+            std::fs::metadata("Cargo.toml")?.len()
+        );
+        assert_eq!(staged.finished, 1);
+        assert!(out.contains("uploading Cargo.toml"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_host_without_attachments_gets_no_message_and_no_early_hello()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fake = Arc::new(Fake::default());
+        let (result, out) = drive(Arc::clone(&fake), Some("s1"), &["plain", WITH_FILE]).await;
+        assert!(result.is_ok());
+        assert!(out.contains("did not offer file attachments"));
+        assert!(out.contains("Not sent: see @Cargo.toml"));
+        assert_eq!(submitted(&fake), [("plain".to_owned(), Vec::new())]);
+        assert_eq!(fake.hellos.load(Ordering::SeqCst), 1);
+        assert!(staged(&fake)?.begin.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lost_submit_after_an_upload_is_not_repeated() {
+        let fake = Arc::new(Fake {
+            submit_error: Some(PortError::Transport("reply lost".into())),
+            ..offering()
+        });
+        let (result, out) = drive(Arc::clone(&fake), Some("s1"), &[WITH_FILE, "then this"]).await;
+        assert!(matches!(result, Err(AttachError::Transport(_))));
+        assert_eq!(submitted(&fake).len(), 1);
+        assert!(!out.contains("Not sent: see"));
+    }
+
+    /// Due as soon as the first chunk reached the host.
+    struct AfterChunk(Arc<tokio::sync::Notify>);
+
+    impl ConnectionRenewal for AfterChunk {
+        fn connection(&self) -> usize {
+            1
+        }
+        fn due(&self) -> RenewalWait<'_> {
+            Box::pin(self.0.notified())
+        }
+        fn failed(&self) {}
+    }
+
+    #[tokio::test]
+    async fn a_renewal_during_an_upload_continues_it_on_the_successor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let predecessor = Arc::new(Fake {
+            chunk_arrived: Some(arrived.clone()),
+            ..offering()
+        });
+        let successor = Arc::new(Fake {
+            staged: predecessor.staged.clone(),
+            ..offering()
+        });
+        let next = successor.clone();
+        let renewal: Arc<dyn ConnectionRenewal> = Arc::new(AfterChunk(arrived));
+        let reconnect = AttachReconnect::renewable(4, Some(renewal), move |_| {
+            let port = next.clone();
+            Box::pin(async move {
+                Ok(Some(AttachSuccessor {
+                    connection: HostedConnection {
+                        port,
+                        renewal: Some(schedule(2, false)),
+                    },
+                    generation: 4,
+                }))
+            })
+        });
+        let (tx, lines) = mpsc::unbounded_channel();
+        tx.send(WITH_FILE.to_owned())?;
+        drop(tx);
+        let input = AttachInput {
+            lines,
+            advance: None,
+            reconnect: Some(reconnect),
+            #[cfg(feature = "onion-dod")]
+            dod: None,
+        };
+        let mut out = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            attach_loop_inner(
+                predecessor.clone(),
+                Some(SessionId::from_str("s1")),
+                input,
+                &mut out,
+                #[cfg(all(unix, feature = "onion-operator-command"))]
+                None,
+            ),
+        )
+        .await??;
+        assert!(submitted(&predecessor).is_empty());
+        assert_eq!(
+            submitted(&successor),
+            [(WITH_FILE.to_owned(), vec!["f-1".to_owned()])]
+        );
+        let staged = staged(&successor)?;
+        let size = std::fs::metadata("Cargo.toml")?.len();
+        assert_eq!(staged.chunks, [(0, size)]);
+        assert_eq!(staged.finished, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_replaced_connection_is_released_with_its_grants() {
+        let first: Arc<dyn SessionPort> = Arc::new(offering());
+        let next: Arc<dyn SessionPort> = Arc::new(offering());
+        let mut files = LineFiles::new();
+        assert!(files.grants(&first).await.files);
+        files.follow(&first);
+        assert_eq!(Arc::strong_count(&first), 2);
+        files.follow(&next);
+        assert_eq!(Arc::strong_count(&first), 1);
+    }
+
+    #[tokio::test]
+    async fn attachments_of_a_replayed_message_are_listed_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let message = SessionFrame::Turn(TurnEvent::ItemAdded {
+            turn_id: harw_types::TurnId::new(),
+            item: TurnItem::UserMessage(harw_protocol::items::UserMessageItem {
+                files: vec![SessionFileRef {
+                    file_id: "f-1".into(),
+                    name: "plan.txt".into(),
+                    mime: "text/plain".into(),
+                    size_bytes: 3,
+                    sha256: "00".repeat(32),
+                }],
+                file_context: String::new(),
+                id: ItemId::new(),
+                content: Vec::new(),
+            }),
+        });
+        let frame = |durable, frame| FrameEnvelope {
+            session_id: SessionId::from_str("s1"),
+            cursor: Cursor {
+                durable,
+                ..Cursor::default()
+            },
+            frame,
+        };
+        let fake = Arc::new(Fake {
+            frames: Mutex::new(vec![
+                frame(1, message.clone()),
+                frame(1, message),
+                frame(2, SessionFrame::Revoked),
+            ]),
+            ..Fake::default()
+        });
+        let (result, out) = drive(fake, Some("s1"), &[]).await;
+        assert!(matches!(result, Err(AttachError::Revoked)));
+        assert_eq!(
+            out.matches("Attachment 1: plan.txt (text/plain, 3 B)")
+                .count(),
+            1
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -2162,7 +3504,7 @@ mod tests {
             can_steer: true,
             can_approve: true,
             roster: ApprovalRoster::Ready,
-            pending: VecDeque::new(),
+            pending: PendingApprovalsV1::default(),
             notices: RecentNotices::new(),
             keys: harw_session_client::IdempotencyKeys::new("attach"),
             #[cfg(all(unix, feature = "onion-operator-command"))]

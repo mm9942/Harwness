@@ -1,12 +1,18 @@
 #include "harw_dod_wire_v1.h"
 
-/* `__data_loc_filename` is obtained from the target kernel's generated
- * tracepoint BTF type.  We intentionally do not carry a guessed byte offset
- * for this tracepoint across kernel builds. */
-SEC("tracepoint/sched/sched_process_exec")
-int dod_sched_process_exec(struct trace_event_raw_sched_process_exec *ctx)
+/* A BTF tracepoint receives the tracepoint arguments as u64 context slots:
+ * task, old_pid, bprm.  `bprm->filename` is the field the sched trace event
+ * itself copies; its offset comes from the target kernel's BTF (CO-RE), never
+ * from a guessed layout.  If the pointer cannot be read it stays NULL and
+ * hwd_emit_exec reports the path as unavailable, not as empty.  Attaching
+ * needs no access to the kernel's trace directory. */
+SEC("tp_btf/sched_process_exec")
+int dod_sched_process_exec(unsigned long long *ctx)
 {
-    const void *filename = (const void *)ctx + (ctx->__data_loc_filename & 0xffff);
+    const struct linux_binprm *bprm = (const struct linux_binprm *)(unsigned long)ctx[2];
+    const char *filename = 0;
+
+    (void)bpf_probe_read_kernel(&filename, sizeof(filename), &bprm->filename);
     return hwd_emit_exec(filename);
 }
 

@@ -84,6 +84,17 @@ impl NodeCredentials {
         Ok(Self(LocalNode::new(identity, Arc::new(signer))))
     }
 
+    /// Requires at least this transport class for connections of this node.
+    /// It can only raise the requirement.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_required_transport(
+        self,
+        required: Option<harw_node_transport::TransportClass>,
+    ) -> Self {
+        Self(self.0.with_required_transport(required))
+    }
+
     /// The enrolled local node ID.
     #[must_use]
     pub fn node_id(&self) -> &str {

@@ -73,8 +73,8 @@
     <string name="personal_uia_local_definitions">Définitions UIA locales</string>
     <string name="personal_uia_unnamed_local_definition">UIA locale sans nom</string>
     <string name="personal_uia_option_number">Choix %1$d</string>
-    <string name="personal_uia_inherit_default">Choix par défaut du projet ou du profil</string>
-    <string name="personal_uia_use_profile">Utiliser l’UIA active du profil</string>
+    <string name="personal_uia_inherit_default">Choix par défaut du projet, sinon Paramètres &gt; UIA personnelle &gt; Local</string>
+    <string name="personal_uia_use_profile">Utiliser l’UIA de Paramètres &gt; UIA personnelle &gt; Local</string>
     <string name="personal_uia_set_project">Utiliser %1$s par défaut pour ce projet</string>
     <string name="personal_uia_clear_project">Retirer le choix par défaut du projet (%1$s)</string>
     <string name="personal_uia_directory_phone">Sur cet appareil</string>
@@ -88,8 +88,6 @@
     <string name="personal_uia_draft_title">Utiliser le brouillon local avec cette UIA ?</string>
     <string name="personal_uia_draft_detail">La sélection d’UIA du brouillon est différente. Vérifiez le texte, les pièces jointes et le modèle avant tout envoi avec cette UIA. Si vous annulez, le brouillon restera inchangé.</string>
     <string name="personal_uia_draft_review">Vérifier le brouillon</string>
-    <string name="personal_uia_directory_switch">Changer d’UIA</string>
-    <string name="personal_uia_directory_saved">Gérer les sélections enregistrées</string>
     <string name="personal_uia_directory_work">État des tâches et références de travail</string>
     <string name="personal_uia_directory_details">Détails de l’UIA et état des tâches</string>
     <string name="personal_uia_persona_check">Vérifier la version du persona</string>

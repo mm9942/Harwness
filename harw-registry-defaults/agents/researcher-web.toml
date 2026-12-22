@@ -74,6 +74,9 @@ forbidden = [
   "browser.close",
 ]
 
+[selection]
+requires = ["web.fetch"]
+
 [spawn]
 max_depth = 1
 

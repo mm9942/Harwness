@@ -3,6 +3,7 @@ package dev.harw.mobile
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -31,6 +32,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
@@ -47,24 +49,28 @@ import uniffi.harw_mobile_ffi.MobileFleetHubWorker
 import uniffi.harw_mobile_ffi.MobileFleetLocalIdentityException
 import uniffi.harw_mobile_ffi.validateFleetHubOrigin
 
-internal fun fleetHubPhaseLabel(phase: MobileFleetHubPhase): String = when (phase) {
-    MobileFleetHubPhase.STARTING -> "Starting protected publication"
-    MobileFleetHubPhase.AWAITING_OWNER -> "Waiting for fresh Owner verification"
-    MobileFleetHubPhase.PUBLISHING -> "Publishing the candidate Onion service"
-    MobileFleetHubPhase.AWAITING_EXTERNAL_GRANT -> "Published for the pinned predecessor's candidate probe"
-    MobileFleetHubPhase.ENROLLMENT_OUTCOME_UNKNOWN -> "Candidate enrollment outcome unknown · reading the original receipt"
-    MobileFleetHubPhase.ELIGIBLE -> "Current candidate grant verified"
-    MobileFleetHubPhase.PREPARED -> "Prepared for this verified predecessor"
-    MobileFleetHubPhase.TRANSFER_PENDING -> "Handover recorded by the original coordinator"
-    MobileFleetHubPhase.OUTCOME_UNKNOWN -> "Outcome unknown · look up the original receipt"
-    MobileFleetHubPhase.ADOPTION_PENDING -> "Handover committed · worker adoption pending"
-    MobileFleetHubPhase.ACTIVE -> "This device is the confirmed ready Fleet Hub"
-    MobileFleetHubPhase.REVOKED -> "The pinned source did not confirm current authority"
-    MobileFleetHubPhase.NETWORK_CHANGED -> "The original protected network retired"
-    MobileFleetHubPhase.PUBLICATION_STOPPED -> "Fleet publication stopped"
-    MobileFleetHubPhase.TEARDOWN_UNCONFIRMED -> "Fleet publication teardown unconfirmed"
-    MobileFleetHubPhase.FAILED -> "Protected publication unavailable"
+internal fun fleetHubPhaseResource(phase: MobileFleetHubPhase): Int = when (phase) {
+    MobileFleetHubPhase.STARTING -> R.string.fleet_screen_phase_starting
+    MobileFleetHubPhase.AWAITING_OWNER -> R.string.fleet_screen_phase_awaiting_owner
+    MobileFleetHubPhase.PUBLISHING -> R.string.fleet_screen_phase_publishing
+    MobileFleetHubPhase.AWAITING_EXTERNAL_GRANT -> R.string.fleet_screen_phase_awaiting_grant
+    MobileFleetHubPhase.ENROLLMENT_OUTCOME_UNKNOWN -> R.string.fleet_screen_phase_enrollment_unknown
+    MobileFleetHubPhase.ELIGIBLE -> R.string.fleet_screen_phase_eligible
+    MobileFleetHubPhase.PREPARED -> R.string.fleet_screen_phase_prepared
+    MobileFleetHubPhase.TRANSFER_PENDING -> R.string.fleet_screen_phase_transfer_pending
+    MobileFleetHubPhase.OUTCOME_UNKNOWN -> R.string.fleet_screen_phase_outcome_unknown
+    MobileFleetHubPhase.ADOPTION_PENDING -> R.string.fleet_screen_phase_adoption_pending
+    MobileFleetHubPhase.ACTIVE -> R.string.fleet_screen_phase_active
+    MobileFleetHubPhase.REVOKED -> R.string.fleet_screen_phase_revoked
+    MobileFleetHubPhase.NETWORK_CHANGED -> R.string.fleet_screen_phase_network_changed
+    MobileFleetHubPhase.PUBLICATION_STOPPED -> R.string.fleet_screen_phase_stopped
+    MobileFleetHubPhase.TEARDOWN_UNCONFIRMED -> R.string.fleet_screen_phase_teardown_unconfirmed
+    MobileFleetHubPhase.FAILED -> R.string.fleet_screen_phase_failed
 }
+
+/** The service notification reads the same phase text in the explicit app language. */
+internal fun Context.fleetHubPhaseLabel(phase: MobileFleetHubPhase): String =
+    harwDisplayContext().getString(fleetHubPhaseResource(phase))
 
 @Composable
 internal fun FleetHubScreen(
@@ -100,7 +106,7 @@ internal fun FleetHubScreen(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            actionError = error.message ?: "The Fleet origin document cannot be read."
+            actionError = error.message ?: context.getString(R.string.fleet_screen_error_origin_read)
         }
         importing = null
     }
@@ -114,7 +120,7 @@ internal fun FleetHubScreen(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            actionError = error.message ?: "The Fleet origin could not be saved."
+            actionError = error.message ?: context.getString(R.string.fleet_screen_error_origin_save)
         }
         pendingDocument = null
     }
@@ -144,34 +150,35 @@ internal fun FleetHubScreen(
             throw error
         } catch (error: Exception) {
             failed = true
-            actionError = error.message ?: "The local Fleet role is unavailable."
+            actionError = error.message ?: context.getString(R.string.fleet_screen_error_role)
         }
         localReady = !failed
         if (prepare) prepare = false
     }
 
     Column(Modifier.fillMaxSize()) {
-        HarwHeader(title = "Fleet", onBack = onBack) {}
+        HarwHeader(title = stringResource(R.string.fleet_screen_title), onBack = onBack) {}
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             origin?.let { pinned ->
-                Text("Pinned predecessor", style = MaterialTheme.typography.titleMedium)
+                Text(stringResource(R.string.fleet_screen_pinned_predecessor), style = MaterialTheme.typography.titleMedium)
                 FleetPublicDetails(pinned.lines())
             } ?: Button(onClick = { chooseOrigin.launch(arrayOf("application/json", "text/plain")) },
                 enabled = localReady && !service.serviceRequested && importing == null && pendingDocument == null) {
-                Text("Pin a Fleet origin")
+                Text(stringResource(R.string.fleet_screen_pin_origin))
             }
-            Text("Hub role on this device", style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.fleet_screen_hub_role), style = MaterialTheme.typography.titleMedium)
             val held = candidate
             if (held == null) {
                 Button(onClick = { prepare = true; actionError = null }, enabled = localReady && !prepare && !service.serviceRequested) {
-                    Text("Prepare local role keys and Onion identity")
+                    Text(stringResource(R.string.fleet_screen_prepare_keys))
                 }
             } else {
                 val pin = held.keys.pin
                 FleetPublicDetails(listOf(pin.hubNodeId, pin.transportKeyBlake3, held.onion,
-                    "Surrender key v${pin.surrenderKeyVersion} · ${pin.surrenderKeyBlake3}",
-                    "Phone Owner · ${pin.deviceNodeId}", pin.deviceKeyBlake3))
+                    stringResource(R.string.fleet_screen_surrender_key, pin.surrenderKeyVersion.toString(), pin.surrenderKeyBlake3),
+                    stringResource(R.string.fleet_screen_phone_owner_node, pin.deviceNodeId), pin.deviceKeyBlake3))
+                val clipLabel = stringResource(R.string.fleet_screen_clip_label)
                 TextButton(onClick = {
                     val payload = JSONObject().put("version", 1).put("role", "hub_candidate")
                         .put("node", pin.hubNodeId).put("key_blake3", pin.transportKeyBlake3)
@@ -180,68 +187,79 @@ internal fun FleetHubScreen(
                         .put("surrender_public_key_hex", held.keys.surrenderPublicKeyHex)
                         .put("device_node", pin.deviceNodeId).put("device_key_blake3", pin.deviceKeyBlake3)
                     context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(
-                        ClipData.newPlainText("Fleet candidate public pins", payload.toString()),
+                        ClipData.newPlainText(clipLabel, payload.toString()),
                     )
-                }) { Text("Copy public enrollment details") }
+                }) { Text(stringResource(R.string.fleet_screen_copy_details)) }
             }
             val status = service.status
             val phase = status?.phase ?: service.ended
-            phase?.let { Text(fleetHubPhaseLabel(it)) }
+            phase?.let { Text(stringResource(fleetHubPhaseResource(it))) }
             if (service.stopping && phase != MobileFleetHubPhase.TEARDOWN_UNCONFIRMED) {
-                Text("Stopping this Fleet publication")
+                Text(stringResource(R.string.fleet_screen_stopping))
             }
-            if (service.serviceRequested && phase == null && !service.stopping) Text("Starting Fleet foreground service")
+            if (service.serviceRequested && phase == null && !service.stopping) Text(stringResource(R.string.fleet_screen_starting_service))
             if (phase == MobileFleetHubPhase.AWAITING_EXTERNAL_GRANT) {
-                Text("The predecessor verified the phone's Fleet manager identity and independently configured candidate pins. Candidate grant and hub handover require separate confirmations.")
+                Text(stringResource(R.string.fleet_screen_grant_explain))
             }
-            status?.localGeneration?.let { Text("Confirmed local hub generation $it") }
+            status?.localGeneration?.let { Text(stringResource(R.string.fleet_screen_local_generation, it.toString())) }
             val receipt = status?.receipt ?: savedReceipts?.handover
-            receipt?.let { Text("Original handover receipt"); FleetPublicDetails(listOf(it)) }
+            receipt?.let { Text(stringResource(R.string.fleet_screen_handover_receipt)); FleetPublicDetails(listOf(it)) }
             val enrollmentReceipt = status?.enrollmentReceipt ?: savedReceipts?.enrollment
             enrollmentReceipt?.let {
-                Text("Original candidate enrollment receipt")
-                FleetPublicDetails(listOf(it, status?.enrollmentRecordedRevision?.let { revision -> "Recorded at membership revision $revision" }
-                    ?: "The original effect is unconfirmed"))
+                Text(stringResource(R.string.fleet_screen_enrollment_receipt))
+                FleetPublicDetails(listOf(it, status?.enrollmentRecordedRevision?.let { revision ->
+                    stringResource(R.string.fleet_screen_recorded_revision, revision.toString())
+                } ?: stringResource(R.string.fleet_screen_effect_unconfirmed)))
             }
             if (service.serviceRequested) {
                 if (!service.stopping) {
-                    TextButton(onClick = { FleetRoleSession.stop() }) { Text("Stop publication") }
+                    TextButton(onClick = { FleetRoleSession.stop() }) { Text(stringResource(R.string.fleet_screen_stop_publication)) }
                     if (status?.canRequestCandidateGrant == true) {
-                        Button(onClick = { FleetRoleSession.prepareEnrollment() }, enabled = !service.busy) { Text("Review candidate enrollment") }
+                        Button(onClick = { FleetRoleSession.prepareEnrollment() }, enabled = !service.busy) { Text(stringResource(R.string.fleet_screen_review_enrollment)) }
                     }
                     if (phase in setOf(MobileFleetHubPhase.ELIGIBLE, MobileFleetHubPhase.PREPARED) && receipt == null) {
-                        Button(onClick = { FleetRoleSession.prepare() }, enabled = !service.busy) { Text("Review use of this device as hub") }
+                        Button(onClick = { FleetRoleSession.prepare() }, enabled = !service.busy) { Text(stringResource(R.string.fleet_screen_review_use_hub)) }
                     }
                     if (receipt != null) {
-                        Button(onClick = { FleetRoleSession.recover() }, enabled = !service.busy) { Text("Look up original handover") }
+                        Button(onClick = { FleetRoleSession.recover() }, enabled = !service.busy) { Text(stringResource(R.string.fleet_screen_lookup_handover)) }
                     }
                 }
             } else if (document != null && held != null) {
                 Button(onClick = { document?.let { FleetRoleSession.start(activity, it) } }, enabled = localReady) {
-                    Text(if (receipt == null && enrollmentReceipt == null) "Start protected candidate publication" else "Start publication for recovery")
+                    Text(stringResource(if (receipt == null && enrollmentReceipt == null) R.string.fleet_screen_start_candidate
+                        else R.string.fleet_screen_start_recovery))
                 }
             }
             val workers = status?.workers.orEmpty()
             if (workers.isNotEmpty()) {
-                Text("Execution workers", style = MaterialTheme.typography.titleMedium)
+                Text(stringResource(R.string.fleet_screen_workers), style = MaterialTheme.typography.titleMedium)
             }
             FleetSessionProfiles(app.connection, workers, onSessionSourceSelected)
             (service.error ?: actionError)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
     }
     pinReview?.let { (contents, pinned) ->
-        FleetReviewDialog("Verify the predecessor pin", listOf(pinned.lines()), "Pin this Fleet origin",
+        FleetReviewDialog(stringResource(R.string.fleet_screen_verify_predecessor), listOf(pinned.lines()),
+            stringResource(R.string.fleet_screen_confirm_pin_origin),
             onDismiss = { pinReview = null }, onConfirm = { pinReview = null; pendingDocument = contents })
     }
     service.review?.let { review ->
         val enrollment = review.kind == MobileFleetHubReviewKind.CANDIDATE_ENROLLMENT
-        val pages = listOf(review.origin.lines(), listOf("Phone Owner", review.ownerNode, review.ownerPin,
-            "Device ${review.ownerDevice}", "Tenant ${review.ownerTenant}", "Enrollment revision ${review.ownerRevision}"),
-            listOf("Local hub candidate", review.candidateNode, review.candidatePin,
-                review.candidateOnion, "Surrender key v${review.candidateSurrenderVersion} · ${review.candidateSurrenderPin}",
-                "Role hub candidate · no Worker epoch", "Original request", review.id)) + review.workers.map { it.lines() }
-        FleetReviewDialog(if (enrollment) "Request candidate enrollment" else "Use this device as hub",
-            pages, if (enrollment) "Confirm enrollment request" else "Confirm handover", FleetRoleSession::dismissReview) {
+        val pages = listOf(review.origin.lines(), listOf(stringResource(R.string.fleet_screen_phone_owner), review.ownerNode, review.ownerPin,
+            stringResource(R.string.fleet_screen_device, review.ownerDevice.toString()),
+            stringResource(R.string.fleet_screen_tenant, review.ownerTenant.toString()),
+            stringResource(R.string.fleet_screen_enrollment_revision, review.ownerRevision.toString())),
+            listOf(stringResource(R.string.fleet_screen_local_candidate), review.candidateNode, review.candidatePin,
+                review.candidateOnion, stringResource(R.string.fleet_screen_surrender_key,
+                    review.candidateSurrenderVersion.toString(), review.candidateSurrenderPin),
+                stringResource(R.string.fleet_screen_candidate_role), stringResource(R.string.fleet_screen_original_request),
+                review.id)) + review.workers.map { it.lines() }
+        FleetReviewDialog(
+            stringResource(if (enrollment) R.string.fleet_screen_request_enrollment else R.string.fleet_screen_use_as_hub),
+            pages,
+            stringResource(if (enrollment) R.string.fleet_screen_confirm_enrollment else R.string.fleet_screen_confirm_handover),
+            FleetRoleSession::dismissReview,
+        ) {
             FleetRoleSession.confirm(review)
         }
     }
@@ -256,11 +274,16 @@ internal fun FleetPublicDetails(lines: List<String>) {
     }
 }
 
+@Composable
 private fun MobileFleetHubOrigin.lines() = listOf(fleet, node, pin, onion,
-    "Hub generation $generation · membership revision $revision", "Surrender key v$surrenderVersion · $surrenderPin")
+    stringResource(R.string.fleet_screen_hub_generation, generation.toString(), revision.toString()),
+    stringResource(R.string.fleet_screen_surrender_key, surrenderVersion.toString(), surrenderPin))
 
+@Composable
 internal fun MobileFleetHubWorker.lines() = listOf(node, pin, onion,
-    if (revoked) "Membership revoked" else adoptedGeneration?.let { "Adopted generation $it" } ?: "Adoption unconfirmed")
+    if (revoked) stringResource(R.string.fleet_screen_membership_revoked)
+    else adoptedGeneration?.let { stringResource(R.string.fleet_screen_adopted_generation, it.toString()) }
+        ?: stringResource(R.string.fleet_screen_adoption_unconfirmed))
 
 /** Each exact page must finish drawing before Next or the one-use confirmation. */
 @Composable
@@ -280,7 +303,7 @@ internal fun FleetReviewDialog(
         }
         AlertDialog(onDismissRequest = onDismiss, title = { Text(title) }, text = {
             Column(Modifier.heightIn(max = 440.dp).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (pages.size > 1) Text("Review ${page + 1} of ${pages.size}")
+                if (pages.size > 1) Text(stringResource(R.string.fleet_screen_review_page, (page + 1).toString(), pages.size.toString()))
                 if (privateStatusHub) {
                     DisableSelection {
                         for (line in pages[page]) Text(line, style = MaterialTheme.typography.bodyMedium)
@@ -290,8 +313,8 @@ internal fun FleetReviewDialog(
         }, confirmButton = {
             val last = page == pages.lastIndex
             TextButton(enabled = page in observed && (!last || observed.size == pages.size),
-                onClick = { if (last) onConfirm() else page++ }) { Text(if (last) confirm else "Next") }
-        }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+                onClick = { if (last) onConfirm() else page++ }) { Text(if (last) confirm else stringResource(R.string.fleet_screen_next)) }
+        }, dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
             properties = DialogProperties(
                 securePolicy = if (privateStatusHub) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit,
             ),

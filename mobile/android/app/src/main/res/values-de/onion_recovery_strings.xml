@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="harw_onion_recovery_scan">Wiederherstellungscodes scannen</string>
+    <string name="harw_onion_recovery_scan_title">Wiederherstellungscodes scannen</string>
+    <string name="harw_onion_recovery_scan_hint">Richte die Kamera auf die wechselnden Codes, die dein Betreiber anzeigt. Die Reihenfolge ist egal. Harw prüft die signierte Historie, bevor es eine neue Adresse verwendet.</string>
+    <string name="harw_onion_recovery_scan_progress">%1$s von %2$s Codes</string>
+    <string name="harw_onion_recovery_scan_foreign">Dieser Code gehört nicht zu dieser Wiederherstellung. Bereits gescannte Codes bleiben erhalten, solange die Zählung nicht neu beginnt.</string>
+    <string name="harw_onion_recovery_scan_unavailable">Kein Kamerazugriff. Gehe zurück und verwende stattdessen eine Wiederherstellungsdatei.</string>
+    <string name="harw_onion_recovery_service_fetch">Wiederherstellungsdienst fragen</string>
+    <string name="harw_onion_recovery_service_fetching">Der Wiederherstellungsdienst wird über Tor gefragt …</string>
+    <string name="harw_onion_recovery_service_empty">Beim Wiederherstellungsdienst sind für dieses Handy keine Adresswechsel gespeichert. Die gespeicherte Adresse wurde nicht geändert.</string>
+    <string name="harw_onion_recovery_service_unusable">Der Wiederherstellungsdienst hat nichts geliefert, das Harw für dieses Handy verwenden kann. Die gespeicherte Adresse wurde nicht geändert.</string>
+    <string name="harw_onion_recovery_service_add">Wiederherstellungsdienst hinzufügen</string>
+    <string name="harw_onion_recovery_service_replace">Wiederherstellungsdienst ersetzen</string>
+    <string name="harw_onion_recovery_service_review">Wiederherstellungsdienst prüfen</string>
+    <string name="harw_onion_recovery_service_compare">Vergleiche diese Angaben mit deinem Betreiber über einen zweiten vertrauenswürdigen Kanal. Harw fragt diesen Dienst nur nach signierten Adresswechseln. Er kann nicht selbst eine neue Adresse festlegen.</string>
+    <string name="harw_onion_recovery_service_address">Adresse: %1$s</string>
+    <string name="harw_onion_recovery_service_node">Knoten-ID: %1$s</string>
+    <string name="harw_onion_recovery_service_fingerprint">Schlüsselfingerabdruck: %1$s</string>
+    <string name="harw_onion_recovery_service_previous">Ersetzt den Dienst mit dem Schlüsselfingerabdruck: %1$s</string>
+    <string name="harw_onion_recovery_service_save">Diesen Dienst verwenden</string>
+    <string name="harw_onion_recovery_service_saved">Wiederherstellungsdienst gespeichert.</string>
+    <string name="harw_onion_recovery_service_invalid">Diese Datei beschreibt keinen getrennten Wiederherstellungsdienst für diesen Server. Es wurde nichts geändert.</string>
+    <string name="harw_onion_recovery_service_failed">Die Wiederherstellung wurde nicht abgeschlossen. Die gespeicherte Adresse wurde nicht geändert.</string>
+</resources>

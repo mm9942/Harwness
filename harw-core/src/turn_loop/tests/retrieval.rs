@@ -18,6 +18,8 @@ struct VersionedContext {
     revoke_at_probe: AtomicUsize,
     cancel_at_probe: Mutex<Option<(usize, crate::cancel::CancelToken)>>,
     generation: AtomicUsize,
+    /// Probe numbers at which the source changes to a new generation.
+    change_at_probes: Vec<usize>,
     across_turns: bool,
     block_read: AtomicBool,
     started: tokio::sync::Notify,
@@ -48,6 +50,9 @@ impl ContextProvider for VersionedContext {
         let probes = self.probes.fetch_add(1, Ordering::SeqCst) + 1;
         if probes == self.revoke_at_probe.load(Ordering::SeqCst) {
             self.revoked.store(true, Ordering::SeqCst);
+        }
+        if self.change_at_probes.contains(&probes) {
+            self.generation.fetch_add(1, Ordering::SeqCst);
         }
         {
             let cancel_at_probe = self
@@ -80,7 +85,10 @@ impl ContextProvider for VersionedContext {
             }
             let fragment = request.wants(LABEL).then(|| ContextFragment {
                 label: LABEL.to_owned(),
-                content: BODY.to_owned(),
+                content: format!(
+                    "{BODY} generation={}",
+                    self.generation.load(Ordering::SeqCst)
+                ),
             });
             ContextRead::from_v1(fragment, revision)
         })
@@ -185,13 +193,225 @@ async fn cached_context_revoked_after_assembly_never_reaches_model_or_ledger() -
     run_turn(&mut session, &wire, &store, TurnInput::user("seed cache")).await?;
     source.revoke_at_probe.store(6, Ordering::SeqCst);
 
-    let result = run_turn(&mut session, &wire, &store, TurnInput::user("revoked")).await;
+    // The rebuilt request goes out without the revoked source.
+    let outcome = run_turn(&mut session, &wire, &store, TurnInput::user("revoked")).await?;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    let requests = wire.0.lock().map_err(ctx("read sent requests"))?;
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]
+            .as_deref()
+            .is_none_or(|block| !block.contains(BODY))
+    );
+    assert_eq!(ledger.entries().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_context_is_rebuilt_and_only_the_sent_request_is_recorded() -> TestResult {
+    for changes in [vec![3], vec![3, 6]] {
+        let rebuilds = changes.len();
+        let source = Arc::new(VersionedContext {
+            change_at_probes: changes,
+            ..Default::default()
+        });
+        let mut session = session_with_source(source.clone(), SessionId::new())?;
+        let ledger = Arc::new(MemoryLedger::new());
+        session = session.with_context_ledger(Some(ledger.clone()));
+        let wire = ContextWire::default();
+        let store = crate::state_store::InMemoryStateStore::new();
+
+        let outcome = run_turn(&mut session, &wire, &store, TurnInput::user("changed")).await?;
+        assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+        assert_eq!(source.reads.load(Ordering::SeqCst), rebuilds + 1);
+        // Probes of one build: before the read, after the read, dispatch check.
+        assert_eq!(source.probes.load(Ordering::SeqCst), 3 * (rebuilds + 1));
+        let requests = wire.0.lock().map_err(ctx("read rebuilt request"))?;
+        assert_eq!(requests.len(), 1);
+        let block = requests[0]
+            .as_deref()
+            .ok_or(TestError::Missing("rebuilt data block"))?;
+        assert_eq!(block.matches(BODY).count(), 1);
+        assert!(block.contains(&format!("generation={rebuilds}")), "{block}");
+        let entries = ledger.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, LedgerKind::Offered);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn context_that_keeps_changing_rejects_the_turn_after_two_rebuilds() -> TestResult {
+    let source = Arc::new(VersionedContext {
+        change_at_probes: vec![3, 6, 9],
+        ..Default::default()
+    });
+    let mut session = session_with_source(source.clone(), SessionId::new())?;
+    let ledger = Arc::new(MemoryLedger::new());
+    session = session.with_context_ledger(Some(ledger.clone()));
+    let wire = ContextWire::default();
+    let store = crate::state_store::InMemoryStateStore::new();
+
+    let result = run_turn(&mut session, &wire, &store, TurnInput::user("unstable")).await;
     assert!(
         matches!(result, Err(CoreError::TurnRejected(message)) if message.contains("Context source changed"))
     );
-    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
-    assert_eq!(wire.0.lock().map_err(ctx("read sent requests"))?.len(), 1);
-    assert_eq!(ledger.entries().len(), 1);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 3);
+    assert_eq!(source.probes.load(Ordering::SeqCst), 9);
+    assert!(wire.0.lock().map_err(ctx("read requests"))?.is_empty());
+    assert!(ledger.entries().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_wins_over_context_rebuild_and_final_rejection() -> TestResult {
+    for (changes, cancel_at) in [(vec![3], 3), (vec![3, 6, 9], 9)] {
+        let token = crate::cancel::CancelToken::new();
+        let source = Arc::new(VersionedContext {
+            change_at_probes: changes,
+            cancel_at_probe: Mutex::new(Some((cancel_at, token.clone()))),
+            ..Default::default()
+        });
+        let mut session = session_with_source(source.clone(), SessionId::new())?;
+        let ledger = Arc::new(MemoryLedger::new());
+        session = session.with_context_ledger(Some(ledger.clone()));
+        let wire = ContextWire::default();
+        let store = crate::state_store::InMemoryStateStore::new();
+
+        let control = TurnControl::new().with_cancel(token);
+        let outcome = run_turn(
+            &mut session,
+            &wire,
+            &store,
+            TurnInput::user("cancel while stale").with_control(control),
+        )
+        .await?;
+        assert!(
+            matches!(
+                outcome,
+                TurnOutcome::Cancelled {
+                    reason: crate::cancel::CancelReason::User
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(source.probes.load(Ordering::SeqCst), cancel_at);
+        assert!(wire.0.lock().map_err(ctx("read requests"))?.is_empty());
+        assert!(ledger.entries().is_empty());
+    }
+    Ok(())
+}
+
+/// Truncates its first answer, so the turn needs a second model round.
+#[derive(Default)]
+struct TwoRoundWire(Mutex<Vec<Option<String>>>);
+
+impl ModelProvider for TwoRoundWire {
+    fn respond<'a>(&'a self, request: ModelRequest) -> crate::model::ModelFuture<'a> {
+        let mut requests = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        requests.push(request.data_block);
+        let response = if requests.len() == 1 {
+            truncated_text("part")
+        } else {
+            crate::model::ModelResponse::text("answer")
+        };
+        Box::pin(async move { Ok(response) })
+    }
+}
+
+#[tokio::test]
+async fn context_rebuild_limit_applies_to_each_model_round() -> TestResult {
+    // Two rebuilds in each round: more than the limit for the turn as a whole.
+    let source = Arc::new(VersionedContext {
+        change_at_probes: vec![3, 6, 12, 15],
+        ..Default::default()
+    });
+    let mut session = session_with_source(source.clone(), SessionId::new())?;
+    let wire = TwoRoundWire::default();
+    let store = crate::state_store::InMemoryStateStore::new();
+
+    let outcome = run_turn(&mut session, &wire, &store, TurnInput::user("two rounds")).await?;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert_eq!(source.probes.load(Ordering::SeqCst), 18);
+    let requests = wire.0.lock().map_err(ctx("read round requests"))?;
+    assert_eq!(requests.len(), 2);
+    for (request, generation) in requests.iter().zip([2, 4]) {
+        let block = request
+            .as_deref()
+            .ok_or(TestError::Missing("round data block"))?;
+        assert!(
+            block.contains(&format!("generation={generation}")),
+            "{block}"
+        );
+    }
+    Ok(())
+}
+
+/// Answers turn requests but fails compaction summaries, the only requests
+/// here without a data block.
+#[derive(Default)]
+struct FailingSummaryWire(Mutex<Vec<Option<String>>>);
+
+impl ModelProvider for FailingSummaryWire {
+    fn respond<'a>(&'a self, request: ModelRequest) -> crate::model::ModelFuture<'a> {
+        let summary = request.data_block.is_none();
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request.data_block);
+        Box::pin(async move {
+            if summary {
+                Err(crate::model::ModelError::RequestFailed(
+                    "summary unavailable".to_owned(),
+                ))
+            } else {
+                Ok(crate::model::ModelResponse::text("answer"))
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn context_rebuild_does_not_repeat_an_ineffective_preflight_compaction() -> TestResult {
+    // Probes 1-2 gather, 3-4 gather again after the compaction attempt, 5 is
+    // the dispatch check of the first build.
+    let source = Arc::new(VersionedContext {
+        change_at_probes: vec![5],
+        ..Default::default()
+    });
+    // The history of about 15,000 tokens passes the 90 % limit together with
+    // the reserve, but still fits the window. Compaction therefore stays due
+    // after the failed summary, while the request may be sent.
+    let policy = crate::auto_compact::AutoCompactPolicy::for_context_window(100_000)
+        .with_output_reserve(80_000);
+    let mut session =
+        session_with_source(source.clone(), SessionId::new())?.with_auto_compact(Some(policy));
+    session.history_mut().push_user_text("older question");
+    session
+        .history_mut()
+        .push_assistant_text("x".repeat(45_000), None);
+    let wire = FailingSummaryWire::default();
+    let store = crate::state_store::InMemoryStateStore::new();
+
+    let outcome = run_turn(&mut session, &wire, &store, TurnInput::user("changed")).await?;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    // The rebuild adds one gather and one dispatch check, no second attempt.
+    assert_eq!(source.probes.load(Ordering::SeqCst), 8);
+    let requests = wire.0.lock().map_err(ctx("read compaction requests"))?;
+    assert_eq!(
+        requests.len(),
+        2,
+        "one summary attempt and one turn request"
+    );
+    assert!(requests[0].is_none());
+    let block = requests[1]
+        .as_deref()
+        .ok_or(TestError::Missing("rebuilt data block"))?;
+    assert!(block.contains("generation=1"), "{block}");
     Ok(())
 }
 

@@ -235,6 +235,69 @@ fn explicit_notebook_membership_one_reminder_and_one_inbox_event_after_restart()
     Ok(())
 }
 
+/// The network check stays held back, so this test sends no request.
+#[test]
+fn paused_new_work_holds_back_a_research_check_but_not_a_reminder() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (owner, origin, _, expiry, epoch) = enroll(root.path())?;
+    let call = |tail: &[&str]| invoke(&owner, &origin, tail, b"");
+    invoke(&owner, &origin, &["create", "--id", "trip"], b"owner text")?;
+    let due = Timestamp::now().to_string();
+    let deadline = expiry.to_string();
+    let schedule = [
+        "--note",
+        "trip",
+        "--revision",
+        "1",
+        "--due-at",
+        &due,
+        "--expires-at",
+        &deadline,
+    ];
+    let remind = [&["remind", "--id", "one"][..], &schedule].concat();
+    assert_eq!(confirm(&owner, &origin, &remind)?["state"], "scheduled");
+    let source = [
+        "--url",
+        "https://docs.rs/example/",
+        "--term",
+        "version",
+        "--every-seconds",
+        "300",
+        "--max-runs",
+        "2",
+    ];
+    let research = [&["research", "--id", "check"][..], &schedule, &source].concat();
+    assert_eq!(confirm(&owner, &origin, &research)?["state"], "scheduled");
+
+    pause_work(&origin, true)?;
+    let current = instance(&owner.record, epoch);
+    for _ in 0..2 {
+        owner.authhub.block_on(tick(
+            &owner.home,
+            &owner.remote,
+            std::slice::from_ref(&current),
+        ))?;
+    }
+    let reminder = call(&["history", "--id", "one"])?;
+    assert_eq!(reminder["status"], "finished");
+    let runs = reminder["runs"].as_array().ok_or("missing receipt")?;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["inbox"], "published");
+    let rows = call(&["scheduled"])?;
+    let check = rows["schedules"]
+        .as_array()
+        .ok_or("missing schedules")?
+        .iter()
+        .find(|row| row["id"] == "check")
+        .ok_or("missing check")?;
+    assert_eq!(check["status"], "scheduled");
+    assert_eq!(check["reserved"], Value::Null);
+    assert_eq!(check["runs"], 0);
+    let jobs = JobStore::new(&origin.instance_dir().join("notebook-runtime"));
+    assert_eq!(jobs.list(&JobListQuery::default())?.jobs.len(), 1);
+    Ok(())
+}
+
 #[test]
 fn a_reminder_series_needs_one_review_ends_with_the_grant_and_cannot_be_revived() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -338,5 +401,157 @@ fn a_reminder_series_needs_one_review_ends_with_the_grant_and_cannot_be_revived(
     assert_eq!(rows[2]["status"], "cancelled");
     assert_eq!(call(&single)?["state"], "cancelled");
     assert!(call(&["cancel-series", "--id", "water"]).is_err());
+    Ok(())
+}
+
+/// Two daily occurrences of which only the first is due. The second one is
+/// still covered by the one hour grant of the fixture.
+struct Daily {
+    first: Timestamp,
+    second: Timestamp,
+    start: String,
+    wall_time: String,
+    end: String,
+}
+
+fn utc_time(at: Timestamp) -> TestResult<String> {
+    Ok(at.in_tz("UTC")?.strftime("%H:%M").to_string())
+}
+
+fn daily() -> TestResult<Daily> {
+    let now = Timestamp::now();
+    let minutes = now.as_second().saturating_add(1800).div_euclid(60);
+    let second = Timestamp::from_second(minutes * 60)?;
+    let first = second.checked_sub(SignedDuration::from_secs(86400))?;
+    Ok(Daily {
+        first,
+        second,
+        start: first.to_string(),
+        wall_time: utc_time(second)?,
+        end: now
+            .checked_add(SignedDuration::from_secs(2700))?
+            .to_string(),
+    })
+}
+
+#[test]
+fn one_recurring_reminder_runs_once_and_waits_for_its_next_occurrence() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (owner, origin, _, _, epoch) = enroll(root.path())?;
+    let call = |tail: &[&str]| invoke(&owner, &origin, tail, b"");
+    invoke(&owner, &origin, &["create", "--id", "trip"], b"owner text")?;
+    let plan = daily()?;
+    let command = |count| {
+        [
+            "remind",
+            "--id",
+            "water",
+            "--note",
+            "trip",
+            "--revision",
+            "1",
+            "--due-at",
+            &plan.start,
+            "--expires-at",
+            &plan.end,
+            "--every",
+            "daily",
+            "--at",
+            &plan.wall_time,
+            "--count",
+            count,
+        ]
+    };
+    let reviewed = command("2");
+    let preview = call(&reviewed)?;
+    assert_eq!(preview["recurrence"]["planned_runs"], 2);
+    assert_eq!(preview["recurrence"]["first_due"], plan.start);
+    assert_eq!(preview["approved_message"], "owner text");
+    assert_eq!(call(&["scheduled"])?["schedules"], json!([]));
+    let token = preview["confirmation"].as_str().ok_or("missing review")?;
+    let commit = [reviewed.as_slice(), &["--confirm", token]].concat();
+    let scheduled = call(&commit)?;
+    assert_eq!(scheduled["state"], "scheduled");
+    assert_eq!(scheduled["next_due"], plan.start);
+    assert_eq!(call(&commit)?["replay"], true);
+    assert!(call(&command("3")).is_err());
+
+    let current = instance(&owner.record, epoch);
+    for _ in 0..2 {
+        owner.authhub.block_on(tick(
+            &owner.home,
+            &owner.remote,
+            std::slice::from_ref(&current),
+        ))?;
+    }
+    let entry = call(&["history", "--id", "water"])?;
+    assert_eq!(entry["status"], "scheduled");
+    assert_eq!(entry["next_due"], plan.second.to_string());
+    assert_eq!(entry["anchor"], plan.second.to_string());
+    let runs = entry["runs"].as_array().ok_or("missing receipt")?;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["inbox"], "published");
+    assert_eq!(runs[0]["occurrence"]["anchor"], plan.first.to_string());
+    assert_eq!(runs[0]["occurrence"]["skipped"], 0);
+    let jobs = JobStore::new(&origin.instance_dir().join("notebook-runtime"));
+    assert_eq!(jobs.list(&JobListQuery::default())?.jobs.len(), 1);
+    // A repeated command neither resets the series nor its used run.
+    assert_eq!(
+        call(&commit)?["next_due"].as_str(),
+        Some(plan.second.to_string().as_str())
+    );
+    Ok(())
+}
+
+/// Preview only, so this test sends no request.
+#[test]
+fn a_calendar_check_shows_its_spread_and_quiet_hours_before_the_review() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (owner, origin, _, _, _) = enroll(root.path())?;
+    let call = |tail: &[&str]| invoke(&owner, &origin, tail, b"");
+    invoke(&owner, &origin, &["create", "--id", "trip"], b"owner text")?;
+    let plan = daily()?;
+    // Far from the expiry, independent of the time of day.
+    let from = utc_time(plan.second.checked_add(SignedDuration::from_hours(6))?)?;
+    let until = utc_time(plan.second.checked_add(SignedDuration::from_hours(7))?)?;
+    let preview = call(&[
+        "research",
+        "--id",
+        "check",
+        "--note",
+        "trip",
+        "--revision",
+        "1",
+        "--due-at",
+        &plan.start,
+        "--expires-at",
+        &plan.end,
+        "--url",
+        "https://docs.rs/example/",
+        "--term",
+        "version",
+        "--every",
+        "daily",
+        "--at",
+        &plan.wall_time,
+        "--count",
+        "2",
+        "--notify-changes",
+        "--quiet-from",
+        &from,
+        "--quiet-until",
+        &until,
+    ])?;
+    assert_eq!(preview["state"], "preview");
+    assert_eq!(preview["plan"]["action"]["interval_seconds"], 0);
+    assert_eq!(preview["plan"]["action"]["max_runs"], 2);
+    assert_eq!(preview["plan"]["recurrence"]["jitter_seconds"], 300);
+    assert_eq!(
+        preview["plan"]["quiet_hours"],
+        json!({"from": format!("{from}:00"), "until": format!("{until}:00")})
+    );
+    assert_eq!(preview["notices_in_quiet_hours"], "held_until_the_end");
+    assert_eq!(preview["recurrence"]["planned_runs"], 2);
+    assert_eq!(call(&["scheduled"])?["schedules"], json!([]));
     Ok(())
 }

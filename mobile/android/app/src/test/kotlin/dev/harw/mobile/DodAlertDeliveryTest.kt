@@ -8,7 +8,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.harw_mobile_ffi.MobileDodCursor
 import uniffi.harw_mobile_ffi.MobileDodDispatchEvent
+import uniffi.harw_mobile_ffi.MobileDodFeedPage
+import uniffi.harw_mobile_ffi.MobileDodFeedRequest
 import uniffi.harw_mobile_ffi.MobileDodFinding
 import uniffi.harw_mobile_ffi.MobileDodInbox
 import uniffi.harw_mobile_ffi.MobileDodJournal
@@ -222,5 +225,53 @@ class DodAlertDeliveryTest {
         ), null).isEmpty())
         val hidden = medium.copy(scopeObfuscated = true)
         assertEquals(hidden, dodPriorityBatches(listOf(hidden), null).single().finding)
+    }
+
+    @Test
+    fun onlyPlainMediumRowsOfAnAcceptedPageAreGrouped() {
+        val medium = critical.copy(id = "three", severity = "medium", sequence = 3uL)
+        val newer = medium.copy(id = "four", sequence = 4uL)
+        val after = MobileDodCursor("producer", 0uL)
+        val next = MobileDodCursor("producer", 4uL)
+        val page = MobileDodFeedPage(false, false, next, listOf(
+            critical, high, medium, medium.copy(scopeObfuscated = true), medium.copy(severity = "low"),
+            medium.copy(instance = null), medium.copy(sequence = null), newer,
+        ))
+        val request = MobileDodFeedRequest(after)
+        assertEquals(listOf(medium, newer), dodMediumFindings(page, request, next))
+        assertEquals(listOf(medium, newer), dodMediumFindings(page, MobileDodFeedRequest(null), next))
+        assertTrue(dodMediumFindings(null, request, next).isEmpty())
+        assertTrue(dodMediumFindings(page, null, next).isEmpty())
+        assertTrue(dodMediumFindings(page, request, after).isEmpty())
+        assertTrue(dodMediumFindings(page, request, null).isEmpty())
+        assertTrue(dodMediumFindings(page.copy(gap = true), request, next).isEmpty())
+        assertTrue(dodMediumFindings(page.copy(next = after), request, after).isEmpty())
+    }
+
+    @Test
+    fun theGroupedCountGrowsOnlyWhileItsNotificationIsShown() {
+        assertEquals(3, dodGroupedTotal(0, 3, false))
+        assertEquals(5, dodGroupedTotal(3, 2, true))
+        assertEquals(2, dodGroupedTotal(5, 2, false))
+        assertEquals(Int.MAX_VALUE, dodGroupedTotal(Int.MAX_VALUE, 2, true))
+    }
+
+    @Test
+    fun mediumUpdatesShareOneSlotAndNeverQuietAPriorityAlert() {
+        repeat(5) { assertTrue(submit("medium", it * 1_000L, DodNotificationKind.Medium)) }
+        assertEquals(setOf(DodNotificationKind.Medium.id), handoffs.map { it.first }.toSet())
+        assertTrue(submit("a", 5_000L))
+        assertEquals(DodNotificationKind.High.id to false, handoffs.last())
+    }
+
+    @Test
+    fun mediumRowsLeaveTheFullHistoryBeforeAnyOtherAlert() {
+        val visit = UUID.randomUUID()
+        assertTrue(submit("a", 0L, visit = visit))
+        for (poll in 1L..40L) assertTrue(submit("medium", poll * 15_000L, DodNotificationKind.Medium))
+        assertEquals(32, rows().size)
+        assertEquals(DodNotificationKind.High, rows().last().kind)
+        delivery.opened(scope, visit, true, 700L)
+        assertEquals(700L, rows().last().openedAtUnix)
     }
 }

@@ -83,7 +83,8 @@ fn typed_personal_entry_rejects_text_secrets_and_implicit_changes() -> TestResul
         )
     };
     assert!(grant(&["--expires-at", "2030-01-01T10:00:00Z"]).is_ok());
-    assert!(grant(&["--until-revoked", "--read-conversation", "--send-messages"]).is_err());
+    assert!(grant(&["--until-revoked", "--read-conversation", "--send-messages"]).is_ok());
+    assert!(grant(&["--until-revoked", "--expires-at", "2030-01-01T10:00:00Z"]).is_err());
     Ok(())
 }
 

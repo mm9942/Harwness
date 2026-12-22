@@ -10,7 +10,7 @@
     <string name="uia_cap_activity">Arbeitsstatus prüfen</string>
     <string name="uia_cap_delegate">Freigegebene Arbeit delegieren</string>
     <string name="uia_cap_persona">Persona-Revision lesen</string>
-    <string name="uia_cap_lifecycle">UIA pausieren oder fortsetzen</string>
+    <string name="uia_cap_lifecycle">UIA oder seine neue Arbeit pausieren oder fortsetzen</string>
     <string name="uia_management_title">Pausieren oder fortsetzen</string>
     <string name="uia_management_unconfirmed">Änderung unbestätigt. Öffne diesen UIA erneut und prüfe vor dem Fortfahren seinen Zustand.</string>
     <string name="uia_management_unavailable">Der aktuelle Zugriff konnte nicht geprüft werden.</string>
@@ -24,4 +24,14 @@
     <string name="uia_review_resume">Dieser UIA ist pausiert. Am Koordinator für alle Geräte fortsetzen? Frühere Nachrichten werden nicht erneut gesendet.</string>
     <string name="uia_pause">UIA pausieren</string>
     <string name="uia_resume">UIA fortsetzen</string>
+    <string name="uia_work_title">Neue Arbeit</string>
+    <string name="uia_work_revision">Revision des Arbeitszustands %1$s</string>
+    <string name="uia_work_unreported">Der Koordinator hat nicht gemeldet, ob neue Arbeit pausiert ist. Hier lässt sich das nicht ändern.</string>
+    <string name="uia_review_work_pause">Neue Arbeit ist aktiv, nicht pausiert. Am Koordinator für alle Geräte pausieren? Neue Aufträge werden dann nicht angenommen. Unterhaltung und laufende Aufträge bleiben unverändert.</string>
+    <string name="uia_review_work_resume">Neue Arbeit ist pausiert. Am Koordinator für alle Geräte wieder zulassen? Abgelehnte Aufträge werden nicht nachträglich gestartet.</string>
+    <string name="uia_work_pause">Neue Arbeit pausieren</string>
+    <string name="uia_work_resume">Neue Arbeit zulassen</string>
+    <string name="uia_work_paused_confirmed">Neue Arbeit ist pausiert. Öffne den UIA erneut, um den neuen Zustand zu prüfen.</string>
+    <string name="uia_work_resumed_confirmed">Neue Arbeit ist wieder zugelassen. Öffne den UIA erneut, um den neuen Zustand zu prüfen.</string>
+    <string name="uia_grant_permanent">Diese Freigabe hat kein Enddatum. Sie gilt, bis du sie widerrufst.</string>
 </resources>

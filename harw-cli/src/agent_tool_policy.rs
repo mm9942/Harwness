@@ -290,10 +290,7 @@ fn issue(remote: &Path, row: AgentRow, proof: &[u8; 32]) -> Result<PathBuf, Stri
         .scan_bounded(1024 * 1024)
         .map_err(|_| "human device registry unavailable")?;
     if !devices.rejected.is_empty()
-        || devices
-            .records
-            .iter()
-            .any(|device| device.node_id == row.node)
+        || devices.known().any(|device| device.node_id == row.node)
         || human_keys.contains_key(row.node.as_str())
         || human_keys.values().any(|human| human == &key)
         || policy.agents.iter().any(|agent| {

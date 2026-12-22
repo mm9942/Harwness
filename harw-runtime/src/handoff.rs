@@ -19,9 +19,16 @@
 //! - [`HandoffWriter`] — Kompaktierungs-Observer, schreibt atomar.
 //! - [`HandoffContextProvider`] — Kontext-Anbieter, liest die Übergabe zurück.
 //!
+//! # Isolierte Projekte
+//! Über `for_context` gebaut, liegt die Datei im Projekt-Home des aufgelösten
+//! Kontexts, bei einem isolierten Projekt also in seinem Teil. Der Kontext wird
+//! vor jedem Schreiben und Lesen erneut geprüft; gilt er nicht mehr, geschieht
+//! nichts.
+//!
 //! # Nebenläufigkeit
 //! Beide Typen sind `Send + Sync` (sie halten nur ein geklontes
-//! [`harw_home::project::ProjectHome`], keine innere Veränderlichkeit).
+//! [`harw_home::project::ProjectHome`] und höchstens den geteilten Kontext,
+//! keine innere Veränderlichkeit).
 //! [`HandoffWriter::on_compacted`] schreibt synchron; ein Fehler dabei wird
 //! ausschließlich mit `tracing::warn!` gemeldet, nie propagiert — eine
 //! misslungene Übergabe darf eine laufende Kompaktierung nicht scheitern
@@ -49,10 +56,14 @@
 //! ```
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use harw_extension_api::contributors::{ContextOutput, ContextProvider, ExtFuture};
 use harw_extension_api::types::{ContextFragment, TurnInputContext};
+use harw_home::ResolvedHomeContext;
 use harw_home::project::ProjectHome;
+
+use crate::project_memory::{loggable, may_write, recheck};
 
 /// Obergrenze der serialisierten `handoff.json` in Bytes.
 ///
@@ -112,13 +123,27 @@ pub fn read_handoff(project_home: &ProjectHome) -> Option<SessionHandoff> {
 /// [`ProjectHome::state_dir`] schreibt.
 pub struct HandoffWriter {
     project_home: ProjectHome,
+    /// Vor dem Schreiben erneut geprüft; `None` bei [`Self::new`].
+    context: Option<Arc<ResolvedHomeContext>>,
 }
 
 impl HandoffWriter {
     /// Baut einen Writer für das gegebene Projekt-Home.
     #[must_use]
     pub fn new(project_home: ProjectHome) -> Self {
-        Self { project_home }
+        Self {
+            project_home,
+            context: None,
+        }
+    }
+
+    /// Baut einen Writer für den aufgelösten Gedächtniskontext der Sitzung.
+    #[must_use]
+    pub fn for_context(context: Arc<ResolvedHomeContext>) -> Self {
+        Self {
+            project_home: context.project_home.clone(),
+            context: Some(context),
+        }
     }
 }
 
@@ -146,6 +171,10 @@ impl harw_core::compaction::CompactionObserver for HandoffWriter {
         if outcome.no_op {
             return;
         }
+        let context = self.context.as_deref();
+        if !may_write(context, "handoff") {
+            return;
+        }
         let handoff = SessionHandoff {
             session_id: session_id.to_string(),
             written_at: jiff::Timestamp::now().to_string(),
@@ -159,8 +188,8 @@ impl harw_core::compaction::CompactionObserver for HandoffWriter {
         let state_dir = self.project_home.state_dir();
         if let Err(error) = std::fs::create_dir_all(&state_dir) {
             tracing::warn!(
-                error = %error,
-                path = %state_dir.display(),
+                error = %loggable(context, &error),
+                path = %loggable(context, &state_dir.display()),
                 "handoff: Zustandsverzeichnis konnte nicht angelegt werden"
             );
             return;
@@ -171,8 +200,8 @@ impl harw_core::compaction::CompactionObserver for HandoffWriter {
             harw_fsutil::write_atomic(&path, &bytes, harw_fsutil::AtomicWriteOptions::private())
         {
             tracing::warn!(
-                error = %error,
-                path = %path.display(),
+                error = %loggable(context, &error),
+                path = %loggable(context, &path.display()),
                 "handoff: Übergabe konnte nicht geschrieben werden"
             );
         }
@@ -212,13 +241,27 @@ fn cap_to_max_bytes(mut handoff: SessionHandoff) -> Vec<u8> {
 /// Projekts als Kontext-Fragment einspeist.
 pub struct HandoffContextProvider {
     project_home: ProjectHome,
+    /// Vor dem Lesen erneut geprüft; `None` bei [`Self::new`].
+    context: Option<Arc<ResolvedHomeContext>>,
 }
 
 impl HandoffContextProvider {
     /// Baut einen Provider für das gegebene Projekt-Home.
     #[must_use]
     pub fn new(project_home: ProjectHome) -> Self {
-        Self { project_home }
+        Self {
+            project_home,
+            context: None,
+        }
+    }
+
+    /// Baut einen Provider für den aufgelösten Gedächtniskontext der Sitzung.
+    #[must_use]
+    pub fn for_context(context: Arc<ResolvedHomeContext>) -> Self {
+        Self {
+            project_home: context.project_home.clone(),
+            context: Some(context),
+        }
     }
 }
 
@@ -238,6 +281,14 @@ impl ContextProvider for HandoffContextProvider {
     /// einer Liste offener Punkte ([`SessionHandoff::open_items`]).
     fn contribute<'a>(&'a self, _ctx: &'a TurnInputContext) -> ExtFuture<'a, Vec<ContextFragment>> {
         Box::pin(async move {
+            if self
+                .context
+                .as_deref()
+                .is_some_and(|context| recheck(context).is_err())
+            {
+                tracing::warn!("handoff: Projekt-Gedächtnis gilt nicht mehr, keine Übergabe");
+                return Vec::new();
+            }
             let Some(handoff) = read_handoff(&self.project_home) else {
                 return Vec::new();
             };
@@ -270,6 +321,7 @@ impl ContextProvider for HandoffContextProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_memory::fixture::{Reads, World};
     use crate::test_support::{TestError, TestResult, ctx};
     use harw_core::auto_compact::CompactDecision;
     use harw_core::compaction::{CompactionObserver, CompactionOutcome};
@@ -402,5 +454,50 @@ mod tests {
         assert!(fragments[0].content.contains("Kurzfassung"));
 
         cleanup(&home)
+    }
+
+    #[test]
+    fn a_context_keeps_the_handoff_in_its_write_root_until_it_changes() -> TestResult {
+        let world = World::new()?;
+        let plain = world.open(&world.folder("plain")?)?;
+        let (record, isolated) = world.isolated("garden", Reads::default())?;
+        let session = harw_types::SessionId::from_str("session-c");
+        let compacted = |summary: &str| CompactionOutcome {
+            summary_text: Some(summary.to_owned()),
+            ..CompactionOutcome::default()
+        };
+        let input = TurnInputContext::default();
+
+        for context in [&plain, &isolated] {
+            let writer = HandoffWriter::for_context(Arc::clone(context));
+            writer.on_compacted(&session, &compacted("Kurzfassung"));
+            let root = context
+                .memory
+                .write_root()
+                .ok_or(TestError::Missing("write root"))?;
+            assert!(root.join("state/handoff.json").is_file());
+
+            let bound = HandoffContextProvider::for_context(Arc::clone(context));
+            let direct = HandoffContextProvider::new(context.project_home.clone());
+            let contents = |provider: &HandoffContextProvider| -> Vec<String> {
+                block_on(provider.contribute(&input))
+                    .into_iter()
+                    .map(|fragment| fragment.content)
+                    .collect()
+            };
+            assert_eq!(contents(&bound).len(), 1);
+            assert_eq!(contents(&bound), contents(&direct));
+        }
+        let folder = isolated.memory.project_root();
+        assert!(!folder.join(".harw/state/handoff.json").exists());
+
+        world.delete(&record)?;
+        let writer = HandoffWriter::for_context(Arc::clone(&isolated));
+        writer.on_compacted(&session, &compacted("Danach"));
+        let kept = read_handoff(&isolated.project_home).ok_or(TestError::Missing("handoff"))?;
+        assert_eq!(kept.summary.as_deref(), Some("Kurzfassung"));
+        let provider = HandoffContextProvider::for_context(isolated);
+        assert!(block_on(provider.contribute(&input)).is_empty());
+        Ok(())
     }
 }

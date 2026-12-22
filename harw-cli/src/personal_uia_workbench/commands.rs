@@ -7,14 +7,17 @@ use std::{
 };
 
 use clap::{Args, Subcommand};
-use harw_knowledge::workbench::{
-    MAX_NOTE_BYTES,
-    assistant::{Author, NoteChange, NoteContent, valid_id, valid_text},
+use harw_knowledge::{
+    error::KnowledgeError,
+    workbench::{
+        MAX_NOTE_BYTES,
+        assistant::{Author, NoteChange, NoteContent, NoteReceipt, valid_id, valid_text},
+    },
 };
 use harw_memory::facts::redact;
 use harw_ops::workbench::agenda::{
-    Action, Binding, Control, Entry, MAX_ACTIVE, MAX_WEB_BYTES, MAX_WEB_PER_DAY, Notification,
-    Observation, Plan, Status, WEB_TIMEOUT_SECS,
+    Action, Binding, Control, Entry, LinkChoice, MAX_ACTIVE, MAX_WEB_BYTES, MAX_WEB_PER_DAY,
+    Notification, Observation, Plan, Status, WEB_TIMEOUT_SECS,
 };
 use harw_protocol::uia::{AssistantOwnerWorkReference, MAX_ASSISTANT_SUBMIT_TEXT_BYTES};
 use harw_session_host::{
@@ -32,9 +35,13 @@ use crate::{
 };
 
 use super::{
-    Owner, Session, denied, digest, jobs, research, scheduler, store::MAX_DEVICES, unavailable,
-    with_owner,
+    Owner, Session, denied, digest, jobs, research, scheduler,
+    store::{MAX_DEVICES, State},
+    unavailable, with_owner,
 };
+
+mod recurrence;
+use recurrence::{Calendar, DEFAULT_JITTER_SECS, Quiet, Repeat, planned_runs};
 
 #[derive(Args, Debug)]
 pub struct NotebookArgs {
@@ -67,6 +74,37 @@ struct Exact {
     revision: u64,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, PartialEq, Eq, Debug)]
+enum Linked {
+    /// Beendet alle noch laufenden Termine dieser Notiz.
+    Cancel,
+    /// Behält sie mit dem geprüften Text bis zu ihrem Ende, auch wenn die Notiz gelöscht wird.
+    Detach,
+}
+
+impl From<Linked> for LinkChoice {
+    fn from(value: Linked) -> Self {
+        match value {
+            Linked::Cancel => Self::Cancel,
+            Linked::Detach => Self::Detach,
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+struct Links {
+    /// Entscheidung für verknüpfte Termine. Ohne sie wird eine Notiz mit laufenden Terminen nicht
+    /// geändert und die Termine werden aufgelistet.
+    #[arg(long, value_enum)]
+    linked: Option<Linked>,
+}
+
+impl Links {
+    fn choice(self) -> Option<LinkChoice> {
+        self.linked.map(LinkChoice::from)
+    }
+}
+
 #[derive(Args, Debug)]
 struct Schedule {
     /// Eindeutige Termin-ID. Wiederholung desselben Auftrags legt keinen zweiten Termin an.
@@ -77,12 +115,13 @@ struct Schedule {
     note: String,
     #[arg(long)]
     revision: u64,
-    /// Absoluter Zeitpunkt mit UTC-Offset (RFC 3339).
+    /// Absoluter Zeitpunkt mit UTC-Offset (RFC 3339). Mit --every der früheste Beginn: Der erste
+    /// Lauf ist der erste passende Termin ab diesem Zeitpunkt.
     #[arg(long)]
     due_at: String,
-    /// IANA-Zeitzone für die Anzeige. Prüfungen wiederholen sich in festem Sekundenabstand,
-    /// eine Erinnerungsserie behält die lokale Uhrzeit.
-    #[arg(long, default_value = "UTC")]
+    /// IANA-Zeitzone für die Anzeige. Eine Kalenderregel mit --every und eine Erinnerungsserie
+    /// behalten darin die lokale Uhrzeit, --every-seconds bleibt ein fester Sekundenabstand.
+    #[arg(long, visible_alias = "timezone", default_value = "UTC")]
     time_zone: String,
     /// Ausschließliche Freigabegrenze (RFC 3339), spätestens zum Ende der Gerätefreigabe.
     #[arg(long)]
@@ -134,6 +173,8 @@ enum Command {
         edit: Edit,
         #[arg(long)]
         revision: u64,
+        #[command(flatten)]
+        links: Links,
     },
     /// Zeigt aktuelle Notizen, angeheftete zuerst. Keine archivierten Notizen ohne --archived.
     List {
@@ -157,6 +198,8 @@ enum Command {
         item: usize,
         #[arg(long)]
         undo: bool,
+        #[command(flatten)]
+        links: Links,
     },
     /// Heftet die Notiz an oder löst sie mit --undo.
     Pin {
@@ -164,22 +207,43 @@ enum Command {
         exact: Exact,
         #[arg(long)]
         undo: bool,
+        #[command(flatten)]
+        links: Links,
     },
-    /// Archiviert die Notiz oder öffnet sie mit --undo. Alte Termine bleiben gesperrt.
+    /// Archiviert die Notiz oder öffnet sie mit --undo. Beendete Termine bleiben gesperrt.
     Archive {
         #[command(flatten)]
         exact: Exact,
         #[arg(long)]
         undo: bool,
+        #[command(flatten)]
+        links: Links,
     },
-    /// Löscht alle Textrevisionen und sperrt verknüpfte Termine. Frühere Inbox-Kopien separat zurückziehen.
-    Delete(Exact),
-    /// Prüft oder bestätigt eine einmalige Erinnerung mit dem Text der angegebenen Notiz.
-    Remind(Schedule),
+    /// Löscht alle Textrevisionen. Frühere Inbox-Kopien separat zurückziehen.
+    ///
+    /// Laufende Termine der Notiz benötigen --linked. Mit detach behält ein Termin den geprüften
+    /// Text bis zu seinem Ende.
+    Delete {
+        #[command(flatten)]
+        exact: Exact,
+        #[command(flatten)]
+        links: Links,
+    },
+    /// Prüft oder bestätigt eine Erinnerung mit dem Text der angegebenen Notiz.
+    ///
+    /// Einmalig zum Zeitpunkt --due-at oder mit --every als ein fortlaufender Termin zur gleichen
+    /// Ortszeit. Verpasste Termine werden zu einer Erinnerung zusammengefasst.
+    Remind {
+        #[command(flatten)]
+        schedule: Schedule,
+        #[command(flatten)]
+        repeat: Repeat,
+    },
     /// Prüft oder bestätigt eine begrenzte Erinnerungsserie zur gleichen Ortszeit.
     ///
     /// --due-at ist der erste Termin, --expires-at das ausschließliche Ende des letzten.
-    /// Ein verpasster Termin verfällt, sobald der nächste fällig ist.
+    /// Ein verpasster Termin verfällt, sobald der nächste fällig ist. Ein einziger fortlaufender
+    /// Termin mit Kalenderregel entsteht mit remind --every.
     RemindSeries {
         #[command(flatten)]
         schedule: Schedule,
@@ -222,6 +286,8 @@ enum Command {
         max_runs: u16,
         #[arg(long)]
         notify_changes: bool,
+        #[command(flatten)]
+        quiet: Quiet,
     },
     /// Prüft eine öffentliche HTTPS-Quelle einmal aus einem bestätigten Gespräch oder wiederholt.
     Research {
@@ -229,7 +295,12 @@ enum Command {
         schedule: Schedule,
         /// Gesprächsbeleg aus send --export für genau einen Abruf. Bei Vorschau und Bestätigung die
         /// unveränderte eigene Nachricht über stdin übergeben. Sie bleibt lokal.
-        #[arg(long, conflicts_with_all = ["every_seconds", "max_runs", "notify_changes"])]
+        // clap skips `requires` for an argument that conflicts with a present one. Every option of
+        // the other forms is therefore named here, otherwise it would be dropped silently.
+        #[arg(long, conflicts_with_all = [
+            "every", "at", "until", "count", "jitter_seconds", "quiet_from", "quiet_until",
+            "no_quiet_hours", "every_seconds", "max_runs", "notify_changes",
+        ])]
         source: Option<PathBuf>,
         /// Öffentliche HTTPS-URL ohne Zugangsdaten, Query, Fragment oder Weiterleitung.
         #[arg(long)]
@@ -237,13 +308,29 @@ enum Command {
         /// Lokaler Suchbegriff, der nie an die Quelle übertragen wird.
         #[arg(long)]
         term: String,
-        #[arg(long, required_unless_present = "source")]
+        /// Fester Abstand in Sekunden. Für feste Ortszeiten stattdessen --every verwenden.
+        #[arg(
+            long,
+            required_unless_present_any = ["source", "every"],
+            conflicts_with_all = ["every", "at", "until", "count", "jitter_seconds", "no_quiet_hours"]
+        )]
         every_seconds: Option<u32>,
-        #[arg(long, required_unless_present = "source")]
+        /// Anzahl der Prüfungen mit festem Abstand. Mit --every gilt --count oder --until.
+        #[arg(long, required_unless_present_any = ["source", "every"], conflicts_with = "every")]
         max_runs: Option<u16>,
         /// Nur bei geänderten, neu gefundenen oder weggefallenen Treffern benachrichtigen.
         #[arg(long)]
         notify_changes: bool,
+        #[command(flatten)]
+        repeat: Repeat,
+        /// Obergrenze der Streuung einer Prüfung mit --every in Sekunden (ohne Angabe 300).
+        #[arg(long, requires = "every")]
+        jitter_seconds: Option<u32>,
+        #[command(flatten)]
+        quiet: Quiet,
+        /// Änderungsmeldungen mit --every sofort zustellen statt außerhalb von 22:00 bis 08:00 Uhr.
+        #[arg(long, requires_all = ["every", "notify_changes"], conflicts_with = "quiet_from")]
+        no_quiet_hours: bool,
     },
     /// Zeigt Termine, letzte Ergebnisse und die nächste Fälligkeit dieses Gerätes.
     Scheduled,
@@ -478,8 +565,13 @@ fn dispatch(
                 author: Author::Owner,
                 content: input.ok_or_else(unavailable)?,
             },
+            None,
         ),
-        Command::Edit { edit, revision } => mutate(
+        Command::Edit {
+            edit,
+            revision,
+            links,
+        } => mutate(
             owner,
             session,
             &edit.id,
@@ -487,6 +579,7 @@ fn dispatch(
             NoteChange::Replace {
                 content: input.ok_or_else(unavailable)?,
             },
+            links.choice(),
         ),
         Command::List { search, archived } => {
             if search
@@ -513,7 +606,8 @@ fn dispatch(
             let key = id(&name)?;
             let note = session.state.notes.get(&key).ok_or(HostError::NotFound)?;
             let linked = session.state.agenda.entries.iter().filter(|row| row.plan.source.id == key)
-                .map(|row| json!({"id": row.plan.id, "status": row.status,
+                .map(|row| json!({"id": row.plan.id, "status": row.status, "kind": kind(&row.plan.action),
+                    "next_due": row.next_due, "detached": row.detached.as_ref().map(|kept| kept.at),
                     "source_revision": row.plan.source.revision, "this_device": row.binding == binding}))
                 .collect::<Vec<_>>();
             Ok(json!({
@@ -521,7 +615,12 @@ fn dispatch(
                 "history": history.then_some(&note.history), "schedules": linked,
             }))
         }
-        Command::Check { exact, item, undo } => {
+        Command::Check {
+            exact,
+            item,
+            undo,
+            links,
+        } => {
             let index = item
                 .checked_sub(1)
                 .ok_or_else(|| denied("Listennummern beginnen bei 1."))?;
@@ -531,30 +630,44 @@ fn dispatch(
                 &exact.id,
                 exact.revision,
                 NoteChange::Check { index, done: !undo },
+                links.choice(),
             )
         }
-        Command::Pin { exact, undo } => mutate(
+        Command::Pin { exact, undo, links } => mutate(
             owner,
             session,
             &exact.id,
             exact.revision,
             NoteChange::Pin { pinned: !undo },
+            links.choice(),
         ),
-        Command::Archive { exact, undo } => mutate(
+        Command::Archive { exact, undo, links } => mutate(
             owner,
             session,
             &exact.id,
             exact.revision,
             NoteChange::Archive { archived: !undo },
+            links.choice(),
         ),
-        Command::Delete(exact) => mutate(
+        Command::Delete { exact, links } => mutate(
             owner,
             session,
             &exact.id,
             exact.revision,
             NoteChange::Delete,
+            links.choice(),
         ),
-        Command::Remind(input) => schedule(owner, session, binding, input, Action::Reminder),
+        Command::Remind {
+            schedule: input,
+            repeat,
+        } => {
+            // The Owner chose the exact time: no delay and no quiet hours.
+            let calendar = Calendar {
+                recurrence: repeat.recurrence(&input.time_zone, 0)?,
+                quiet_hours: None,
+            };
+            schedule(owner, session, binding, input, Action::Reminder, calendar)
+        }
         Command::RemindSeries {
             schedule: input,
             every_days,
@@ -580,7 +693,7 @@ fn dispatch(
                 owner.dir,
                 owner.record,
                 &snapshot,
-                || schedule(owner, session, binding, input, action),
+                || schedule(owner, session, binding, input, action, Calendar::default()),
             )
         }
         Command::SetupHealth {
@@ -589,6 +702,7 @@ fn dispatch(
             every_seconds,
             max_runs,
             notify_changes,
+            quiet,
         } => {
             let receipt = source_receipt
                 .parse::<ContentDigest>()
@@ -609,6 +723,10 @@ fn dispatch(
             }
             crate::setup_cmd::scheduled_health(owner.home, owner.target.profile_name(), receipt)
                 .map_err(|_| denied("Lokaler Einrichtungsbeleg nicht verfügbar."))?;
+            let calendar = Calendar {
+                recurrence: None,
+                quiet_hours: quiet.hours(false)?,
+            };
             schedule(
                 owner,
                 session,
@@ -620,6 +738,7 @@ fn dispatch(
                     max_runs,
                     notify_changes,
                 },
+                calendar,
             )
         }
         Command::Research {
@@ -630,15 +749,32 @@ fn dispatch(
             every_seconds,
             max_runs,
             notify_changes,
+            repeat,
+            jitter_seconds,
+            quiet,
+            no_quiet_hours,
         } => {
+            let recurrence = repeat.recurrence(
+                &input.time_zone,
+                jitter_seconds.unwrap_or(DEFAULT_JITTER_SECS),
+            )?;
+            let planned = recurrence
+                .as_ref()
+                .map(|rule| planned_runs(rule, instant(&input.due_at)?))
+                .transpose()?;
             let (source_turn, interval_seconds, max_runs) =
-                match (source, turn, every_seconds, max_runs) {
-                    (Some(_), Some(reference), None, None) if !notify_changes => {
+                match (source, turn, every_seconds, max_runs, planned) {
+                    (Some(_), Some(reference), None, None, None) if !notify_changes => {
                         (Some(verified_turn(owner, &reference)?), 0, 1)
                     }
-                    (None, None, Some(interval), Some(runs)) => (None, interval, runs),
+                    (None, None, Some(interval), Some(runs), None) => (None, interval, runs),
+                    (None, None, None, None, Some(runs)) => (None, 0, runs),
                     _ => return Err(denied("Gesprächsaufträge erlauben genau einen Abruf.")),
                 };
+            // Only the calendar form has a default night. Older commands with
+            // a fixed interval must keep their exact approval bytes.
+            let quiet_hours =
+                quiet.hours(notify_changes && recurrence.is_some() && !no_quiet_hours)?;
             let url = research::authorize(owner.home, owner.target.profile_name(), &url).map_err(
                 |_| {
                     denied("Die öffentliche HTTPS-Quelle ist für researcher-web nicht freigegeben.")
@@ -660,6 +796,10 @@ fn dispatch(
                     max_runs,
                     notify_changes,
                 },
+                Calendar {
+                    recurrence,
+                    quiet_hours,
+                },
             )
         }
         Command::Scheduled => {
@@ -669,7 +809,8 @@ fn dispatch(
                     "id": row.plan.id, "source": row.plan.source, "revision": row.revision, "status": row.status,
                     "action": row.plan.action, "expires_at": row.plan.expires_at, "time_zone": row.plan.timezone,
                     "next_due": row.next_due, "reserved": row.reservation, "runs": row.runs.len(),
-                    "last": row.runs.last(),
+                    "last": row.runs.last(), "recurrence": row.plan.recurrence,
+                    "quiet_hours": row.plan.quiet_hours, "anchor": row.anchor,
                 })).collect::<Vec<_>>();
             Ok(json!({"schedules": rows}))
         }
@@ -739,6 +880,7 @@ fn dispatch(
                 &id,
                 0,
                 NoteChange::Create { author, content },
+                None,
             )
         }
         Command::Diagnose(_)
@@ -868,6 +1010,10 @@ fn sharing(
                 vec!["current_note_text_including_archived","working_notes","this_enrollment_schedule_summaries"]
             },
             "can_edit_unscheduled_plain_owner_notes":next == Access::Edit,
+            "can_edit_structured_owner_notes":next == Access::Edit,
+            "can_check_pin_and_archive_owner_notes":next == Access::Edit,
+            "can_delete_owner_notes":next == Access::Edit,
+            "can_stop_or_keep_schedules_of_this_enrollment_when_their_note_changes":next == Access::Edit,
             "revokes_schedule_controls_and_their_pending_reminders":session.state.scheduling.iter().any(|grant|&grant.binding==binding),
             "can_start_jobs":false, "can_read_diagnoses":false, "can_grant_access":false,
             "model_access":false, "separate_setup_projection_unchanged":true,
@@ -892,30 +1038,162 @@ fn sharing(
     }))
 }
 
+/// One reviewed note change together with its schedules. Nothing is saved.
+pub(super) struct AppliedNote {
+    pub(super) note: NoteReceipt,
+    /// Covers the note revision, the choice and the affected schedules.
+    pub(super) receipt: ContentDigest,
+    pub(super) choice: Option<LinkChoice>,
+    pub(super) schedules: Vec<WorkId>,
+}
+
+pub(super) enum StagedNote {
+    Applied(AppliedNote),
+    /// Linked schedules need a decision. They are unchanged in the agenda.
+    ChoiceRequired,
+    /// The same change was already recorded with another choice.
+    Conflict,
+}
+
+pub(super) enum StageError {
+    Note(KnowledgeError),
+    Host(HostError),
+}
+
+/// Apply one note change and the owner's choice for its linked schedules to
+/// the opened state. The caller saves once, or drops the session after every
+/// other outcome than `Applied`, because the note is already changed in memory.
+///
+/// `fence` runs only for a chosen cancellation, once per affected schedule and
+/// before any of them changes. A repeated command has no effect on schedules.
+pub(super) fn stage_note(
+    state: &mut State,
+    key: &WorkId,
+    expected: u64,
+    change: NoteChange,
+    choice: Option<LinkChoice>,
+    now: Timestamp,
+    fence: &mut dyn FnMut(&Entry) -> Result<(), HostError>,
+) -> Result<StagedNote, StageError> {
+    let reviewed = state.notes.get(key).and_then(|note| {
+        let content = note.current.content.as_ref()?;
+        Some((note.source()?, Zeroizing::new(content.text.clone())))
+    });
+    let note = state
+        .notes
+        .apply(key, expected, change, now)
+        .map_err(StageError::Note)?;
+    let stored = if note.replay {
+        let stored = state.agenda.link_receipt(key, note.note.revision);
+        if stored.map(|row| row.choice) != choice {
+            return Ok(StagedNote::Conflict);
+        }
+        stored.cloned()
+    } else if let Some(choice) = choice {
+        if choice == LinkChoice::Cancel {
+            for row in state.agenda.linked(key) {
+                fence(row).map_err(StageError::Host)?;
+            }
+        }
+        let reviewed = reviewed
+            .as_ref()
+            .map(|(source, text)| (source, text.as_str()));
+        let receipt = state
+            .agenda
+            .resolve_links(reviewed, &note.note, choice, now)
+            .map_err(|reason| StageError::Host(denied(reason)))?;
+        Some(receipt)
+    } else if state.agenda.linked(key).next().is_some() {
+        return Ok(StagedNote::ChoiceRequired);
+    } else {
+        None
+    };
+    let (receipt, schedules) = match stored {
+        Some(row) => (row.receipt, row.schedules),
+        None => (
+            digest(&("harw.assistant.note-change/v1", &note.note)).map_err(StageError::Host)?,
+            Vec::new(),
+        ),
+    };
+    Ok(StagedNote::Applied(AppliedNote {
+        note,
+        receipt,
+        choice,
+        schedules,
+    }))
+}
+
+fn kind(action: &Action) -> &'static str {
+    match action {
+        Action::Reminder => "reminder",
+        Action::PersonaAnniversary { .. } => "persona_anniversary",
+        Action::SetupHealth { .. } => "setup_health",
+        Action::Research { .. } => "research",
+    }
+}
+
 fn mutate(
     owner: &Owner<'_>,
     session: &mut Session<'_>,
     raw_id: &str,
     expected: u64,
     change: NoteChange,
+    choice: Option<LinkChoice>,
 ) -> Result<Value, HostError> {
     let key = id(raw_id)?;
-    let receipt = session
-        .state
-        .notes
-        .apply(&key, expected, change, Timestamp::now())
-        .map_err(|error| denied(&error.to_string()))?;
-    let mut stopped = Vec::new();
-    if !receipt.replay {
-        for row in &mut session.state.agenda.entries {
-            if row.plan.source.id == key && (row.status.active() || row.wake().is_some()) {
-                scheduler::invalidate(owner, row, Status::SourceChanged)?;
-                stopped.push(row.plan.id.clone());
-            }
+    let staged = stage_note(
+        &mut session.state,
+        &key,
+        expected,
+        change,
+        choice,
+        Timestamp::now(),
+        &mut |row| jobs::cancel(owner, row),
+    )
+    .map_err(|error| match error {
+        StageError::Note(error) => denied(&error.to_string()),
+        StageError::Host(error) => error,
+    })?;
+    let applied = match staged {
+        StagedNote::Applied(applied) => applied,
+        StagedNote::Conflict => {
+            return Err(denied(
+                "Diese Änderung wurde bereits mit einer anderen Entscheidung für die verknüpften Termine gespeichert.",
+            ));
         }
+        StagedNote::ChoiceRequired => {
+            let rows = session
+                .state
+                .agenda
+                .linked(&key)
+                .map(|row| {
+                    let due = row
+                        .next_due
+                        .map_or_else(|| "ohne nächsten Termin".to_owned(), |at| at.to_string());
+                    format!("{} ({}, {due})", row.plan.id.as_str(), kind(&row.plan.action))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(denied(&format!(
+                "Nichts wurde geändert. Verknüpfte Termine: {rows}. Mit --linked cancel beenden oder mit --linked detach samt geprüftem Text bis zu ihrem Ende behalten, auch wenn die Notiz gelöscht wird."
+            )));
+        }
+    };
+    if !applied.note.replay {
         session.save(owner.grant.expires_at)?;
     }
-    Ok(json!({"receipt": receipt, "invalidated_schedules": stopped}))
+    let ids = |wanted| {
+        if applied.choice == Some(wanted) {
+            applied.schedules.as_slice()
+        } else {
+            &[]
+        }
+    };
+    Ok(json!({
+        "receipt": applied.note, "linked": applied.choice, "link_receipt": applied.receipt,
+        "invalidated_schedules": ids(LinkChoice::Cancel),
+        "detached_schedules": ids(LinkChoice::Detach),
+    }))
 }
 
 pub(super) fn confirmed(supplied: Option<&str>, token: ContentDigest) -> Result<bool, HostError> {
@@ -963,6 +1241,8 @@ fn reviewed_plan(
         due_at: instant(&input.due_at)?,
         timezone: input.time_zone.clone(),
         expires_at: instant(&input.expires_at)?,
+        recurrence: None,
+        quiet_hours: None,
     })
 }
 
@@ -972,8 +1252,16 @@ fn schedule(
     binding: Binding,
     input: Schedule,
     action: Action,
+    calendar: Calendar,
 ) -> Result<Value, HostError> {
-    let plan = reviewed_plan(session, &input, action)?;
+    let mut plan = reviewed_plan(session, &input, action)?;
+    // The first occurrence follows only from the reviewed start, never from
+    // the clock, so preview, confirmation and replay approve the same plan.
+    if let Some(rule) = &calendar.recurrence {
+        plan.due_at = rule.first(plan.due_at).map_err(denied)?;
+    }
+    plan.recurrence = calendar.recurrence;
+    plan.quiet_hours = calendar.quiet_hours;
     let now = Timestamp::now();
     let approval = owner.approval(&binding, &plan)?;
     let is_confirmed = confirmed(input.confirm.as_deref(), approval)?;
@@ -1041,6 +1329,21 @@ fn schedule(
             preview["budget"]["includes_conversation"] = json!(false);
             preview["budget"]["repeats"] = json!(false);
         }
+        if let Some(rule) = &plan.recurrence {
+            preview["recurrence"] = recurrence::preview(&plan, rule)?;
+            if matches!(plan.action, Action::Reminder) {
+                preview["approved_message"] = json!(
+                    session
+                        .state
+                        .notes
+                        .resolve(&plan.source)
+                        .map(|note| &note.text)
+                );
+            }
+        }
+        if plan.quiet_hours.is_some() {
+            preview["notices_in_quiet_hours"] = json!("held_until_the_end");
+        }
         return Ok(preview);
     }
     make_room(owner, session, 1, now);
@@ -1058,7 +1361,7 @@ fn schedule(
         .map_err(denied)?;
     session.save(plan.expires_at.min(owner.grant.expires_at))?;
     Ok(
-        json!({"state": "scheduled", "id": plan.id, "revision": 1, "next_due": plan.due_at, "replay": false}),
+        json!({"state": "scheduled", "id": plan.id, "revision": 1, "next_due": plan.first_due(), "replay": false}),
     )
 }
 
@@ -1331,3 +1634,161 @@ fn control(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use clap::Parser;
+    use harw_knowledge::workbench::assistant::{AssistantScope, Notebook};
+    use harw_ops::workbench::agenda::Agenda;
+    use harw_types::DeviceId;
+    use jiff::SignedDuration;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn state(now: Timestamp) -> TestResult<(State, WorkId)> {
+        let scope = ContentDigest::of(b"instance");
+        let mut notes = Notebook::new(AssistantScope::from_catalog_digest(scope));
+        let key = WorkId::try_from_str("trip")?;
+        let source = notes
+            .apply(
+                &key,
+                0,
+                NoteChange::Create {
+                    author: Author::Owner,
+                    content: read_content(b"Buy the ticket".as_slice(), false)?,
+                },
+                now,
+            )?
+            .note;
+        let expires_at = now.checked_add(SignedDuration::from_secs(3600))?;
+        let plan = Plan {
+            id: WorkId::try_from_str("one")?,
+            source,
+            action: Action::Reminder,
+            due_at: now.checked_add(SignedDuration::from_secs(60))?,
+            timezone: "UTC".into(),
+            expires_at,
+            recurrence: None,
+            quiet_hours: None,
+        };
+        let binding = Binding {
+            device: DeviceId::try_from_str("owner")?,
+            enrollment: 1,
+            grant_revision: std::num::NonZeroU64::MIN,
+            digest: ContentDigest::of(b"grant"),
+        };
+        let mut agenda = Agenda::default();
+        agenda.register(
+            plan,
+            &notes,
+            binding,
+            ContentDigest::of(b"review"),
+            now,
+            expires_at,
+        )?;
+        let state = State {
+            notes,
+            setup_proposal: None,
+            agenda,
+            enrolled: Vec::new(),
+            sharing: Vec::new(),
+            planning: Vec::new(),
+            scheduling: Vec::new(),
+            diagnosis: Default::default(),
+        };
+        Ok((state, key))
+    }
+
+    /// The outcome and how many schedules were fenced.
+    fn stage(
+        state: &mut State,
+        key: &WorkId,
+        choice: Option<LinkChoice>,
+        now: Timestamp,
+    ) -> TestResult<(StagedNote, usize)> {
+        let mut fenced = 0;
+        let staged = stage_note(
+            state,
+            key,
+            1,
+            NoteChange::Pin { pinned: true },
+            choice,
+            now,
+            &mut |_| {
+                fenced += 1;
+                Ok(())
+            },
+        )
+        .map_err(|_| "stage")?;
+        Ok((staged, fenced))
+    }
+
+    #[test]
+    fn even_a_pin_needs_a_choice_for_a_linked_schedule() -> TestResult {
+        let now = Timestamp::now();
+        let (mut state, key) = state(now)?;
+        let (staged, fenced) = stage(&mut state, &key, None, now)?;
+        assert!(matches!(staged, StagedNote::ChoiceRequired));
+        assert_eq!(fenced, 0);
+        assert_eq!(state.agenda.linked(&key).count(), 1);
+        assert_eq!(state.agenda.entries[0].status, Status::Scheduled);
+        Ok(())
+    }
+
+    #[test]
+    fn a_replay_repeats_only_the_recorded_choice_without_a_second_fence() -> TestResult {
+        let now = Timestamp::now();
+        for (choice, other, fences) in [
+            (LinkChoice::Cancel, LinkChoice::Detach, 1),
+            (LinkChoice::Detach, LinkChoice::Cancel, 0),
+        ] {
+            let (mut state, key) = state(now)?;
+            let (staged, fenced) = stage(&mut state, &key, Some(choice), now)?;
+            let StagedNote::Applied(first) = staged else {
+                return Err("not applied".into());
+            };
+            assert!(!first.note.replay);
+            assert_eq!((first.schedules.len(), fenced), (1, fences));
+            let (staged, fenced) = stage(&mut state, &key, Some(choice), now)?;
+            let StagedNote::Applied(second) = staged else {
+                return Err("not replayed".into());
+            };
+            assert!(second.note.replay);
+            assert_eq!((second.receipt, fenced), (first.receipt, 0));
+            for wrong in [None, Some(other)] {
+                let (staged, fenced) = stage(&mut state, &key, wrong, now)?;
+                assert!(matches!(staged, StagedNote::Conflict));
+                assert_eq!(fenced, 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[derive(Parser)]
+    struct Parse {
+        #[command(flatten)]
+        args: NotebookArgs,
+    }
+
+    #[test]
+    fn only_note_changes_accept_a_choice_for_linked_schedules() {
+        let prefix = ["notebook", "--device", "owner", "--instance", "named"];
+        let exact = ["--id", "trip", "--revision", "1", "--linked", "detach"];
+        let accepted = |tail: &[&str]| {
+            Parse::try_parse_from([&prefix[..], tail, &exact[..]].concat()).is_ok()
+        };
+        for tail in [
+            &["edit"][..],
+            &["pin"],
+            &["archive"],
+            &["delete"],
+            &["check", "--item", "1"],
+        ] {
+            assert!(accepted(tail), "{tail:?}");
+        }
+        for tail in [&["pause"][..], &["resume"], &["cancel"]] {
+            assert!(!accepted(tail), "{tail:?}");
+        }
+    }
+}

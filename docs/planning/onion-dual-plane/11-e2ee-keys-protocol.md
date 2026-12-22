@@ -24,5 +24,12 @@ Static recipient HPKE base mode lacks recipient-compromise forward secrecy; send
 
 Default benchmark ceiling: new full handshake after 30min or 256MiB application data, earlier if cipher/library limits, lease expiry, policy change, suspected compromise or connection replacement; bounded jitter to avoid fleet herd; use standard TLS KeyUpdate if supported between full handshakes, not manual record crypto. Independent directions managed by TLS. No persisted traffic secrets/session tickets. Reserve candidate channel before draining old, immutable rekey commit/fence; preserve domain cursor and exact in-flight effect reconciliation. Never resend terminal input or approvals automatically. KMS key-purpose revocation and transport teardown coordinated, no authority extension after rotation. Model-readable contexts never contain private key, complete route token or secret bytes.
 
+Client state per channel (source state; not yet compiled or accepted on a real route):
+
+- **Terminal:** at the soft limit (30 min or 256 MiB) the client opens and checks a successor while the old connection stays in service. The handover detaches on the old connection and attaches that exact generation on the new one from the next output offset. Input, resize, open and close are never repeated. The hard limit (60 min or 512 MiB) applies only to clients that own the renewal. The server deliberately sets no limit of its own, because it would detach older clients every hour.
+- **Internal agent tools:** no transparent successor. Both sides end the connection at 60 min or 512 MiB, and the client refuses new calls two minutes before the age limit. The owner needs a new admission with its own runtime proof.
+- **Workspace agent tools:** the same limits, with one connection per operation.
+- **Internal HTTP phase before the upgrade:** at most 30 s.
+
 ## Memory and failure
 Use SecretBytes/SecretEgress or non-Clone fixed zeroizing ownership; keep plaintext in endpoint shortest necessary lifetime; never store in generic Bytes, logs, debug, metrics, queues or FFI callback. Copies from parser/model/UI are separate exposure boundary; zeroize does not erase arbitrary prior copies, swap or kernel state. Relay public ciphertext buffers bounded. Error taxonomy external coarse (invalid envelope/not admitted/expired/retry later), local redacted detail. No decrypt oracle or plaintext on failures. Rate/byte budgets before expensive verification. Preserve unsafe_code forbid; cryptography delegated to reviewed dependency. No new crypto/network deps in harw-protocol or Warden.

@@ -93,6 +93,8 @@ impl HostConnection {
             AssistantDeliveryScope::Activity
                 | AssistantDeliveryScope::PersonaRevision
                 | AssistantDeliveryScope::History
+                // Only after a matching SendMessage admission of the caller.
+                | AssistantDeliveryScope::TurnConfirmation
         ) {
             return Err(HostError::Revoked);
         }

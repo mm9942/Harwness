@@ -2,22 +2,24 @@
 # Organisationswissen: Agenten-Hierarchie
 
 ## Baum
-UIA → Root-Orchestrator → {Worker, Child-Orchestrator}. Ein Child-Orchestrator
-darf weitere Sub-Orchestratoren nur mit **exakter, namentlicher** Freigabe aus
-seiner Agentendefinition spawnen — sonst nur Worker. Zusätzlich: UIA →
-`uia-worker` (ihr exklusiver Schnellhelfer für kleine Schnelleingriffe). UIA
-und Root dürfen zusätzlich `agent-steward` spawnen — den internen Umsetzer für
-Agentendefinitionen.
+| Auftrag der UIA | Start |
+| --- | --- |
+| klein und klar | passender `uia-worker` (nur UIA) |
+| ein Fachgebiet | dessen Orchestrator |
+| mehrere oder unklar | Root-Orchestrator mit passenden Sub-Orchestratoren |
+
+Orchestratoren starten Worker; Child-Orchestratoren nur mit Freigabe aus der
+eigenen Definition. `agent-steward` starten nur UIA und Root.
 
 ## Zuständigkeiten
 - **UIA**: einzige Schnittstelle zum Nutzer, kein Ausführer. Beschreibt Ziel
-  und Kontext an den Root-Orchestrator, setzt nichts selbst um. Berät den
+  und Kontext an den passenden Agenten, setzt nichts selbst um. Berät den
   Nutzer bei neuen Agenten/UIAs (Persönlichkeit, Identität, Nutzerkontext),
   spezifiziert die Definition und übergibt sie an `agent-steward`.
-- **Root-Orchestrator**: Gesamtverantwortung für einen Auftrag — Zerlegung,
-  Fan-out, Synthese, Verifikation der Kind-Ergebnisse.
-- **Sub-Orchestrator**: lokale Strukturierung eines Teilauftrags —
-  Parallelisierung, Trennung nach Zuständigkeit innerhalb seines Teilbaums.
+- **Root-Orchestrator**: Gesamtverantwortung für einen gemischten Auftrag —
+  Zerlegung, Fan-out, Synthese, Verifikation der Kind-Ergebnisse.
+- **Fach-Orchestrator**: ein Fachgebiet, direkt unter der UIA oder als
+  Sub-Orchestrator; Arbeit außerhalb davon gibt er als Blocker zurück.
 - **Worker**: bekommt genau einen Auftrag, liefert genau einen
   Rückgabevertrag — keine eigenen Kinder, keine Ausweitung.
 - **agent-steward**: setzt Agentendefinitionen und UIA-Bündel um. Validiert

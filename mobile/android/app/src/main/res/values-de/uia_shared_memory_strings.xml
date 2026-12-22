@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shared_memory_title">Geteiltes Gedächtnis für ausgewählte Assistenten</string>
+    <string name="shared_memory_intro">Nur Assistenten, denen du hier Zugriff gibst, können ein geteiltes Gedächtnis nutzen. Private Gedächtnisse, Gespräche und Personas werden dadurch nie geteilt.</string>
+    <string name="shared_memory_empty">Noch kein geteiltes Gedächtnis.</string>
+    <string name="shared_memory_new">Neues geteiltes Gedächtnis</string>
+    <string name="shared_memory_id">Name des geteilten Gedächtnisses</string>
+    <string name="shared_memory_exists">Diesen Namen gibt es bereits.</string>
+    <string name="shared_memory_create_confirm">Geteiltes Gedächtnis %1$s anlegen? Dadurch erhält kein Assistent Zugriff.</string>
+    <string name="shared_memory_counts">Einträge · %1$s\nAktive Leserechte · %2$s\nAktive Schreibrechte · %3$s</string>
+    <string name="shared_memory_open">Einträge und Zugriffe öffnen</string>
+    <string name="shared_memory_overview">Zurück zur Übersicht</string>
+    <string name="shared_memory_no_grants">Kein Assistent hat Zugriff.</string>
+    <string name="shared_memory_recipient">Assistent · %1$s</string>
+    <string name="shared_memory_recipient_inactive">%1$s · derzeit nicht aktiv</string>
+    <string name="shared_memory_read">Lesen</string>
+    <string name="shared_memory_write">Schreiben</string>
+    <string name="shared_memory_read_only_hint">Lesen schließt Schreiben nicht ein. Spätere Einträge sind eingeschlossen.</string>
+    <string name="shared_memory_write_only_hint">Schreiben schließt Lesen nicht ein. Neue Einträge tragen die Kennung des Assistenten.</string>
+    <string name="shared_memory_purpose">Zweck · %1$s</string>
+    <string name="shared_memory_purpose_conversation">Gespräche</string>
+    <string name="shared_memory_purpose_lessons">Lehren</string>
+    <string name="shared_memory_route">Verarbeitet durch · %1$s / %2$s</string>
+    <string name="shared_memory_route_unknown">Verarbeitendes Modell unbekannt. Leserecht derzeit nicht möglich.</string>
+    <string name="shared_memory_days">Gültigkeit in Tagen · %1$s</string>
+    <string name="shared_memory_no_end">Gültig, bis du den Zugriff zurücknimmst</string>
+    <string name="shared_memory_expires">Gültig bis %1$s</string>
+    <string name="shared_memory_grant">Zugriff auf %1$s geben</string>
+    <string name="shared_memory_no_recipients">Kein Assistent verfügbar.</string>
+    <string name="shared_memory_state">%1$s · Version des Zugriffs %2$s</string>
+    <string name="shared_memory_active">Aktiv</string>
+    <string name="shared_memory_expired">Abgelaufen</string>
+    <string name="shared_memory_paused">Assistent pausiert</string>
+    <string name="shared_memory_unavailable">Assistent nicht verfügbar</string>
+    <string name="shared_memory_model_changed">Assistent nutzt jetzt ein anderes Modell</string>
+    <string name="shared_memory_preview">Prüfe genau, was geteilt wird</string>
+    <string name="shared_memory_replaces">Ersetzt den bisherigen Zugriff, Version %1$s.</string>
+    <string name="shared_memory_entries">Einträge</string>
+    <string name="shared_memory_records_read">Einträge, die dieser Assistent lesen kann</string>
+    <string name="shared_memory_records_write">Vorhandene Einträge, die dieser Assistent dadurch nicht lesen kann</string>
+    <string name="shared_memory_records_none">Das geteilte Gedächtnis hat noch keine Einträge.</string>
+    <string name="shared_memory_record">%1$s · Version %2$s</string>
+    <string name="shared_memory_author">Verfasst von %1$s · %2$s · %3$s</string>
+    <string name="shared_memory_withdraw">Zugriff zurücknehmen</string>
+    <string name="shared_memory_withdraw_confirm">Diesen Zugriff zurücknehmen? Der nächste Abruf und das nächste Schreiben sind dann gesperrt.</string>
+</resources>

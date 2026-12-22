@@ -27,6 +27,7 @@ const AUTHORITY_KEY_BYTES: usize = 2592;
 pub(super) const RECORD_LIMIT: u64 = 24 * 1024;
 const LOCK: &str = "observer-floor.lock";
 const RECORD: &str = "observer-floor-v1.json";
+const GENESIS_CLOSED: &str = "observer-genesis-closed-v1.json";
 const STORAGE: &str = "Hub observer retained floor is unavailable or invalid";
 const STALE: &str = "Hub observer retained floor differs from the expected checkpoint";
 
@@ -317,7 +318,58 @@ impl HubObserverFloor {
     }
 }
 
-fn observer_authority(scope: &HubObserverScope, key: &[u8]) -> Result<ParsedPublicKey> {
+/// Only the marker's presence is authoritative. The content documents which
+/// Commit ended the genesis lane.
+#[derive(Serialize)]
+struct GenesisClosed {
+    version: u16,
+    scope: Digest,
+    first_commit: Digest,
+}
+
+/// The genesis lane exists only before the first signed Commit. Any retained
+/// floor, even an unreadable one, already belongs to the managed lane.
+pub(super) fn require_genesis_open(retention: &Path) -> Result<()> {
+    let retention = PrivateDirectory::open(retention)?;
+    for name in [GENESIS_CLOSED, RECORD, LOCK] {
+        if retention.file(name)?.is_some() {
+            return Err(STALE);
+        }
+    }
+    Ok(())
+}
+
+/// Close the genesis lane durably before a first Commit is acted on. No code
+/// path removes the marker again.
+pub(super) fn close_genesis(
+    retention: &Path,
+    scope: &HubObserverScope,
+    first_commit: Digest,
+) -> Result<()> {
+    let retention = PrivateDirectory::open(retention)?;
+    if let Some(marker) = retention.file(GENESIS_CLOSED)? {
+        // An earlier write may have become visible without being durable.
+        marker.sync_all().map_err(|_| STORAGE)?;
+        return retention.dir.sync_all().map_err(|_| STORAGE);
+    }
+    let marker = GenesisClosed {
+        version: 1,
+        scope: scope.commitment().map_err(|_| STALE)?,
+        first_commit,
+    };
+    let bytes = serde_json::to_vec(&marker).map_err(|_| STORAGE)?;
+    match write_atomic_at_with_outcome(
+        retention.dir.as_fd(),
+        OsStr::new(GENESIS_CLOSED),
+        &bytes,
+        AtomicWriteOptions::private(),
+    ) {
+        Ok(AtomicWriteOutcome::Committed) => Ok(()),
+        _ => Err(STORAGE),
+    }
+}
+
+pub(super) fn observer_authority(scope: &HubObserverScope, key: &[u8]) -> Result<ParsedPublicKey> {
     scope.commitment().map_err(|_| STALE)?;
     if key.len() != AUTHORITY_KEY_BYTES || digest(key) != scope.observer_authority_key {
         return Err(STALE);
@@ -480,6 +532,39 @@ mod tests {
         record.checkpoint.owner_route.generation = u64::MAX;
         let encoded = serde_json::to_vec(&record).map_err(ctx("serialize bounded floor"))?;
         assert!(encoded.len() as u64 <= RECORD_LIMIT);
+        Ok(())
+    }
+
+    #[test]
+    fn first_commit_closes_genesis_durably_and_idempotently() -> TestResult {
+        let fixture = Fixture::new()?;
+        let marker = fixture.retention.join(GENESIS_CLOSED);
+        require_genesis_open(&fixture.retention).map_err(ctx("empty retention"))?;
+        close_genesis(&fixture.retention, &fixture.scope, [8; 32]).map_err(ctx("close genesis"))?;
+        assert!(require_genesis_open(&fixture.retention).is_err());
+        let closed = fs::read(&marker).map_err(ctx("genesis marker"))?;
+        close_genesis(&fixture.retention, &fixture.scope, [9; 32]).map_err(ctx("close again"))?;
+        assert_eq!(fs::read(&marker).map_err(ctx("kept marker"))?, closed);
+
+        fs::write(&marker, b"corrupt").map_err(ctx("corrupt marker"))?;
+        assert!(require_genesis_open(&fixture.retention).is_err());
+        close_genesis(&fixture.retention, &fixture.scope, [8; 32])
+            .map_err(ctx("corrupt marker stays closed"))?;
+        assert_eq!(
+            fs::read(&marker).map_err(ctx("unchanged corrupt marker"))?,
+            b"corrupt"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_existing_floor_never_reopens_genesis() -> TestResult {
+        let fixture = Fixture::new()?;
+        let floor = fixture.seed(&fixture.checkpoint(None)?)?;
+        assert!(require_genesis_open(&fixture.retention).is_err());
+        drop(floor);
+        fs::remove_file(fixture.retention.join(RECORD)).map_err(ctx("remove retained record"))?;
+        assert!(require_genesis_open(&fixture.retention).is_err());
         Ok(())
     }
 

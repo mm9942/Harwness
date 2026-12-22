@@ -1,17 +1,21 @@
 //! Hosted session composition of the ordinary ChatApp viewport and editor.
 
+pub(crate) mod attachments;
 mod plan;
 mod plan_status;
 mod question;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use harw_core::model::{ModelRetryWait, begin_rate_limit_wait};
 use harw_protocol::items::BackgroundResultItem;
 use harw_protocol::session_wire::{
     ApprovalRespondParams, CatalogLive, ClientCaps, HostedState, SessionSummary,
 };
 use harw_protocol::{ApprovalKind, ApprovalRequest, Cursor, SessionFrame};
-use harw_session_client::{describe, hosted_state_word};
+use harw_session_client::{
+    ApprovalRequestIdentity, PendingApprovalsV1, describe, hosted_state_word,
+};
 use harw_types::{ApprovalId, ItemId, ReviewDecision, TurnId};
 
 use crate::hosted::{
@@ -22,7 +26,8 @@ use crate::sanitize::sanitize_inline;
 
 use super::*;
 
-const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /dod, /files, /fleet, /new [title], /status, /usage, /plan-status (local grant required), /model [id], /mode <mode>, /effort <level>, /commands, /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
+const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /dod, /files, /fleet, /attachments [cancel|save <n>], /assistant [close], /new [title], /status, /usage, /plan-status (local grant required), /model [id], /mode <mode>, /effort <level>, /commands, /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
+const SERVER_VISIBILITY: &str = "The server decrypts, processes and stores this session; the selected model provider receives what is sent to the model. Onion/TLS protects transport only, not against the server or provider.";
 
 fn source_label(source: &dyn HostedConnector) -> String {
     format!(
@@ -51,6 +56,7 @@ pub(crate) async fn run(
     }
     let mut app = ChatApp::hosted(SessionId::new(), view.title());
     app.push_line(Role::System, HOSTED_HELP);
+    app.push_line(Role::System, SERVER_VISIBILITY);
     app.refresh_cell_aspect();
     let (tui_tx, mut tui_rx) = tokio::sync::mpsc::unbounded_channel::<QueuedTuiEvent>();
     let (harw_tx, mut harw_rx) = crate::events::harw_event_channel();
@@ -74,6 +80,10 @@ pub(crate) async fn run(
             tokio::runtime::Handle::current(),
             Some(wake.clone()),
         ));
+    }
+    app.assistant.set_waker(wake.clone());
+    if let Some(connector) = sources.assistant.as_ref() {
+        app.assistant.mount(Arc::clone(connector));
     }
     let _ = sources;
     let reader = crate::input_reader::spawn_input_reader(
@@ -133,6 +143,7 @@ pub(crate) async fn run(
                 event = driver.events.recv() => {
                     let Some(event) = event else { break };
                     view.apply(&mut app, event);
+                    view.sync_spinner(&mut spinner);
                     wake.schedule_frame();
                 }
                 _ = tick.tick() => {
@@ -153,6 +164,7 @@ pub(crate) async fn run(
     }
     #[cfg(all(unix, feature = "onion-operator-command"))]
     drop(app.command_workspace.take());
+    app.assistant.close();
     drop(guard);
     driver.finish().await;
     result
@@ -208,6 +220,52 @@ impl TranscriptUsage {
     }
 }
 
+/// Reuses the countdown of the local status line for a wait the host reports.
+/// The observer only accepts waits begun inside the call it observes, so the
+/// call is polled once here. Dropping the returned guard ends the display.
+fn reported_wait(delay: Duration) -> Option<(ModelRetryProgress, ModelRetryWait)> {
+    let progress = ModelRetryProgress::default();
+    let wait = {
+        let call = std::pin::pin!(progress.observe(async { begin_rate_limit_wait(delay) }));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match call.poll(&mut context) {
+            std::task::Poll::Ready(wait) => wait?,
+            std::task::Poll::Pending => return None,
+        }
+    };
+    Some((progress, wait))
+}
+
+/// Whether `frame` proves that the turn went on or ended. Covers a host that
+/// stopped before it could report the end of the wait.
+fn ends_rate_limit(frame: &SessionFrame) -> bool {
+    match frame {
+        SessionFrame::Turn(event) => matches!(
+            event,
+            TurnEvent::TurnStarted { .. }
+                | TurnEvent::AssistantDelta { .. }
+                | TurnEvent::ReasoningDelta { .. }
+                | TurnEvent::ToolCallRequested { .. }
+                | TurnEvent::ItemAdded {
+                    item: TurnItem::AssistantMessage(_)
+                        | TurnItem::Reasoning(_)
+                        | TurnItem::ToolCall(_),
+                    ..
+                }
+                | TurnEvent::TurnCompleted { .. }
+                | TurnEvent::TurnFailed { .. }
+                | TurnEvent::TurnAborted { .. }
+        ),
+        SessionFrame::Session(event) => matches!(
+            event,
+            SessionEvent::TurnCompleted { .. }
+                | SessionEvent::SessionClosed { .. }
+                | SessionEvent::SessionFailed { .. }
+        ),
+        _ => false,
+    }
+}
+
 struct View {
     source: String,
     visit: Visit,
@@ -230,16 +288,21 @@ struct View {
     state: Option<HostedState>,
     caps: ClientCaps,
     active: Option<TurnId>,
+    /// Provider rate-limit wait the host reported for the running turn.
+    rate_limit: Option<ModelRetryWait>,
     turns: TurnEventState,
     items: HashSet<(SessionId, ItemId)>,
     plans: plan::History,
     plan_status: std::rc::Weak<plan_status::Panel>,
     completed_tools: HashSet<harw_types::ToolCallId>,
     usages: TranscriptUsage,
-    approvals: VecDeque<ApprovalRequest>,
+    approvals: PendingApprovalsV1,
     approval_shown: Option<Instant>,
     question: Option<question::Question>,
+    /// Key lock of the displayed request. The response attempt itself is held
+    /// by `approvals`.
     deciding: Option<ApprovalId>,
+    attachments: attachments::Attachments,
     /// Drafts refused while a worker switch is pending. The switch replaces
     /// both the composer and the transcript, so they are placed afterwards.
     refused: Vec<(AttachmentRef, String)>,
@@ -269,16 +332,18 @@ impl View {
             state: None,
             caps: ClientCaps::NONE,
             active: None,
+            rate_limit: None,
             turns: TurnEventState::default(),
             items: HashSet::new(),
             plans: plan::History::default(),
             plan_status: std::rc::Weak::new(),
             completed_tools: HashSet::new(),
             usages: TranscriptUsage::default(),
-            approvals: VecDeque::new(),
+            approvals: PendingApprovalsV1::default(),
             approval_shown: None,
             question: None,
             deciding: None,
+            attachments: attachments::Attachments::new(),
             refused: Vec::new(),
         }
     }
@@ -303,6 +368,21 @@ impl View {
         title
     }
 
+    /// Keeps a blocked approval visible, because it opens no dialog.
+    fn refresh_title(&self, app: &mut ChatApp) {
+        let mut title = self.title();
+        if self.approvals.has_conflicts() {
+            title.push_str(" · ");
+            title.push_str(crate::i18n::tr_for(
+                app.language,
+                "dialogs.approval_conflict_label",
+                "approval conflict",
+            ));
+        }
+        title.push_str(&self.attachments.title(app.language));
+        app.session_ui.title_override = Some(title);
+    }
+
     fn notice(app: &mut ChatApp, text: &str) {
         for line in text.lines() {
             app.push_line(Role::System, sanitize_inline(line));
@@ -320,6 +400,7 @@ impl View {
                     self.head = None;
                     self.target = None;
                     self.clear_approvals(app);
+                    self.set_rate_limit(app, None);
                 }
             }
             DriverEvent::Notice(text) => Self::notice(app, &text),
@@ -379,6 +460,11 @@ impl View {
                 }
                 self.head = head;
             }
+            DriverEvent::Transfer(reference, note)
+                if self.selected.as_ref() == Some(&reference) =>
+            {
+                self.transfer_note(app, &note)
+            }
             DriverEvent::Catalog(reference, live) if self.selected.as_ref() == Some(&reference) => {
                 Self::model(app, live)
             }
@@ -388,21 +474,25 @@ impl View {
                     .as_ref()
                     .is_some_and(|target| target.same(&reference)) =>
             {
-                self.remove_approval(app, &id)
+                self.confirm_approval(app, &id)
             }
             DriverEvent::ApprovalRefused(reference, id)
                 if self
                     .target
                     .as_ref()
-                    .is_some_and(|target| target.same(&reference))
-                    && self.deciding.as_ref() == Some(&id) =>
+                    .is_some_and(|target| target.same(&reference)) =>
             {
-                self.show_approval(app);
+                // A conflict may have moved the display to another request
+                // while this response was on its way.
+                self.approvals.release(&id);
+                if self.deciding.as_ref() == Some(&id) {
+                    self.show_approval(app);
+                }
             }
             _ => {}
         }
         self.dismiss_stale_status(app);
-        app.session_ui.title_override = Some(self.title());
+        self.refresh_title(app);
     }
 
     fn attach(&mut self, app: &mut ChatApp, attached: Attached) {
@@ -424,7 +514,13 @@ impl View {
             app.clear_live_stream();
         }
         self.caps = attached.caps;
+        if attached.reset {
+            // Another session or host epoch, or an explicit reopen: only the
+            // host's roster counts. A resume keeps the known resolutions.
+            self.approvals = PendingApprovalsV1::default();
+        }
         self.clear_approvals(app);
+        self.set_rate_limit(app, None);
         if attached.reset {
             self.workers.clear();
             self.turns = TurnEventState::default();
@@ -433,6 +529,7 @@ impl View {
             self.completed_tools.clear();
             self.usages = TranscriptUsage::default();
             self.active = None;
+            self.attachments.reset();
             let mut next = ChatApp::hosted(attached.summary.session_id.clone(), self.title());
             if same {
                 std::mem::swap(&mut next.interaction.input, &mut app.interaction.input);
@@ -453,12 +550,17 @@ impl View {
                     workspace
                 });
             }
+            next.assistant = std::mem::take(&mut app.assistant);
             next.refresh_cell_aspect();
             next.viewport.full_redraw.set(true);
             *app = next;
+            self.attachments.sync(app, None);
             Self::notice(
                 app,
-                &format!("Hosted session {}", attached.summary.session_id.as_str()),
+                &format!(
+                    "Hosted session {}. {SERVER_VISIBILITY}",
+                    attached.summary.session_id.as_str()
+                ),
             );
         }
         if let Some(title) = attached.summary.title {
@@ -582,7 +684,9 @@ impl View {
     fn switched(&mut self, app: &mut ChatApp, visit: Visit, source: Arc<dyn HostedConnector>) {
         let notes = std::mem::take(&mut self.retired_aux);
         let refused = std::mem::take(&mut self.refused);
+        let root = self.attachments.root();
         *self = Self::new(source_label(source.as_ref()), visit);
+        self.attachments = attachments::Attachments::at(root);
         #[cfg(any(
             feature = "onion-dod",
             feature = "onion-cloud-files",
@@ -602,6 +706,7 @@ impl View {
         {
             next.command_workspace = app.command_workspace.take();
         }
+        next.assistant = std::mem::take(&mut app.assistant);
         next.refresh_cell_aspect();
         next.viewport.full_redraw.set(true);
         *app = next;
@@ -649,8 +754,28 @@ impl View {
         );
     }
 
+    /// Shows the wait in the status line; `None` ends it. Zero stays visible
+    /// until the host reports the outcome of the due attempt.
+    fn set_rate_limit(&mut self, app: &mut ChatApp, retry_after_ms: Option<u64>) {
+        let shown = retry_after_ms.and_then(|ms| reported_wait(Duration::from_millis(ms)));
+        (app.turn_ui.provider_retry, self.rate_limit) = shown.unzip();
+    }
+
+    /// Hosted turns only animate the status line while a retry is pending.
+    fn sync_spinner(&self, spinner: &mut Spinner) {
+        if self.rate_limit.is_none() {
+            spinner.stop();
+        } else if !spinner.is_active() {
+            spinner.start();
+        }
+    }
+
     fn frame(&mut self, app: &mut ChatApp, frame: SessionFrame) {
+        if ends_rate_limit(&frame) {
+            self.set_rate_limit(app, None);
+        }
         match frame {
+            SessionFrame::RateLimit { retry_after_ms } => self.set_rate_limit(app, retry_after_ms),
             SessionFrame::Turn(event) => self.turn(app, event),
             SessionFrame::Child {
                 agent,
@@ -789,6 +914,7 @@ impl View {
                     .insert((app.session_id().clone(), message.id.clone())) =>
             {
                 app.push_line(Role::User, visible_message_text(&message.content));
+                self.show_attachments(app, &message);
             }
             TurnItem::AssistantMessage(message)
                 if self
@@ -943,9 +1069,11 @@ impl View {
                     return true;
                 }
                 // Shared composer and overlay routing, without local runtime hotkeys.
-                crate::i18n::with_language(app.language, || {
+                let redraw = crate::i18n::with_language(app.language, || {
                     key_routing::scroll_and_composer_key(app, key, bus)
-                })
+                });
+                self.composed(app, Some(key));
+                redraw
             }
             TuiEvent::Paste(_)
                 if app.session_ui.overlay.is_some()
@@ -958,6 +1086,7 @@ impl View {
                     .input
                     .insert_paste(&text.replace("\r\n", "\n").replace('\r', "\n"));
                 app.sync_popup();
+                self.composed(app, None);
                 true
             }
             TuiEvent::Resize(_, _) => {
@@ -991,7 +1120,9 @@ impl View {
                     && self.connection == "connected"
                     && self.caps.steer
                 {
-                    self.send(app, driver, Action::Submit(reference, head, text));
+                    if let Some(action) = self.outgoing(app, reference, head, text) {
+                        self.send(app, driver, action);
+                    }
                 } else {
                     Self::notice(
                         app,
@@ -1000,7 +1131,12 @@ impl View {
                     self.restore_draft(app, &text);
                 }
             }
-            HarwEvent::Command(line) => return self.command(app, driver, &line),
+            HarwEvent::Command(line) => {
+                if route_assistant_command(app, &line) {
+                    return false;
+                }
+                return self.command(app, driver, &line);
+            }
         }
         false
     }
@@ -1015,6 +1151,7 @@ impl View {
             "/detach" | "/quit" | "/q" => return true,
             "/help" => {
                 Self::notice(app, HOSTED_HELP);
+                Self::notice(app, SERVER_VISIBILITY);
                 return false;
             }
             "/dod" => {
@@ -1066,6 +1203,10 @@ impl View {
                     app,
                     "Use /fleet with a configured, independently enrolled Fleet owner.",
                 );
+                return false;
+            }
+            "/attachments" => {
+                self.attachments_command(app, driver, arg.as_deref().unwrap_or_default());
                 return false;
             }
             "/sessions" => Action::Discover,
@@ -1189,11 +1330,37 @@ impl View {
         }
     }
 
-    fn send(&self, app: &mut ChatApp, driver: &Driver, action: Action) -> bool {
+    /// The single gate for every action. An answer is reserved first and only
+    /// goes out for the displayed request; it stays reserved until its outcome
+    /// is known or a new attachment replaces the visible requests.
+    fn send(&mut self, app: &mut ChatApp, driver: &Driver, action: Action) -> bool {
+        let reserved = if let Action::Approval(_, params, _) = &action {
+            if self
+                .approvals
+                .front()
+                .is_none_or(|request| request.id != params.request_id)
+            {
+                return false;
+            }
+            let Some(attempt) = self.approvals.begin_response(
+                &params.request_id,
+                params.decision,
+                params.reason.is_some(),
+                jiff::Timestamp::now(),
+            ) else {
+                return false;
+            };
+            Some((params.request_id.clone(), attempt))
+        } else {
+            None
+        };
         match driver.send(&self.visit, action) {
             Ok(()) => true,
             Err(action) => {
-                if let Action::Submit(_, _, draft) = action {
+                if let Some((id, attempt)) = reserved {
+                    self.approvals.release_attempt(&id, &attempt);
+                }
+                if let Action::Submit(_, _, draft) | Action::SubmitFiles(_, _, draft, _) = action {
                     self.restore_draft(app, &draft);
                 }
                 Self::notice(
@@ -1205,10 +1372,11 @@ impl View {
         }
     }
 
-    fn restore_draft(&self, app: &mut ChatApp, text: &str) {
+    fn restore_draft(&mut self, app: &mut ChatApp, text: &str) {
         if app.interaction.input.text().is_empty() {
             app.interaction.input.insert_str(text);
             app.sync_popup();
+            self.composed(app, None);
         } else {
             Self::unsent(app, text);
         }
@@ -1216,7 +1384,7 @@ impl View {
 
     /// Returns a draft the host did not take. A redial issues a new attachment
     /// for the same session, so only the session decides where it belongs.
-    fn submit_refused(&self, app: &mut ChatApp, reference: &AttachmentRef, text: &str) {
+    fn submit_refused(&mut self, app: &mut ChatApp, reference: &AttachmentRef, text: &str) {
         if self.selected.as_ref() == Some(&reference.session) {
             self.restore_draft(app, text);
         } else {
@@ -1228,7 +1396,7 @@ impl View {
         Self::notice(app, &format!("Not sent: {text}"));
     }
 
-    fn request_interrupt(&self, app: &mut ChatApp, driver: &Driver) -> bool {
+    fn request_interrupt(&mut self, app: &mut ChatApp, driver: &Driver) -> bool {
         match (self.target.clone(), self.active.clone()) {
             (Some(reference), Some(turn)) if self.caps.steer && self.connection == "connected" => {
                 self.send(app, driver, Action::Interrupt(reference, turn))
@@ -1239,48 +1407,96 @@ impl View {
 
     fn clear_approvals(&mut self, app: &mut ChatApp) {
         self.close_question(app);
-        self.approvals.clear();
+        self.approvals.clear_visible();
         self.approval_shown = None;
         self.deciding = None;
         app.approval.pending_approval_dialog = None;
     }
 
-    fn queue_approval(&mut self, app: &mut ChatApp, request: ApprovalRequest) {
-        if request.is_expired(jiff::Timestamp::now())
-            || self.approvals.iter().any(|entry| entry.id == request.id)
-        {
-            return;
-        }
-        if !self.caps.approve {
-            Self::notice(
-                app,
-                &format!("Approval pending on worker — {}", request.summary),
-            );
-            return;
-        }
-        self.approvals.push_back(request);
-        if app.approval.pending_approval_dialog.is_none() && self.question.is_none() {
+    fn front_id(&self) -> Option<ApprovalId> {
+        self.approvals.front().map(|request| request.id.clone())
+    }
+
+    /// The dialog or question always belongs to `approvals.front()`, so every
+    /// change of the visible requests ends with this check.
+    fn front_changed(&mut self, app: &mut ChatApp, before: Option<ApprovalId>) {
+        if self.front_id() != before {
             self.show_approval(app);
         }
     }
 
-    fn remove_approval(&mut self, app: &mut ChatApp, id: &ApprovalId) {
-        let was_current = self
-            .approvals
-            .front()
-            .is_some_and(|request| &request.id == id);
-        self.approvals.retain(|request| &request.id != id);
-        if was_current {
-            self.show_approval(app);
+    fn queue_approval(&mut self, app: &mut ChatApp, request: ApprovalRequest) {
+        let now = jiff::Timestamp::now();
+        if !self.caps.approve {
+            if !request.is_expired(now) {
+                Self::notice(
+                    app,
+                    &format!("Approval pending on worker — {}", request.summary),
+                );
+            }
+            return;
         }
+        let id = request.id.clone();
+        let before = self.front_id();
+        let was_conflicting = self.approvals.is_conflicting(&id);
+        if self.approvals.observe(request, now) {
+            if app.approval.pending_approval_dialog.is_none() && self.question.is_none() {
+                self.show_approval(app);
+            }
+        } else if !was_conflicting && self.approvals.is_conflicting(&id) {
+            let summary = self
+                .approvals
+                .get(&id)
+                .map_or("", |first| first.summary.as_str());
+            let text = crate::i18n::tr_args_for(
+                app.language,
+                "dialogs.approval_conflict",
+                "Approval {id} arrived again with different content and cannot be answered. Reopen this chat with /sessions to review it. First request: {summary}",
+                &[("id", id.as_str()), ("summary", summary)],
+            );
+            // One line: worker text must not look like a notice of its own.
+            Self::notice(app, &sanitize_inline(&text));
+            // The displayed request may stay the front yet must lose its
+            // dialog. Any other conflict leaves a started answer alone.
+            if before.as_ref() == Some(&id) {
+                self.show_approval(app);
+            }
+        }
+    }
+
+    /// The host reported a decision, possibly of another client.
+    fn remove_approval(&mut self, app: &mut ChatApp, id: &ApprovalId) {
+        let before = self.front_id();
+        self.approvals.resolve(id);
+        self.front_changed(app, before);
+    }
+
+    /// The receipt of an own response settles only the exact request.
+    fn confirm_approval(&mut self, app: &mut ChatApp, id: &ApprovalId) {
+        let before = self.front_id();
+        let answered = self
+            .approvals
+            .get(id)
+            .and_then(ApprovalRequestIdentity::from_request);
+        if let Some(identity) = answered {
+            self.approvals.resolve_confirmed(identity);
+        } else {
+            self.approvals.discard(id);
+        }
+        self.front_changed(app, before);
     }
 
     fn show_approval(&mut self, app: &mut ChatApp) {
         self.close_question(app);
         self.approval_shown = None;
-        self.deciding = None;
-        if let Some(request) = self.approvals.front()
-            && !request.is_expired(jiff::Timestamp::now())
+        self.deciding = self.front_id().filter(|id| self.approvals.is_deciding(id));
+        // A conflict opens no dialog: that would replace the editor, and with
+        // it the way to reopen the chat.
+        let request = self.approvals.front().filter(|request| {
+            !request.is_expired(jiff::Timestamp::now())
+                && !self.approvals.is_conflicting(&request.id)
+        });
+        if let Some(request) = request
             && let Some(question) = question::Question::open(app, request)
         {
             app.approval.pending_approval_dialog = None;
@@ -1289,39 +1505,35 @@ impl View {
             self.workers.clear();
             return;
         }
-        app.approval.pending_approval_dialog = self
-            .approvals
-            .front()
-            .filter(|request| !request.is_expired(jiff::Timestamp::now()))
-            .map(|request| {
-                // The common renderer takes a ToolCall shape. The work id is
-                // display-only, and responding always uses the exact approval id.
-                let summary = describe(request);
-                let wall_seconds = request
-                    .timeout_at
-                    .as_second()
-                    .saturating_sub(jiff::Timestamp::now().as_second());
-                let deadline =
-                    Instant::now() + Duration::from_secs(wall_seconds.clamp(0, 86_400) as u64);
-                ApprovalDialog::new(ApprovalDialogRequest {
-                    call: ToolCall {
-                        id: harw_types::ToolCallId::from_str(summary.call_id),
-                        name: ToolName::new(summary.tool),
-                        arguments: summary.arguments,
-                    },
-                    cwd: match &request.kind {
-                        ApprovalKind::Exec { cwd, .. } => Some(cwd.clone()),
-                        _ => None,
-                    },
-                    justification: Some(request.summary.clone()),
-                    risk: Some(request.risk.to_string()),
-                    origin: Some(self.source.clone()),
-                    remember_rule: None,
-                    deadline,
-                    reason_input_enabled: true,
-                })
-                .once_only()
-            });
+        app.approval.pending_approval_dialog = request.map(|request| {
+            // The common renderer takes a ToolCall shape. The work id is
+            // display-only, and responding always uses the exact approval id.
+            let summary = describe(request);
+            let wall_seconds = request
+                .timeout_at
+                .as_second()
+                .saturating_sub(jiff::Timestamp::now().as_second());
+            let deadline =
+                Instant::now() + Duration::from_secs(wall_seconds.clamp(0, 86_400) as u64);
+            ApprovalDialog::new(ApprovalDialogRequest {
+                call: ToolCall {
+                    id: harw_types::ToolCallId::from_str(summary.call_id),
+                    name: ToolName::new(summary.tool),
+                    arguments: summary.arguments,
+                },
+                cwd: match &request.kind {
+                    ApprovalKind::Exec { cwd, .. } => Some(cwd.clone()),
+                    _ => None,
+                },
+                justification: Some(request.summary.clone()),
+                risk: Some(request.risk.to_string()),
+                origin: Some(self.source.clone()),
+                remember_rule: None,
+                deadline,
+                reason_input_enabled: true,
+            })
+            .once_only()
+        });
         if app.approval.pending_approval_dialog.is_some() || self.question.is_some() {
             // The approval replaces the editor. It must not be hidden behind
             // an open session picker or an auxiliary workspace.
@@ -1376,11 +1588,10 @@ impl View {
         let Some(dialog) = app.approval.pending_approval_dialog.as_mut() else {
             return;
         };
-        let Some(request) = self
-            .approvals
-            .front()
-            .filter(|a| !a.is_expired(jiff::Timestamp::now()))
-        else {
+        let Some(request) = self.approvals.front().filter(|request| {
+            !request.is_expired(jiff::Timestamp::now())
+                && !self.approvals.is_conflicting(&request.id)
+        }) else {
             return;
         };
         let DialogAction::Decided(choice) =
@@ -1439,18 +1650,15 @@ impl View {
                 self.begin_worker_switch(app, driver, source);
             }
         }
-        let before = self.approvals.len();
-        if self
-            .approvals
-            .front()
-            .is_some_and(|approval| approval.is_expired(jiff::Timestamp::now()))
-        {
-            self.approvals
-                .retain(|approval| !approval.is_expired(jiff::Timestamp::now()));
-            self.show_approval(app);
+        let before = self.front_id();
+        if self.approvals.prune_expired(jiff::Timestamp::now()) {
+            self.front_changed(app, before);
+            self.refresh_title(app);
+            redraw = true;
         }
-        redraw |= before != self.approvals.len();
+        self.sync_spinner(spinner);
         if self.active.is_some()
+            || self.rate_limit.is_some()
             || app.approval.pending_approval_dialog.is_some()
             || self.question.is_some()
         {
@@ -1730,6 +1938,22 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_attach_states_who_can_read_the_session() {
+        let visit = Visit::new();
+        let mut view = View::new("worker".into(), visit.clone());
+        let mut app = ChatApp::hosted(SessionId::new(), view.title());
+        let target = AttachmentRef::for_test(visit, SessionId::new());
+        view.apply(
+            &mut app,
+            DriverEvent::Attached(attachment_for_test(&target, true)),
+        );
+        assert!(matches!(
+            system_lines(&app).as_slice(),
+            [line] if line.starts_with("Hosted session ") && line.ends_with(SERVER_VISIBILITY)
+        ));
+    }
+
+    #[test]
     fn a_refused_submission_returns_to_its_own_composer_or_stays_visible() {
         let visit = Visit::new();
         let mut view = View::new("worker".into(), visit.clone());
@@ -1794,6 +2018,320 @@ mod tests {
         );
         assert_eq!(app.interaction.input.text(), "kept draft");
         assert!(view.refused.is_empty());
+    }
+
+    fn approval(summary: &str) -> ApprovalRequest {
+        let now = jiff::Timestamp::now();
+        ApprovalRequest {
+            id: ApprovalId::new(),
+            work_id: harw_types::WorkId::new(),
+            kind: ApprovalKind::DynamicTool {
+                turn_id: TurnId::new(),
+                tool_name: "fs.write".into(),
+                arguments: serde_json::json!({ "path": "notes" }),
+            },
+            summary: summary.into(),
+            risk: harw_types::RiskLevel::Medium,
+            requested_at: now,
+            timeout_at: ApprovalRequest::default_timeout_at(now),
+            decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
+        }
+    }
+
+    fn operating(reference: &AttachmentRef, reset: bool) -> DriverEvent {
+        let mut attached = attachment_for_test(reference, reset);
+        attached.caps = ClientCaps::OPERATE;
+        DriverEvent::Attached(attached)
+    }
+
+    fn requested(reference: &AttachmentRef, request: &ApprovalRequest) -> DriverEvent {
+        let envelope = harw_protocol::FrameEnvelope {
+            session_id: reference.session.id.clone(),
+            cursor: Cursor::start(0),
+            frame: SessionFrame::ApprovalRequested(request.clone()),
+        };
+        DriverEvent::Frame(reference.clone(), envelope, None)
+    }
+
+    #[test]
+    fn a_conflicting_approval_loses_its_dialog_and_blocks_no_other_request() {
+        let visit = Visit::new();
+        let mut view = View::new("worker".into(), visit.clone());
+        let mut app = ChatApp::hosted(SessionId::new(), view.title());
+        let target = AttachmentRef::for_test(visit, SessionId::new());
+        view.apply(&mut app, operating(&target, true));
+        app.session_ui.export_entries.clear();
+        let first = approval("Write the notes");
+        view.apply(&mut app, requested(&target, &first));
+        assert!(app.approval.pending_approval_dialog.is_some());
+
+        let changed = ApprovalRequest {
+            summary: "Something else".into(),
+            ..first.clone()
+        };
+        for replay in [&changed, &first, &changed] {
+            view.apply(&mut app, requested(&target, replay));
+        }
+        assert!(app.approval.pending_approval_dialog.is_none());
+        assert!(matches!(
+            system_lines(&app).as_slice(),
+            [line] if line.contains(first.id.as_str())
+                && line.contains("Write the notes")
+                && !line.contains("Something else")
+        ));
+        let label = |app: &ChatApp| {
+            app.session_ui
+                .title_override
+                .as_deref()
+                .is_some_and(|title| title.ends_with("approval conflict"))
+        };
+        assert!(label(&app));
+
+        let second = approval("Write the index");
+        view.apply(&mut app, requested(&target, &second));
+        assert!(app.approval.pending_approval_dialog.is_some());
+        assert_eq!(view.front_id(), Some(second.id));
+        assert!(label(&app));
+
+        view.apply(&mut app, operating(&target, true));
+        assert!(!label(&app));
+        view.apply(&mut app, requested(&target, &first));
+        assert!(app.approval.pending_approval_dialog.is_some());
+    }
+
+    #[test]
+    fn a_conflict_of_a_waiting_request_keeps_the_displayed_dialog() {
+        let visit = Visit::new();
+        let mut view = View::new("worker".into(), visit.clone());
+        let mut app = ChatApp::hosted(SessionId::new(), view.title());
+        let target = AttachmentRef::for_test(visit, SessionId::new());
+        view.apply(&mut app, operating(&target, true));
+        let first = approval("Write the notes");
+        let second = approval("Write the index");
+        view.apply(&mut app, requested(&target, &first));
+        view.apply(&mut app, requested(&target, &second));
+        let shown = Instant::now();
+        view.approval_shown = Some(shown);
+
+        let changed = ApprovalRequest {
+            summary: "Something else".into(),
+            ..second.clone()
+        };
+        view.apply(&mut app, requested(&target, &changed));
+        assert!(view.approvals.is_conflicting(&second.id));
+        assert_eq!(view.front_id(), Some(first.id));
+        assert!(app.approval.pending_approval_dialog.is_some());
+        assert_eq!(view.approval_shown, Some(shown));
+    }
+
+    #[test]
+    fn a_resolved_approval_returns_only_after_a_reset_attach() {
+        for reset in [false, true] {
+            let visit = Visit::new();
+            let mut view = View::new("worker".into(), visit.clone());
+            let mut app = ChatApp::hosted(SessionId::new(), view.title());
+            let old = AttachmentRef::for_test(visit.clone(), SessionId::new());
+            view.apply(&mut app, operating(&old, true));
+            let request = approval("Write the notes");
+            view.apply(&mut app, requested(&old, &request));
+            view.frame(
+                &mut app,
+                SessionFrame::ApprovalResolved {
+                    request_id: request.id.clone(),
+                    decision: ReviewDecision::Approved,
+                    by: "other client".into(),
+                },
+            );
+            assert!(app.approval.pending_approval_dialog.is_none());
+
+            let next = AttachmentRef::for_test(visit, old.session.id.clone());
+            view.apply(&mut app, operating(&next, reset));
+            view.apply(&mut app, requested(&next, &request));
+            assert_eq!(app.approval.pending_approval_dialog.is_some(), reset);
+        }
+    }
+
+    #[test]
+    fn a_planned_renewal_shows_the_same_request_again_without_an_answer() {
+        let visit = Visit::new();
+        let mut view = View::new("worker".into(), visit.clone());
+        let mut app = ChatApp::hosted(SessionId::new(), view.title());
+        let old = AttachmentRef::for_test(visit.clone(), SessionId::new());
+        view.apply(&mut app, operating(&old, true));
+        let request = approval("Write the notes");
+        view.apply(&mut app, requested(&old, &request));
+        assert!(respond(&mut view, &request));
+        view.approval_shown = Some(Instant::now());
+
+        let next = AttachmentRef::for_test(visit, old.session.id.clone());
+        view.apply(&mut app, operating(&next, false));
+        assert!(view.approvals.is_empty());
+        assert!(app.approval.pending_approval_dialog.is_none());
+        view.apply(&mut app, requested(&next, &request));
+        assert_eq!(view.front_id(), Some(request.id.clone()));
+        assert!(app.approval.pending_approval_dialog.is_some());
+        assert!(!view.approvals.is_deciding(&request.id));
+        assert!(view.deciding.is_none());
+        assert!(view.approval_shown.is_none());
+    }
+
+    /// Reserves a response the way `send` does and locks the dialog.
+    fn respond(view: &mut View, request: &ApprovalRequest) -> bool {
+        let attempt = view.approvals.begin_response(
+            &request.id,
+            ReviewDecision::Approved,
+            false,
+            jiff::Timestamp::now(),
+        );
+        view.deciding = Some(request.id.clone());
+        attempt.is_some()
+    }
+
+    #[test]
+    fn only_a_refusal_of_the_current_attachment_unlocks_the_dialog() {
+        let visit = Visit::new();
+        let mut view = View::new("worker".into(), visit.clone());
+        let mut app = ChatApp::hosted(SessionId::new(), view.title());
+        let old = AttachmentRef::for_test(visit.clone(), SessionId::new());
+        let current = AttachmentRef::for_test(visit, old.session.id.clone());
+        view.apply(&mut app, operating(&old, true));
+        view.apply(&mut app, operating(&current, false));
+        let request = approval("Write the notes");
+        view.apply(&mut app, requested(&current, &request));
+        assert!(respond(&mut view, &request));
+
+        view.apply(
+            &mut app,
+            DriverEvent::ApprovalRefused(old, request.id.clone()),
+        );
+        assert!(view.approvals.is_deciding(&request.id));
+        assert_eq!(view.deciding.as_ref(), Some(&request.id));
+
+        view.apply(
+            &mut app,
+            DriverEvent::ApprovalRefused(current, request.id.clone()),
+        );
+        assert!(!view.approvals.is_deciding(&request.id));
+        assert!(view.deciding.is_none());
+        assert!(app.approval.pending_approval_dialog.is_some());
+    }
+
+    #[test]
+    fn a_receipt_during_a_conflict_leaves_the_displayed_request_alone() {
+        let visit = Visit::new();
+        let mut view = View::new("worker".into(), visit.clone());
+        let mut app = ChatApp::hosted(SessionId::new(), view.title());
+        let target = AttachmentRef::for_test(visit, SessionId::new());
+        view.apply(&mut app, operating(&target, true));
+        let first = approval("Write the notes");
+        let second = approval("Write the index");
+        view.apply(&mut app, requested(&target, &first));
+        view.apply(&mut app, requested(&target, &second));
+        assert!(respond(&mut view, &first));
+        let changed = ApprovalRequest {
+            summary: "Something else".into(),
+            ..first.clone()
+        };
+        view.apply(&mut app, requested(&target, &changed));
+        assert_eq!(view.front_id(), Some(second.id.clone()));
+        assert!(view.approvals.is_deciding(&first.id));
+        assert!(view.deciding.is_none());
+
+        let shown = Instant::now();
+        view.approval_shown = Some(shown);
+        view.apply(
+            &mut app,
+            DriverEvent::ApprovalDone(target, first.id.clone()),
+        );
+        assert!(view.approvals.get(&first.id).is_none());
+        assert!(!view.approvals.has_conflicts());
+        assert_eq!(view.front_id(), Some(second.id));
+        assert_eq!(view.approval_shown, Some(shown));
+    }
+
+    fn status_line(app: &ChatApp, view: &View) -> TestResult<String> {
+        let mut spinner = Spinner::new();
+        view.sync_spinner(&mut spinner);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 20))
+            .map_err(|error| TestError::Unexpected(error.to_string()))?;
+        terminal
+            .draw(|frame| render_viewport(frame, app, &spinner, None))
+            .map_err(|error| TestError::Unexpected(error.to_string()))?;
+        let buffer = terminal.backend().buffer();
+        Ok(buffer.content.iter().map(|cell| cell.symbol()).collect())
+    }
+
+    #[test]
+    fn a_reported_rate_limit_is_shown_until_the_turn_continues_or_ends() -> TestResult {
+        let visit = Visit::new();
+        let mut view = View::new("worker".into(), visit.clone());
+        let mut app = ChatApp::hosted(SessionId::new(), view.title());
+        let target = AttachmentRef::for_test(visit, SessionId::new());
+        view.apply(
+            &mut app,
+            DriverEvent::Attached(attachment_for_test(&target, true)),
+        );
+        let limited = |ms| SessionFrame::RateLimit { retry_after_ms: ms };
+        let turn_id = TurnId::new();
+        let endings = [
+            limited(None),
+            SessionFrame::Turn(TurnEvent::AssistantDelta {
+                turn_id: turn_id.clone(),
+                text: "answer".into(),
+            }),
+            SessionFrame::Turn(TurnEvent::TurnAborted {
+                turn_id: turn_id.clone(),
+            }),
+            SessionFrame::Turn(TurnEvent::TurnFailed {
+                turn_id,
+                reason: "stopped".into(),
+                retryable: false,
+            }),
+        ];
+        for ending in endings {
+            // A due retry is a wait too, not its end.
+            for ms in [23_000, 0] {
+                view.frame(&mut app, limited(Some(ms)));
+                let screen = status_line(&app, &view)?;
+                assert!(screen.contains("Rate limited · Retry in "), "{screen}");
+            }
+            view.frame(&mut app, ending);
+            assert!(view.rate_limit.is_none());
+            let screen = status_line(&app, &view)?;
+            assert!(!screen.contains("Rate limited"), "{screen}");
+            assert!(!screen.contains("thinking"), "{screen}");
+        }
+
+        view.frame(&mut app, limited(Some(23_000)));
+        view.apply(&mut app, DriverEvent::Connection("disconnected"));
+        assert!(app.turn_ui.provider_retry.is_none());
+        assert!(view.rate_limit.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn child_activity_does_not_hide_the_rate_limit_of_the_root_turn() {
+        let mut view = View::new("worker".into(), Visit::new());
+        let mut app = ChatApp::hosted(SessionId::new(), view.title());
+        view.frame(
+            &mut app,
+            SessionFrame::RateLimit {
+                retry_after_ms: Some(23_000),
+            },
+        );
+        view.frame(
+            &mut app,
+            SessionFrame::Child {
+                agent: SessionId::new(),
+                parent: None,
+                role: "worker".into(),
+                event: TurnEvent::AssistantDelta {
+                    turn_id: TurnId::new(),
+                    text: "child".into(),
+                },
+            },
+        );
+        assert!(view.rate_limit.is_some());
     }
 
     #[test]

@@ -135,6 +135,9 @@
     <string name="dod_status_bound">Vinculado</string>
     <string name="dod_status_retrying">Reintentando</string>
     <string name="dod_status_degraded">Degradado</string>
+    <string name="dod_status_not_present">No existe en este equipo</string>
+    <string name="dod_sensor_not_present">%1$s: no existe en este equipo</string>
+    <string name="dod_sensor_not_present_virtual">%1$s: no existe en este equipo (máquina virtual)</string>
     <string name="dod_status_available">Disponible</string>
     <string name="dod_status_fresh">Al día</string>
     <string name="dod_status_not_detected">No detectado</string>
@@ -201,4 +204,10 @@
     <string name="dod_defense_no_effect">Ningún efecto registrado</string>
     <string name="dod_defense_unresolved">Resultado sin determinar</string>
     <string name="dod_defense_retired_unresolved">Aprobación retirada · Resultado sin determinar</string>
+    <string name="dod_defense_isolate">Aislar la red</string>
+    <string name="dod_defense_lift">Levantar el aislamiento</string>
+    <string name="dod_defense_kill">Finalizar procesos</string>
+    <string name="dod_defense_observed_isolated">Aislamiento de red observado</string>
+    <string name="dod_defense_observed_isolation_lifted">Reglas de aislamiento ausentes</string>
+    <string name="dod_defense_observed_processes_gone">No se observaron procesos en el objetivo</string>
 </resources>

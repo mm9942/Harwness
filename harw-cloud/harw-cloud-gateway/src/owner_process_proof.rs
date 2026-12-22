@@ -29,6 +29,8 @@ const NONCE_BYTES: usize = 32;
 #[cfg(feature = "hub-owner-process-custody")]
 mod custody;
 #[cfg(feature = "hub-owner-onion")]
+pub mod genesis_status;
+#[cfg(feature = "hub-owner-onion")]
 pub mod hub_observer;
 #[cfg(feature = "hub-owner-onion")]
 pub mod managed_status;

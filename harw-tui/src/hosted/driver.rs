@@ -15,18 +15,22 @@ use harw_protocol::session_wire::{
     CommandEffect, CommandEntry, CommandRunParams, CommandsListParams, CreateParams,
     DEFAULT_TAIL_ITEMS, HelloAck, HelloParams, HostedState, InterruptParams,
     MAX_COMMAND_LINE_BYTES, RespondResult, SESSION_WIRE_MINOR, SessionSummary, SetEffortParams,
-    SetModeParams, SetModelParams, SubmitParams, SubmitResult, features,
+    SetModeParams, SetModelParams, SubmitImage, SubmitParams, SubmitResult, features,
 };
 use harw_protocol::{
     ApprovalRequest, Cursor, FrameEnvelope, FrameSource, PortError, SessionEvent, SessionFrame,
     SessionPort, StreamProfile, TurnEvent,
 };
-use harw_session_client::IdempotencyKeys;
+use harw_session_client::{AttachmentGrants, IdempotencyKeys};
 use harw_types::{ApprovalId, ContentDigest, SessionId, TurnId};
 use tokio::sync::{mpsc, oneshot};
 
-use super::HostedConnector;
 use super::replay::Replay;
+use super::{ConnectionRenewal, HostedConnection, HostedConnector};
+use crate::app::hosted::attachments::{
+    Outcome, SaveTarget, ShownAttachment, StepResult, Transfer, TransferNote,
+};
+use crate::mention::OpenedMention;
 
 const ACTION_QUEUE: usize = 16;
 const EVENT_QUEUE: usize = 96;
@@ -100,6 +104,10 @@ pub(crate) enum Action {
     Attach(SessionRef),
     New(Option<String>),
     Submit(AttachmentRef, Cursor, String),
+    /// Upload the files first, then submit the text with them once.
+    SubmitFiles(AttachmentRef, Cursor, String, Vec<OpenedMention>),
+    CancelTransfer,
+    SaveAttachment(AttachmentRef, ShownAttachment, SaveTarget),
     Interrupt(AttachmentRef, TurnId),
     Approval(AttachmentRef, ApprovalRespondParams, ContentDigest),
     Model(AttachmentRef, Option<String>),
@@ -139,6 +147,8 @@ pub(crate) enum DriverEvent {
     /// The host definitely did not take this draft (the complete original
     /// text). Never sent for an accepted submission or an uncertain outcome.
     SubmitRefused(AttachmentRef, String),
+    /// Progress and end of an upload or save, for the View to translate.
+    Transfer(SessionRef, TransferNote),
 }
 
 pub(crate) struct Driver {
@@ -195,6 +205,7 @@ struct Connected {
     port: Arc<dyn SessionPort>,
     hello: HelloAck,
     plan_status_offered: bool,
+    renewal: Option<Arc<dyn ConnectionRenewal>>,
 }
 
 type Dial = harw_protocol::PortFuture<'static, Connected>;
@@ -212,13 +223,33 @@ struct Selection {
     frames: Option<Box<dyn FrameSource>>,
 }
 
+/// A prompt with what it attaches.
+struct Prompt {
+    expect_head: Cursor,
+    text: String,
+    images: Vec<SubmitImage>,
+    files: Vec<String>,
+}
+
+/// The one running upload or save. It is bound to the session: every `open`
+/// issues a new [`AttachmentRef`], also for a renewal.
+struct Running {
+    session: SessionRef,
+    transfer: Transfer,
+    /// The message an upload belongs to, exactly as it left the composer.
+    draft: Option<(AttachmentRef, Cursor, String)>,
+}
+
 struct RemoteSessionOps {
     source: Arc<dyn HostedConnector>,
     scope: Visit,
     updates: mpsc::Sender<DriverEvent>,
     connection: Option<Connected>,
     dialing: Option<Dial>,
+    /// Replacement of the live connection, dialled while that one still works.
+    successor: Option<Dial>,
     selected: Option<Selection>,
+    transfer: Option<Running>,
     keys: IdempotencyKeys,
     initial: Option<String>,
     attempts: u32,
@@ -244,7 +275,9 @@ impl RemoteSessionOps {
             updates,
             connection: None,
             dialing: None,
+            successor: None,
             selected: None,
+            transfer: None,
             keys: IdempotencyKeys::new("harw-tui"),
             initial: None,
             attempts: 0,
@@ -306,6 +339,29 @@ impl RemoteSessionOps {
                     None => std::future::pending().await,
                 }
             };
+            let renew = async {
+                if self.successor.is_none() {
+                    match self
+                        .connection
+                        .as_ref()
+                        .and_then(|connection| connection.renewal.as_ref())
+                    {
+                        Some(renewal) => renewal.due().await,
+                        None => std::future::pending().await,
+                    }
+                    self.successor = Some(Box::pin(connect(self.source.clone())));
+                }
+                match self.successor.as_mut() {
+                    Some(dial) => dial.await,
+                    None => std::future::pending().await,
+                }
+            };
+            let step = async {
+                match self.transfer.as_mut() {
+                    Some(running) => running.transfer.next().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 _ = &mut quit => break,
@@ -318,7 +374,9 @@ impl RemoteSessionOps {
                     None => break,
                     Some((visit, action)) if self.scope.same(&visit) => self.on_action(action).await,
                     Some((_, action)) => {
-                        if let Action::Submit(reference, _, text) = action {
+                        if let Action::Submit(reference, _, text)
+                        | Action::SubmitFiles(reference, _, text, _) = action
+                        {
                             self.emit(DriverEvent::SubmitRefused(reference, text)).await;
                         }
                         self.notice("The worker changed before this request could run.").await;
@@ -332,6 +390,11 @@ impl RemoteSessionOps {
                     self.dialing = None;
                     self.redial(result).await;
                 },
+                result = renew => {
+                    self.successor = None;
+                    self.renewed(result).await;
+                },
+                result = step => self.on_step(result).await,
                 item = frame => match item {
                     Ok(Some(item)) => self.on_frame(item).await,
                     Ok(None) => self.lost(Duration::ZERO).await,
@@ -339,6 +402,7 @@ impl RemoteSessionOps {
                 },
             }
         }
+        self.transfer = None;
         self.detach_selected().await;
     }
 
@@ -377,10 +441,38 @@ impl RemoteSessionOps {
         }
     }
 
+    /// Drop the connection together with a running dial of its successor.
+    fn disconnect(&mut self) {
+        self.connection = None;
+        self.successor = None;
+    }
+
+    /// Stop a transfer and return the message it belonged to. What the host
+    /// already holds stays there, so sending again continues the upload.
+    async fn end_transfer(&mut self, note: TransferNote) {
+        let running = self.transfer.take();
+        self.release(running, note).await;
+    }
+
+    async fn release(&mut self, running: Option<Running>, note: TransferNote) {
+        let Some(Running { session, draft, .. }) = running else {
+            return;
+        };
+        let note = match (&draft, note) {
+            (None, TransferNote::Interrupted) => TransferNote::Cancelled,
+            (_, note) => note,
+        };
+        if let Some((reference, _, text)) = draft {
+            self.emit(DriverEvent::SubmitRefused(reference, text)).await;
+        }
+        self.emit(DriverEvent::Transfer(session, note)).await;
+    }
+
     async fn revoke(&mut self) {
+        self.end_transfer(TransferNote::Interrupted).await;
         self.revoked = true;
         self.dialing = None;
-        self.connection = None;
+        self.disconnect();
         self.recover_at = None;
         if let Some(selected) = self.selected.as_mut() {
             selected.frames = None;
@@ -394,7 +486,8 @@ impl RemoteSessionOps {
             PortError::Transport(_) => self.lost(Duration::ZERO).await,
             PortError::Revoked | PortError::Denied(_) => self.revoke().await,
             other => {
-                self.connection = None;
+                self.end_transfer(TransferNote::Interrupted).await;
+                self.disconnect();
                 self.recover_at = None;
                 if let Some(selected) = self.selected.as_mut() {
                     selected.frames = None;
@@ -406,7 +499,8 @@ impl RemoteSessionOps {
     }
 
     async fn lost(&mut self, minimum_delay: Duration) {
-        self.connection = None;
+        self.end_transfer(TransferNote::Interrupted).await;
+        self.disconnect();
         if let Some(selected) = self.selected.as_mut() {
             selected.frames = None;
             selected.approvals.clear();
@@ -447,6 +541,68 @@ impl RemoteSessionOps {
                 self.notice(error.to_string()).await;
             }
         }
+    }
+
+    /// Judge the dialled successor of a connection that still works. A failed
+    /// candidate is no evidence against the live connection, so its error only
+    /// postpones the next attempt.
+    async fn renewed(&mut self, result: Result<Connected, PortError>) {
+        let Some((epoch, renewal)) = self.connection.as_ref().and_then(|connection| {
+            let renewal = connection.renewal.clone()?;
+            Some((connection.hello.host_epoch, renewal))
+        }) else {
+            return;
+        };
+        // A shared channel answers with the old connection when its own
+        // candidate failed. A second attach there would replace the live one.
+        let candidate = result.ok().filter(|next| {
+            next.hello.host_epoch == epoch
+                && next
+                    .renewal
+                    .as_ref()
+                    .is_some_and(|next| next.connection() != renewal.connection())
+        });
+        let adopted = match candidate {
+            Some(next) => self.adopt(next).await,
+            None => false,
+        };
+        if !adopted {
+            renewal.failed();
+        }
+    }
+
+    /// Swap to `next` and resume the live attachment there from the last
+    /// delivered cursor. Mutations are awaited inline, so none is in flight and
+    /// none is repeated. Only a step of a transfer can be: staging a file is
+    /// idempotent and a read has no effect, so it continues on `next` at the
+    /// position the host reports. Returns `false` with everything unchanged on
+    /// failure.
+    async fn adopt(&mut self, next: Connected) -> bool {
+        let previous = self.connection.replace(next);
+        let attached = self
+            .selected
+            .as_ref()
+            .filter(|selected| selected.frames.is_some())
+            .map(|selected| selected.reference.session.clone());
+        if let Some(reference) = attached
+            && self.open(reference, true, None).await.is_err()
+        {
+            self.connection = previous;
+            return false;
+        }
+        let port = self
+            .connection
+            .as_ref()
+            .map(|connection| Arc::clone(&connection.port));
+        let outcome = self
+            .transfer
+            .as_mut()
+            .zip(port)
+            .map(|(running, port)| running.transfer.rebind(port));
+        if let Some(outcome) = outcome {
+            self.on_outcome(outcome).await;
+        }
+        true
     }
 
     async fn discover(&mut self, initial: bool) -> Result<(), PortError> {
@@ -754,6 +910,18 @@ impl RemoteSessionOps {
                 }
                 return;
             }
+            Action::SubmitFiles(reference, head, text, files) => {
+                self.begin_upload(reference, head, text, files).await;
+                return;
+            }
+            Action::SaveAttachment(reference, shown, target) => {
+                self.begin_save(reference, shown, target).await;
+                return;
+            }
+            Action::CancelTransfer => {
+                self.end_transfer(TransferNote::Cancelled).await;
+                return;
+            }
             action => action,
         };
         if matches!(action, Action::Reconnect) {
@@ -784,6 +952,18 @@ impl RemoteSessionOps {
         };
         let mut submit_taken = false;
         let result = self.perform(action, &mut submit_taken).await;
+        self.settle(draft, submit_taken, decision, result).await;
+    }
+
+    /// Report the outcome of one effect: a draft the host did not take, a
+    /// refused decision, and what the error means for the connection.
+    async fn settle(
+        &mut self,
+        draft: Option<(AttachmentRef, String)>,
+        submit_taken: bool,
+        decision: Option<(AttachmentRef, ApprovalId)>,
+        result: Result<(), PortError>,
+    ) {
         if let Some((reference, text)) = draft
             && !submit_taken
         {
@@ -804,17 +984,191 @@ impl RemoteSessionOps {
         }
     }
 
+    fn grants(&self) -> AttachmentGrants {
+        self.connection
+            .as_ref()
+            .map(|connection| AttachmentGrants::from_features(&connection.hello.features))
+            .unwrap_or_default()
+    }
+
+    async fn begin_upload(
+        &mut self,
+        reference: AttachmentRef,
+        head: Cursor,
+        text: String,
+        files: Vec<OpenedMention>,
+    ) {
+        let port = match self.port().and_then(|port| {
+            self.ready_to_submit(&reference, &head)?;
+            Ok(port)
+        }) {
+            Ok(port) => self.source.verify_caller().await.map(|()| port),
+            Err(error) => Err(error),
+        };
+        let port = match port {
+            Ok(port) => port,
+            Err(error) => {
+                self.settle(Some((reference, text)), false, None, Err(error))
+                    .await;
+                return;
+            }
+        };
+        let session = reference.session.clone();
+        let transfer = if self.transfer.is_some() {
+            Err(TransferNote::Busy)
+        } else {
+            Transfer::upload(port, session.id.clone(), self.grants(), files)
+        };
+        match transfer {
+            Ok(transfer) => {
+                self.begin(Running {
+                    session,
+                    transfer,
+                    draft: Some((reference, head, text)),
+                })
+                .await;
+            }
+            Err(note) => {
+                self.emit(DriverEvent::SubmitRefused(reference, text)).await;
+                self.emit(DriverEvent::Transfer(session, note)).await;
+            }
+        }
+    }
+
+    async fn begin_save(
+        &mut self,
+        reference: AttachmentRef,
+        shown: ShownAttachment,
+        target: SaveTarget,
+    ) {
+        let port = match self.port().and_then(|port| {
+            self.current(&reference)?;
+            Ok(port)
+        }) {
+            Ok(port) => port,
+            Err(error) => {
+                self.settle(None, false, None, Err(error)).await;
+                return;
+            }
+        };
+        let session = reference.session;
+        let transfer = if self.transfer.is_some() {
+            Err(TransferNote::Busy)
+        } else {
+            Transfer::save(port, session.id.clone(), self.grants(), shown, target)
+        };
+        match transfer {
+            Ok(transfer) => {
+                self.begin(Running {
+                    session,
+                    transfer,
+                    draft: None,
+                })
+                .await;
+            }
+            Err(note) => self.emit(DriverEvent::Transfer(session, note)).await,
+        }
+    }
+
+    async fn begin(&mut self, mut running: Running) {
+        let outcome = running.transfer.start();
+        self.transfer = Some(running);
+        self.on_outcome(outcome).await;
+    }
+
+    /// One step of the transfer answered. The enrollment is checked again
+    /// before the next one, like before every other request.
+    async fn on_step(&mut self, result: StepResult) {
+        if self.source.verify().is_err() {
+            self.revoke().await;
+            return;
+        }
+        let Ok(port) = self.port() else {
+            self.end_transfer(TransferNote::Interrupted).await;
+            return;
+        };
+        let Some(running) = self.transfer.as_mut() else {
+            return;
+        };
+        let outcome = if running.transfer.runs_on(&port) {
+            running.transfer.advance(result)
+        } else {
+            running.transfer.rebind(port)
+        };
+        self.on_outcome(outcome).await;
+    }
+
+    async fn on_outcome(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Running(None) => {}
+            Outcome::Running(Some(note)) => {
+                if let Some(session) = self.transfer.as_ref().map(|one| one.session.clone()) {
+                    self.emit(DriverEvent::Transfer(session, note)).await;
+                }
+            }
+            Outcome::Uploaded { images, files } => self.submit_uploaded(images, files).await,
+            // A finished or failed file request says nothing about the
+            // attachment, so the connection stays.
+            Outcome::Ended(note) => self.end_transfer(note).await,
+            Outcome::Revoked => self.revoke().await,
+        }
+    }
+
+    /// Every file is on the host: submit the message once, under the checks of
+    /// an ordinary submit and against the head it was written for.
+    async fn submit_uploaded(&mut self, images: Vec<SubmitImage>, files: Vec<String>) {
+        let current = self
+            .selected
+            .as_ref()
+            .map(|selected| selected.reference.clone());
+        let Some(reference) = current.filter(|current| {
+            self.transfer
+                .as_ref()
+                .is_some_and(|running| running.session == current.session)
+        }) else {
+            self.end_transfer(TransferNote::Cancelled).await;
+            return;
+        };
+        let Some(Running {
+            session,
+            draft: Some((_, expect_head, text)),
+            ..
+        }) = self.transfer.take()
+        else {
+            return;
+        };
+        self.emit(DriverEvent::Transfer(session, TransferNote::Ended))
+            .await;
+        let draft = Some((reference.clone(), text.clone()));
+        let prompt = Prompt {
+            expect_head,
+            text,
+            images,
+            files,
+        };
+        let mut submit_taken = false;
+        let result = match self.port() {
+            Ok(port) => {
+                self.submit(port, reference, prompt, &mut submit_taken)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        self.settle(draft, submit_taken, None, result).await;
+    }
+
     async fn switch_to(&mut self, source: Arc<dyn HostedConnector>) {
         if let Err(error) = source.verify() {
             self.emit(DriverEvent::SwitchRefused(error.to_string()))
                 .await;
             return;
         }
+        self.end_transfer(TransferNote::Cancelled).await;
         // There is no new visit until the previous attachment and its
         // connection are released. A queued effect still carries its old visit.
         self.dialing = None;
         self.detach_selected().await;
-        self.connection = None;
+        self.disconnect();
         self.source = source;
         self.scope = Visit::new();
         self.initial = None;
@@ -834,7 +1188,14 @@ impl RemoteSessionOps {
         let port = self.port()?;
         match action {
             Action::Discover => self.discover(false).await?,
-            Action::Attach(reference) => self.open(reference, false, None).await?,
+            Action::Attach(reference) => {
+                let running = self.transfer.take();
+                let opened = self.open(reference, false, None).await;
+                // The draft follows the new transcript, which replaces the
+                // composer of another session.
+                self.release(running, TransferNote::Cancelled).await;
+                opened?;
+            }
             Action::New(title) => {
                 if !self
                     .connection
@@ -855,7 +1216,10 @@ impl RemoteSessionOps {
                     })
                     .await?;
                 let reference = self.reference(row.session_id.clone());
-                if let Err(error) = self.open(reference, false, None).await {
+                let running = self.transfer.take();
+                let opened = self.open(reference, false, None).await;
+                self.release(running, TransferNote::Cancelled).await;
+                if let Err(error) = opened {
                     self.notice(format!(
                         "Created session {}. Use /sessions to open it after connection recovery.",
                         row.session_id.as_str()
@@ -865,62 +1229,13 @@ impl RemoteSessionOps {
                 }
             }
             Action::Submit(reference, expect_head, text) => {
-                let selected = self.current(&reference)?;
-                let now = jiff::Timestamp::now();
-                if !selected.caps.steer
-                    || selected
-                        .approvals
-                        .values()
-                        .any(|request| !request.is_expired(now))
-                {
-                    return Err(PortError::Denied("steering is unavailable while an approval is pending or the attachment is observe-only".into()));
-                }
-                if selected.replay.expect_head().is_none_or(|head| {
-                    head.is_durably_ahead_of(&expect_head)
-                        || head.generation != expect_head.generation
-                }) {
-                    return Err(PortError::Busy(
-                        "the hosted transcript advanced; review it before submitting".into(),
-                    ));
-                }
-                let client_msg_id = self.keys.next_key();
-                let reply = self
-                    .mutation(
-                        &client_msg_id,
-                        "Submit",
-                        Some(&reference.session.id),
-                        || {
-                            *submit_taken = true;
-                            port.submit(SubmitParams {
-                                session_id: reference.session.id.clone(),
-                                text,
-                                expect_head,
-                                client_msg_id: client_msg_id.clone(),
-                                force: false,
-                                images: Vec::new(),
-                                files: Vec::new(),
-                                rewind_before: None,
-                            })
-                        },
-                    )
-                    .await?;
-                *submit_taken = matches!(&reply, SubmitResult::Accepted { .. });
-                match reply {
-                    SubmitResult::Accepted { position } if position > 0 => {
-                        self.notice(format!("Queued at position {position}.")).await
-                    }
-                    SubmitResult::Accepted { .. } => {}
-                    SubmitResult::Stale { .. } => {
-                        self.notice("Session advanced. Review the new output before sending again.")
-                            .await;
-                        // A finished turn can advance the durable head without
-                        // a frame. Replay from the delivered position: adopting
-                        // the reported head would steer past unseen output.
-                        self.open(reference.session.clone(), true, None).await?;
-                    }
-                    SubmitResult::QueueFull => self.notice("The worker's queue is full.").await,
-                    SubmitResult::Denied { reason } => self.notice(reason).await,
-                }
+                let prompt = Prompt {
+                    expect_head,
+                    text,
+                    images: Vec::new(),
+                    files: Vec::new(),
+                };
+                self.submit(port, reference, prompt, submit_taken).await?;
             }
             Action::Interrupt(reference, turn_id) => {
                 let selected = self.current(&reference)?;
@@ -1103,7 +1418,85 @@ impl RemoteSessionOps {
             | Action::Workers
             | Action::Switch(_)
             | Action::Receipts
-            | Action::Review(_) => {}
+            | Action::Review(_)
+            | Action::SubmitFiles(..)
+            | Action::CancelTransfer
+            | Action::SaveAttachment(..) => {}
+        }
+        Ok(())
+    }
+
+    /// Whether a prompt written at `expect_head` may be sent now.
+    fn ready_to_submit(
+        &self,
+        reference: &AttachmentRef,
+        expect_head: &Cursor,
+    ) -> Result<(), PortError> {
+        let selected = self.current(reference)?;
+        let now = jiff::Timestamp::now();
+        if !selected.caps.steer
+            || selected
+                .approvals
+                .values()
+                .any(|request| !request.is_expired(now))
+        {
+            return Err(PortError::Denied("steering is unavailable while an approval is pending or the attachment is observe-only".into()));
+        }
+        if selected.replay.expect_head().is_none_or(|head| {
+            head.is_durably_ahead_of(expect_head) || head.generation != expect_head.generation
+        }) {
+            return Err(PortError::Busy(
+                "the hosted transcript advanced; review it before submitting".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn submit(
+        &mut self,
+        port: Arc<dyn SessionPort>,
+        reference: AttachmentRef,
+        prompt: Prompt,
+        submit_taken: &mut bool,
+    ) -> Result<(), PortError> {
+        self.ready_to_submit(&reference, &prompt.expect_head)?;
+        let client_msg_id = self.keys.next_key();
+        let reply = self
+            .mutation(
+                &client_msg_id,
+                "Submit",
+                Some(&reference.session.id),
+                || {
+                    *submit_taken = true;
+                    port.submit(SubmitParams {
+                        session_id: reference.session.id.clone(),
+                        text: prompt.text,
+                        expect_head: prompt.expect_head,
+                        client_msg_id: client_msg_id.clone(),
+                        force: false,
+                        images: prompt.images,
+                        files: prompt.files,
+                        rewind_before: None,
+                    })
+                },
+            )
+            .await?;
+        *submit_taken = matches!(&reply, SubmitResult::Accepted { .. });
+        match reply {
+            SubmitResult::Accepted { position } if position > 0 => {
+                self.notice(format!("Queued at position {position}.")).await
+            }
+            SubmitResult::Accepted { .. } => {}
+            SubmitResult::Stale { .. } => {
+                self.notice("Session advanced. Review the new output before sending again.")
+                    .await;
+                // A finished turn can advance the durable head without
+                // a frame. Replay from the delivered position: adopting
+                // the reported head would steer past unseen output.
+                self.open(reference.session, true, None).await?;
+            }
+            SubmitResult::QueueFull => self.notice("The worker's queue is full.").await,
+            SubmitResult::Denied { reason } => self.notice(reason).await,
         }
         Ok(())
     }
@@ -1141,7 +1534,7 @@ impl RemoteSessionOps {
 
 async fn connect(source: Arc<dyn HostedConnector>) -> Result<Connected, PortError> {
     source.verify()?;
-    let port = source.connect().await?;
+    let HostedConnection { port, renewal } = source.connect_renewable().await?;
     source.verify()?;
     let mut features = super::chat_features();
     let plan_status_offered = source.supports_plan_status();
@@ -1164,6 +1557,7 @@ async fn connect(source: Arc<dyn HostedConnector>) -> Result<Connected, PortErro
         port,
         hello,
         plan_status_offered,
+        renewal,
     })
 }
 
@@ -1235,6 +1629,929 @@ mod tests {
         allowed.available = true;
         allowed.remote = false;
         assert!(!allowed_command(&allowed, "/status"));
+    }
+}
+
+#[cfg(test)]
+mod renewal_tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use harw_protocol::PortFuture;
+    use harw_protocol::session_wire::{
+        FileBeginParams, FileChunkParams, FileFinishParams, FileUploadState, HistoryParams,
+        SESSION_FILE_CHUNK_BYTES, SessionFileRef,
+    };
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::hosted::{HostedMutation, RenewalWait};
+    use crate::test_support::{TestError, TestResult, ctx};
+
+    const SESSION: &str = "s-renewal";
+    const EPOCH: u64 = 7;
+
+    struct OpenStream;
+    impl FrameSource for OpenStream {
+        fn next(&mut self) -> PortFuture<'_, Option<FrameEnvelope>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// Delivers what the test sends and stays open.
+    struct Frames(mpsc::UnboundedReceiver<FrameEnvelope>);
+    impl FrameSource for Frames {
+        fn next(&mut self) -> PortFuture<'_, Option<FrameEnvelope>> {
+            Box::pin(async {
+                match self.0.recv().await {
+                    Some(frame) => Ok(Some(frame)),
+                    None => std::future::pending().await,
+                }
+            })
+        }
+    }
+
+    /// The uploads of one host. They outlive a connection.
+    type Staged = Arc<Mutex<BTreeMap<String, StagedFile>>>;
+
+    struct StagedFile {
+        begin: FileBeginParams,
+        /// Offset and length of every chunk that arrived.
+        chunks: Vec<(u64, u64)>,
+        finished: bool,
+    }
+
+    impl StagedFile {
+        fn stored(&self) -> u64 {
+            self.chunks.iter().map(|(_, length)| length).sum()
+        }
+    }
+
+    struct Port {
+        epoch: u64,
+        refuses_attach: bool,
+        attaches: Mutex<Vec<AttachParams>>,
+        submits: Mutex<Vec<SubmitParams>>,
+        responds: AtomicUsize,
+        features: Vec<String>,
+        staged: Staged,
+        /// Chunks answered before the connection falls silent.
+        answers: usize,
+        loses_submit: bool,
+        frames: Mutex<Option<mpsc::UnboundedReceiver<FrameEnvelope>>>,
+    }
+
+    fn bare(epoch: u64, refuses_attach: bool) -> Port {
+        Port {
+            epoch,
+            refuses_attach,
+            attaches: Mutex::default(),
+            submits: Mutex::default(),
+            responds: AtomicUsize::new(0),
+            features: Vec::new(),
+            staged: Staged::default(),
+            answers: usize::MAX,
+            loses_submit: false,
+            frames: Mutex::default(),
+        }
+    }
+
+    fn port(epoch: u64, refuses_attach: bool) -> Arc<Port> {
+        Arc::new(bare(epoch, refuses_attach))
+    }
+
+    /// A connection to a host that takes files and images.
+    fn offering(staged: &Staged) -> Port {
+        Port {
+            features: harw_session_client::attachment_features()
+                .map(str::to_owned)
+                .to_vec(),
+            staged: staged.clone(),
+            ..bare(EPOCH, false)
+        }
+    }
+
+    impl Port {
+        fn ack(&self) -> HelloAck {
+            HelloAck {
+                features: self.features.clone(),
+                ..hello(self.epoch)
+            }
+        }
+
+        fn on_file<T>(
+            &self,
+            id: &str,
+            action: impl FnOnce(&mut StagedFile) -> Result<T, PortError>,
+        ) -> Result<T, PortError> {
+            let mut staged = self
+                .staged
+                .lock()
+                .map_err(|_| PortError::Protocol("test files poisoned".into()))?;
+            action(staged.get_mut(id).ok_or(PortError::NotFound)?)
+        }
+    }
+
+    fn row() -> SessionSummary {
+        SessionSummary {
+            session_id: SessionId::from_str(SESSION),
+            title: None,
+            tenant: None,
+            state: HostedState::Idle,
+            attached: 0,
+            updated_at: jiff::Timestamp::UNIX_EPOCH,
+            model: None,
+        }
+    }
+
+    fn hello(epoch: u64) -> HelloAck {
+        HelloAck {
+            wire_minor: SESSION_WIRE_MINOR,
+            features: Vec::new(),
+            host_epoch: epoch,
+            granted: ClientCaps::OPERATE,
+        }
+    }
+
+    macro_rules! refused {
+        ($($name:ident: $params:ty => $reply:ty,)+) => {
+            $(fn $name(&self, _: $params) -> PortFuture<'_, $reply> {
+                Box::pin(async { Err(PortError::NotFound) })
+            })+
+        };
+    }
+
+    impl SessionPort for Port {
+        fn hello(&self, _: HelloParams) -> PortFuture<'_, HelloAck> {
+            Box::pin(async { Ok(self.ack()) })
+        }
+        fn list(&self) -> PortFuture<'_, Vec<SessionSummary>> {
+            Box::pin(async { Ok(vec![row()]) })
+        }
+        fn attach(
+            &self,
+            params: AttachParams,
+        ) -> PortFuture<'_, (AttachAck, Box<dyn FrameSource>)> {
+            Box::pin(async move {
+                let from = params.from.unwrap_or(Cursor::start(0));
+                self.attaches
+                    .lock()
+                    .map_err(|_| PortError::Protocol("test recorder poisoned".into()))?
+                    .push(params);
+                if self.refuses_attach {
+                    return Err(PortError::Revoked);
+                }
+                let ack = AttachAck {
+                    session: row(),
+                    granted: ClientCaps::OPERATE,
+                    head: from,
+                    replay_from: from,
+                    host_epoch: self.epoch,
+                };
+                let frames = self
+                    .frames
+                    .lock()
+                    .map_err(|_| PortError::Protocol("test frames poisoned".into()))?
+                    .take();
+                let frames: Box<dyn FrameSource> = match frames {
+                    Some(frames) => Box::new(Frames(frames)),
+                    None => Box::new(OpenStream),
+                };
+                Ok((ack, frames))
+            })
+        }
+        fn submit(&self, params: SubmitParams) -> PortFuture<'_, SubmitResult> {
+            Box::pin(async move {
+                self.submits
+                    .lock()
+                    .map_err(|_| PortError::Protocol("test recorder poisoned".into()))?
+                    .push(params);
+                if self.loses_submit {
+                    return Err(PortError::Transport("reply lost".into()));
+                }
+                Ok(SubmitResult::Accepted { position: 1 })
+            })
+        }
+        fn file_begin(&self, params: FileBeginParams) -> PortFuture<'_, FileUploadState> {
+            Box::pin(async move {
+                let file_id = params.name.clone();
+                self.staged
+                    .lock()
+                    .map_err(|_| PortError::Protocol("test files poisoned".into()))?
+                    .entry(file_id.clone())
+                    .or_insert(StagedFile {
+                        begin: params,
+                        chunks: Vec::new(),
+                        finished: false,
+                    });
+                let offset = self.on_file(&file_id, |file| Ok(file.stored()))?;
+                Ok(FileUploadState { file_id, offset })
+            })
+        }
+        fn file_chunk(&self, params: FileChunkParams) -> PortFuture<'_, FileUploadState> {
+            Box::pin(async move {
+                let encoded = params.data_b64.trim_end_matches('=').len() as u64;
+                let (count, offset) = self.on_file(&params.file_id, |file| {
+                    file.chunks.push((params.offset, encoded * 3 / 4));
+                    Ok((file.chunks.len(), file.stored()))
+                })?;
+                if count > self.answers {
+                    return std::future::pending().await;
+                }
+                Ok(FileUploadState {
+                    file_id: params.file_id,
+                    offset,
+                })
+            })
+        }
+        fn file_finish(&self, params: FileFinishParams) -> PortFuture<'_, SessionFileRef> {
+            Box::pin(async move {
+                self.on_file(&params.file_id, |file| {
+                    file.finished = true;
+                    Ok(SessionFileRef {
+                        file_id: params.file_id.clone(),
+                        name: file.begin.name.clone(),
+                        mime: file.begin.mime.clone(),
+                        size_bytes: file.begin.size_bytes,
+                        sha256: file.begin.sha256.clone(),
+                    })
+                })
+            })
+        }
+        fn respond(&self, _: ApprovalRespondParams) -> PortFuture<'_, RespondResult> {
+            self.responds.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(RespondResult::Resolved) })
+        }
+        refused! {
+            create: CreateParams => SessionSummary,
+            detach: SessionId => (),
+            history: HistoryParams => Vec<FrameEnvelope>,
+            interrupt: InterruptParams => (),
+            resume: SessionId => (),
+            close: SessionId => (),
+            set_model: SetModelParams => (),
+            set_mode: SetModeParams => (),
+            set_effort: SetEffortParams => (),
+        }
+    }
+
+    struct Schedule {
+        id: usize,
+        due: Notify,
+        failed: AtomicUsize,
+    }
+
+    fn schedule(id: usize) -> Arc<Schedule> {
+        Arc::new(Schedule {
+            id,
+            due: Notify::new(),
+            failed: AtomicUsize::new(0),
+        })
+    }
+
+    impl ConnectionRenewal for Schedule {
+        fn connection(&self) -> usize {
+            self.id
+        }
+        fn due(&self) -> RenewalWait<'_> {
+            Box::pin(self.due.notified())
+        }
+        fn failed(&self) {
+            self.failed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct Receipt;
+    impl HostedMutation for Receipt {
+        fn settled(self: Box<Self>) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
+
+    /// Hands out its connections in order; without one left the dial fails.
+    #[derive(Default)]
+    struct Source(Mutex<std::collections::VecDeque<HostedConnection>>);
+
+    impl HostedConnector for Source {
+        fn alias(&self) -> &str {
+            "worker"
+        }
+        fn node(&self) -> &str {
+            "worker"
+        }
+        fn verify(&self) -> Result<(), PortError> {
+            Ok(())
+        }
+        fn workers(&self) -> Result<Vec<Arc<dyn HostedConnector>>, PortError> {
+            Ok(Vec::new())
+        }
+        fn verify_caller(&self) -> PortFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn begin_mutation(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Box<dyn HostedMutation>, PortError> {
+            Ok(Box::new(Receipt))
+        }
+        fn receipts(&self) -> Result<Vec<String>, PortError> {
+            Ok(Vec::new())
+        }
+        fn review(&self, _: &str) -> Result<(), PortError> {
+            Ok(())
+        }
+        fn connect(&self) -> PortFuture<'_, Arc<dyn SessionPort>> {
+            Box::pin(async { Err(PortError::NotFound) })
+        }
+        fn connect_renewable(&self) -> PortFuture<'_, HostedConnection> {
+            Box::pin(async {
+                self.0
+                    .lock()
+                    .map_err(|_| PortError::Protocol("test source poisoned".into()))?
+                    .pop_front()
+                    .ok_or_else(|| PortError::Transport("no connection left".into()))
+            })
+        }
+    }
+
+    fn connected(port: &Arc<Port>, renewal: &Arc<Schedule>) -> Connected {
+        Connected {
+            port: port.clone(),
+            hello: port.ack(),
+            plan_status_offered: false,
+            renewal: Some(renewal.clone()),
+        }
+    }
+
+    struct Rig {
+        ops: RemoteSessionOps,
+        events: mpsc::Receiver<DriverEvent>,
+        renewal: Arc<Schedule>,
+        reference: AttachmentRef,
+        shown: Cursor,
+    }
+
+    impl Rig {
+        fn connection(&self) -> Option<usize> {
+            let renewal = self.ops.connection.as_ref()?.renewal.as_ref()?;
+            Some(renewal.connection())
+        }
+    }
+
+    /// Attached on connection 1 with one durable frame delivered.
+    async fn rig(first: &Arc<Port>) -> TestResult<Rig> {
+        let (updates, mut events) = mpsc::channel(8);
+        let mut ops = RemoteSessionOps::new(Arc::new(Source::default()), Visit::new(), updates);
+        let renewal = schedule(1);
+        ops.connection = Some(connected(first, &renewal));
+        let session = ops.reference(SessionId::from_str(SESSION));
+        ops.open(session, false, None)
+            .await
+            .map_err(ctx("attach"))?;
+        let Ok(DriverEvent::Attached(attached)) = events.try_recv() else {
+            return Err(TestError::Missing("first attachment"));
+        };
+        let shown = Cursor {
+            durable: 1,
+            live: 2,
+            ..Cursor::start(0)
+        };
+        ops.on_frame(FrameEnvelope {
+            session_id: SessionId::from_str(SESSION),
+            cursor: shown,
+            frame: SessionFrame::Turn(TurnEvent::PlanUpdated {
+                plan_id: "release".into(),
+                revision: 6,
+                summary: "prepare".into(),
+            }),
+        })
+        .await;
+        let Ok(DriverEvent::Frame(..)) = events.try_recv() else {
+            return Err(TestError::Missing("delivered frame"));
+        };
+        Ok(Rig {
+            ops,
+            events,
+            renewal,
+            reference: attached.reference,
+            shown,
+        })
+    }
+
+    #[tokio::test]
+    async fn the_successor_resumes_at_the_delivered_cursor_and_releases_the_old_port() -> TestResult
+    {
+        let first = port(EPOCH, false);
+        let mut rig = rig(&first).await?;
+        let released = Arc::downgrade(&first);
+        drop(first);
+        let second = port(EPOCH, false);
+        rig.ops.renewed(Ok(connected(&second, &schedule(2)))).await;
+
+        let Ok(DriverEvent::Attached(next)) = rig.events.try_recv() else {
+            return Err(TestError::Missing("renewed attachment"));
+        };
+        assert!(!next.reset);
+        assert_eq!(next.reference.session, rig.reference.session);
+        assert!(!next.reference.same(&rig.reference));
+        assert!(rig.events.try_recv().is_err());
+        assert_eq!(rig.connection(), Some(2));
+        assert_eq!(rig.renewal.failed.load(Ordering::SeqCst), 0);
+        assert_eq!(released.strong_count(), 0);
+        let attaches = second.attaches.lock().map_err(ctx("attaches"))?;
+        let [attach] = attaches.as_slice() else {
+            return Err(TestError::Missing("exactly one attach"));
+        };
+        assert_eq!(attach.from, Some(rig.shown));
+        assert!(second.submits.lock().map_err(ctx("submits"))?.is_empty());
+        assert_eq!(second.responds.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_successor_leaves_the_live_connection_untouched() -> TestResult {
+        for case in [
+            "dial denied",
+            "dial revoked",
+            "no schedule",
+            "same connection",
+            "other epoch",
+            "attach refused",
+        ] {
+            let first = port(EPOCH, false);
+            let mut rig = rig(&first).await?;
+            let second = port(
+                EPOCH + u64::from(case == "other epoch"),
+                case == "attach refused",
+            );
+            let candidate = match case {
+                "dial denied" => Err(PortError::Denied("refused".into())),
+                "dial revoked" => Err(PortError::Revoked),
+                "no schedule" => Ok(Connected {
+                    renewal: None,
+                    ..connected(&second, &schedule(2))
+                }),
+                "same connection" => Ok(connected(&second, &schedule(1))),
+                _ => Ok(connected(&second, &schedule(2))),
+            };
+            rig.ops.renewed(candidate).await;
+
+            assert_eq!(rig.connection(), Some(1), "{case}");
+            let selected = rig
+                .ops
+                .selected
+                .as_ref()
+                .ok_or(TestError::Missing("selected session"))?;
+            assert!(selected.frames.is_some(), "{case}");
+            assert!(selected.reference.same(&rig.reference), "{case}");
+            assert_eq!(rig.renewal.failed.load(Ordering::SeqCst), 1, "{case}");
+            assert!(rig.events.try_recv().is_err(), "{case}");
+            assert!(!rig.ops.revoked, "{case}");
+            assert!(rig.ops.recover_at.is_none(), "{case}");
+            assert_eq!(
+                second.attaches.lock().map_err(ctx("attaches"))?.len(),
+                usize::from(case == "attach refused"),
+                "{case}"
+            );
+            assert_eq!(
+                first.attaches.lock().map_err(ctx("attaches"))?.len(),
+                1,
+                "{case}"
+            );
+        }
+        Ok(())
+    }
+
+    async fn event(driver: &mut Driver) -> TestResult<DriverEvent> {
+        tokio::time::timeout(Duration::from_secs(3), driver.events.recv())
+            .await
+            .map_err(ctx("hosted fixture deadline"))?
+            .ok_or(TestError::Missing("hosted driver event"))
+    }
+
+    async fn attached(driver: &mut Driver) -> TestResult<Attached> {
+        loop {
+            if let DriverEvent::Attached(attachment) = event(driver).await? {
+                return Ok(attachment);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_due_renewal_moves_new_input_only() -> TestResult {
+        let (first, second) = (port(EPOCH, false), port(EPOCH, false));
+        let renewal = schedule(1);
+        let source = Source(Mutex::new(
+            [
+                HostedConnection {
+                    port: first.clone(),
+                    renewal: Some(renewal.clone()),
+                },
+                HostedConnection {
+                    port: second.clone(),
+                    renewal: Some(schedule(2)),
+                },
+            ]
+            .into(),
+        ));
+        let mut driver = Driver::start(Arc::new(source), Some(SESSION.into()));
+        let prior = attached(&mut driver).await?;
+        let head = prior
+            .ready_head
+            .ok_or(TestError::Missing("observed durable head"))?;
+        renewal.due.notify_one();
+        let current = attached(&mut driver).await?;
+        for (reference, text) in [
+            (prior.reference, "old attachment"),
+            (current.reference, "new attachment"),
+        ] {
+            driver
+                .send(
+                    &driver.initial_visit,
+                    Action::Submit(reference, head, text.into()),
+                )
+                .map_err(|_| TestError::Missing("hosted request queue"))?;
+        }
+        let mut refused = Vec::new();
+        loop {
+            match event(&mut driver).await? {
+                DriverEvent::SubmitRefused(_, text) => refused.push(text),
+                DriverEvent::Notice(message) if message.contains("Queued at position") => break,
+                _ => {}
+            }
+        }
+        driver.finish().await;
+        assert_eq!(refused, ["old attachment"]);
+        assert!(first.submits.lock().map_err(ctx("submits"))?.is_empty());
+        let submits = second.submits.lock().map_err(ctx("submits"))?;
+        let [submit] = submits.as_slice() else {
+            return Err(TestError::Missing("exactly one submit"));
+        };
+        assert_eq!(submit.text, "new attachment");
+        assert_eq!(renewal.failed.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    const DRAFT: &str = "read @long.txt";
+    const LONG: usize = SESSION_FILE_CHUNK_BYTES * 2 + 10;
+
+    fn opened(folder: &tempfile::TempDir, name: &str, content: &[u8]) -> TestResult<OpenedMention> {
+        std::fs::write(folder.path().join(name), content).map_err(ctx("fixture file"))?;
+        crate::mention::open_mention(name, folder.path())
+            .map_err(|_| TestError::Missing("opened fixture file"))
+    }
+
+    fn folder() -> TestResult<tempfile::TempDir> {
+        tempfile::tempdir().map_err(ctx("temporary folder"))
+    }
+
+    impl Rig {
+        async fn send_files(&mut self, files: Vec<OpenedMention>) {
+            let action =
+                Action::SubmitFiles(self.reference.clone(), self.shown, DRAFT.into(), files);
+            self.ops.on_action(action).await;
+        }
+
+        /// Runs one step of the transfer; `false` when it ended.
+        async fn step(&mut self) -> TestResult<bool> {
+            let Some(running) = self.ops.transfer.as_mut() else {
+                return Ok(false);
+            };
+            let result = tokio::time::timeout(Duration::from_secs(3), running.transfer.next())
+                .await
+                .map_err(ctx("transfer step"))?;
+            self.ops.on_step(result).await;
+            Ok(true)
+        }
+
+        fn drain(&mut self) -> Vec<DriverEvent> {
+            std::iter::from_fn(|| self.events.try_recv().ok()).collect()
+        }
+
+        async fn finish(&mut self) -> TestResult<Vec<DriverEvent>> {
+            let mut events = self.drain();
+            while self.step().await? {
+                events.extend(self.drain());
+            }
+            Ok(events)
+        }
+    }
+
+    /// The drafts that returned to the composer.
+    fn returned(events: &[DriverEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::SubmitRefused(_, text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn last_note(events: &[DriverEvent]) -> Option<&TransferNote> {
+        events.iter().rev().find_map(|event| match event {
+            DriverEvent::Transfer(_, note) => Some(note),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_renewal_during_an_upload_sends_every_byte_and_the_message_once() -> TestResult {
+        let (folder, staged) = (folder()?, Staged::default());
+        let first = Arc::new(Port {
+            answers: 1,
+            ..offering(&staged)
+        });
+        let second = Arc::new(offering(&staged));
+        let mut rig = rig(&first).await?;
+        rig.send_files(vec![opened(&folder, "long.txt", &vec![7; LONG])?])
+            .await;
+        // Hash, begin and the first chunk. The second chunk arrives, but its
+        // answer is lost with the old connection.
+        for _ in 0..3 {
+            assert!(rig.step().await?);
+        }
+        let running = rig
+            .ops
+            .transfer
+            .as_mut()
+            .ok_or(TestError::Missing("running upload"))?;
+        let silent = tokio::time::timeout(Duration::from_millis(20), running.transfer.next()).await;
+        assert!(silent.is_err());
+        let mut events = rig.drain();
+        rig.ops.renewed(Ok(connected(&second, &schedule(2)))).await;
+        assert_eq!(rig.connection(), Some(2));
+        events.extend(rig.finish().await?);
+
+        assert!(returned(&events).is_empty());
+        assert_eq!(last_note(&events), Some(&TransferNote::Ended));
+        let staged = staged.lock().map_err(ctx("staged files"))?;
+        let file = staged
+            .get("long.txt")
+            .ok_or(TestError::Missing("staged file"))?;
+        let chunk = SESSION_FILE_CHUNK_BYTES as u64;
+        assert_eq!(file.chunks, [(0, chunk), (chunk, chunk), (2 * chunk, 10)]);
+        assert!(file.finished);
+        assert!(first.submits.lock().map_err(ctx("submits"))?.is_empty());
+        let submits = second.submits.lock().map_err(ctx("submits"))?;
+        let [submit] = submits.as_slice() else {
+            return Err(TestError::Missing("exactly one submit"));
+        };
+        assert_eq!(submit.text, DRAFT);
+        assert_eq!(submit.files, ["long.txt"]);
+        assert!(submit.images.is_empty());
+        assert_eq!(second.responds.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_renewal_leaves_the_upload_on_its_connection() -> TestResult {
+        let (folder, staged) = (folder()?, Staged::default());
+        let first = Arc::new(offering(&staged));
+        let mut rig = rig(&first).await?;
+        rig.send_files(vec![opened(&folder, "long.txt", &vec![7; LONG])?])
+            .await;
+        for _ in 0..3 {
+            assert!(rig.step().await?);
+        }
+        let refusing = Arc::new(Port {
+            refuses_attach: true,
+            ..offering(&staged)
+        });
+        rig.ops
+            .renewed(Ok(connected(&refusing, &schedule(2))))
+            .await;
+        assert_eq!(rig.connection(), Some(1));
+        rig.finish().await?;
+        assert_eq!(first.submits.lock().map_err(ctx("submits"))?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_host_without_the_feature_gets_nothing_and_the_draft_returns() -> TestResult {
+        let folder = folder()?;
+        let first = port(EPOCH, false);
+        let mut rig = rig(&first).await?;
+        rig.send_files(vec![opened(&folder, "long.txt", b"abc")?])
+            .await;
+        let events = rig.finish().await?;
+        assert_eq!(returned(&events), [DRAFT]);
+        assert_eq!(last_note(&events), Some(&TransferNote::FilesUnsupported));
+        assert!(first.staged.lock().map_err(ctx("staged files"))?.is_empty());
+        assert!(first.submits.lock().map_err(ctx("submits"))?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn images_have_no_client_limit_and_files_keep_the_wire_limit() -> TestResult {
+        let (folder, staged) = (folder()?, Staged::default());
+        let first = Arc::new(offering(&staged));
+        let mut mixed = rig(&first).await?;
+        let mut files = Vec::new();
+        for number in 0..6 {
+            files.push(opened(
+                &folder,
+                &format!("{number}.png"),
+                b"\x89PNG\r\n\x1a\n",
+            )?);
+        }
+        files.insert(3, opened(&folder, "empty.txt", b"")?);
+        mixed.send_files(files).await;
+        let events = mixed.finish().await?;
+        assert!(returned(&events).is_empty());
+        {
+            let submits = first.submits.lock().map_err(ctx("submits"))?;
+            let [submit] = submits.as_slice() else {
+                return Err(TestError::Missing("exactly one submit"));
+            };
+            let images: Vec<_> = submit
+                .images
+                .iter()
+                .filter_map(|image| image.file_id.as_deref())
+                .collect();
+            assert_eq!(
+                images,
+                ["0.png", "1.png", "2.png", "3.png", "4.png", "5.png"]
+            );
+            assert_eq!(submit.files, ["empty.txt"]);
+        }
+
+        let second = Arc::new(offering(&Staged::default()));
+        let mut many = rig(&second).await?;
+        let mut files = Vec::new();
+        for number in 0..17 {
+            files.push(opened(&folder, &format!("{number}.txt"), b"abc")?);
+        }
+        many.send_files(files).await;
+        let events = many.finish().await?;
+        assert_eq!(returned(&events), [DRAFT]);
+        assert_eq!(
+            last_note(&events),
+            Some(&TransferNote::TooMany { limit: 16 })
+        );
+        assert!(
+            second
+                .staged
+                .lock()
+                .map_err(ctx("staged files"))?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_file_changed_before_the_upload_is_not_sent() -> TestResult {
+        let (folder, staged) = (folder()?, Staged::default());
+        let first = Arc::new(offering(&staged));
+        let mut rig = rig(&first).await?;
+        let file = opened(&folder, "long.txt", b"abc")?;
+        std::fs::write(folder.path().join("long.txt"), b"abcdef").map_err(ctx("later change"))?;
+        rig.send_files(vec![file]).await;
+        let events = rig.finish().await?;
+        assert_eq!(returned(&events), [DRAFT]);
+        assert!(matches!(
+            last_note(&events),
+            Some(TransferNote::Unreadable { name }) if name == "long.txt"
+        ));
+        assert!(staged.lock().map_err(ctx("staged files"))?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_approval_during_the_upload_keeps_the_draft() -> TestResult {
+        let (folder, staged) = (folder()?, Staged::default());
+        let first = Arc::new(offering(&staged));
+        let mut rig = rig(&first).await?;
+        rig.send_files(vec![opened(&folder, "long.txt", b"abc")?])
+            .await;
+        assert!(rig.step().await?);
+        let now = jiff::Timestamp::now();
+        let request = ApprovalRequest {
+            id: ApprovalId::new(),
+            work_id: harw_types::WorkId::new(),
+            kind: harw_protocol::ApprovalKind::DynamicTool {
+                turn_id: TurnId::new(),
+                tool_name: "fs.write".into(),
+                arguments: serde_json::json!({ "path": "notes" }),
+            },
+            summary: "Write the notes".into(),
+            risk: harw_types::RiskLevel::Medium,
+            requested_at: now,
+            timeout_at: ApprovalRequest::default_timeout_at(now),
+            decisions: Vec::new(),
+        };
+        let cursor = rig.shown;
+        rig.ops
+            .on_frame(FrameEnvelope {
+                session_id: SessionId::from_str(SESSION),
+                cursor,
+                frame: SessionFrame::ApprovalRequested(request),
+            })
+            .await;
+        let events = rig.finish().await?;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, DriverEvent::Frame(..)))
+        );
+        assert_eq!(returned(&events), [DRAFT]);
+        assert!(first.submits.lock().map_err(ctx("submits"))?.is_empty());
+        assert_eq!(first.responds.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lost_submit_reply_after_an_upload_is_neither_repeated_nor_returned() -> TestResult {
+        let (folder, staged) = (folder()?, Staged::default());
+        let first = Arc::new(Port {
+            loses_submit: true,
+            ..offering(&staged)
+        });
+        let mut rig = rig(&first).await?;
+        rig.send_files(vec![opened(&folder, "long.txt", b"abc")?])
+            .await;
+        let events = rig.finish().await?;
+        assert!(returned(&events).is_empty());
+        assert!(events.iter().any(|event| matches!(
+            event,
+            DriverEvent::Notice(text) if text.contains("Submit outcome unknown")
+        )));
+        assert_eq!(first.submits.lock().map_err(ctx("submits"))?.len(), 1);
+        assert!(rig.ops.transfer.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn frames_arrive_during_an_upload_and_cancel_returns_the_draft() -> TestResult {
+        let (folder, staged) = (folder()?, Staged::default());
+        let (frames, stream) = mpsc::unbounded_channel();
+        let first = Arc::new(Port {
+            answers: 0,
+            frames: Mutex::new(Some(stream)),
+            ..offering(&staged)
+        });
+        let source = Source(Mutex::new(
+            [HostedConnection {
+                port: first.clone(),
+                renewal: Some(schedule(1)),
+            }]
+            .into(),
+        ));
+        let mut driver = Driver::start(Arc::new(source), Some(SESSION.into()));
+        let shown = attached(&mut driver).await?;
+        let head = shown
+            .ready_head
+            .ok_or(TestError::Missing("observed durable head"))?;
+        let files = vec![opened(&folder, "long.txt", b"abc")?];
+        driver
+            .send(
+                &driver.initial_visit,
+                Action::SubmitFiles(shown.reference, head, DRAFT.into(), files),
+            )
+            .map_err(|_| TestError::Missing("hosted request queue"))?;
+        loop {
+            if let DriverEvent::Transfer(_, TransferNote::Progress { .. }) =
+                event(&mut driver).await?
+            {
+                break;
+            }
+        }
+        frames
+            .send(FrameEnvelope {
+                session_id: SessionId::from_str(SESSION),
+                cursor: Cursor {
+                    durable: 1,
+                    ..Cursor::start(0)
+                },
+                frame: SessionFrame::Turn(TurnEvent::PlanUpdated {
+                    plan_id: "release".into(),
+                    revision: 6,
+                    summary: "prepare".into(),
+                }),
+            })
+            .map_err(|_| TestError::Missing("open frame stream"))?;
+        loop {
+            if let DriverEvent::Frame(..) = event(&mut driver).await? {
+                break;
+            }
+        }
+        driver
+            .send(&driver.initial_visit, Action::CancelTransfer)
+            .map_err(|_| TestError::Missing("hosted request queue"))?;
+        let mut drafts = Vec::new();
+        loop {
+            match event(&mut driver).await? {
+                DriverEvent::SubmitRefused(_, text) => drafts.push(text),
+                DriverEvent::Transfer(_, TransferNote::Cancelled) => break,
+                _ => {}
+            }
+        }
+        driver.finish().await;
+        assert_eq!(drafts, [DRAFT]);
+        assert!(first.submits.lock().map_err(ctx("submits"))?.is_empty());
+        Ok(())
     }
 }
 

@@ -22,8 +22,9 @@
 //!    Profil — **außer** `browser.open` in `UiaQuickHelper`
 //!    (Nutzerentscheidung, siehe `UIA_QUICK_HELPER_BROWSER_TOOLS`).
 //! 3. **Rolle × Rechtesatz**: nach dem Rollen-Reducer sieht keine Rolle
-//!    `fs.write` oder `shell.exec`, und `browser.*` höchstens `uia-worker`
-//!    das eine `browser.open` — und nur, wenn ihr Reducer
+//!    `fs.write`; `shell.exec`/`job.start` sieht nur `executor`, und nur,
+//!    wenn der Elternteil `ExecuteProcess` trägt; `browser.*` sieht höchstens
+//!    `uia-worker` als das eine `browser.open` — und nur, wenn ihr Reducer
 //!    (`ReadExplore`) `NetworkAccess` vom Elternteil übernimmt. Netz sehen
 //!    nach dem Reducer nur `explorer`, `uia-explorer`, `uia-worker`,
 //!    `uia-writer` und `researcher-web`, nie mehr als der Elternteil trägt;
@@ -33,7 +34,8 @@
 //!    `deps.*` oder `lens.ask`.
 //! 4. **TOML-Seite** (andere Quelle): keine Rolle admittiert `fs.write`,
 //!    `shell.exec` oder `browser.*` — außer `uia-worker`, die einzige Rolle
-//!    mit der einzigen `browser.*`-Ausnahme `browser.open`;
+//!    mit der einzigen `browser.*`-Ausnahme `browser.open`, und `executor`,
+//!    der `shell.exec` admittiert (sein Reducer trägt das Recht);
 //!    `researcher-web` admittiert genau die vier `web.*` und verbietet `fs.*`/`deps.*`
 //!    ausdrücklich.
 //! 5. **Montage**: die tatsächlich gebaute Registry entspricht Punkt 2 — mit
@@ -230,7 +232,7 @@ fn expected_role_table() -> Vec<(&'static str, RegistryProfile, AuthorityReducer
         (
             role_names::EXECUTOR,
             RegistryProfile::ShellExecution,
-            AuthorityReducer::ReadOnly,
+            AuthorityReducer::ExecuteWorkspace,
         ),
         (
             role_names::MEMORY_STEWARD,
@@ -242,7 +244,7 @@ fn expected_role_table() -> Vec<(&'static str, RegistryProfile, AuthorityReducer
         // Nutzerentscheidung „kurz online recherchieren, manchmal
         // Abhängigkeiten hinzufügen“ `ReadExplore` (Workspace,
         // Registry-Quellcache, egress-gebundenes Netz); `shell.exec` bleibt
-        // die Reducer-Ausnahme nach dem `executor`-Muster (siehe
+        // eine dokumentierte Reducer-Ausnahme (siehe
         // `authority_reducer_for_role`).
         (
             role_names::UIA_WORKER,
@@ -250,8 +252,8 @@ fn expected_role_table() -> Vec<(&'static str, RegistryProfile, AuthorityReducer
             AuthorityReducer::ReadExplore,
         ),
         // Addendum K: `agent-steward` ist die einzige Rolle mit
-        // `RegistryProfile::AgentStewardship`, ebenfalls mit dem
-        // `executor`-Muster als Reducer-Ausnahme (siehe
+        // `RegistryProfile::AgentStewardship`, ebenfalls eine
+        // dokumentierte Reducer-Ausnahme (siehe
         // `authority_reducer_for_role`).
         (
             role_names::AGENT_STEWARD,
@@ -259,7 +261,7 @@ fn expected_role_table() -> Vec<(&'static str, RegistryProfile, AuthorityReducer
             AuthorityReducer::ReadOnly,
         ),
         // Host-Shell-Spezialisierung der UIA: `RegistryProfile::UiaShellWorker`
-        // mit dem `executor`-Muster als Reducer-Ausnahme (siehe
+        // ebenfalls eine dokumentierte Reducer-Ausnahme (siehe
         // `authority_reducer_for_role`).
         (
             role_names::UIA_SHELL_WORKER,
@@ -268,8 +270,8 @@ fn expected_role_table() -> Vec<(&'static str, RegistryProfile, AuthorityReducer
         ),
         // LaTeX-Schreibspezialisierung der UIA (Runde 4, Teil E):
         // `RegistryProfile::UiaLatexWriter` mit `ReadOnly` — nie Netz;
-        // `fs.write` und `latex.build` bleiben die Reducer-Ausnahme nach dem
-        // `executor`-Muster.
+        // `fs.write` und `latex.build` bleiben dokumentierte
+        // Reducer-Ausnahmen.
         (
             role_names::UIA_LATEX_WRITER,
             RegistryProfile::UiaLatexWriter,
@@ -504,14 +506,22 @@ fn test_role_by_permission_matrix_after_reducer() {
             );
             for forbidden in [
                 Permission::WriteWorkspace,
-                Permission::ExecuteProcess,
                 Permission::ReadSecrets,
                 Permission::ManagePlugins,
             ] {
                 assert!(!child.contains(forbidden), "{role}: {forbidden:?}");
             }
+            // Ausführen darf nach dem Reducer nur `executor`, und nur, wenn
+            // der Elternteil selbst `ExecuteProcess` trägt.
+            assert_eq!(
+                child.contains(Permission::ExecuteProcess),
+                role == role_names::EXECUTOR && parent.contains(Permission::ExecuteProcess),
+                "{role}: ExecuteProcess"
+            );
 
             let tools = profile.tool_names_for(&child);
+            let may_execute =
+                role == role_names::EXECUTOR && child.contains(Permission::ExecuteProcess);
             for tool in &tools {
                 // Einzige `browser.*`-Ausnahme: `browser.open` für
                 // `uia-worker`, und nur mit vom Elternteil übernommenem Netz.
@@ -521,8 +531,7 @@ fn test_role_by_permission_matrix_after_reducer() {
                 assert!(
                     *tool != "fs.write"
                         && *tool != "fs.edit"
-                        && *tool != "shell.exec"
-                        && *tool != "job.start"
+                        && (may_execute || (*tool != "shell.exec" && *tool != "job.start"))
                         && *tool != "latex.build"
                         && *tool != "latex.template"
                         && *tool != "latex.check"
@@ -607,20 +616,25 @@ fn test_role_tomls_never_admit_write_shell_or_browser_and_researcher_web_is_web_
         // `harw_registry_defaults::authority::tests::
         // test_authority_reducer_for_role_covers_every_role_and_bounds_its_profile`
         // (dort `exempt_from_subset_bound`) statt einer zweiten,
-        // handgepflegten Rollenliste: `executor`, `memory-steward`,
+        // handgepflegten Rollenliste: `memory-steward`,
         // `uia-worker`, `uia-writer`, `uia-shell-worker`, `uia-latex-writer`
         // und `agent-steward` sind dokumentierte Ausnahmen — ihr Profil braucht ein Recht
         // (`WriteWorkspace`/`ExecuteProcess`),
         // das der `AuthorityReducer` ihrer Rolle nie trägt, weil sie es über
         // ihre feste Profilzuweisung bei der Registry-Montage bekommen (siehe
         // `authority_reducer_for_role`), nicht über den Reducer.
+        // `executor` wird dagegen ausdrücklich genannt: sein Reducer
+        // (`ExecuteWorkspace`) trägt `ExecuteProcess` selbst, er bekommt das
+        // Recht also nicht am Reducer vorbei. `shell.exec` fragt weiterhin
+        // nach einer Freigabe.
         let profile = profile_for_role(role)
             .ok_or(TestError::Missing("eingebaute Rolle braucht ein Profil"))?;
         let reducer = authority_reducer_for_role(role)
             .ok_or(TestError::Missing("eingebaute Rolle braucht einen Reducer"))?;
-        let is_documented_gated_exception = !profile
-            .required_permissions()
-            .is_subset_of(&reducer.ceiling());
+        let is_documented_gated_exception = *role == role_names::EXECUTOR
+            || !profile
+                .required_permissions()
+                .is_subset_of(&reducer.ceiling());
         let admitted = ir.tool_surface().admitted();
         for tool in admitted {
             // Nutzerentscheidung: `uia-worker` darf `browser.open` benutzen —

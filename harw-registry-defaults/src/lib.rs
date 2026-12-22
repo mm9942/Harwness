@@ -80,6 +80,8 @@ pub mod palace_tools;
 pub mod profile;
 pub mod research_web;
 pub mod roster;
+// Einrichtungshilfe des CLI-Bootstraps: bewusst keine startbare Rolle.
+pub mod setup_help;
 pub mod skill_proposal_tools;
 pub mod skill_tools;
 pub mod tool_index;
@@ -116,7 +118,9 @@ pub use agent_definition_tools::{
 pub use authority::{
     AuthorityReducer, authority_reducer_for_role, delegation_targets_for_role, tool_permission,
 };
-pub use config_agents::{AgentDefinitionMeta, ConfigAgents, discover_run_agent_definitions};
+pub use config_agents::{
+    AgentDefinitionMeta, AgentNameLookup, AgentOrigin, ConfigAgents, discover_run_agent_definitions,
+};
 pub use diary_tools::DiaryToolProvider;
 pub use error::{RegistryDefaultsError, RegistryDefaultsResult};
 pub use kanban_tools::KanbanReadToolProvider;
@@ -133,7 +137,7 @@ pub use research_web::{
     OpenWebApprovalPolicy, install_web_tools, open_web_approval_notice,
     researcher_web_network_scope, researcher_web_policy, role_may_use_open_web,
 };
-pub use roster::{AgentRoster, CustomAgentWiring, RosterEntry, RosterSource};
+pub use roster::{AgentRoster, CustomAgentWiring, RosterEntry, RosterSource, RosterWarning};
 pub use skill_proposal_tools::{SkillAuthorCeiling, SkillProposalStore, SkillProposalToolProvider};
 pub use skill_tools::{SkillCatalogToolProvider, skill_catalog_hint};
 pub use workbench_tools::{
@@ -1726,23 +1730,26 @@ mod tests {
             // Dieselbe berechnete Bedingung wie
             // `crate::authority::tests::test_authority_reducer_for_role_covers_every_role_and_bounds_its_profile`
             // (dort `exempt_from_subset_bound`), statt einer zweiten,
-            // handgepflegten Rollenliste: `executor`, `memory-steward`,
+            // handgepflegten Rollenliste: `memory-steward`,
             // `uia-worker`, `uia-writer`, `uia-shell-worker` und
             // `agent-steward` bekommen ihr freigabepflichtiges
             // Werkzeug (`shell.exec`/`fs.write`/die schreibenden
             // Agentendefinitions-Werkzeuge) über ihre feste Profilzuweisung bei
             // der Registry-Montage, nicht über den `AuthorityReducer` — siehe
-            // `authority_reducer_for_role`. Für genau diese dokumentierten
-            // Ausnahmen existiert der Kind-Freigabepfad: jedes Kind erbt einen
+            // `authority_reducer_for_role`. `executor` wird ausdrücklich
+            // genannt: er trägt das Recht über seinen Reducer
+            // (`ExecuteWorkspace`), `shell.exec` fragt trotzdem nach. Für
+            // genau diese dokumentierten Ausnahmen existiert der Kind-Freigabepfad: jedes Kind erbt einen
             // `ApprovalActor` aus `Principal::approval_actor`
             // (`harw-runtime/src/spec.rs`), der eine Rückfrage tatsächlich
             // beantworten kann, statt dass sie unbeantwortet hängen bleibt.
             let reducer = crate::authority::authority_reducer_for_role(role).ok_or_else(|| {
                 TestError::Unexpected(format!("eingebaute Rolle {role} ohne Reducer"))
             })?;
-            let is_documented_gated_exception = !profile
-                .required_permissions()
-                .is_subset_of(&reducer.ceiling());
+            let is_documented_gated_exception = *role == role_names::EXECUTOR
+                || !profile
+                    .required_permissions()
+                    .is_subset_of(&reducer.ceiling());
             for tool in profile.tool_names() {
                 let needs_approval = DefaultApprovalPolicy::requires_explicit_approval(&call(tool));
                 if needs_approval && is_documented_gated_exception {

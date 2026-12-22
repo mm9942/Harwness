@@ -239,6 +239,8 @@ impl Window {
                 ));
                 self.handle = Some(snapshot.handle);
             }
+            // The screen, queued input and pending work stay as they are.
+            Update::Renewed(handle) => self.handle = Some(handle),
             Update::ReceiptWarning(warning) => {
                 if let Some(surface) = self.surface.as_mut() {
                     surface.notice = warning;
@@ -768,7 +770,82 @@ impl Drop for Workspace {
 
 #[cfg(test)]
 mod tests {
+    use harw_protocol::terminal::TerminalBlock;
+    use harw_session_remote::terminal::{TerminalEvent, TerminalState};
+
     use super::*;
+
+    #[tokio::test]
+    async fn a_renewed_attachment_keeps_the_screen_queued_input_and_pending_work()
+    -> Result<(), String> {
+        let size = TerminalSize { rows: 2, cols: 40 };
+        let id = "11111111111111111111111111111111";
+        let handle = |epoch| TerminalHandle {
+            id: id.into(),
+            epoch,
+        };
+        let snapshot = TerminalSnapshot {
+            handle: handle(1),
+            profile: "ops".into(),
+            open_request_id: "22222222222222222222222222222222".into(),
+            state: TerminalState::Attached,
+            size,
+            input_offset: 0,
+            output_start: 0,
+            output_end: 0,
+            exit_code: None,
+            signal: None,
+        };
+        let mut surface = Surface::new(&snapshot, size, "node", 128, 0);
+        let output = TerminalEvent::Output(TerminalBlock {
+            offset: 0,
+            bytes: b"prompt".to_vec(),
+        });
+        assert!(surface.on_remote(output, &mut None)?.is_none());
+        surface.queue(b"typed");
+        let screen = surface.parser.screen().contents();
+        assert!(screen.contains("prompt"));
+
+        let (actions, _worker_actions) = mpsc::channel(1);
+        let (_worker_updates, updates) = mpsc::channel(1);
+        let mut window = Window {
+            alias: "lab".into(),
+            surface: Some(surface),
+            pending: Some(Pending::Input {
+                sent: 5,
+                retained: true,
+            }),
+            initial_offset: 0,
+            rendered_offset: 6,
+            handle: Some(snapshot.handle),
+            open_receipt: None,
+            status: String::new(),
+            profiles: None,
+            report: None,
+            report_scroll: 0,
+            finished: false,
+            actions,
+            updates,
+            task: tokio::spawn(std::future::pending()),
+        };
+        window.apply(Update::Renewed(handle(2)), size);
+
+        assert_eq!(window.handle.as_ref().map(|handle| handle.epoch), Some(2));
+        assert!(window.display_status().contains(&format!("{id}:2")));
+        assert!(!window.finished);
+        assert!(matches!(
+            window.pending,
+            Some(Pending::Input {
+                sent: 5,
+                retained: true
+            })
+        ));
+        let surface = window.surface.as_ref().ok_or("the surface was dropped")?;
+        assert_eq!(surface.parsed_offset, 6);
+        assert_eq!(surface.input, b"typed");
+        assert_eq!(surface.parser.screen().contents(), screen);
+        Ok(())
+    }
 
     #[test]
     fn terminal_form_requires_a_named_host_and_profile_or_exact_attach_epoch() {

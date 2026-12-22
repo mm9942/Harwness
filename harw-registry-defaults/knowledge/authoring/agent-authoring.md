@@ -22,10 +22,8 @@ specialization = "<name>"
 name = "<Anzeigename>"
 description = "<Kurzbeschreibung>"
 ```
-`extends` bindet die Basisdefinition (meist `worker-base@1`), die
-gemeinsame Vorgaben (Lifecycle, Rückgabevertrag-Grundform) trägt. `id`
-trägt eine Versionszahl (`@1`); eine neue, inkompatible Fassung bekommt
-`@2` statt die alte zu überschreiben.
+`extends` bindet die Basisdefinition mit den gemeinsamen Vorgaben. Eine
+inkompatible Fassung bekommt die `id` `@2`, statt `@1` zu überschreiben.
 
 ## [tools]
 ```toml
@@ -51,9 +49,28 @@ max_tool_calls = 40
 max_wall_secs = 180
 effort_cap = "low"   # optional
 ```
-`max_depth = 0` heißt: unter dieser Rolle entsteht keine weitere Ebene (ein
-in sich geschlossener Lauf ohne eigene Kinder) — die meisten Worker tragen
-`1` (aus der Basis geerbt), nur der Analyst darf `2`.
+`max_depth = 0` heißt: unter dieser Rolle entsteht keine weitere Ebene.
+
+## [selection] und Weitergabe
+```toml
+[selection]
+task_kinds = ["coding"]      # höchstens 4, klein geschrieben
+keywords = ["code", "umbau"] # höchstens 24
+requires = ["fs.read"]       # Teilmenge von admitted
+
+[delegation]
+targets = ["explorer"]
+pass_on_tools = ["web.fetch"]
+```
+- `[selection]` sagt, wofür der Agent gewählt wird; ohne sie nur namentlich.
+  `generic = true`: höchstens einer je Rolle, nie aus Projekt oder Run.
+- `requires`: ohne diese Werkzeuge startet er nicht; andere Verluste warnen.
+- `pass_on_tools`: gibt ein Orchestrator an Kinder weiter, ohne sie selbst zu
+  nutzen; höchstens, was der Urheber weitergeben darf.
+- `[selection]` und `pass_on_tools` werden über `extends` nie geerbt; Mixins
+  und `[patch]` dürfen sie nicht setzen. Eigene `delegation.targets` und
+  `spawn.child_orchestrators` ersetzen die geerbte Liste, `[]` heißt keine;
+  `["*"]` (alle) nur für Root und UIA. Sonst gewinnt die Tabelle der Basis.
 
 ## [return]
 ```toml
@@ -81,16 +98,7 @@ den Aufraggeber, sondern eine strukturierte Zusammenfassung.
 
 ## Kurzes Worker-Beispiel
 ```toml
-schema = "harwness.agent/v1"
-id = "harwness.agent.my-read-only-worker@1"
-version = "1.0.0"
-extends = { id = "harwness.agent.worker-base@1" }
-role = "worker"
-specialization = "my-read-only-worker"
-
-name = "My Read-Only Worker"
-description = "Liest und fasst zusammen, ohne zu schreiben."
-
+# dazu die Pflichtfelder (oben)
 [tools]
 admitted = ["fs.read", "fs.list", "fs.search", "fs.glob", "fs.grep", "doc.read_pdf"]
 forbidden = ["fs.write", "shell.exec"]
@@ -114,7 +122,8 @@ Aufraggebers) — ein Delta hier ist eine harte Ablehnung, niemand verleiht
 mehr, als er selbst hat; (b) gegen die **Basisrolle** (`profile_for_role`
 plus eingebaute Definition der Zielrolle). Daraus ergibt sich `review_level`:
 `uia` (neue UIA) immer `user_required`; mehr Rechte als die Basisrolle
-(aber ≤ Urheber) ebenfalls `user_required`; sonst `uia` (reine
+(aber ≤ Urheber, auch mehr `pass_on_tools` oder Child-Orchestratoren)
+ebenfalls `user_required`; sonst `uia` (reine
 UIA-Sichtprüfung); auftragsgebundene Agenten (`scope = "run"`) `none`.
 `proposal.json` trägt beide Deltas, den Diff, das Validierungsergebnis,
 `review_level`, `created_at` und `expires_at` (+7 Tage). Ein abgelaufener

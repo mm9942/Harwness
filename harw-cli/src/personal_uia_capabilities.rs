@@ -1,6 +1,7 @@
 //! Effective capabilities and governed local work for a provisioned Personal UIA.
 
 use std::{
+    collections::BTreeMap,
     io::IsTerminal,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
@@ -8,11 +9,18 @@ use std::{
 
 use harw_extension_api::approval_mode::ApprovalMode;
 use harw_operations::adapter::CommandAdapter;
+use harw_protocol::uia::{AssistantToolParity, is_safe_display_name};
+use harw_registry_defaults::ConfigAgents;
 use harw_runtime::{
     EntryKind, RuntimeAssembly, RuntimeSpec,
-    uia_capabilities::{Capability, resolve_operator_command, tool_inventory},
+    uia_capabilities::{
+        Capability, UnavailableReason, compare_with_baseline, missing_reason,
+        resolve_operator_command, tool_inventory,
+    },
 };
-use harw_session_host::{membership::VerifiedUserMembership, uia_catalog::PersonalUiaModelRoute};
+use harw_session_host::{
+    HostError, membership::VerifiedUserMembership, uia_catalog::PersonalUiaModelRoute,
+};
 use harw_tui::{
     FixedAgentUiRestrictions, TuiClientSources, TuiRunOptions, TuiSessionWiring,
     WorkDriverLaunchPhase,
@@ -25,6 +33,7 @@ use crate::{
     cli::GlobalArgs,
     output::Printer,
     personal_uia_grant::Target,
+    personal_uia_memory::installed_persona_base,
     runtime_entry::{local_principal, runtime_spec},
 };
 
@@ -34,6 +43,10 @@ pub(crate) mod activity;
 #[cfg(test)]
 pub(crate) mod goal_fixture;
 mod routes;
+pub(crate) use remote::install;
+
+/// Characters of the UIA name kept in the work window title.
+const MAX_TITLE_NAME_CHARS: usize = 40;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +73,8 @@ struct Projection<'a> {
     local_operator: routes::Operations,
     work_policy: Option<routes::WorkPolicy>,
     capabilities: Vec<Capability>,
+    /// Coverage of the interactive CLI's built-in tools, as information only.
+    parity: AssistantToolParity,
     work_driver: bool,
     last_work: Option<origin::WorkOrigin>,
 }
@@ -88,11 +103,15 @@ pub(crate) fn list(
     } else {
         None
     };
-    let capabilities = mounted
-        .as_ref()
-        .map(inventory)
-        .transpose()?
-        .unwrap_or_default();
+    let (mut capabilities, missing) = match &mounted {
+        Some(mount) => inventory(mount)?,
+        None => (
+            Vec::new(),
+            conversation_reason(target.record().model_route.as_ref()),
+        ),
+    };
+    let node = &target.record().coordinator_node;
+    let parity = compare_with_baseline(&mut capabilities, missing, Some(node));
     let last_work = target
         .with_current_work_directory(origin::latest)
         .map_err(|error| error.to_string())?;
@@ -116,6 +135,7 @@ pub(crate) fn list(
             .is_some()
             .then(|| routes::work_policy(&capabilities)),
         capabilities,
+        parity,
         work_driver: mounted
             .as_ref()
             .is_some_and(|mount| driver_endpoint(&mount.assembly, &home, &target).is_some()),
@@ -137,13 +157,64 @@ pub(crate) fn list(
     }
     text.extend(projection.local_operator.summary());
     for capability in &projection.capabilities {
-        text.push(format!("{capability:?}"));
+        if !matches!(capability, Capability::Unavailable { .. }) {
+            text.push(format!("{capability:?}"));
+        }
     }
+    text.push(format!(
+        "{} of {} built-in CLI tools are available here.",
+        projection.parity.available, projection.parity.baseline
+    ));
+    text.extend(missing_summary(&projection.capabilities));
     if projection.work_driver {
         text.push("WorkDriver can start an exact approved plan or goal in this workspace.".into());
     }
     let json = serde_json::to_value(&projection).map_err(|error| error.to_string())?;
     Printer::new(global.output()).value(&text.join("\n"), json)
+}
+
+/// Why the personal conversation itself can use no tool.
+fn conversation_reason(route: Option<&PersonalUiaModelRoute>) -> UnavailableReason {
+    match route {
+        Some(_) => UnavailableReason::TurnDoesNotAllowTools,
+        None => UnavailableReason::NotConfigured,
+    }
+}
+
+/// One line per reason with the names of all tools it concerns.
+fn missing_summary(capabilities: &[Capability]) -> Vec<String> {
+    let mut reasons = BTreeMap::<&str, Vec<&str>>::new();
+    for capability in capabilities {
+        if let Capability::Unavailable {
+            tool: Some(tool),
+            reason,
+            ..
+        } = capability
+        {
+            reasons
+                .entry(reason_text(*reason))
+                .or_default()
+                .push(tool.as_str());
+        }
+    }
+    reasons
+        .into_iter()
+        .map(|(reason, tools)| format!("Not available, {reason}: {}", tools.join(", ")))
+        .collect()
+}
+
+fn reason_text(reason: UnavailableReason) -> &'static str {
+    match reason {
+        UnavailableReason::WorkSessionUnavailable => "no work session is open",
+        UnavailableReason::ExecutionScopeUnavailable => "the session has no execution scope",
+        UnavailableReason::TurnDoesNotAllowTools => "this conversation does not use tools",
+        UnavailableReason::ToolNotAdmitted => "not admitted in this work session",
+        UnavailableReason::OperatorCommandNotAdmitted => "the command is not admitted",
+        UnavailableReason::NodeUnreachable => "the node is not reachable",
+        UnavailableReason::FeatureNotOffered => "the node does not offer the feature",
+        UnavailableReason::NotConfigured => "no model route is approved",
+        UnavailableReason::NotGranted => "the right is not granted",
+    }
 }
 
 pub(crate) fn work(
@@ -170,6 +241,7 @@ pub(crate) fn work(
     target
         .with_current_work_directory(|directory, record| origin::publish(directory, record, &work))
         .map_err(|error| error.to_string())?;
+    let name = approved_name(&home, &target);
 
     let endpoint = driver_endpoint(&mounted.assembly, &home, &target);
     let workspace = mounted
@@ -225,18 +297,7 @@ pub(crate) fn work(
             {
                 return Err("Personal UIA WorkDriver workspace or provider route changed.".into());
             }
-            target
-                .with_current_work_directory(|directory, record| {
-                    origin::require_current(directory, record, &detached.work)?;
-                    match phase {
-                        WorkDriverLaunchPhase::Prepare => {
-                            origin::link_job(directory, &detached.work, job)
-                        }
-                        WorkDriverLaunchPhase::Launch => {
-                            origin::require_job(directory, &detached.work, job)
-                        }
-                    }
-                })
+            record_launch(&target, &detached.work, job, phase)
                 .map_err(|error| error.to_string())?;
             if phase == WorkDriverLaunchPhase::Prepare {
                 crate::chat_work_driver::bind_personal_route(
@@ -249,10 +310,7 @@ pub(crate) fn work(
             launcher(job, phase)
         }));
     }
-    let title = format!(
-        "Personal UIA work · {}",
-        mounted.assembly.root_session_id().as_str()
-    );
+    let title = work_title(name.as_deref(), mounted.assembly.root_session_id().as_str());
     harw_tui::run_tui_with_sources(
         mounted.assembly,
         TuiRunOptions {
@@ -261,10 +319,18 @@ pub(crate) fn work(
             verbose_tools: global.verbose,
             keybindings_path: None,
             fixed_agent: Some(FixedAgentUiRestrictions {
-                hidden_commands: ["model", "uia-model", "permissions", "add-workdir"]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
+                // This interface already belongs to one UIA and mounts no
+                // connector for a second Assistant pane.
+                hidden_commands: [
+                    "model",
+                    "uia-model",
+                    "permissions",
+                    "add-workdir",
+                    "assistant",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
                 title,
                 model_switch_allowlist: Some(Vec::new()),
             }),
@@ -272,6 +338,78 @@ pub(crate) fn work(
         sources,
     )
     .map_err(|error| error.to_string())
+}
+
+/// Bind or recheck one job of this exact work session. Binding a further job
+/// is new work. A job bound before a pause may still start.
+fn record_launch(
+    target: &Target,
+    work: &origin::WorkOrigin,
+    job: &WorkId,
+    phase: WorkDriverLaunchPhase,
+) -> Result<(), HostError> {
+    target.with_current_work_directory(|directory, record| {
+        origin::require_current(directory, record, work)?;
+        match phase {
+            WorkDriverLaunchPhase::Prepare => {
+                target.require_new_work()?;
+                origin::link_job(directory, work, job)
+            }
+            WorkDriverLaunchPhase::Launch => origin::require_job(directory, work, job),
+        }
+    })
+}
+
+/// The launch check of a freshly published work session, without a terminal.
+#[cfg(test)]
+pub(crate) fn launch_fixture(
+    home: &Path,
+    workspace: &Path,
+    target: &Target,
+) -> Result<
+    impl Fn(&WorkId, WorkDriverLaunchPhase) -> Result<(), HostError>,
+    Box<dyn std::error::Error>,
+> {
+    let work = origin::WorkOrigin::new(target.record(), SessionId::new(), home, workspace)?;
+    target.with_current_work_directory(|directory, record| {
+        origin::publish(directory, record, &work)
+    })?;
+    Ok(move |job: &WorkId, phase: WorkDriverLaunchPhase| record_launch(target, &work, job, phase))
+}
+
+/// The owner's confirmed Persona name, else the installed definition's name.
+/// An unreadable Persona yields no name, never a possibly replaced one.
+fn approved_name(home: &Path, target: &Target) -> Option<String> {
+    target
+        .with_current_work_directory(|directory, record| {
+            let (_, config) = installed_persona_base(home, target, record)?;
+            let persona = crate::personal_uia_persona::current(directory, record)?;
+            if let Some(name) = persona.fields.name() {
+                return Ok(Some(name.to_owned()));
+            }
+            let installed = ConfigAgents::from_config(&config).map_err(|_| HostError::NotFound)?;
+            Ok(installed
+                .agent_irs
+                .get(&record.definition.id)
+                .and_then(|definition| definition.name.clone()))
+        })
+        .ok()
+        .flatten()
+}
+
+/// Names which are unsafe as single-line terminal text are left out entirely.
+fn work_title(name: Option<&str>, session: &str) -> String {
+    let neutral = format!("Personal UIA work · {session}");
+    let Some(name) = name.filter(|name| is_safe_display_name(name)) else {
+        return neutral;
+    };
+    let mut chars = name.chars();
+    let mut shown: String = chars.by_ref().take(MAX_TITLE_NAME_CHARS).collect();
+    if chars.next().is_some() {
+        shown.truncate(shown.trim_end().len());
+        shown.push('…');
+    }
+    format!("{shown} · {neutral}")
 }
 
 /// A coordinator work-session link recorded before WorkDriver publication.
@@ -687,7 +825,8 @@ fn driver_endpoint(
     approved_endpoint(home, target, config, route).ok()
 }
 
-fn inventory(mount: &MountedWork) -> Result<Vec<Capability>, String> {
+/// What this work session can use, and why any other tool is missing.
+fn inventory(mount: &MountedWork) -> Result<(Vec<Capability>, UnavailableReason), String> {
     let assembly = &mount.assembly;
     let (events, _) = tokio::sync::mpsc::unbounded_channel();
     let (turn_events, _) = tokio::sync::mpsc::unbounded_channel();
@@ -723,13 +862,399 @@ fn inventory(mount: &MountedWork) -> Result<Vec<Capability>, String> {
             capabilities.push(capability);
         }
     }
-    Ok(capabilities)
+    Ok((capabilities, missing_reason(Some(&root.session))))
+}
+
+/// The remote view of the same comparison. This server opens no work session,
+/// so it names the missing tools and why, and never reports one as usable.
+mod remote {
+    use std::{
+        collections::HashMap, fs::File, num::NonZeroU64, path::Path, sync::Arc, time::Instant,
+    };
+
+    use harw_protocol::{
+        PortError,
+        uia::{
+            ASSISTANT_CAPABILITIES_PAGE, ASSISTANT_REVIEW_SECS,
+            AssistantCapabilitiesAction as Action, AssistantCapabilitiesReply as Reply,
+            AssistantCapabilitiesRequest as Request, AssistantCapabilitiesResult as Outcome,
+            AssistantCapabilitySurface as Surface, AssistantInstanceRef, AssistantToolParity,
+            AssistantToolRow,
+        },
+    };
+    use harw_runtime::uia_capabilities::{UnavailableReason, compare_with_baseline, wire_rows};
+    use harw_session_host::{
+        AssistantAdmission, AssistantCapabilitiesProvider, AssistantNotebookWitness, HostError,
+        SessionHost, uia_catalog::PersonalUiaRecord,
+    };
+    use harw_types::{ContentDigest, NodeId};
+    use jiff::{SignedDuration, Timestamp};
+
+    use super::conversation_reason;
+    use crate::personal_uia_workbench::setup::{Source, identity};
+
+    /// Install the read-only tool inventory for the mounted instances.
+    pub(crate) fn install(
+        host: &SessionHost,
+        home: &Path,
+        remote: &Path,
+        pinned: &File,
+        profile: &str,
+        instances: impl Iterator<Item = (AssistantInstanceRef, Arc<File>)>,
+    ) -> Result<(), HostError> {
+        let identity = identity(pinned)?;
+        let mut sources = HashMap::new();
+        for (instance, directory) in instances {
+            let source = Source {
+                home: home.to_owned(),
+                remote: remote.to_owned(),
+                profile: profile.to_owned(),
+                identity,
+                instance: instance.clone(),
+                directory,
+            };
+            if sources.insert(instance, source).is_some() {
+                return Err(HostError::Revoked);
+            }
+        }
+        host.install_persistent_uia_capabilities(Arc::new(Fleet(sources)))
+    }
+
+    type Projection = (Reply, Box<dyn AssistantNotebookWitness>);
+
+    struct Fleet(HashMap<AssistantInstanceRef, Source>);
+
+    impl AssistantCapabilitiesProvider for Fleet {
+        fn execute(
+            &self,
+            admission: &AssistantAdmission,
+            record: &PersonalUiaRecord,
+            request: &Request,
+            attached: &dyn Fn() -> bool,
+        ) -> Result<Projection, HostError> {
+            let source = self
+                .0
+                .get(admission.instance())
+                .ok_or(HostError::NotFound)?;
+            let visit = Visit {
+                source,
+                record,
+                revision: admission.grant_revision(),
+                expires_at: admission.expires_at(),
+            };
+            visit.execute(request, attached)
+        }
+    }
+
+    struct Visit<'a> {
+        source: &'a Source,
+        record: &'a PersonalUiaRecord,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+    }
+
+    impl Visit<'_> {
+        fn current(&self) -> Result<(), HostError> {
+            let source = self.source;
+            let instance = &source.instance;
+            if !self.record.is_active()
+                || !self.record.lifecycle.visible_at(instance.coordinator.epoch)
+                || self.record.instance != instance.key
+                || self.record.coordinator_node != instance.coordinator.node
+                || self.record.coordinator_key != instance.coordinator.key_fingerprint
+                || !crate::personal_uia_lifecycle::hosted_here(&source.home, self.record)
+                || Timestamp::now() >= self.expires_at
+            {
+                return Err(HostError::Revoked);
+            }
+            source.current()
+        }
+
+        fn execute(
+            &self,
+            request: &Request,
+            attached: &dyn Fn() -> bool,
+        ) -> Result<Projection, HostError> {
+            request.validate().map_err(|_| HostError::Revoked)?;
+            if !attached()
+                || request.instance != self.source.instance
+                || request.grant_revision != self.revision
+                || request.definition != self.record.definition
+                || request.config_revision != self.record.config_revision
+            {
+                return Err(HostError::Revoked);
+            }
+            self.current()?;
+            let started = Instant::now();
+            let now = Timestamp::now();
+            let until = now
+                .checked_add(SignedDuration::from_secs(ASSISTANT_REVIEW_SECS))
+                .map_err(|_| HostError::Revoked)?
+                .min(self.expires_at);
+            let Action::Inspect { surface, .. } = &request.action;
+            let reason = match surface {
+                Surface::Conversation => conversation_reason(self.record.model_route.as_ref()),
+                Surface::Work => UnavailableReason::WorkSessionUnavailable,
+            };
+            let (rows, parity) = missing_tools(reason, &self.record.coordinator_node);
+            let reply = Reply {
+                instance: request.instance.clone(),
+                definition: request.definition.clone(),
+                config_revision: request.config_revision,
+                grant_revision: self.revision,
+                checked_at: now,
+                expires_at: until,
+                result: page(&request.action, rows, parity)?,
+            };
+            reply
+                .validate_for(request)
+                .map_err(|_| HostError::Revoked)?;
+            let witness = Witness {
+                source: self.source.clone(),
+                record: self.record.clone(),
+                started,
+                checked: now,
+                until,
+            };
+            if !attached() || self.current().is_err() || !fresh(started, now, until) {
+                return Err(HostError::Revoked);
+            }
+            Ok((reply, Box::new(witness)))
+        }
+    }
+
+    /// The whole baseline with one reason, because no tool is mounted here.
+    fn missing_tools(
+        reason: UnavailableReason,
+        node: &NodeId,
+    ) -> (Vec<AssistantToolRow>, AssistantToolParity) {
+        let mut capabilities = Vec::new();
+        let parity = compare_with_baseline(&mut capabilities, reason, Some(node));
+        (wire_rows(&capabilities), parity)
+    }
+
+    /// One page of exactly the inventory that the request names.
+    fn page(
+        action: &Action,
+        mut rows: Vec<AssistantToolRow>,
+        parity: AssistantToolParity,
+    ) -> Result<Outcome, HostError> {
+        let Action::Inspect {
+            surface,
+            offset,
+            inventory: expected,
+        } = action;
+        let bytes =
+            serde_json::to_vec(&("harw.personal-uia.capabilities/v1", surface, &rows, &parity))
+                .map_err(|_| HostError::Revoked)?;
+        let inventory = ContentDigest::of(&bytes);
+        if expected.is_some_and(|expected| expected != inventory) {
+            return Ok(Outcome::Changed {});
+        }
+        let start = usize::from(*offset).min(rows.len());
+        let end = (start + ASSISTANT_CAPABILITIES_PAGE).min(rows.len());
+        let next_offset = (end < rows.len())
+            .then(|| u16::try_from(end))
+            .transpose()
+            .map_err(|_| HostError::Revoked)?;
+        rows.truncate(end);
+        Ok(Outcome::View {
+            surface: *surface,
+            rows: rows.split_off(start),
+            next_offset,
+            inventory,
+            parity: Some(parity),
+        })
+    }
+
+    fn fresh(started: Instant, checked: Timestamp, until: Timestamp) -> bool {
+        let now = Timestamp::now();
+        checked <= now
+            && now < until
+            && SignedDuration::try_from(started.elapsed())
+                .is_ok_and(|age| age < until.duration_since(checked))
+    }
+
+    struct Witness {
+        source: Source,
+        record: PersonalUiaRecord,
+        started: Instant,
+        checked: Timestamp,
+        until: Timestamp,
+    }
+
+    impl AssistantNotebookWitness for Witness {
+        fn while_current(
+            &self,
+            transmit: &mut dyn FnMut() -> Result<(), PortError>,
+        ) -> Result<(), PortError> {
+            // The enclosing host guard rechecks membership, epoch, catalogue
+            // and device rights.
+            if self.source.current().is_err()
+                || !crate::personal_uia_lifecycle::hosted_here(&self.source.home, &self.record)
+                || !fresh(self.started, self.checked, self.until)
+            {
+                return Err(PortError::Revoked);
+            }
+            transmit()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use harw_protocol::uia::AssistantToolAccess;
+
+        use super::*;
+
+        type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+        fn inspect(offset: u16, inventory: Option<ContentDigest>) -> Action {
+            Action::Inspect {
+                surface: Surface::Work,
+                offset,
+                inventory,
+            }
+        }
+
+        fn tools(count: usize) -> Vec<AssistantToolRow> {
+            (0..count)
+                .map(|index| AssistantToolRow {
+                    name: format!("tool-{index}"),
+                    access: AssistantToolAccess::Direct {},
+                    baseline: Some(true),
+                })
+                .collect()
+        }
+
+        fn parity() -> AssistantToolParity {
+            AssistantToolParity {
+                baseline: 250,
+                available: 250,
+            }
+        }
+
+        #[test]
+        fn pages_cover_one_inventory_and_a_changed_one_is_refused() -> TestResult {
+            let (mut offset, mut expected, mut names) = (0, None, Vec::new());
+            loop {
+                let Outcome::View {
+                    rows,
+                    next_offset,
+                    inventory,
+                    ..
+                } = page(&inspect(offset, expected), tools(250), parity())?
+                else {
+                    return Err("the inventory did not change".into());
+                };
+                assert!(rows.len() <= ASSISTANT_CAPABILITIES_PAGE);
+                assert!(expected.is_none_or(|expected| expected == inventory));
+                names.extend(rows.into_iter().map(|row| row.name));
+                expected = Some(inventory);
+                let Some(next) = next_offset else { break };
+                offset = next;
+            }
+            let all: Vec<String> = tools(250).into_iter().map(|row| row.name).collect();
+            assert_eq!(names, all);
+
+            // Past the end there is an empty page, never a guess.
+            assert!(matches!(
+                page(&inspect(300, expected), tools(250), parity())?,
+                Outcome::View { rows, next_offset: None, .. } if rows.is_empty()
+            ));
+            assert!(matches!(
+                page(&inspect(100, expected), tools(249), parity())?,
+                Outcome::Changed {}
+            ));
+            Ok(())
+        }
+
+        #[test]
+        fn a_server_without_a_work_session_offers_no_tool() -> TestResult {
+            let node = NodeId::try_from_str("coordinator")?;
+            let (rows, parity) = missing_tools(UnavailableReason::WorkSessionUnavailable, &node);
+            assert_eq!(parity.available, 0);
+            assert_eq!(rows.len(), usize::from(parity.baseline));
+            assert!(rows.iter().all(|row| {
+                row.baseline == Some(true)
+                    && matches!(
+                        &row.access,
+                        AssistantToolAccess::Unavailable {
+                            reason: UnavailableReason::WorkSessionUnavailable,
+                            node: Some(asked),
+                            feature: None,
+                        } if asked == &node
+                    )
+            }));
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use harw_types::{ModelId, ProviderId};
+
+    #[test]
+    fn missing_tools_are_listed_once_per_reason() {
+        let missing = |name: &str, reason| Capability::Unavailable {
+            tool: Some(harw_tools::ToolName::new(name)),
+            reason,
+            node: None,
+            feature: None,
+        };
+        let capabilities = [
+            missing("fs.read", UnavailableReason::ToolNotAdmitted),
+            missing("shell.exec", UnavailableReason::NotConfigured),
+            missing("fs.write", UnavailableReason::ToolNotAdmitted),
+            Capability::OperatorOnly {
+                operation: "fixture.manage",
+                command: "/fixture/manage".to_owned(),
+                permission: harw_types::PermissionTier::Owner,
+            },
+        ];
+        assert_eq!(
+            missing_summary(&capabilities),
+            [
+                "Not available, no model route is approved: shell.exec",
+                "Not available, not admitted in this work session: fs.read, fs.write",
+            ]
+        );
+        assert!(missing_summary(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_conversation_without_a_model_route_is_not_configured()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let route = PersonalUiaModelRoute {
+            provider: ProviderId::try_from_str("fixture-provider")?,
+            model: ModelId::try_from_str("fixture-model")?,
+        };
+        assert_eq!(conversation_reason(None), UnavailableReason::NotConfigured);
+        assert_eq!(
+            conversation_reason(Some(&route)),
+            UnavailableReason::TurnDoesNotAllowTools
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn work_title_shows_a_bounded_safe_name_or_stays_neutral() {
+        let neutral = "Personal UIA work · session";
+        assert_eq!(work_title(None, "session"), neutral);
+        assert_eq!(
+            work_title(Some("Sage"), "session"),
+            format!("Sage · {neutral}")
+        );
+        for unsafe_name in ["", "  ", "a\nb", "a\u{1b}]0;b\u{7}", "a\u{202e}b"] {
+            assert_eq!(work_title(Some(unsafe_name), "session"), neutral);
+        }
+        let long = "ä".repeat(MAX_TITLE_NAME_CHARS + 1);
+        assert_eq!(
+            work_title(Some(&long), "session"),
+            format!("{}… · {neutral}", "ä".repeat(MAX_TITLE_NAME_CHARS))
+        );
+    }
 
     #[test]
     fn restored_approval_cannot_cross_device_reenrollment() -> Result<(), Box<dyn std::error::Error>>

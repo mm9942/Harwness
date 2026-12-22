@@ -13,15 +13,21 @@ use harw_onion::{
     AcceptLimits, OnionCandidatePublisher, OnionServer, OnionServerConfig, OnionServiceManager,
     OnionServiceSpec, OnionSupervisor,
 };
-use harw_protocol::onion_rollover::{HandoverProgress, HandoverState, MAX_ROLLOVER_STATE};
+use harw_protocol::onion_rollover::{
+    CommittedAck, HandoverProgress, HandoverState, MAX_ROLLOVER_STATE, RecipientObservation,
+    RecipientProgress,
+};
 use harw_types::{ContentDigest, NodeId, TenantId};
 use tokio::{sync::watch, task::JoinHandle};
 
+use super::recipients::Group;
+use super::recipients::internal::{Event, Peer, Reviewed, Role, Site, is_held, renew};
 use super::{store::checkpoint, *};
 
 #[cfg(target_os = "linux")]
 pub(crate) mod recipient;
 
+pub(super) mod exports;
 #[path = "backup/internal.rs"]
 pub(super) mod key_recovery;
 pub(crate) const CONFIG_ENV: &str = "HARW_AGENT_INTERNAL_ROLLOVER_CONFIG";
@@ -41,6 +47,18 @@ pub(crate) struct ProbePolicy {
     enrollment_revision: NonZeroU64,
     policy_revision: NonZeroU64,
     peer_registry_digest: ContentDigest,
+    /// Further peers that each have to confirm a rotation on their own.
+    #[serde(default)]
+    additional: Vec<RequiredPeer>,
+}
+
+/// One further required peer with its independently reviewed revisions.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RequiredPeer {
+    pub(super) recipient: NodeId,
+    pub(super) enrollment_revision: NonZeroU64,
+    pub(super) policy_revision: NonZeroU64,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +83,9 @@ struct Config {
     #[serde(default)]
     commit: Option<CommitConfig>,
     operator: Option<operator::Plan>,
+    /// The roles of `ProbePolicy::additional`, in the same order.
+    #[serde(default)]
+    recipients: Vec<Role>,
 }
 
 struct PinnedSettings {
@@ -103,6 +124,20 @@ impl ProbePolicy {
             && scope.recipient_node == self.recipient.as_str()
             && scope.enrollment_revision == self.enrollment_revision.get()
             && scope.policy_revision == self.policy_revision.get()
+    }
+
+    /// Whether a rotation waits for this peer. Every other enrolled peer gets
+    /// no offer and loses the old address at the cutover.
+    pub(crate) fn requires(&self, node: &NodeId) -> bool {
+        self.recipient == *node || self.additional.iter().any(|peer| peer.recipient == *node)
+    }
+
+    pub(crate) fn has_additional(&self) -> bool {
+        !self.additional.is_empty()
+    }
+
+    pub(super) fn additional(&self) -> &[RequiredPeer] {
+        &self.additional
     }
 }
 
@@ -174,11 +209,27 @@ fn select_storage(
     Err("managed Agent Onion publication has no matching committed storage")
 }
 
+/// One additional required peer in the local status. The group owns its
+/// journal, this handle only reads the recorded progress.
+struct Watched {
+    scope: RouteScope,
+    joined_high_water: u64,
+    journal: PrivateDirectory,
+}
+
 pub(crate) struct AgentProbeTrial {
     journal: Journal,
+    /// Signs the private group decision of the primary recipient in advance.
+    /// Only present together with additional recipients.
+    signer: Option<LocatorSigner>,
+    group: Group<Peer>,
+    /// The peers of `group`, in the same order.
+    peers: Vec<Watched>,
+    /// The last failure of the local status, so that it is logged only once.
+    status_failure: Option<&'static str>,
     identity: PrivateDirectory,
     anchor: Digest,
-    exchange: PrivateDirectory,
+    exports: exports::Exports,
     settings: Arc<PinnedSettings>,
     active: Option<OnionServerConfig>,
     candidate: Option<OnionServerConfig>,
@@ -286,10 +337,37 @@ impl AgentProbeTrial {
             None if config.provision => checkpoint(anchor, anchor, anchor, 1, None),
             None => return Err("Agent Onion rollover requires an independent checkpoint"),
         };
+        let reviewed = Reviewed::check(
+            config.recipients,
+            policy,
+            intake,
+            &Site {
+                scope: &scope,
+                genesis: &genesis,
+                authority: &public,
+                authority_directory: &config.authority_directory,
+                journal_directory: &config.journal_directory,
+                storage: [
+                    &spec.config.state_dir,
+                    &spec.config.cache_dir,
+                    &config.exchange_directory,
+                ]
+                .into_iter()
+                .chain(
+                    [&config.active, &config.candidate]
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|storage| [&storage.state, &storage.cache]),
+                )
+                .collect(),
+                plan: config.operator.as_ref(),
+            },
+        )?;
+        let settings = Arc::new(settings);
         let signer = LocatorSigner::open_scoped(
             &config.authority_directory,
             scope,
-            public,
+            public.clone(),
             RolloverPlane::Internal,
             spec.id.as_str(),
         )?;
@@ -304,10 +382,46 @@ impl AgentProbeTrial {
         if config.reconcile {
             journal.reconcile()?;
         }
+        let group = Group::open_internal(
+            reviewed,
+            &mut journal,
+            Box::new(settings_current(Arc::clone(&settings))),
+        )?;
+        let peers = if group.is_empty() {
+            Vec::new()
+        } else {
+            key_recovery::roster(journal.directory(), journal.anchor()?)?
+                .ok_or("additional Internal recipient roster is absent")?
+                .into_iter()
+                .map(|peer| {
+                    Ok(Watched {
+                        journal: PrivateDirectory::open(&peer.journal_directory)?,
+                        joined_high_water: peer.genesis_high_water,
+                        scope: peer.scope,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        // The journal owns the custody lock of this authority since its open.
+        let signer = if group.is_empty() {
+            None
+        } else {
+            Some(LocatorSigner::open_scoped(
+                &config.authority_directory,
+                journal.scope().clone(),
+                public,
+                RolloverPlane::Internal,
+                spec.id.as_str(),
+            )?)
+        };
         let view = journal.current()?;
+        retention::refuse(journal.directory(), journal.anchor()?, &view.active)?;
         let operator = config
             .operator
-            .map(|plan| operator::Operator::open(plan, &journal, (0, 0, 0)))
+            .map(|plan| {
+                let additional = group.progress_for(Some(plan.generation))?;
+                operator::Operator::open(plan, &journal, additional)
+            })
             .transpose()?;
         let recovered = operator
             .as_ref()
@@ -323,6 +437,14 @@ impl AgentProbeTrial {
         let active_locator = locator(&view.active)?;
         let candidate = match proposal
             .map(|storage| {
+                retention::refuse(
+                    journal.directory(),
+                    journal.anchor()?,
+                    &RouteVersion {
+                        generation: view.next_generation()?,
+                        locator: storage.locator.clone(),
+                    },
+                )?;
                 let candidate = storage.open()?;
                 if candidate
                     .expected_locator
@@ -344,12 +466,17 @@ impl AgentProbeTrial {
                 None
             }
         };
-        let controller = Self {
+        let exports = exports::Exports::new(exchange, journal.scope().clone());
+        let mut controller = Self {
             journal,
+            signer,
+            group,
+            peers,
+            status_failure: None,
             identity,
             anchor,
-            exchange,
-            settings: Arc::new(settings),
+            exports,
+            settings,
             active,
             candidate,
             offer_lifetime_ms: config.offer_lifetime_ms,
@@ -361,6 +488,7 @@ impl AgentProbeTrial {
         {
             controller.retain_publication(&view)?;
         }
+        controller.track_recipients();
         Ok(Some(controller))
     }
 
@@ -377,6 +505,11 @@ impl AgentProbeTrial {
 
     pub(crate) fn primary_spec(&self, genesis: &OnionServiceSpec) -> Result<OnionServiceSpec> {
         let view = self.journal.current()?;
+        retention::refuse(
+            self.journal.directory(),
+            self.journal.anchor()?,
+            &view.active,
+        )?;
         if view.active.generation == LocatorGeneration::FIRST.get() {
             return Ok(genesis.clone());
         }
@@ -461,7 +594,14 @@ impl AgentProbeTrial {
             })
             .transpose()?;
         let (mut recovered_owner, recovered) = match recovered {
-            Some((owner, route)) => (Some(owner), Some(route)),
+            Some((owner, route)) => {
+                let route = self.group.recover_routes(
+                    &intake,
+                    route,
+                    settings_current(Arc::clone(&self.settings)),
+                )?;
+                (Some(owner), Some(route))
+            }
             None => (None, None),
         };
         let predecessor_intake = match recovered.as_ref() {
@@ -524,6 +664,7 @@ impl AgentProbeTrial {
                 self.archive_decision(state);
             }
             self.archive_history(&initial.completed);
+            self.report_exports();
             let operator = self.operator.clone();
             let result = tokio::select! {
                 biased;
@@ -571,6 +712,8 @@ impl AgentProbeTrial {
                                     break;
                                 }
                             }
+                            () = self.exports.due() => self.retry_exports(),
+                            (index, event) = self.group.next(false) => self.serve_member(index, event),
                             request = owner.next_confirmation() => {
                                 let Some(request) = request else { break };
                                 self.retain_confirmation(request);
@@ -578,9 +721,14 @@ impl AgentProbeTrial {
                         }
                     }
                 } else {
-                    tokio::select! {
-                        _ = stop.wait_for(|requested| *requested) => {},
-                        _ = &mut withdrawal => {},
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = stop.wait_for(|requested| *requested) => break,
+                            _ = &mut withdrawal => break,
+                            () = self.exports.due() => self.retry_exports(),
+                            (index, event) = self.group.next(false) => self.serve_member(index, event),
+                        }
                     }
                 }
             }
@@ -658,6 +806,7 @@ impl AgentProbeTrial {
             }
             if let Some(state) = view.completed.last() {
                 self.exchange(state.clone())?;
+                self.report_exports();
             }
             if let Some(commit) = self.commit
                 && commit.candidate_generation.get() != view.next_generation()?
@@ -706,6 +855,14 @@ impl AgentProbeTrial {
                 self.policy_current()?,
             )
             .map_err(|_| "Agent Onion rollover probe policy cannot be established")?;
+        let route = self.group.prepare_routes(
+            intake,
+            route,
+            &offer,
+            &primary,
+            settings_current(Arc::clone(&self.settings)),
+        )?;
+        self.track_recipients();
         let high_water = LocatorGeneration::new(offer.offer.prior_high_water)
             .map_err(|_| "invalid Agent Onion prior generation")?;
         *candidate_owner = Some(owner);
@@ -820,12 +977,22 @@ impl AgentProbeTrial {
                 committed: 0,
             },
         })?;
+        self.group.offer()?;
         drop(consent);
+        // Reported only now, without holding the operator's consent lease.
+        self.report_exports();
         let expires = tokio::time::sleep(remaining()?);
         tokio::pin!(expires);
         let owner = candidate_owner
             .as_mut()
             .ok_or("Agent Onion probe owner is unavailable")?;
+        let commitment = offer
+            .offer
+            .commitment()
+            .map_err(|_| "invalid Agent locator offer")?;
+        // Without a possible decision every stage is answered at once.
+        let holding = operator.is_some() || self.commit.is_some();
+        let mut stage_until = None;
         let mut accept_primary_confirmations = primary_control.is_some();
         let mut staged = None;
         // A supervised recipient closes the authenticated channel after
@@ -845,7 +1012,16 @@ impl AgentProbeTrial {
                         accept_primary_confirmations = false;
                     }
                 }
-                () = tokio::time::sleep(operator::TICK), if staged.is_some() && operator.is_some() => {}
+                () = tokio::time::sleep(operator::TICK),
+                    if staged.is_some() && operator.is_some() || holding && !self.group.is_empty() => {}
+                (index, event) = self.group.next(true) => match event {
+                    Event::Stage(request) => {
+                        if self.group.stage(index, request, &publication, holding)? {
+                            self.track_recipients();
+                        }
+                    }
+                    event => self.serve_member(index, event),
+                },
                 request = owner.next_stage() => {
                     let Some(request) = request else {
                         return Err("Agent Onion staging receiver closed");
@@ -857,16 +1033,24 @@ impl AgentProbeTrial {
                             // Keep the live request until an already authorized
                             // commit has rechecked its exact channel witness.
                             pending_reply = Some(request);
+                            let view = self.journal.current()?;
+                            stage_until = view.stage_until_ms;
                             if let Some(op) = &operator {
-                                op.record(operator::Phase::Staged, &self.journal.current()?)?;
+                                op.record(operator::Phase::Staged, &view)?;
                             }
                             self.exchange(HandoverState {
                                 offer: offer.clone(),
                                 decision: None,
                                 progress: HandoverProgress { required: 1, staged: 1, committed: 0 },
                             })?;
+                            self.track_recipients();
                         }
-                        Ok(_) => request.finish(true),
+                        Ok(_) => match staged.as_mut() {
+                            Some(stage) if holding && !self.group.is_empty() => {
+                                renew(stage, &mut pending_reply, request, commitment, &publication);
+                            }
+                            _ => request.finish(true),
+                        },
                         Err(error) => {
                             request.finish(false);
                             tracing::warn!(error, "Agent Onion stage receipt could not be retained");
@@ -874,15 +1058,35 @@ impl AgentProbeTrial {
                     }
                 }
             }
+            let quorum = !holding || self.group.is_empty() || self.group.ready(&publication)?;
             let Some(observation) = staged.as_ref() else {
                 continue;
             };
+            if holding && !self.group.is_empty() {
+                let now = now_ms()?;
+                if stage_until.is_none_or(|until| now > until) {
+                    return Err("Agent stage expired while waiting for every required recipient");
+                }
+                // A peer whose channel closed meanwhile repeats its stage as
+                // a lookup. The decision waits until all of them are live.
+                if !quorum
+                    || !is_held(
+                        Some(observation),
+                        pending_reply.as_ref(),
+                        commitment,
+                        &publication,
+                    )
+                {
+                    continue;
+                }
+            }
             let (drain_ms, review) = match &operator {
                 Some(op) => {
-                    if pending_reply
-                        .as_ref()
-                        .and_then(|request| request.observation())
-                        .is_none()
+                    if self.group.is_empty()
+                        && pending_reply
+                            .as_ref()
+                            .and_then(|request| request.observation())
+                            .is_none()
                     {
                         return Err("supervised Agent stage channel closed before consent");
                     }
@@ -901,7 +1105,9 @@ impl AgentProbeTrial {
                     (commit.drain_ms, None)
                 }
             };
-            let decision = self.journal.commit_internal(
+            let decision = self.group.commit_internal(
+                &mut self.journal,
+                self.signer.as_ref(),
                 revision,
                 &primary,
                 &publication,
@@ -912,14 +1118,17 @@ impl AgentProbeTrial {
             if let Some(request) = pending_reply.take() {
                 request.finish(true);
             }
+            self.group.answer();
             reachability.committed(&publication)?;
             if let Some(review) = review {
                 review.committed(&self.journal.current()?)?;
             }
+            self.track_recipients();
             break decision;
         };
         let committed = self.journal.current()?;
         self.retain_publication(&committed)?;
+        self.group.activate(&publication)?;
         owner
             .activate(&publication, &decision)
             .map_err(|_| "Agent Onion committed candidate could not be activated")?;
@@ -930,6 +1139,13 @@ impl AgentProbeTrial {
             if let Err(error) = self.exchange(state.clone()) {
                 tracing::warn!(error, "Agent Onion durable commit could not be exported");
             }
+            if let Err(error) = self.group.publish_decided() {
+                tracing::warn!(
+                    error,
+                    "required Agent handovers could not be read for their export"
+                );
+            }
+            self.report_exports();
         }
         tracing::info!(checkpoint = %blake3::Hash::from_bytes(committed.checkpoint), "Agent Onion cutover retained");
         let DecisionKind::Commit { drain_until_ms } = decision.decision.kind else {
@@ -941,7 +1157,11 @@ impl AgentProbeTrial {
         self.drive_confirmations(drain, primary_control, candidate_owner)
             .await?;
         if let Some(op) = &operator {
-            while !op.may_retire(&self.journal.current()?)? {
+            loop {
+                self.track_recipients();
+                if op.may_retire(&self.journal.current()?)? {
+                    break;
+                }
                 self.drive_confirmations(
                     tokio::time::sleep(operator::TICK),
                     primary_control,
@@ -949,18 +1169,21 @@ impl AgentProbeTrial {
                 )
                 .await?;
             }
-        } else if !confirmation_complete(self.handover_progress()?) {
+        } else if !self.confirmations_complete()? {
             if self.commit.is_some_and(|commit| commit.retire_unconfirmed) {
                 tracing::warn!(
                     "retiring the Agent Onion predecessor without the required confirmation by explicit configuration"
                 );
             } else {
                 // Application admission ended at commit. Only the publisher
-                // teardown and the promotion wait.
+                // teardown and the promotion wait. The recipient may need a
+                // pending export to confirm, so failed writes are retried
+                // while the hold drives the confirmations.
                 tracing::warn!(
+                    pending_exports = %self.pending_exports(),
                     "holding the Agent Onion predecessor because the required confirmation is missing"
                 );
-                while !confirmation_complete(self.handover_progress()?) {
+                while !self.confirmations_complete()? {
                     self.drive_confirmations(
                         tokio::time::sleep(operator::TICK),
                         primary_control,
@@ -995,6 +1218,104 @@ impl AgentProbeTrial {
         Ok(view.active_handover().map(|state| state.progress))
     }
 
+    /// Whether the primary and every additional recipient that took part in
+    /// the active Commit have confirmed it.
+    fn confirmations_complete(&self) -> Result<bool> {
+        let additional = self.group.progress()?;
+        Ok(confirmation_complete(self.handover_progress()?) && additional.0 == additional.2)
+    }
+
+    /// Keep the operator's counts and rows of the recipients current. A stale
+    /// count can only delay the retirement of the predecessor. This takes the
+    /// mailbox lock, so no caller may hold a lease of the operator.
+    fn track_recipients(&mut self) {
+        let failure = self.report_recipients().err();
+        if let Some(error) = failure
+            && self.status_failure != failure
+        {
+            tracing::warn!(error, "required Agent recipient status could not be retained");
+        }
+        self.status_failure = failure;
+    }
+
+    fn report_recipients(&self) -> Result<()> {
+        let Some(op) = &self.operator else {
+            return Ok(());
+        };
+        let generation = op.generation();
+        let rows = self
+            .group
+            .progress_for(Some(generation))
+            .and_then(|additional| {
+                if !self.group.is_empty() {
+                    op.recipients(additional)?;
+                }
+                self.recipient_rows(generation, additional)
+            });
+        let scopes = std::iter::once(self.journal.scope())
+            .chain(self.peers.iter().map(|peer| &peer.scope))
+            .collect::<Vec<_>>();
+        // A failure above leaves the rows unknown instead of outdated.
+        let known = rows.as_ref().ok().and_then(|rows| rows.as_deref());
+        let reported = op.report_peers(&scopes, known);
+        rows.and(reported)
+    }
+
+    /// The primary first, then every peer that takes part in `generation`. The
+    /// rows of the peers are unverified, so they only count while their sums
+    /// equal the verified `additional` ones. Otherwise all rows are unknown.
+    fn recipient_rows(
+        &self,
+        generation: u64,
+        additional: (u16, u16, u16),
+    ) -> Result<Option<Vec<RecipientProgress>>> {
+        let view = self.journal.current()?;
+        let (staged, committed) = match view.active_handover() {
+            Some(state) if state.offer.offer.candidate.generation == generation => (
+                state.progress.staged == state.progress.required,
+                state.progress.committed == state.progress.required,
+            ),
+            _ => {
+                let offered = view
+                    .pending
+                    .as_ref()
+                    .is_some_and(|offer| offer.offer.candidate.generation == generation);
+                (offered && view.staged, false)
+            }
+        };
+        let row = |scope: &RouteScope, staged, committed| RecipientProgress {
+            scope: scope.clone(),
+            staged,
+            committed,
+            observed: RecipientObservation::default(),
+        };
+        let mut rows = vec![row(self.journal.scope(), staged, committed)];
+        let mut counted = (0, 0, 0);
+        for peer in &self.peers {
+            // A peer enrolled on this route has no part in its handover.
+            if generation <= peer.joined_high_water {
+                continue;
+            }
+            let Ok((staged, committed)) = super::store::recorded_progress(&peer.journal, generation)
+            else {
+                return Ok(None);
+            };
+            counted.0 += 1;
+            counted.1 += u16::from(staged);
+            counted.2 += u16::from(committed);
+            rows.push(row(&peer.scope, staged, committed));
+        }
+        Ok((counted == additional).then_some(rows))
+    }
+
+    fn serve_member(&mut self, index: usize, event: Event) {
+        self.group.serve(index, event);
+        self.track_recipients();
+        self.report_exports();
+    }
+
+    /// Serve receipts and retry failed exports until the operation resolves.
+    /// Neither one can complete the operation itself.
     async fn drive_confirmations<T>(
         &mut self,
         operation: impl Future<Output = T>,
@@ -1007,6 +1328,8 @@ impl AgentProbeTrial {
         loop {
             tokio::select! {
                 output = &mut operation => return Ok(output),
+                () = self.exports.due() => self.retry_exports(),
+                (index, event) = self.group.next(false) => self.serve_member(index, event),
                 request = next_confirmation(primary), if accept_primary => {
                     if let Some(request) = request {
                         self.retain_confirmation(request);
@@ -1028,21 +1351,9 @@ impl AgentProbeTrial {
     }
 
     fn retain_confirmation(&mut self, request: InternalCommitRequest) {
-        if request.is_lookup() {
-            let result = (|| {
-                let expected = request.acknowledgement().ok_or(())?;
-                let id = expected.commitment().map_err(|_| ())?;
-                match self.journal.read_confirmation(id).map_err(|_| ())? {
-                    Some(recorded) if &recorded == expected => Ok(true),
-                    Some(_) => Err(()),
-                    None => Ok(false),
-                }
-            })();
-            request.finish_lookup(result);
+        let Some(result) = retain_receipt(&mut self.journal, request) else {
             return;
-        }
-        let result = self.journal.confirm_internal_committed(&request);
-        request.finish(result.is_ok());
+        };
         let ack = match result {
             Ok(ack) => ack,
             Err(error) => {
@@ -1071,19 +1382,31 @@ impl AgentProbeTrial {
                 "Agent Onion durable confirmation could not be exported"
             );
         }
+        self.track_recipients();
+        // This write may also have settled the last pending export.
+        self.report_exports();
     }
 
     fn policy_current(&self) -> Result<impl Fn() -> bool + Send + Sync + 'static> {
         self.settings.directory.still_owned()?;
-        let settings = Arc::clone(&self.settings);
-        Ok(move || {
-            settings.directory.still_owned().is_ok()
-                && read_settings(&settings.directory, &settings.name)
-                    .is_ok_and(|bytes| digest(&bytes) == settings.digest)
-        })
+        Ok(settings_current(Arc::clone(&self.settings)))
     }
 
+    /// Close the undecided reservation of every recipient. The additional ones
+    /// may still have to follow a primary that is already decided.
     fn abort_pending(&mut self) -> Result<()> {
+        let primary = self.abort_primary();
+        if self.group.is_empty() {
+            self.track_recipients();
+            return primary;
+        }
+        let additional = self.group.settle(&mut self.journal);
+        self.track_recipients();
+        self.report_exports();
+        primary.and(additional)
+    }
+
+    fn abort_primary(&mut self) -> Result<()> {
         let view = self.journal.current()?;
         if view.pending.is_none() {
             return Ok(());
@@ -1097,35 +1420,97 @@ impl AgentProbeTrial {
         tracing::info!(checkpoint = %blake3::Hash::from_bytes(closed.checkpoint), "Agent Onion probe reservation closed");
         self.archive_decision(state);
         self.archive_history(&closed.completed);
-        self.exchange(state.clone())
+        let result = self.exchange(state.clone());
+        self.report_exports();
+        result
     }
 
-    fn exchange(&self, state: HandoverState) -> Result<()> {
-        write_exchange(&self.exchange, OFFER_FILE, &state)
+    fn exchange(&mut self, state: HandoverState) -> Result<()> {
+        self.exports.latest(&state)
     }
 
-    fn archive_decision(&self, state: &HandoverState) {
-        if let Err(error) = write_decided_exchange(&self.exchange, self.journal.scope(), state) {
+    fn archive_decision(&mut self, state: &HandoverState) {
+        if let Err(error) = self.exports.decision(state) {
             tracing::warn!(error, "Agent Onion decided handover could not be exported");
         }
     }
 
-    fn archive_history(&self, completed: &[HandoverState]) {
-        let scope = self.journal.scope();
-        let result = scope
-            .commitment()
-            .map_err(|_| "invalid Agent Onion handover scope")
-            .and_then(|id| {
-                let name = format!("agent-recovery-{}.json", blake3::Hash::from_bytes(id));
-                super::recovery_export::write_bundle(&self.exchange, &name, scope, completed)
-            });
-        if let Err(error) = result {
+    fn archive_history(&mut self, completed: &[HandoverState]) {
+        if let Err(error) = self.exports.history(completed) {
             tracing::warn!(
                 error,
                 "Agent Onion signed recovery chain could not be exported"
             );
         }
     }
+
+    /// Repeat failed writes from the verified journal. The journal itself is
+    /// only read, so a retry can neither commit nor confirm anything.
+    fn retry_exports(&mut self) {
+        match self.journal.current() {
+            Ok(view) => self.exports.retry(&view.completed, view.pending.is_some()),
+            Err(_) => self.exports.defer(),
+        }
+        self.report_exports();
+    }
+
+    fn pending_exports(&self) -> String {
+        self.group
+            .pending_exports(self.exports.pending().to_string())
+    }
+
+    /// Show each change of the pending exports once, not every attempt.
+    fn report_exports(&mut self) {
+        if self.exports.take_change() | self.group.take_export_change() {
+            tracing::info!(
+                pending_exports = %self.pending_exports(),
+                "Agent Onion handover export status changed"
+            );
+        }
+        // Outside the change check, so that a failed mailbox write is tried
+        // again at the next report. No caller holds the operator lease.
+        if let Some(operator) = &self.operator {
+            let pending = self.pending_exports();
+            if let Err(error) = operator.exports((pending != "none").then_some(pending)) {
+                tracing::warn!(error, "Agent Onion export status could not be retained");
+            }
+        }
+    }
+}
+
+/// Whether the controller settings are still those this start has reviewed.
+fn settings_current(
+    settings: Arc<PinnedSettings>,
+) -> impl Fn() -> bool + Clone + Send + Sync + 'static {
+    move || {
+        settings.directory.still_owned().is_ok()
+            && read_settings(&settings.directory, &settings.name)
+                .is_ok_and(|bytes| digest(&bytes) == settings.digest)
+    }
+}
+
+/// Retain one commit receipt and answer its sender. A lookup only reads the
+/// journal and returns `None`.
+pub(super) fn retain_receipt(
+    journal: &mut Journal,
+    request: InternalCommitRequest,
+) -> Option<Result<CommittedAck>> {
+    if request.is_lookup() {
+        let result = (|| {
+            let expected = request.acknowledgement().ok_or(())?;
+            let id = expected.commitment().map_err(|_| ())?;
+            match journal.read_confirmation(id).map_err(|_| ())? {
+                Some(recorded) if &recorded == expected => Ok(true),
+                Some(_) => Err(()),
+                None => Ok(false),
+            }
+        })();
+        request.finish_lookup(result);
+        return None;
+    }
+    let result = journal.confirm_internal_committed(&request);
+    request.finish(result.is_ok());
+    Some(result)
 }
 
 /// A missing active handover is unknown, never confirmed.
@@ -1295,6 +1680,41 @@ mod tests {
         assert!(next.is_none());
         assert!(select_storage(&committed, Some(storage(B)), None).is_err());
         assert!(select_storage(&committed, None, Some(storage(C))).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn additional_recipients_are_optional_controller_settings() -> serde_json::Result<()> {
+        let scope = serde_json::json!({
+            "deployment": "deployment", "service": "internal-service", "plane": "internal",
+            "node": "owner", "transport_fingerprint": [1; 32], "tenant": "tenant",
+            "recipient_node": "agent", "recipient_fingerprint": [2; 32],
+            "enrollment_revision": 3, "policy_revision": 4,
+            "authority_id": "authority", "authority_version": 1,
+        });
+        let mut raw = serde_json::json!({
+            "version": 1, "scope": scope, "authority_public_key_hex": "00",
+            "authority_directory": "/authority", "journal_directory": "/journal",
+            "exchange_directory": "/exchange", "offer_lifetime_ms": 1,
+        });
+        assert!(
+            serde_json::from_value::<Config>(raw.clone())?
+                .recipients
+                .is_empty()
+        );
+        raw["recipients"] = serde_json::json!([{
+            "scope": scope, "recipient_public_key_hex": "01", "authority_public_key_hex": "02",
+            "authority_directory": "/authority-2", "journal_directory": "/journal-2",
+            "exchange_directory": "/exchange-2",
+        }]);
+        assert_eq!(
+            serde_json::from_value::<Config>(raw.clone())?
+                .recipients
+                .len(),
+            1
+        );
+        raw["recipients"][0]["optional"] = true.into();
+        assert!(serde_json::from_value::<Config>(raw).is_err());
         Ok(())
     }
 

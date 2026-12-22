@@ -93,6 +93,12 @@ Use these handoffs at I1 to identify missing production paths and at V10 to coll
 | #179 workspace and release · mobile | Run [physical handset checks](04d-android-closeout.md#open-handset-checks) with both backends, both saved Onion routes and a concurrent second chat. Check Stable and previous Beta upgrades independently. | AC-06, AC-17 and AC-27–28. Keep APK signing, physical upgrade, public OTA and [GitHub release admission](../../../mobile/RELEASE-APK.md) as distinct records. |
 | #177 V1 and #180 V10 · release owner and independent reviewer | [#177 V1](04f-177-closeout.md#v1-release-decision) depends on all its packages and precedes publication or live deployment. UIA V1 covers identity. Check both dependencies separately. | AC-29 on the frozen candidate. Apply the [landing and exclusion rules](04-source-closeout.md#integration-exit-criteria) to every open item and repeat the required checks on the signed landing. |
 
+[PM-A–F](24-project-memory.md#k12--coding-packages) add optional isolated project memory, requested by the owner on 22 December 2026. No client offers isolation before PM-A, PM-B, PM-F, PM-D and PM-C are integrated. Its acceptance is listed under [K11](24-project-memory.md#k11--acceptance).
+
+[Agent selection](25-agent-selection.md) replaces the fixed start of the generic root orchestrator, requested by the owner on 22 December 2026.
+
+[Owner approvals](26-owner-approvals.md) add durable access requests, owner-set durations and adding a device from an owner phone, requested by the owner on 22 December 2026.
+
 [AD-A](23-adaptive-defense-and-isolated-incident-analysis.md#ad7--delivery-and-ownership) includes the source and VM closeout. AD-B and AD-C need a live containment report and an issued, isolated analysis job. Map AD-D to the [Q-A–F assignment work](22-assigned-uia-dod-and-decision-learning.md#q8-delivery-and-acceptance) and [E-A–E endpoint work](21-unified-endpoint-control-and-diagnostics.md#e7-delivery-and-acceptance). Record the selected scope and any reviewed exclusions before V10. Retain the AC-23 refusal checks even when optional coordination is disabled. AD-E and AD-F remain separate future capabilities.
 
 ## 3. Shared contract boundaries

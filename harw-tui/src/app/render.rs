@@ -22,6 +22,11 @@
 //!   before; the summary line leads with the `Agents n · Jobs n · Done
 //!   ok/✗failed` counters (C3).
 //!
+//! With the personal Assistant pane open ([`super::assistant_pane`]) this
+//! composition gets the columns left of the pane; on a narrow terminal the
+//! focused pane takes the place of the chat instead, until a question of the
+//! chat is open. Status line and composer always keep the full width.
+//!
 //! It returns the chat, status and composer areas so `render_viewport` reads
 //! overlay → body → status → composer, and records the mouse regions of the
 //! frame ([`scroll_routing::FrameRegions`]).
@@ -35,9 +40,9 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Widget};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
 
-use super::{ChatApp, render_explorer_panel, scroll_routing};
+use super::{ChatApp, assistant_pane, chat_modal_active, render_explorer_panel, scroll_routing};
 use crate::agent_monitor::AgentLive;
 use crate::mission::agents_window::{self, AgentsArea};
 use crate::mission::projection::{self, TerminalRow};
@@ -94,7 +99,9 @@ pub(super) struct BodyAreas {
     pub(super) status: Rect,
     /// Composer or the dialog replacing it.
     pub(super) input: Rect,
-    /// Status hint of this frame ([`WORKBENCH_HIDDEN_HINT`] or empty).
+    /// Status hint of this frame ([`WORKBENCH_HIDDEN_HINT`], a hint of the
+    /// Assistant pane without room beside the chat, or empty). The status
+    /// line drops it early, so nothing essential may depend on it alone.
     pub(super) workbench_hint: &'static str,
 }
 
@@ -214,12 +221,139 @@ impl<'a> MissionContent<'a> {
 }
 
 /// Lays out and draws the body (windows, queue block, explorer/workbench)
-/// and records the mouse regions of this frame.
+/// and records the mouse regions of this frame. An open Assistant pane is
+/// drawn beside or instead of it.
 pub(super) fn compose_body(
     frame: &mut Frame<'_>,
     app: &ChatApp,
     queue_lines: Vec<Line<'static>>,
     rows: BodyRows,
+) -> BodyAreas {
+    let area = rows.body_area(frame);
+    if !app.assistant.is_open() {
+        app.assistant.clear_area();
+        return compose_chat(frame, app, queue_lines, rows, area);
+    }
+    let modal = chat_modal_active(app);
+    let toggle = assistant_pane::toggle_label(app);
+    if let Some((chat, column)) = crate::panes::assistant_column(area) {
+        let mut body = compose_chat(frame, app, queue_lines, rows, chat);
+        // `status_rows`/`input_height` were measured for the full width.
+        for part in [&mut body.status, &mut body.input] {
+            part.x = area.x;
+            part.width = area.width;
+        }
+        let mut regions = app.viewport.last_regions.get();
+        if regions.dialog.is_some() {
+            regions.dialog = Some(body.input);
+            app.viewport.last_regions.set(regions);
+        }
+        let pane = Rect {
+            height: body.status.y.saturating_sub(area.y),
+            ..column
+        };
+        app.assistant.render(frame, pane, app.theme, modal, &toggle);
+        if modal && app.assistant.is_focused() && !app.assistant.is_drawn() {
+            draw_answer_row(frame, app, chat, &mut body, &toggle);
+        }
+        return body;
+    }
+    if app.assistant.is_focused() && !modal {
+        // The pane replaces the chat with its windows; there is no dialog.
+        let input_height = rows.input_height.min(area.height);
+        let status_height = rows.status_rows.min(area.height - input_height);
+        let pane = Rect {
+            height: area.height - input_height - status_height,
+            ..area
+        };
+        let status = Rect {
+            y: pane.y.saturating_add(pane.height),
+            height: status_height,
+            ..area
+        };
+        let input = Rect {
+            y: status.y.saturating_add(status_height),
+            height: input_height,
+            ..area
+        };
+        app.viewport
+            .last_regions
+            .set(scroll_routing::FrameRegions::default());
+        app.assistant.render(frame, pane, app.theme, modal, &toggle);
+        return BodyAreas {
+            history: Rect::new(area.x, area.y, 0, 0),
+            status,
+            input,
+            workbench_hint: "",
+        };
+    }
+    app.assistant.clear_area();
+    let mut body = compose_chat(frame, app, queue_lines, rows, area);
+    if app.assistant.is_focused() {
+        draw_answer_row(frame, app, area, &mut body, &toggle);
+    } else {
+        body.workbench_hint = tr(
+            "commands.assistant.background",
+            " · Assistant open · /assistant",
+        );
+    }
+    body
+}
+
+/// Explains why a question of the session chat takes no key: without room
+/// for both, the question is on screen while the hidden Assistant pane still
+/// has the focus. The status line drops such a hint first on a narrow
+/// terminal, so it gets the last row of the chat in `area`.
+fn draw_answer_row(
+    frame: &mut Frame<'_>,
+    app: &ChatApp,
+    area: Rect,
+    body: &mut BodyAreas,
+    toggle: &str,
+) {
+    let row = if body.history.width > 0 && body.history.height > 0 {
+        // The caller draws the history later; it must not cover the row.
+        body.history.height -= 1;
+        let mut regions = app.viewport.last_regions.get();
+        if regions.plan.is_some() {
+            regions.plan = Some(body.history);
+            app.viewport.last_regions.set(regions);
+        }
+        Rect {
+            y: body.history.y.saturating_add(body.history.height),
+            height: 1,
+            ..body.history
+        }
+    } else if area.y < body.status.y {
+        // A maximized window covers the chat; its first row gives way.
+        Rect { height: 1, ..area }
+    } else {
+        body.workbench_hint = tr(
+            "commands.assistant.answer_hint",
+            " · Press the Assistant key, then answer",
+        );
+        return;
+    };
+    let hint = tr_args(
+        "commands.assistant.modal",
+        "Session chat needs an answer · {key}",
+        &[("key", toggle)],
+    );
+    frame.render_widget(Clear, row);
+    frame.render_widget(
+        Paragraph::new(fit_width(&hint, usize::from(row.width)))
+            .style(Style::default().fg(style::warning_color(app.theme))),
+        row,
+    );
+}
+
+/// The session chat with its windows inside `area`.
+fn compose_chat(
+    frame: &mut Frame<'_>,
+    app: &ChatApp,
+    queue_lines: Vec<Line<'static>>,
+    rows: BodyRows,
+    area: Rect,
 ) -> BodyAreas {
     // Klassifiziert die Terminalgröße einmal pro Bild über
     // `classify_mission` (jede Ausrichtung): Hochformat-Stapel,
@@ -227,7 +361,6 @@ pub(super) fn compose_body(
     // oder Zusammenfassungs-/Kompakt-Fallback. `status_rows` und
     // `input_height` sind exakt die Zeilen, die Statuszeile bzw. Composer
     // reservieren.
-    let area = rows.body_area(frame);
     let content = MissionContent::new(app, area.width, Instant::now());
     let areas = crate::panes::classify_mission(
         area,
@@ -242,7 +375,7 @@ pub(super) fn compose_body(
         MissionPlacement::LandscapeThreeColumns | MissionPlacement::ShallowLandscape
             if !app.monitoring.panels.maximized =>
         {
-            compose_columns(frame, app, queue_lines, rows, &areas, &content)
+            compose_columns(frame, app, queue_lines, rows, area, &areas, &content)
         }
         MissionPlacement::PortraitStack
         | MissionPlacement::LandscapeThreeColumns
@@ -255,7 +388,7 @@ pub(super) fn compose_body(
             } else {
                 revealed_presence(app, area, rows, &content)
             };
-            compose_side_or_summary(frame, app, queue_lines, rows, revealed, &content)
+            compose_side_or_summary(frame, app, queue_lines, rows, area, revealed, &content)
         }
     }
 }
@@ -504,11 +637,11 @@ fn compose_columns(
     app: &ChatApp,
     queue_lines: Vec<Line<'static>>,
     rows: BodyRows,
+    area: Rect,
     areas: &MissionAreas,
     content: &MissionContent<'_>,
 ) -> BodyAreas {
     let theme = app.theme;
-    let area = rows.body_area(frame);
     let focus = app.monitoring.panels.focus;
     let three_columns = areas.placement == MissionPlacement::LandscapeThreeColumns;
     // Im dreispaltigen Querformat ist der Chat ein eigenes gerahmtes
@@ -636,7 +769,7 @@ fn compose_columns(
 }
 
 /// Border style of a window: accent while focused.
-fn window_border(theme: Theme, focused: bool) -> Style {
+pub(super) fn window_border(theme: Theme, focused: bool) -> Style {
     if focused {
         Style::default().fg(style::accent_color(theme))
     } else {
@@ -850,11 +983,11 @@ fn compose_side_or_summary(
     app: &ChatApp,
     queue_lines: Vec<Line<'static>>,
     rows: BodyRows,
+    area: Rect,
     revealed: MissionPresence,
     content: &MissionContent<'_>,
 ) -> BodyAreas {
     let theme = app.theme;
-    let area = rows.body_area(frame);
     let BodyRows {
         status_rows,
         input_height,

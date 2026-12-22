@@ -7,6 +7,12 @@ pub(crate) mod server;
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 
+use harw_config::UiLanguage;
+use harw_protocol::endpoint::{
+    CapturePurpose, DiagnosticDestination, DiagnosticRights, DiagnosticSensitivity, GrantTerms,
+};
+use harw_tui::i18n::{tr_args_for, tr_for};
+
 use crate::{cli::GlobalArgs, output::Printer};
 
 const DISABLED: &str =
@@ -26,6 +32,49 @@ struct Target {
     /// Genaue Kennung aus „harw diagnose list“.
     #[arg(long)]
     device: String,
+}
+
+/// Wofür die Erfassung gebraucht wird. Freigebende sehen genau diesen Zweck.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum Purpose {
+    /// Die Arbeit steht still.
+    Stalled,
+    /// Die Antwort ist langsam.
+    Slow,
+    /// Die Verbindung ist gestört.
+    Connection,
+    /// Anderer Grund.
+    Other,
+}
+
+impl From<Purpose> for CapturePurpose {
+    fn from(purpose: Purpose) -> Self {
+        match purpose {
+            Purpose::Stalled => Self::Stalled,
+            Purpose::Slow => Self::Slow,
+            Purpose::Connection => Self::Connection,
+            Purpose::Other => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, clap::Args)]
+struct CaptureOptions {
+    /// Zweck der Erfassung. Ohne Angabe gilt „other“.
+    #[arg(long, value_enum)]
+    purpose: Option<Purpose>,
+    /// Höchstzahl der Ereignisse, begrenzt durch die Freigabe.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=512))]
+    max_events: Option<u16>,
+    /// Höchstgröße in Byte, begrenzt durch die Freigabe.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(128..=65536))]
+    max_bytes: Option<u32>,
+}
+
+impl CaptureOptions {
+    fn stated(&self) -> bool {
+        self.purpose.is_some() || self.max_events.is_some() || self.max_bytes.is_some()
+    }
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -53,6 +102,8 @@ enum Action {
         target: Target,
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u16).range(1..=600))]
         seconds: u16,
+        #[command(flatten)]
+        options: CaptureOptions,
     },
     /// Prüft den Zustand einer Erfassung, z. B. bei verlorener Bestätigung.
     CaptureStatus {
@@ -82,9 +133,13 @@ enum Action {
         /// Höchstdauer je Abo oder Erfassung.
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u16).range(1..=600))]
         seconds: u16,
+        #[command(flatten)]
+        options: CaptureOptions,
     },
     /// Am Server eine eigene Sitzung für das registrierte Erstellergerät öffnen.
     /// Die Freigabe endet beim Schließen, mit Strg+C oder automatisch.
+    /// Zeigt dabei Restdauer, laufende Erfassungen und Abos. Mit „s“ und Enter
+    /// enden nur die Erfassungen.
     Allow {
         /// Registrierte Geräte-ID des Sitzungserstellers.
         #[arg(long)]
@@ -99,6 +154,19 @@ enum Action {
         /// Nur die anonymisierten Kontextzähler dieser Sitzung freigeben.
         #[arg(long, conflicts_with = "capture")]
         context: bool,
+        /// Keine Abos zulassen. Einzelne Abfragen bleiben möglich.
+        #[arg(long, conflicts_with = "context")]
+        no_subscribe: bool,
+        /// Höchstzahl aller Ereignisse, die während der Freigabe erfasst werden.
+        #[arg(long, requires = "capture", value_parser = clap::value_parser!(u16).range(1..=512))]
+        max_events: Option<u16>,
+        /// Höchstgröße aller Ereignisse, die während der Freigabe erfasst werden, in Byte.
+        #[arg(
+            long,
+            requires = "capture",
+            value_parser = clap::value_parser!(u32).range(128..=65536)
+        )]
+        max_bytes: Option<u32>,
     },
 }
 
@@ -140,6 +208,123 @@ fn confirm(message: &str) -> Result<(), String> {
     } else {
         Err("Diagnose abgebrochen.".into())
     }
+}
+
+fn rights_text(language: UiLanguage, rights: DiagnosticRights) -> String {
+    let granted: Vec<_> = [
+        (
+            rights.read,
+            tr_for(language, "personal.endpoint_right_read", "read"),
+        ),
+        (
+            rights.subscribe,
+            tr_for(language, "personal.endpoint_right_subscribe", "subscribe"),
+        ),
+        (
+            rights.capture,
+            tr_for(language, "personal.endpoint_right_capture", "capture"),
+        ),
+        (
+            rights.export,
+            tr_for(language, "personal.endpoint_right_export", "export"),
+        ),
+        (
+            rights.action,
+            tr_for(language, "personal.endpoint_right_action", "act"),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(granted, name)| granted.then_some(name))
+    .collect();
+    format!(
+        "{} {}",
+        tr_for(language, "personal.endpoint_rights", "Rights"),
+        granted.join(", ")
+    )
+}
+
+/// `None` means that the viewer did not state a purpose.
+fn purpose_text(language: UiLanguage, purpose: Option<CapturePurpose>) -> &'static str {
+    match purpose {
+        Some(CapturePurpose::Stalled) => tr_for(
+            language,
+            "personal.endpoint_purpose_stalled",
+            "stalled work",
+        ),
+        Some(CapturePurpose::Slow) => {
+            tr_for(language, "personal.endpoint_purpose_slow", "slow response")
+        }
+        Some(CapturePurpose::Connection) => tr_for(
+            language,
+            "personal.endpoint_purpose_connection",
+            "connection problem",
+        ),
+        Some(CapturePurpose::Other) => tr_for(language, "personal.endpoint_purpose_other", "other"),
+        None => tr_for(language, "personal.endpoint_purpose_unstated", "not stated"),
+    }
+}
+
+fn budget_text(language: UiLanguage, max_events: u16, max_bytes: u32) -> String {
+    tr_args_for(
+        language,
+        "personal.endpoint_budget",
+        "Recording limit {events} events, {bytes} bytes",
+        &[
+            ("events", &max_events.to_string()),
+            ("bytes", &max_bytes.to_string()),
+        ],
+    )
+}
+
+fn terms_text(language: UiLanguage, terms: &GrantTerms) -> String {
+    let data = match terms.sensitivity {
+        DiagnosticSensitivity::Status => tr_for(
+            language,
+            "personal.endpoint_data_status",
+            "states and timing",
+        ),
+        DiagnosticSensitivity::Progress => tr_for(
+            language,
+            "personal.endpoint_data_progress",
+            "states, timing and progress stages",
+        ),
+    };
+    let destinations: Vec<_> = terms
+        .destinations
+        .iter()
+        .map(|destination| match destination {
+            DiagnosticDestination::Viewer => tr_for(
+                language,
+                "personal.endpoint_destination_viewer",
+                "the viewing device",
+            ),
+            DiagnosticDestination::File => tr_for(
+                language,
+                "personal.endpoint_destination_file",
+                "a saved file",
+            ),
+        })
+        .collect();
+    let mut text = format!(
+        "{} · {} {data} · {} {}",
+        rights_text(language, terms.rights),
+        tr_for(language, "personal.endpoint_data", "Data"),
+        tr_for(language, "personal.endpoint_destinations", "May go to"),
+        destinations.join(", ")
+    );
+    if terms.rights.capture {
+        text.push_str(" · ");
+        text.push_str(&budget_text(language, terms.max_events, terms.max_bytes));
+    }
+    text
+}
+
+fn no_subscribe(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "personal.endpoint_no_subscribe",
+        "This grant does not allow subscriptions.",
+    )
 }
 
 pub(crate) fn random_id() -> Result<u64, String> {
@@ -186,9 +371,21 @@ pub(crate) fn run(global: &GlobalArgs, args: Args) -> Result<(), String> {
                     seconds,
                     capture,
                     context,
+                    no_subscribe,
+                    max_events,
+                    max_bytes,
                 },
                 None,
-            ) => server::allow(&home, &profile, device, session, seconds, capture, context).await,
+            ) => {
+                let terms = (!context).then(|| {
+                    let mut terms = GrantTerms::legacy(capture);
+                    terms.rights.subscribe = !no_subscribe;
+                    terms.max_events = max_events.unwrap_or(terms.max_events);
+                    terms.max_bytes = max_bytes.unwrap_or(terms.max_bytes);
+                    terms
+                });
+                server::allow(&home, &profile, device, session, seconds, terms).await
+            }
             (Action::Allow { .. }, Some(_)) => {
                 Err("Freigaben erfolgen am lokalen Server ohne --host.".into())
             }

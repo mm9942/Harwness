@@ -26,7 +26,7 @@ use crate::status::{DodStatus, ExportState};
 use crate::units::{UnitState, UnitStatus};
 
 /// The units behind the report, in query order.
-pub const SERVICE_UNITS: [&str; 11] = [
+pub const SERVICE_UNITS: [&str; 13] = [
     "harw-sentinel.service",
     "harw-probe-fs.service",
     "harw-probe-bpf.service",
@@ -38,6 +38,8 @@ pub const SERVICE_UNITS: [&str; 11] = [
     "harw-dod-owner.service",
     "harw-owner-terminal.service",
     "harw-owner-commands.service",
+    "harw-isolated-terminal.service",
+    "harw-isolated-commands.service",
 ];
 
 /// Longest kept detail text, in bytes.
@@ -138,7 +140,7 @@ impl StageFact {
     }
 }
 
-/// What a caller's probe of an owner service established.
+/// What a caller's probe of an owner service or isolated launcher established.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceProbe {
     /// Whether the service answered as ready.
@@ -181,7 +183,7 @@ impl FilePresence {
     }
 }
 
-/// The caller's evidence about one owner service.
+/// The caller's evidence about one owner service or isolated launcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerServiceInputs {
     /// Whether the service is configured.
@@ -211,6 +213,10 @@ pub struct ServiceInputs<'a> {
     pub owner_terminal: OwnerServiceInputs,
     /// `harw-owner-commands`.
     pub owner_commands: OwnerServiceInputs,
+    /// `harw-isolated-terminal`.
+    pub isolated_terminal: OwnerServiceInputs,
+    /// `harw-isolated-commands`.
+    pub isolated_commands: OwnerServiceInputs,
 }
 
 /// The five facts of one service.
@@ -279,12 +285,19 @@ impl ServiceReport {
                 unnamed_probe_ready(inputs),
                 StageFact::new(StageState::Unknown, UNNAMED_PROBE),
             ),
-            probe_row(inputs, "harw-probe-netlink", netlink_ready, netlink_admitted),
+            probe_row(
+                inputs,
+                "harw-probe-netlink",
+                netlink_ready,
+                netlink_admitted,
+            ),
             socket_row(inputs, "harw-escalator", inputs.escalator_flag),
             socket_row(inputs, "harw-warden", inputs.warden_flag),
             owner_row(inputs, "harw-dod-owner", &inputs.dod_owner),
             owner_row(inputs, "harw-owner-terminal", &inputs.owner_terminal),
             owner_row(inputs, "harw-owner-commands", &inputs.owner_commands),
+            owner_row(inputs, "harw-isolated-terminal", &inputs.isolated_terminal),
+            owner_row(inputs, "harw-isolated-commands", &inputs.isolated_commands),
         ];
         Self { services }
     }
@@ -452,24 +465,24 @@ fn netlink_facts(inputs: &ServiceInputs<'_>) -> (StageFact, StageFact) {
             .iter()
             .find(|sensor| sensor.id == NETLINK_SENSOR_ID)
     });
-    let (ready, admitted, detail) =
-        match row.map(|row| (row.health, row.degrade_reason.as_deref())) {
-            Some((SensorHealthState::Bound, _)) => (Yes, Yes, "the audit probe row is bound"),
-            Some((SensorHealthState::Degraded, Some("unsupported"))) => {
-                (No, No, "the sentinel does not admit the probe account")
-            }
-            Some((SensorHealthState::Degraded, Some("stale"))) => {
-                (Unknown, Yes, "no recent authentication evidence")
-            }
-            Some((SensorHealthState::Degraded, Some("probe_degraded"))) => {
-                (No, Yes, "the probe reported degradation")
-            }
-            _ => (
-                Unknown,
-                Unknown,
-                "no conclusive audit probe row in a verified, current health report",
-            ),
-        };
+    let (ready, admitted, detail) = match row.map(|row| (row.health, row.degrade_reason.as_deref()))
+    {
+        Some((SensorHealthState::Bound, _)) => (Yes, Yes, "the audit probe row is bound"),
+        Some((SensorHealthState::Degraded, Some("unsupported"))) => {
+            (No, No, "the sentinel does not admit the probe account")
+        }
+        Some((SensorHealthState::Degraded, Some("stale"))) => {
+            (Unknown, Yes, "no recent authentication evidence")
+        }
+        Some((SensorHealthState::Degraded, Some("probe_degraded"))) => {
+            (No, Yes, "the probe reported degradation")
+        }
+        _ => (
+            Unknown,
+            Unknown,
+            "no conclusive audit probe row in a verified, current health report",
+        ),
+    };
     (
         StageFact::new(ready, detail),
         StageFact::new(admitted, detail),
@@ -594,9 +607,7 @@ mod tests {
 
     /// A verified host with a valid profile and a health report written at
     /// the epoch.
-    fn observed_host(
-        sensors: serde_json::Value,
-    ) -> Result<DodStatus, Box<dyn std::error::Error>> {
+    fn observed_host(sensors: serde_json::Value) -> Result<DodStatus, Box<dyn std::error::Error>> {
         let mut snapshot = empty_host()?;
         snapshot.export_paths.source = ExportSource::System;
         snapshot.config = ConfigReport::Valid {
@@ -656,6 +667,8 @@ mod tests {
             dod_owner: unasked(),
             owner_terminal: unasked(),
             owner_commands: unasked(),
+            isolated_terminal: unasked(),
+            isolated_commands: unasked(),
         }
     }
 
@@ -686,6 +699,8 @@ mod tests {
         facts.dod_owner = unasked();
         facts.owner_terminal = unasked();
         facts.owner_commands = unasked();
+        facts.isolated_terminal = unasked();
+        facts.isolated_commands = unasked();
         let report = ServiceReport::build(&facts);
         let names: Vec<&str> = report
             .services
@@ -704,6 +719,8 @@ mod tests {
                 "harw-dod-owner",
                 "harw-owner-terminal",
                 "harw-owner-commands",
+                "harw-isolated-terminal",
+                "harw-isolated-commands",
             ]
         );
         assert_eq!(
@@ -749,6 +766,15 @@ mod tests {
             states(&report, "harw-owner-commands")?,
             [Yes, Yes, No, No, Yes]
         );
+        // The isolated launchers have their own units and their own evidence.
+        assert_eq!(
+            states(&report, "harw-isolated-terminal")?,
+            [Yes, Yes, Yes, Unknown, Unknown]
+        );
+        assert_eq!(
+            states(&report, "harw-isolated-commands")?,
+            [Yes, Yes, Yes, Unknown, Unknown]
+        );
         Ok(())
     }
 
@@ -793,6 +819,11 @@ mod tests {
                 Yes,
             ),
             (serde_json::json!({"health": "retrying"}), Unknown, Unknown),
+            (
+                serde_json::json!({"health": "not_present"}),
+                Unknown,
+                Unknown,
+            ),
         ] {
             let mut row = row;
             row["id"] = NETLINK_SENSOR_ID.into();

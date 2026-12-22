@@ -91,6 +91,9 @@ ExecStart=@LIBEXECDIR@/harw-warden --log info --cgroup-root /sys/fs/cgroup
 Sockets=harw-warden.socket
 Restart=on-failure
 RestartSec=5
+# At most 300 journal lines per 10 minutes: five full starts stay readable.
+LogRateLimitIntervalSec=600
+LogRateLimitBurst=300
 
 # -- State (PL-100 WP 3.1) --
 # Nonce ledger (replay protection across restarts), hash-chained action

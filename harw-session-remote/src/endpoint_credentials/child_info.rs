@@ -1,8 +1,9 @@
 //! Producer for the bounded, informational child-to-parent operation.
 
 use core::num::NonZeroU32;
+use std::sync::Arc;
 
-use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+use aws_lc_rs::signature::{KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, ParsedPublicKey, PqdsaKeyPair};
 use harw_protocol::e2ee::{
     SEALED_CONTROL_SIGNATURE_BYTES, SealedControlHeader, SealedControlPlane,
     child_info::{
@@ -10,26 +11,40 @@ use harw_protocol::e2ee::{
         SealedChildInfo,
     },
     context::SealedControlContext,
+    credential::MESSAGE_PUBLIC_KEY_BYTES,
 };
 use harw_types::{NodeId, SessionId};
 use zeroize::Zeroizing;
 
 use super::{
     AuthenticatedSealedControl, EndpointCredentialError, EndpointRole, EndpointUse,
-    VerifiedEndpointCredential, prepare_sealed_control, sealed::authenticate_parsed_sealed_control,
+    SealedMessageKey, VerifiedEndpointCredential, prepare_sealed_control,
+    sealed::authenticate_parsed_sealed_control,
 };
 
 /// Endpoint-owned signing material for one credential key version.
 pub struct SealedMessageSigner {
     version: NonZeroU32,
-    key: PqdsaKeyPair,
+    key: SigningKey,
+}
+
+enum SigningKey {
+    Local(PqdsaKeyPair),
+    /// Held elsewhere. It signs only sealed messages and their receipts.
+    Service {
+        public_key: Box<[u8; MESSAGE_PUBLIC_KEY_BYTES]>,
+        key: Arc<dyn SealedMessageKey>,
+    },
 }
 
 impl SealedMessageSigner {
     /// Public verification material for owner-issued endpoint credentials.
     #[must_use]
     pub fn public_key(&self) -> &[u8] {
-        self.key.public_key().as_ref()
+        match &self.key {
+            SigningKey::Local(key) => key.public_key().as_ref(),
+            SigningKey::Service { public_key, .. } => public_key.as_slice(),
+        }
     }
 
     pub fn from_seed(
@@ -38,17 +53,39 @@ impl SealedMessageSigner {
     ) -> Result<Self, EndpointCredentialError> {
         let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed)
             .map_err(|_| EndpointCredentialError::Invalid)?;
-        Ok(Self { version, key })
+        Ok(Self {
+            version,
+            key: SigningKey::Local(key),
+        })
+    }
+
+    /// Use one version-pinned key held elsewhere, on the sealed route only.
+    pub fn from_service(
+        version: NonZeroU32,
+        public_key: [u8; MESSAGE_PUBLIC_KEY_BYTES],
+        key: Arc<dyn SealedMessageKey>,
+    ) -> Result<Self, EndpointCredentialError> {
+        ParsedPublicKey::new(&ML_DSA_65, &public_key)
+            .map_err(|_| EndpointCredentialError::Invalid)?;
+        Ok(Self {
+            version,
+            key: SigningKey::Service {
+                public_key: Box::new(public_key),
+                key,
+            },
+        })
     }
 
     pub fn matches_credential(&self, sender: &VerifiedEndpointCredential<'_>) -> bool {
         sender.purpose == EndpointUse::SealedControl
             && sender.credential().signing_version == u64::from(self.version.get())
-            && self.key.public_key().as_ref() == sender.credential().signing_public_key.as_slice()
+            && self.public_key() == sender.credential().signing_public_key.as_slice()
     }
 
+    /// Direct proofs are outside the key service's allowlist.
     pub(super) fn matches_direct(&self, sender: &VerifiedEndpointCredential<'_>) -> bool {
-        sender.purpose == EndpointUse::Direct
+        matches!(self.key, SigningKey::Local(_))
+            && sender.purpose == EndpointUse::Direct
             && sender.credential().signing_version == u64::from(self.version.get())
             && self.public_key() == sender.credential().signing_public_key.as_slice()
     }
@@ -58,16 +95,27 @@ impl SealedMessageSigner {
         transcript: &[u8],
     ) -> Result<[u8; SEALED_CONTROL_SIGNATURE_BYTES], EndpointCredentialError> {
         use EndpointCredentialError::Invalid;
-        let mut signature = [0; SEALED_CONTROL_SIGNATURE_BYTES];
-        if self
-            .key
-            .sign(transcript, &mut signature)
-            .map_err(|_| Invalid)?
-            != signature.len()
-        {
-            return Err(Invalid);
+        match &self.key {
+            SigningKey::Local(key) => {
+                let mut signature = [0; SEALED_CONTROL_SIGNATURE_BYTES];
+                if key.sign(transcript, &mut signature).map_err(|_| Invalid)? != signature.len() {
+                    return Err(Invalid);
+                }
+                Ok(signature)
+            }
+            SigningKey::Service { public_key, key } => {
+                let signature: [u8; SEALED_CONTROL_SIGNATURE_BYTES] = key
+                    .sign(transcript)
+                    .ok_or(Invalid)?
+                    .try_into()
+                    .map_err(|_| Invalid)?;
+                ParsedPublicKey::new(&ML_DSA_65, public_key.as_slice())
+                    .map_err(|_| Invalid)?
+                    .verify_sig(transcript, &signature)
+                    .map_err(|_| Invalid)?;
+                Ok(signature)
+            }
         }
-        Ok(signature)
     }
 }
 

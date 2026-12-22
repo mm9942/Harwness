@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use harw_config::{AdminSection, ResolvedConfig};
+use harw_config::{AdminSection, InfrastructureSection, ResolvedConfig};
 use harw_infra_client::KeyRef;
 use harw_types::PermissionTier;
 use http::{HeaderMap, Method, Response, StatusCode, header};
@@ -1225,13 +1225,28 @@ async fn handle(
     app.route(&ip, req).await.into_response()
 }
 
-/// Startet den Webdienst und blockiert bis SIGINT/SIGTERM.
-///
-/// # Errors
-/// Fehlendes Konto, nicht-Loopback-Adresse, fehlende Gateway-Konfiguration,
-/// nicht auflösbares TOTP-Geheimnis oder Bind-Fehler.
-pub(super) fn serve(home: &std::path::Path, config: &ResolvedConfig) -> Result<(), String> {
-    let admin = config.harness.admin.clone();
+/// The checked configuration of this service. Reading it binds nothing and
+/// asks no other service.
+pub(crate) struct WebReadiness {
+    pub(crate) addr: SocketAddr,
+    pub(crate) base: Option<String>,
+    pub(crate) node_id: String,
+    pub(crate) endpoint: String,
+    pub(crate) onion_file: Option<PathBuf>,
+}
+
+pub(crate) fn readiness(
+    home: &std::path::Path,
+    config: &ResolvedConfig,
+) -> Result<WebReadiness, String> {
+    checked(home, config).map(|(ready, _)| ready)
+}
+
+fn checked(
+    home: &std::path::Path,
+    config: &ResolvedConfig,
+) -> Result<(WebReadiness, Account), String> {
+    let admin = &config.harness.admin;
     let addr: SocketAddr = admin
         .listen
         .parse()
@@ -1250,16 +1265,13 @@ pub(super) fn serve(home: &std::path::Path, config: &ResolvedConfig) -> Result<(
     }
     let account = Account::load(home)?
         .ok_or_else(|| "Kein Admin-Konto vorhanden: zuerst `harw admin init`.".to_owned())?;
-    let base = public_base(&admin)?;
+    let base = public_base(admin)?;
 
     let listener_cfg = &config.harness.session_listener;
     let node_id = listener_cfg.node_id.clone().ok_or_else(|| {
         "[session_listener] node_id fehlt (Server-Identität für das Profil)".to_owned()
     })?;
-    let infrastructure = config.infrastructure.as_ref().ok_or_else(|| {
-        "[infrastructure] (AuthHub) fehlt: der öffentliche Server-Schlüssel kommt von dort"
-            .to_owned()
-    })?;
+    infrastructure(config)?;
     let endpoint = admin
         .public_endpoint
         .clone()
@@ -1270,6 +1282,64 @@ pub(super) fn serve(home: &std::path::Path, config: &ResolvedConfig) -> Result<(
     if endpoint_addr.ip().is_unspecified() || endpoint_addr.port() == 0 {
         return Err("Profil-Endpunkt ist unbrauchbar: [admin] public_endpoint setzen".to_owned());
     }
+    let onion_file = listener_cfg
+        .onion
+        .then(|| super::client_onion_dir(home, config))
+        .transpose()?
+        .map(|dir| dir.join(crate::session_listener::ONION_LOCATOR_FILE));
+    Ok((
+        WebReadiness {
+            addr,
+            base,
+            node_id,
+            endpoint,
+            onion_file,
+        },
+        account,
+    ))
+}
+
+fn infrastructure(config: &ResolvedConfig) -> Result<&InfrastructureSection, String> {
+    config.infrastructure.as_ref().ok_or_else(|| {
+        "[infrastructure] (AuthHub) fehlt: der öffentliche Server-Schlüssel kommt von dort"
+            .to_owned()
+    })
+}
+
+/// The public server identity with the current key from the AuthHub.
+pub(super) async fn server_identity(
+    config: &ResolvedConfig,
+    ready: WebReadiness,
+) -> Result<ServerIdentity, String> {
+    let client = crate::secret_store::authhub_client(infrastructure(config)?)?;
+    let key = KeyRef::latest(NODE_ID_KEY_NAMESPACE, &ready.node_id)
+        .map_err(|e| format!("Schlüsselreferenz: {e}"))?;
+    let public_key = client
+        .public_key(&key)
+        .await
+        .map_err(|_| "Der öffentliche Server-Schlüssel ist vom AuthHub nicht lesbar".to_owned())?
+        .into_vec();
+    Ok(ServerIdentity {
+        node_id: ready.node_id,
+        public_key_hex: public_key.iter().map(|b| format!("{b:02x}")).collect(),
+        endpoint: ready.endpoint,
+        onion_locator_file: ready.onion_file,
+        rollover_config: std::env::var_os("HARW_ONION_ROLLOVER_CONFIG").map(PathBuf::from),
+        admin_url: ready.base,
+    })
+}
+
+/// Startet den Webdienst und blockiert bis SIGINT/SIGTERM.
+///
+/// # Errors
+/// Fehlendes Konto, nicht-Loopback-Adresse, fehlende Gateway-Konfiguration,
+/// nicht auflösbares TOTP-Geheimnis oder Bind-Fehler.
+pub(super) fn serve(home: &std::path::Path, config: &ResolvedConfig) -> Result<(), String> {
+    let (ready, account) = checked(home, config)?;
+    let admin = config.harness.admin.clone();
+    let listener_cfg = &config.harness.session_listener;
+    let addr = ready.addr;
+    let base = ready.base.clone();
     // Das TOTP-Geheimnis vor der Runtime auflösen (der Secret-Store ist synchron).
     let totp_secret = match &account.totp_secret_ref {
         None => None,
@@ -1291,18 +1361,6 @@ pub(super) fn serve(home: &std::path::Path, config: &ResolvedConfig) -> Result<(
     };
 
     let remote_dir = crate::session_serve_remote::remote_state_dir(home)?;
-    let state_dir = remote_dir
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| remote_dir.clone());
-    let onion_file = listener_cfg
-        .onion_dir
-        .as_ref()
-        .map_or_else(
-            || state_dir.join(crate::session_listener::ONION_DIR),
-            PathBuf::from,
-        )
-        .join(crate::session_listener::ONION_LOCATOR_FILE);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -1310,21 +1368,7 @@ pub(super) fn serve(home: &std::path::Path, config: &ResolvedConfig) -> Result<(
         .build()
         .map_err(|error| format!("Runtime nicht startbar: {error}"))?;
     runtime.block_on(async move {
-        let client = crate::secret_store::authhub_client(infrastructure)?;
-        let key = KeyRef::latest(NODE_ID_KEY_NAMESPACE, &node_id).map_err(|e| format!("Schlüsselreferenz: {e}"))?;
-        let public_key = client
-            .public_key(&key)
-            .await
-            .map_err(|_| "Der öffentliche Server-Schlüssel ist vom AuthHub nicht lesbar".to_owned())?
-            .into_vec();
-        let server = ServerIdentity {
-            node_id,
-            public_key_hex: public_key.iter().map(|b| format!("{b:02x}")).collect(),
-            endpoint,
-            onion_locator_file: listener_cfg.onion.then_some(onion_file),
-            rollover_config: std::env::var_os("HARW_ONION_ROLLOVER_CONFIG").map(PathBuf::from),
-            admin_url: base.clone(),
-        };
+        let server = server_identity(config, ready).await?;
 
         let mut allowed_hosts = vec![addr.to_string(), format!("localhost:{}", addr.port())];
         let mut allowed_origins = vec![format!("http://{addr}"), format!("http://localhost:{}", addr.port())];

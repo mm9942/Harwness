@@ -28,6 +28,7 @@ pub(super) fn state() -> State {
         forced_retirement: false,
         emergency: false,
         additional: (0, 0, 0),
+        pending_exports: None,
     }
 }
 
@@ -81,4 +82,24 @@ fn restarted_controller_does_not_inherit_stale_commit_consent() -> TestResult {
     directory.initialize(next)?;
     assert!(!directory.lock()?.state.commit_requested);
     Ok(())
+}
+
+#[test]
+fn only_a_recorded_and_confirmed_retirement_is_settled() {
+    let mut active = state();
+    active.active_generation = active.generation;
+    active.drain_until_ms = Some(500);
+    active.confirmed = true;
+    for phase in [Phase::Draining, Phase::AwaitingRetirement] {
+        active.phase = phase;
+        assert!(!active.clone().settled_retirement(600));
+    }
+    active.phase = Phase::Retired;
+    assert!(!active.clone().settled_retirement(499));
+    assert!(active.clone().settled_retirement(500));
+    active.additional = (1, 1, 0);
+    assert!(!active.clone().settled_retirement(600));
+    active.additional = (1, 1, 1);
+    active.emergency = true;
+    assert!(!active.settled_retirement(600));
 }

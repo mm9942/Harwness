@@ -4,7 +4,7 @@
 #
 # Erweitert die eingebaute UIA-Rolle `uia-latex-writer` (Organisationsrolle
 # `uia-worker`): Werkzeuge, Budget und Rückgabevertrag der Basis gelten
-# unverändert; hier stehen nur Identität, Skills und Anweisung.
+# unverändert; hier stehen nur Identität, Skills, Anweisung und Auswahldaten.
 
 schema = "harwness.agent/v1"
 id = "harwness.agent.latex-writer@1"
@@ -18,3 +18,11 @@ description = "Schreibt und überarbeitet LaTeX-Quellen (Arbeiten, Paper, Beamer
 instructions_file = "system.md"
 
 skills = ["latex-report", "latex-writing", "xelatex-compile"]
+
+[selection]
+task_kinds = ["latex"]
+keywords = [
+  "latex", "tex", "bibliographie", "bibliography", "literatur", "beamer", "folien",
+  "slides", "arbeit", "thesis", "paper", "xelatex",
+]
+requires = ["fs.write"]

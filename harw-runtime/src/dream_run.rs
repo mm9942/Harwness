@@ -19,7 +19,15 @@
 //! Der Gateway-Scheduler (`harw-cli/src/gateway.rs`) und `/dream run`
 //! (über `Arc<dyn DreamLauncher>` im `ServiceMap`) laufen beide über
 //! [`RuntimeDreamLauncher`] und damit über denselben Kern.
+//!
+//! # Projektgedächtnis
+//! Ein [`DreamScope`] legt fest, was ein Traum lesen darf. Ein Traum des Profils
+//! sieht nur gewöhnliche Sitzungen, überspringt solche, die aus einem isolierten
+//! Projekt gelesen haben, und beginnt nicht mit beschädigter Registry. Ein Traum
+//! eines isolierten Projekts läuft nur von Hand und bleibt mit Quellen, Bericht,
+//! Ledger und eigenem Transkript in dessen Teil.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,15 +38,24 @@ use harw_core::{
     run_turn,
 };
 use harw_extension_api::empty_extension_registry;
+use harw_home::{ProjectMemoryState, ProjectRegistry, ResolvedHomeContext};
 use harw_knowledge::KnowledgeStore;
+use harw_memory::{ProjectPartStore, ReaderSession};
 use harw_ops::dream_run::{
     DreamFuture, DreamLauncher, DreamReasoner, DreamRunError, DreamRunOutcome, DreamRunRequest,
     DreamSettings, DreamTrigger, run_dream,
 };
 use harw_protocol::{items::TurnItem, uia::is_personal_author_item_id};
-use harw_session_store::{JobStore, RecordKind, SessionPurpose, TranscriptStore};
+use harw_session_store::{
+    JobStore, PartId, RecordKind, SessionPurpose, TranscriptStore, part_sessions_root,
+};
 use harw_types::{AgentRole, SessionId, ThreadRef};
 use jiff::Timestamp;
+
+use crate::project_memory::{
+    bind_new_session, knowledge_matches, ledger_matches, prepare_project_home, recheck,
+    session_store_part,
+};
 
 /// Maximale Zahl dauerhafter Datensätze, die ein Traum-Kontext prüft; bei
 /// Überschreitung wird der Scan kontrolliert abgebrochen.
@@ -112,7 +129,26 @@ pub fn transcript_root_for_profile(profile_dir: &Path, config: &ResolvedConfig) 
 /// [`DREAM_CONTEXT_MAX_BYTES`] beenden den Scan dagegen kontrolliert und geben
 /// den bis dahin gesammelten Kontext zurück.
 pub fn build_recent_dream_context(transcript_root: &Path) -> Result<String, String> {
-    let entries = match fs::read_dir(transcript_root) {
+    recent_dream_context(transcript_root, None, &HashSet::new())
+}
+
+/// [`build_recent_dream_context`] mit wählbarem Bereich: ohne `part` die
+/// gewöhnlichen Sitzungen, sonst genau die des Teils. Sitzungen in `skip`
+/// werden nicht geöffnet.
+fn recent_dream_context(
+    transcript_root: &Path,
+    part: Option<&PartId>,
+    skip: &HashSet<SessionId>,
+) -> Result<String, String> {
+    let directory = match part {
+        None => transcript_root.to_path_buf(),
+        Some(part) => match part_sessions_root(transcript_root, part) {
+            Ok(Some(directory)) => directory,
+            Ok(None) => return Ok(String::new()),
+            Err(_) => return Err(DREAM_CONTEXT_SAFETY_VIOLATION.to_owned()),
+        },
+    };
+    let entries = match fs::read_dir(&directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
         Err(_) => return Err(DREAM_CONTEXT_SAFETY_VIOLATION.to_owned()),
@@ -141,6 +177,9 @@ pub fn build_recent_dream_context(transcript_root: &Path) -> Result<String, Stri
         let Ok(session_id) = SessionId::try_from(stem.to_owned()) else {
             continue;
         };
+        if skip.contains(&session_id) {
+            continue;
+        }
         let modified_at = metadata
             .modified()
             .map_err(|_| DREAM_CONTEXT_SAFETY_VIOLATION.to_owned())?;
@@ -155,6 +194,8 @@ pub fn build_recent_dream_context(transcript_root: &Path) -> Result<String, Stri
             .then_with(|| left_id.as_str().cmp(right_id.as_str()))
     });
 
+    // Auch die Sitzungen eines Teils werden über die Sitzungswurzel gelesen:
+    // nur dort liegt ihre Route.
     let transcripts = TranscriptStore::new(transcript_root);
     let mut examined_records = 0_usize;
     let mut context = String::new();
@@ -266,6 +307,9 @@ pub struct ProviderDreamReasoner {
     provider: Arc<dyn ModelProvider>,
     transcript_root: PathBuf,
     config: Arc<ResolvedConfig>,
+    /// Kontext eines isolierten Projekts: das Transkript des Traums wird vor dem
+    /// Turn an dessen Teil gebunden.
+    part_context: Option<Arc<ResolvedHomeContext>>,
 }
 
 impl std::fmt::Debug for ProviderDreamReasoner {
@@ -288,6 +332,7 @@ impl ProviderDreamReasoner {
             provider,
             transcript_root,
             config,
+            part_context: None,
         }
     }
 
@@ -358,6 +403,10 @@ impl DreamReasoner for ProviderDreamReasoner {
         prompt: &'a str,
     ) -> DreamFuture<'a, Result<String, String>> {
         Box::pin(async move {
+            if let Some(context) = &self.part_context {
+                bind_new_session(context, &self.transcript_root, &dream_session_id(label))
+                    .map_err(|error| error.to_string())?;
+            }
             let store = build_dream_state_store(&self.transcript_root);
             let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
             let mut session = AgentSession::new_with_id(
@@ -369,11 +418,24 @@ impl DreamReasoner for ProviderDreamReasoner {
             );
             let provider = DreamModel(self.effective_provider());
             match run_turn(&mut session, &provider, &store, TurnInput::user(prompt)).await {
-                Ok(TurnOutcome::Completed) => Ok(last_assistant_text(&session)),
-                Ok(other) => Err(format!("Traum-Turn nicht abgeschlossen ({other:?})")),
-                Err(error) => Err(error.to_string()),
+                Ok(TurnOutcome::Completed) => {}
+                Ok(other) => return Err(format!("Traum-Turn nicht abgeschlossen ({other:?})")),
+                Err(error) => return Err(error.to_string()),
             }
+            // Während der Antwort kann das Projekt gelöscht worden sein; dann
+            // folgen auf diesen Turn weder Wissenspflege noch Bericht.
+            self.may_write()?;
+            Ok(last_assistant_text(&session))
         })
+    }
+
+    /// Prüft bei einem isolierten Projekt dessen Kontext erneut; ein Traum des
+    /// Profils darf immer schreiben.
+    fn may_write(&self) -> Result<(), String> {
+        match &self.part_context {
+            Some(context) => recheck(context).map_err(|error| error.to_string()),
+            None => Ok(()),
+        }
     }
 }
 
@@ -391,6 +453,62 @@ fn last_assistant_text(session: &AgentSession) -> String {
         .unwrap_or_default()
 }
 
+/// Was ein Traum lesen und wohin er schreiben darf.
+#[derive(Clone)]
+pub enum DreamScope {
+    /// Die gewöhnlichen Sitzungen eines Profils.
+    Profile {
+        /// Root-Space mit der Projekt-Registry.
+        home: PathBuf,
+        /// Verzeichnis des Profils.
+        profile_dir: PathBuf,
+    },
+    /// Ein isoliertes Projekt: nur sein Teil.
+    Part(Arc<ResolvedHomeContext>),
+}
+
+impl DreamScope {
+    /// Der Bereich zum aufgelösten Kontext einer Sitzung.
+    #[must_use]
+    pub fn for_context(context: &Arc<ResolvedHomeContext>) -> Self {
+        if context.memory.state() == ProjectMemoryState::Isolated {
+            Self::Part(Arc::clone(context))
+        } else {
+            Self::Profile {
+                home: context.home.clone(),
+                profile_dir: context.profile_dir.clone(),
+            }
+        }
+    }
+}
+
+/// Sitzungen, die aus einem isolierten Projekt gelesen haben. Ein Traum des
+/// Profils darf sie nicht sehen.
+///
+/// Eine unlesbare Registry oder ein einziger unlesbarer Teil verhindert den
+/// Traum: die Liste wäre unvollständig.
+fn reader_sessions(home: &Path, profile_dir: &Path) -> Result<HashSet<SessionId>, DreamRunError> {
+    let unverified = || {
+        DreamRunError::Failed(
+            "Traum nicht gestartet: die Projekt-Registry oder ein isoliertes Projekt ist nicht \
+             prüfbar"
+                .to_owned(),
+        )
+    };
+    ProjectRegistry::load_with_part_bases(home, &[profile_dir.to_path_buf()])
+        .map_err(|_| unverified())?;
+    // Ein fehlendes Verzeichnis ist eine leere Liste.
+    let parts = ProjectPartStore::new(harw_home::project_parts_dir(profile_dir))
+        .list()
+        .map_err(|_| unverified())?;
+    Ok(parts
+        .iter()
+        .flat_map(|part| part.readers())
+        .map(ReaderSession::session)
+        .map(SessionId::from_str)
+        .collect())
+}
+
 /// Der gemeinsame Starter für Gateway-Scheduler und `/dream run`.
 ///
 /// # Beschreibung
@@ -404,13 +522,19 @@ pub struct RuntimeDreamLauncher {
     jobs: Option<Arc<JobStore>>,
     transcript_root: PathBuf,
     settings: DreamSettings,
+    /// `None` bei [`Self::new`] und [`Self::with_reasoner`]: keine Prüfung des
+    /// Projektgedächtnisses.
+    scope: Option<DreamScope>,
 }
 
 impl std::fmt::Debug for RuntimeDreamLauncher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RuntimeDreamLauncher")
-            .field("knowledge", &self.knowledge.root())
-            .field("ledger", &self.jobs.is_some())
+        let mut out = f.debug_struct("RuntimeDreamLauncher");
+        // Bei einem isolierten Projekt nennt der Pfad dessen Teil.
+        if !matches!(self.scope, Some(DreamScope::Part(_))) {
+            out.field("knowledge", &self.knowledge.root());
+        }
+        out.field("ledger", &self.jobs.is_some())
             .field("transcript_root", &self.transcript_root)
             .field("settings", &self.settings)
             .finish_non_exhaustive()
@@ -445,6 +569,51 @@ impl RuntimeDreamLauncher {
         Self::with_reasoner(reasoner, knowledge, jobs, transcript_root, settings)
     }
 
+    /// Wie [`Self::new`], aber für den Bereich `scope`.
+    ///
+    /// Bei [`DreamScope::Part`] sind `knowledge` und `jobs` die des Teils
+    /// ([`crate::project_memory::knowledge_store`],
+    /// [`crate::project_memory::job_store_root`]); `transcript_root` bleibt die
+    /// Session-Wurzel des Profils. Passt etwas nicht, scheitert
+    /// [`DreamLauncher::launch`], bevor es etwas schreibt.
+    #[must_use]
+    pub fn for_scope(
+        provider: Arc<dyn ModelProvider>,
+        knowledge: Arc<KnowledgeStore>,
+        jobs: Option<Arc<JobStore>>,
+        transcript_root: PathBuf,
+        config: Arc<ResolvedConfig>,
+        scope: DreamScope,
+    ) -> Self {
+        let settings = DreamSettings::from_config(&config);
+        let mut reasoner = ProviderDreamReasoner::new(provider, transcript_root.clone(), config);
+        if let DreamScope::Part(context) = &scope {
+            reasoner.part_context = Some(Arc::clone(context));
+        }
+        Self::with_reasoner(
+            Arc::new(reasoner),
+            knowledge,
+            jobs,
+            transcript_root,
+            settings,
+        )
+        .with_scope(scope)
+    }
+
+    /// Setzt den Bereich. Den Reasoner bindet nur [`Self::for_scope`] an einen
+    /// Teil, deshalb ist dieser Builder nicht öffentlich.
+    #[must_use]
+    pub(crate) fn with_scope(mut self, scope: DreamScope) -> Self {
+        // Ein Bericht über viele Sitzungen hat keine einzelne Herkunft, auch
+        // wenn der Speicher der Sitzung seine Einträge mit einer versieht.
+        let labelled = !self.knowledge.write_origin().is_unknown();
+        if labelled && matches!(scope, DreamScope::Profile { .. }) {
+            self.knowledge = Arc::new(KnowledgeStore::new(self.knowledge.root()));
+        }
+        self.scope = Some(scope);
+        self
+    }
+
     /// Baut den Starter über einem beliebigen [`DreamReasoner`] (Tests,
     /// fremde Kompositionen).
     #[must_use]
@@ -461,6 +630,7 @@ impl RuntimeDreamLauncher {
             jobs,
             transcript_root,
             settings,
+            scope: None,
         }
     }
 
@@ -475,6 +645,43 @@ impl RuntimeDreamLauncher {
     pub fn knowledge(&self) -> &Arc<KnowledgeStore> {
         &self.knowledge
     }
+
+    /// Prüft den Bereich vor jedem Schreiben und liefert, was der Traum lesen
+    /// darf: den Teil (sonst gewöhnliche Sitzungen) und die auszulassenden
+    /// Sitzungen.
+    fn admit(
+        &self,
+        trigger: DreamTrigger,
+    ) -> Result<(Option<PartId>, HashSet<SessionId>), DreamRunError> {
+        let context = match &self.scope {
+            None => return Ok((None, HashSet::new())),
+            Some(DreamScope::Profile { home, profile_dir }) => {
+                return Ok((None, reader_sessions(home, profile_dir)?));
+            }
+            Some(DreamScope::Part(context)) => context,
+        };
+        let refused =
+            |reason: &str| DreamRunError::Failed(format!("Traum nicht gestartet: {reason}"));
+        if trigger != DreamTrigger::Manual {
+            return Err(refused("ein isoliertes Projekt träumt nur auf Anforderung"));
+        }
+        let own_stores = knowledge_matches(context, &self.knowledge)
+            && self
+                .jobs
+                .as_ref()
+                .is_none_or(|jobs| ledger_matches(context, jobs));
+        if !own_stores {
+            return Err(refused(
+                "Wissensspeicher oder Ledger gehört nicht zum isolierten Projekt",
+            ));
+        }
+        let unusable = "das Gedächtnis des isolierten Projekts ist nicht nutzbar";
+        prepare_project_home(context).map_err(|_| refused(unusable))?;
+        match session_store_part(context) {
+            Ok(Some(part)) => Ok((Some(part), HashSet::new())),
+            Ok(None) | Err(_) => Err(refused(unusable)),
+        }
+    }
 }
 
 impl DreamLauncher for RuntimeDreamLauncher {
@@ -483,10 +690,12 @@ impl DreamLauncher for RuntimeDreamLauncher {
         trigger: DreamTrigger,
     ) -> DreamFuture<'_, Result<DreamRunOutcome, DreamRunError>> {
         Box::pin(async move {
+            let (part, skip) = self.admit(trigger)?;
             // Vor jedem Turn bauen: eine Sicherheitsverletzung endet sofort,
             // es entsteht kein Bericht aus einer partiellen Sicht.
             let transcript_context =
-                build_recent_dream_context(&self.transcript_root).map_err(DreamRunError::Failed)?;
+                recent_dream_context(&self.transcript_root, part.as_ref(), &skip)
+                    .map_err(DreamRunError::Failed)?;
             run_dream(
                 self.reasoner.as_ref(),
                 DreamRunRequest {
@@ -501,11 +710,25 @@ impl DreamLauncher for RuntimeDreamLauncher {
             .await
         })
     }
+
+    /// Nur ein an einen Teil gebundener Starter nennt seine Wurzel.
+    ///
+    /// Ohne [`DreamScope::Part`] liest ein Traum gewöhnliche Sitzungen, auch
+    /// wenn sein Speicher der eines Teils ist. Nennte er dessen Wurzel, ließe
+    /// `/dream run` ihn zu und trüge diese Sitzungen in das isolierte Projekt.
+    fn knowledge_root(&self) -> Option<PathBuf> {
+        match &self.scope {
+            Some(DreamScope::Part(_)) => Some(self.knowledge.root().to_path_buf()),
+            Some(DreamScope::Profile { .. }) | None => None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_memory::fixture::{Reads, World, files, part_root};
+    use crate::project_memory::knowledge_store;
     use crate::test_support::{TestError, TestResult};
     use harw_knowledge::dream::read_scheduler_state;
 
@@ -933,6 +1156,282 @@ mod tests {
         let next = build_recent_dream_context(sessions.path()).map_err(ctx("next context"))?;
         assert!(next.contains("Bitte an den Deploy denken"));
         assert!(!next.contains("Deploy steht an."));
+        Ok(())
+    }
+
+    fn echo_provider() -> Arc<dyn ModelProvider> {
+        Arc::new(harw_core::EchoModelProvider::new(
+            r#"{"summary":"Beete gießen.","suggestions":[]}"#,
+        ))
+    }
+
+    /// Hält die Prompts fest, statt ein Modell zu rufen.
+    #[derive(Default)]
+    struct RecordingReasoner(std::sync::Mutex<Vec<String>>);
+
+    impl DreamReasoner for RecordingReasoner {
+        fn reflect<'a>(
+            &'a self,
+            _label: &'a str,
+            prompt: &'a str,
+        ) -> DreamFuture<'a, Result<String, String>> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .map_err(|_| "poisoned".to_owned())?
+                    .push(prompt.to_owned());
+                Ok(r#"{"summary":"ok","suggestions":[]}"#.to_owned())
+            })
+        }
+    }
+
+    #[test]
+    fn an_empty_scope_builds_the_same_context_and_skipped_sessions_stay_out() -> TestResult {
+        let tmp = tempfile::tempdir().map_err(ctx("temp dir"))?;
+        for name in ["first", "second"] {
+            append_user_transcript_item(
+                tmp.path(),
+                &SessionId::from_str(name),
+                ThreadRef::from_str(format!("cli:{name}")),
+                0,
+                &format!("Text von {name}"),
+            )?;
+        }
+        let public = build_recent_dream_context(tmp.path()).map_err(ctx("public"))?;
+        let private =
+            recent_dream_context(tmp.path(), None, &HashSet::new()).map_err(ctx("private"))?;
+        assert_eq!(public, private);
+        assert!(public.contains("Text von first") && public.contains("Text von second"));
+
+        let skip = HashSet::from([SessionId::from_str("first")]);
+        let filtered = recent_dream_context(tmp.path(), None, &skip).map_err(ctx("filtered"))?;
+        assert!(!filtered.contains("first"));
+        assert!(filtered.contains("Text von second"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_profile_dream_skips_readers_and_needs_a_sound_registry() -> TestResult {
+        let world = World::new()?;
+        let (record, isolated) = world.isolated("garden", Reads::default())?;
+        let plain = world.open(&world.folder("plain")?)?;
+        let sessions = world.sessions();
+        for name in ["reader", "other"] {
+            append_user_transcript_item(
+                &sessions,
+                &SessionId::from_str(name),
+                ThreadRef::from_str(format!("cli:{name}")),
+                0,
+                &format!("Text von {name}"),
+            )?;
+        }
+        let part = isolated.memory.part().ok_or(TestError::Missing("part"))?;
+        let part = harw_memory::PartId::parse(part.as_str()).map_err(ctx("part id"))?;
+        let reading = plain
+            .memory
+            .project()
+            .ok_or(TestError::Missing("project"))?;
+        assert_ne!(reading, &record.id);
+        let reading = harw_memory::ProjectId::parse(reading.as_str()).map_err(ctx("project id"))?;
+        ProjectPartStore::new(harw_home::project_parts_dir(&world.profile_dir()))
+            .record_reader(&part, "reader", &reading)
+            .map_err(ctx("record reader"))?;
+
+        let labelled = knowledge_store(&plain).ok_or(TestError::Missing("knowledge"))?;
+        let reasoner = Arc::new(RecordingReasoner::default());
+        let launcher = RuntimeDreamLauncher::with_reasoner(
+            Arc::clone(&reasoner) as Arc<dyn DreamReasoner>,
+            Arc::new(labelled),
+            None,
+            sessions,
+            DreamSettings::from_config(&ResolvedConfig::default()),
+        )
+        .with_scope(DreamScope::for_context(&plain));
+        assert!(launcher.knowledge().write_origin().is_unknown());
+        launcher
+            .launch(DreamTrigger::Schedule)
+            .await
+            .map_err(ctx("launch"))?;
+        let prompts = reasoner
+            .0
+            .lock()
+            .map_err(|_| TestError::Unexpected("poisoned".into()))?
+            .join("\n");
+        assert!(prompts.contains("Text von other"));
+        assert!(!prompts.contains("Text von reader"));
+
+        world.damage_registry()?;
+        let before = files(&world.home)?;
+        assert!(matches!(
+            launcher.launch(DreamTrigger::Manual).await,
+            Err(DreamRunError::Failed(_))
+        ));
+        assert_eq!(files(&world.home)?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_part_dream_runs_by_hand_only_and_stays_in_the_part() -> TestResult {
+        let world = World::new()?;
+        let (_, context) = world.isolated("garden", Reads::default())?;
+        let part = part_root(&context)?;
+        let sessions = world.sessions();
+        let launcher = |knowledge: KnowledgeStore, ledger: &Path| {
+            RuntimeDreamLauncher::for_scope(
+                echo_provider(),
+                Arc::new(knowledge),
+                Some(Arc::new(JobStore::new(ledger))),
+                sessions.clone(),
+                Arc::new(ResolvedConfig::default()),
+                DreamScope::for_context(&context),
+            )
+        };
+        let own = || knowledge_store(&context).ok_or(TestError::Missing("knowledge"));
+        let before = files(&world.home)?;
+
+        // `/dream run` vergleicht diese Wurzel mit dem Speicher des Teils.
+        assert_eq!(
+            launcher(own()?, &part).knowledge_root(),
+            Some(part.join("knowledge"))
+        );
+        let unscoped = RuntimeDreamLauncher::new(
+            echo_provider(),
+            Arc::new(own()?),
+            None,
+            sessions.clone(),
+            Arc::new(ResolvedConfig::default()),
+        );
+        assert_eq!(unscoped.knowledge_root(), None);
+
+        for trigger in [
+            DreamTrigger::Idle { idle_minutes: 30 },
+            DreamTrigger::Schedule,
+        ] {
+            assert!(launcher(own()?, &part).launch(trigger).await.is_err());
+        }
+        let profile = world.profile_dir();
+        let foreign = KnowledgeStore::new(&harw_home::knowledge_dir(&profile));
+        for refused in [launcher(foreign, &part), launcher(own()?, &profile)] {
+            assert!(refused.launch(DreamTrigger::Manual).await.is_err());
+        }
+        assert_eq!(files(&world.home)?, before, "a refusal writes nothing");
+
+        let session = SessionId::from_str("bound");
+        bind_new_session(&context, &sessions, &session)?;
+        append_user_transcript_item(
+            &sessions,
+            &session,
+            ThreadRef::from_str("cli:bound"),
+            0,
+            "Tomaten im Teil",
+        )?;
+        let route = session_store_part(&context)?.ok_or(TestError::Missing("route"))?;
+        let seen = recent_dream_context(&sessions, Some(&route), &HashSet::new())
+            .map_err(ctx("part context"))?;
+        assert!(seen.contains("Tomaten im Teil"));
+        assert!(
+            build_recent_dream_context(&sessions)
+                .map_err(ctx("profile context"))?
+                .is_empty()
+        );
+
+        let outcome = launcher(own()?, &part)
+            .launch(DreamTrigger::Manual)
+            .await
+            .map_err(ctx("launch"))?;
+        assert!(outcome.report_path.starts_with(part.join("knowledge")));
+        let transcript = format!("{}.jsonl", outcome.work_id);
+        assert!(!sessions.join(&transcript).exists());
+        assert!(
+            sessions
+                .join(".isolated")
+                .join(route.as_str())
+                .join(&transcript)
+                .is_file()
+        );
+        Ok(())
+    }
+
+    /// Dateien unter dem Teil, mit Inhalt.
+    type Snapshot = Vec<(PathBuf, Vec<u8>)>;
+
+    /// Löscht das isolierte Projekt, während es die Antwort `turn` gibt, und
+    /// hält fest, was dann im Teil liegt. Davor antwortet es in Prosa, was
+    /// jeweils einen Reparatur-Turn auslöst.
+    struct DeletingModel {
+        world: Arc<World>,
+        record: harw_home::ProjectRecord,
+        part: PathBuf,
+        turn: usize,
+        turns: std::sync::atomic::AtomicUsize,
+        left: Arc<std::sync::Mutex<Option<Snapshot>>>,
+    }
+
+    impl ModelProvider for DeletingModel {
+        fn respond<'a>(&'a self, _request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+            Box::pin(async move {
+                let failed =
+                    |error: TestError| harw_core::ModelError::RequestFailed(error.to_string());
+                let turn = self
+                    .turns
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                if turn < self.turn {
+                    return Ok(harw_core::ModelResponse::text("nur Prosa"));
+                }
+                self.world.delete(&self.record).map_err(failed)?;
+                let files = files(&self.part).map_err(failed)?;
+                *self
+                    .left
+                    .lock()
+                    .map_err(|_| failed(TestError::Unexpected("poisoned".into())))? = Some(files);
+                Ok(harw_core::ModelResponse::text(
+                    r#"{"summary":"zu spät","suggestions":[]}"#,
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_part_deleted_during_any_turn_gets_nothing_more() -> TestResult {
+        for turn in [1, 2] {
+            let world = Arc::new(World::new()?);
+            let (record, context) = world.isolated("garden", Reads::default())?;
+            let part = part_root(&context)?;
+            let own = knowledge_store(&context).ok_or(TestError::Missing("knowledge"))?;
+            let left = Arc::new(std::sync::Mutex::new(None));
+            let launcher = RuntimeDreamLauncher::for_scope(
+                Arc::new(DeletingModel {
+                    world: Arc::clone(&world),
+                    record,
+                    part: part.clone(),
+                    turn,
+                    turns: std::sync::atomic::AtomicUsize::new(0),
+                    left: Arc::clone(&left),
+                }),
+                Arc::new(own),
+                Some(Arc::new(JobStore::new(&part))),
+                world.sessions(),
+                Arc::new(ResolvedConfig::default()),
+                DreamScope::for_context(&context),
+            );
+
+            let result = launcher.launch(DreamTrigger::Manual).await;
+            let Err(DreamRunError::Failed(reason)) = result else {
+                return Err(TestError::Missing("refusal after the deletion"));
+            };
+            let Err(changed) = recheck(&context) else {
+                return Err(TestError::Missing("deleted project"));
+            };
+            assert!(reason.contains(&changed.to_string()), "{turn}: {reason}");
+            let left = left
+                .lock()
+                .map_err(|_| TestError::Unexpected("poisoned".into()))?
+                .take()
+                .ok_or(TestError::Missing("deletion during the turn"))?;
+            // Weder Bericht noch Zustand noch Ledger-Eintrag kam hinzu.
+            assert!(files(&part)? == left, "turn {turn} left a further trace");
+        }
         Ok(())
     }
 }

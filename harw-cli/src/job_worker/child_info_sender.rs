@@ -30,7 +30,7 @@ use harw_protocol::e2ee::{
         SEALED_CHILD_INFO_OPERATION, SealedChildInfo,
     },
     context::{ControlFence, SealedControlContext},
-    credential::{EndpointRole, MESSAGE_PUBLIC_KEY_BYTES},
+    credential::{EndpointKeyReference, EndpointRole, MESSAGE_PUBLIC_KEY_BYTES},
 };
 use harw_protocol::internal_probe::runtime::RuntimeAttempt;
 use harw_session_remote::{
@@ -97,6 +97,9 @@ struct Grant {
     route: RouteSettings,
     /// Optional, independently provisioned fixed Internal operations.
     channels: Option<PathBuf>,
+    /// One exact AuthHub key that replaces `sender-signing.seed`. Sealed route only.
+    #[serde(default)]
+    signing_key: Option<EndpointKeyReference>,
 }
 
 #[derive(Deserialize)]
@@ -177,6 +180,11 @@ impl Grant {
                 owner_epoch: self.owner_epoch,
             },
         }
+    }
+
+    /// Attempt channels sign direct proofs, which no key reference may do.
+    fn admits_signer(&self) -> bool {
+        self.signing_key.is_none() || self.channels.is_none()
     }
 
     fn local_work(&self) -> &str {
@@ -369,6 +377,11 @@ impl Pin {
     }
 }
 
+fn is_absent(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn private_directory(path: &Path) -> Option<(u64, u64)> {
     let dir = File::from(open_dir_nofollow(path).ok()?);
     ensure_owned_directory(&dir).ok()?;
@@ -379,7 +392,7 @@ fn private_directory(path: &Path) -> Option<(u64, u64)> {
 struct Policy {
     endpoint_approval: Option<harw_session_remote::endpoint_credentials::EndpointApprovalPin>,
     grant: Grant,
-    pins: [Pin; 7],
+    pins: Vec<Pin>,
     work_id: WorkId,
     jobs: Arc<JobStore>,
     jobs_identity: (u64, u64),
@@ -800,7 +813,31 @@ impl Sender {
         )?;
         let (sender_pin, sender) = Pin::read(&directory.join("sender.credential"), 8192)?;
         let (recipient_pin, recipient) = Pin::read(&directory.join("recipient.credential"), 8192)?;
-        let (signer_pin, signer_seed) = Pin::read(&directory.join("sender-signing.seed"), 32)?;
+        let signer_path = directory.join("sender-signing.seed");
+        let (signer_pin, signer) = match &grant.signing_key {
+            None => {
+                let (pin, seed) = Pin::read(&signer_path, 32)?;
+                let signer = SealedMessageSigner::from_seed(
+                    grant.sender.signing_version,
+                    seed.as_slice().try_into().ok()?,
+                )
+                .ok()?;
+                (Some(pin), signer)
+            }
+            Some(reference) => {
+                // Two possible sources of one key would leave its custody unclear.
+                if !grant.admits_signer() || !is_absent(&signer_path) {
+                    return None;
+                }
+                let signer = crate::admin::endpoint_credentials::service_signer(
+                    reference,
+                    grant.sender.signing_version,
+                    &grant.infrastructure,
+                )
+                .ok()?;
+                (None, signer)
+            }
+        };
         if node_key_fingerprint(&transport) != Some(*grant.sender.transport_key.as_bytes()) {
             return None;
         }
@@ -808,11 +845,7 @@ impl Sender {
             issuer: issuer.as_slice().try_into().ok()?,
             sender: sender.to_vec(),
             recipient: recipient.to_vec(),
-            signer: SealedMessageSigner::from_seed(
-                grant.sender.signing_version,
-                signer_seed.as_slice().try_into().ok()?,
-            )
-            .ok()?,
+            signer,
         };
         let now = unix_ms()?;
         let context = grant.context().commitment().ok()?;
@@ -828,6 +861,9 @@ impl Sender {
                     ChildInfoJournal, EndpointApproval,
                 };
                 let (sender, recipient) = credentials.resolve(&grant, now)?;
+                if grant.signing_key.is_some() && !credentials.signer.matches_credential(&sender) {
+                    return None;
+                }
                 let pair = EndpointApproval::from_verified(
                     &grant.context(),
                     &sender,
@@ -883,17 +919,18 @@ impl Sender {
         for directory in [&grant.outbound_directory, &state, &cache] {
             private_directory(directory)?;
         }
+        let mut pins = vec![
+            config_pin,
+            transport_pin,
+            route_pin,
+            issuer_pin,
+            sender_pin,
+            recipient_pin,
+        ];
+        pins.extend(signer_pin);
         let policy = Arc::new(Policy {
             endpoint_approval,
-            pins: [
-                config_pin,
-                transport_pin,
-                route_pin,
-                issuer_pin,
-                sender_pin,
-                recipient_pin,
-                signer_pin,
-            ],
+            pins,
             jobs_identity: private_directory(jobs.root())?,
             grant,
             work_id,
@@ -1170,4 +1207,114 @@ fn unix_ms() -> Option<u64> {
         .as_millis()
         .try_into()
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use harw_protocol::e2ee::credential::EndpointKeyPurpose;
+
+    use super::*;
+
+    fn grant(options: &str) -> Option<Grant> {
+        let digest = ContentDigest::of(b"fixture");
+        toml::from_str(&format!(
+            r#"
+issuer = "fixture"
+issuer_version = 1
+deployment = "test"
+tenant = "tenant"
+workspace = "workspace"
+execution_session = "local-executor"
+context_id = "{digest}"
+work_id = "work"
+attempt = 1
+owner_epoch = 1
+grant_revision = 1
+policy_revision = 1
+lease_commitment = "{digest}"
+valid_until_ms = 9
+outbound_directory = "/unused"
+{options}
+[infrastructure]
+[sender]
+session = "child"
+node = "source"
+transport_key = "{digest}"
+credential = "{digest}"
+signing_version = 1
+recipient_version = 1
+revision = 1
+role = {{ kind = "runtime", instance = "worker", work_id = "work", attempt = 1 }}
+[recipient]
+session = "parent"
+node = "target"
+transport_key = "{digest}"
+credential = "{digest}"
+signing_version = 1
+recipient_version = 1
+revision = 1
+role = {{ kind = "owner" }}
+[route]
+mode = "direct"
+service = "fixture"
+locator = "unused"
+generation = 1
+node = "target"
+fingerprint = "{digest}"
+"#
+        ))
+        .ok()
+    }
+
+    #[test]
+    fn a_signing_key_reference_is_optional_and_always_names_a_version() {
+        let digest = ContentDigest::of(b"public key");
+        let reference = |purpose: &str, version: &str| {
+            grant(&format!(
+                r#"signing_key = {{ purpose = "{purpose}", key = "worker", {version} public_key = "{digest}" }}"#
+            ))
+        };
+        assert!(grant("").is_some_and(|grant| grant.signing_key.is_none()));
+        let admits = |grant: Option<Grant>| {
+            grant.and_then(|grant| grant.signing_key).is_some_and(|key| {
+                key.admits(EndpointKeyPurpose::SealedMessageSigning, NonZeroU32::MIN)
+            })
+        };
+        assert!(admits(reference("sealed-message-signing", "version = 1,")));
+        assert!(!admits(reference("sealed-message-signing", "version = 2,")));
+        assert!(!admits(reference("sealed-message-recipient", "version = 1,")));
+        for (purpose, version) in [
+            ("sealed-message-signing", ""),
+            ("sealed-message-signing", "version = 0,"),
+            ("sealed-message-signing", "version = \"latest\","),
+            ("node-identity", "version = 1,"),
+        ] {
+            assert!(reference(purpose, version).is_none(), "{purpose} {version}");
+        }
+    }
+
+    #[test]
+    fn a_signing_key_reference_excludes_attempt_channels() {
+        let digest = ContentDigest::of(b"public key");
+        let key = format!(
+            r#"signing_key = {{ purpose = "sealed-message-signing", key = "worker", version = 1, public_key = "{digest}" }}"#
+        );
+        let channels = r#"channels = "/private/channels.toml""#;
+        let admits = |options: &str| grant(options).map(|grant| grant.admits_signer());
+        assert_eq!(admits(""), Some(true));
+        assert_eq!(admits(&key), Some(true));
+        assert_eq!(admits(channels), Some(true));
+        assert_eq!(admits(&format!("{key}\n{channels}")), Some(false));
+    }
+
+    #[test]
+    fn only_a_missing_seed_counts_as_absent() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let seed = directory.path().join("sender-signing.seed");
+        assert!(is_absent(&seed));
+        // A dangling link still occupies the name.
+        std::os::unix::fs::symlink("/missing/seed", &seed)?;
+        assert!(!is_absent(&seed));
+        Ok(())
+    }
 }

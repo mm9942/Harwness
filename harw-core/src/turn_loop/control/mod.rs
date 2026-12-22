@@ -202,11 +202,15 @@ impl TurnTokenBudget {
 pub struct TurnControl {
     cancel: CancelToken,
     personal_turn: Option<super::personal::PersonalTurn>,
+    personal_data: Vec<harw_context::Fragment>,
     retry_progress: Option<crate::model::ModelRetryProgress>,
     limits: TurnLimits,
     clock: Arc<dyn Clock>,
     meter: Arc<Mutex<TurnMeter>>,
     token_budget: Option<TurnTokenBudget>,
+    // Neue Tokens, die Kinder dieser Sitzung verbraucht haben (siehe
+    // `Self::with_delegated_usage`); der Kind-Spawner schreibt den Zähler fort.
+    delegated_usage: Option<Arc<std::sync::atomic::AtomicU64>>,
     // Bucht jeden Werkzeugaufruf vor seiner Ausführung (siehe
     // `crate::tool_call_meter`); Klone teilen denselben Meter.
     tool_call_meter: Option<Arc<dyn ToolCallMeter>>,
@@ -257,6 +261,15 @@ impl TurnControl {
     /// Maximum bytes for all disclosed persona fields together.
     pub const MAX_PERSONAL_PERSONA_BYTES: usize = 4096;
 
+    /// Shared data section for all further admitted personal context.
+    pub const PERSONAL_DATA_SECTION: &'static str = "personal.data";
+
+    /// Maximum bytes of one further personal data section.
+    pub const MAX_PERSONAL_DATA_BYTES: usize = 4096;
+
+    /// Maximum number of further personal data sections in one turn.
+    pub const MAX_PERSONAL_DATA_SECTIONS: usize = 8;
+
     pub(super) fn rewind_media(&self) -> Option<Arc<RewindMediaCheck>> {
         self.rewind_media.clone()
     }
@@ -296,11 +309,13 @@ impl TurnControl {
         Self {
             cancel: CancelToken::new(),
             personal_turn: None,
+            personal_data: Vec::new(),
             retry_progress: None,
             limits: TurnLimits::unlimited(),
             clock: Arc::new(SystemClock),
             meter: Arc::new(Mutex::new(TurnMeter::default())),
             token_budget: None,
+            delegated_usage: None,
             tool_call_meter: None,
             history_replaced: None,
             work_audit: None,
@@ -337,6 +352,7 @@ impl TurnControl {
         purpose: super::PersonalTurnPurpose,
     ) -> CoreResult<Self> {
         self.personal_turn = Some(super::personal::PersonalTurn::select(session, purpose)?);
+        self.personal_data.clear();
         Ok(self)
     }
 
@@ -356,6 +372,7 @@ impl TurnControl {
         let mut personal = super::personal::PersonalTurn::select(session, purpose)?;
         personal.message_id = Some(message_id);
         self.personal_turn = Some(personal);
+        self.personal_data.clear();
         Ok(self)
     }
 
@@ -414,6 +431,76 @@ impl TurnControl {
             ));
         }
         personal.persona = Some(fragment);
+        Ok(self)
+    }
+
+    /// Add one further Data fragment already authorized by the personal
+    /// coordinator, labelled `personal.data.<name>`. The caller must check its
+    /// source again before sending and before delivering the response.
+    ///
+    /// # Errors
+    /// Rejects unbound, repeated, excess or invalid data fragments.
+    pub fn with_personal_data(mut self, fragment: harw_context::Fragment) -> CoreResult<Self> {
+        // Context assembly keeps one fragment per label and drops the others
+        // silently, so a repeated label is refused here.
+        if self
+            .personal_turn
+            .as_ref()
+            .is_none_or(|personal| personal.message_id.is_none())
+            || self.personal_data.len() >= Self::MAX_PERSONAL_DATA_SECTIONS
+            || self
+                .personal_data
+                .iter()
+                .any(|present| present.label == fragment.label)
+            || !Self::is_personal_data(&fragment)
+        {
+            return Err(CoreError::TurnRejected(
+                "invalid personal data fragment".to_owned(),
+            ));
+        }
+        self.personal_data.push(fragment);
+        Ok(self)
+    }
+
+    fn is_personal_data(fragment: &harw_context::Fragment) -> bool {
+        fragment.section.as_str() == Self::PERSONAL_DATA_SECTION
+            && fragment
+                .label
+                .as_str()
+                .strip_prefix(Self::PERSONAL_DATA_SECTION)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .is_some_and(|name| {
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+                })
+            && fragment.trust == harw_context::TrustClass::Data
+            && !fragment.body.is_empty()
+            && fragment.body.len() <= Self::MAX_PERSONAL_DATA_BYTES
+            && fragment.digest == harw_types::ContentDigest::of(fragment.body.as_bytes())
+    }
+
+    pub(super) fn personal_data(&self) -> &[harw_context::Fragment] {
+        &self.personal_data
+    }
+
+    /// Name the assistant in this turn's role guidance. The trusted coordinator
+    /// supplies the approved display name. No other persona text is accepted.
+    ///
+    /// # Errors
+    /// Rejects unbound or repeated names and text that is not a display name.
+    pub fn with_personal_name(mut self, name: &str) -> CoreResult<Self> {
+        let personal = self.personal_turn.as_mut().ok_or_else(|| {
+            CoreError::TurnRejected("a personal name requires a personal turn".to_owned())
+        })?;
+        if personal.message_id.is_none()
+            || personal.name.is_some()
+            || !harw_protocol::uia::is_safe_display_name(name)
+        {
+            return Err(CoreError::TurnRejected("invalid personal name".to_owned()));
+        }
+        personal.name = Some(name.to_owned());
         Ok(self)
     }
 
@@ -507,19 +594,48 @@ impl TurnControl {
         self
     }
 
+    /// Zählt den Verbrauch der Kinder dieser Sitzung gegen ihr Token-Budget.
+    ///
+    /// # Beschreibung
+    /// Ein Orchestrator mit [`TurnTokenBudget`] endet damit auch dann, wenn
+    /// seine Kinder den Rest verbraucht haben. Der Kind-Spawner hält einen
+    /// Klon des Zählers und erhöht ihn bei jeder Anrechnung; gelesen wird er
+    /// vor jeder Modellrunde. [`Self::usage`] bleibt der eigene Verbrauch.
+    /// Ohne Token-Budget hat der Zähler keine Wirkung.
+    ///
+    /// # Arguments
+    /// - `delegated` (`Arc<AtomicU64>`): geteilter Zähler neuer Tokens.
+    #[must_use]
+    pub fn with_delegated_usage(mut self, delegated: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.delegated_usage = Some(delegated);
+        self
+    }
+
+    // Bisher angerechnete Tokens der Kinder; `0` ohne Zähler.
+    fn delegated_tokens(&self) -> u64 {
+        self.delegated_usage.as_ref().map_or(0, |delegated| {
+            delegated.load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
     /// Das gesetzte Token-Budget, falls vorhanden.
     #[must_use]
     pub fn token_budget(&self) -> Option<TurnTokenBudget> {
         self.token_budget
     }
 
-    /// Neue Tokens dieses Turns plus Vorverbrauch des Budgets
-    /// ([`TurnTokenBudget::used_before`], `0` ohne Budget).
+    /// Neue Tokens dieses Turns; mit Token-Budget zuzüglich des
+    /// Vorverbrauchs ([`TurnTokenBudget::used_before`]) und des Verbrauchs der
+    /// Kinder ([`Self::with_delegated_usage`]).
     #[must_use]
     pub fn fresh_tokens_used(&self) -> u64 {
         let own = self.meter().usage.fresh_tokens();
-        self.token_budget
-            .map_or(own, |budget| budget.used_before.saturating_add(own))
+        self.token_budget.map_or(own, |budget| {
+            budget
+                .used_before
+                .saturating_add(own)
+                .saturating_add(self.delegated_tokens())
+        })
     }
 
     /// `true`, wenn ein gesetztes Token-Budget erschöpft ist.
@@ -724,6 +840,7 @@ impl TurnControl {
             budget
                 .used_before
                 .saturating_add(meter.usage.fresh_tokens())
+                .saturating_add(self.delegated_tokens())
         });
         let fresh_exhausted = self
             .token_budget
@@ -811,5 +928,117 @@ impl TurnControl {
     #[must_use]
     pub fn stop_detail(&self) -> Option<String> {
         self.meter().stop_detail.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn output(output_tokens: u64) -> TokenUsage {
+        TokenUsage {
+            output_tokens,
+            ..TokenUsage::default()
+        }
+    }
+
+    fn personal_data(label: &str, body: &str) -> harw_context::Fragment {
+        harw_context::Fragment {
+            label: harw_context::FragmentLabel::try_new(label).expect("fixture label"),
+            section: harw_context::SectionName::try_new(TurnControl::PERSONAL_DATA_SECTION)
+                .expect("fixture section"),
+            trust: harw_context::TrustClass::Data,
+            stability: harw_context::Stability::Fresh,
+            origin: harw_context::FragmentOrigin {
+                provider: "fixture".to_owned(),
+                namespace: "private".to_owned(),
+                produced_at: jiff::Timestamp::UNIX_EPOCH,
+            },
+            digest: harw_types::ContentDigest::of(body.as_bytes()),
+            body: body.to_owned(),
+            cost: harw_lens_types::CostEstimate(1),
+        }
+    }
+
+    #[test]
+    fn personal_data_needs_an_admitted_message_and_an_exact_data_fragment() {
+        let valid = personal_data("personal.data.working-context", "synthetic");
+        assert!(TurnControl::is_personal_data(&valid));
+        assert!(matches!(
+            TurnControl::new().with_personal_data(valid.clone()),
+            Err(CoreError::TurnRejected(_))
+        ));
+
+        let largest = "x".repeat(TurnControl::MAX_PERSONAL_DATA_BYTES);
+        assert!(TurnControl::is_personal_data(&personal_data(
+            "personal.data.setup",
+            &largest
+        )));
+        let mut trusted = valid.clone();
+        trusted.trust = harw_context::TrustClass::Instruction;
+        let mut changed = valid.clone();
+        changed.body.push('!');
+        let mut elsewhere = valid;
+        elsewhere.section =
+            harw_context::SectionName::try_new("personal.role").expect("fixture section");
+        for invalid in [
+            trusted,
+            changed,
+            elsewhere,
+            personal_data("personal.data", "synthetic"),
+            personal_data("personal.data.", "synthetic"),
+            personal_data("personal.data.Setup", "synthetic"),
+            personal_data("personal.data.a.b", "synthetic"),
+            personal_data("personal.persona", "synthetic"),
+            personal_data("personal.data.setup", ""),
+            personal_data("personal.data.setup", &format!("{largest}x")),
+        ] {
+            assert!(!TurnControl::is_personal_data(&invalid), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn delegated_usage_reaches_the_wrap_up_and_the_stop_but_not_the_own_usage() {
+        let delegated = Arc::new(AtomicU64::new(0));
+        let control = TurnControl::new()
+            .with_token_budget(TurnTokenBudget::new(1_000, 100))
+            .with_delegated_usage(Arc::clone(&delegated));
+        control.record_usage(&output(300));
+        assert_eq!(control.fresh_tokens_used(), 400);
+        assert!(!control.token_budget_wrap_up_due());
+
+        delegated.store(400, Ordering::Relaxed);
+        assert_eq!(control.fresh_tokens_used(), 800);
+        assert!(control.token_budget_wrap_up_due(), "80 % samt Kindern");
+        assert!(!control.token_budget_exhausted());
+        assert_eq!(control.model_checkpoint(), None);
+
+        delegated.store(600, Ordering::Relaxed);
+        assert!(control.token_budget_exhausted());
+        assert_eq!(control.model_checkpoint(), Some(CancelReason::Budget));
+        let detail = control.stop_detail().unwrap_or_default();
+        assert!(detail.starts_with(TOKEN_BUDGET_STOP_PREFIX), "{detail}");
+        assert!(detail.contains("1000 von 1000"), "{detail}");
+        assert_eq!(control.usage(), output(300), "nur der eigene Verbrauch");
+    }
+
+    #[test]
+    fn delegated_usage_has_no_effect_without_a_token_budget() {
+        let control = TurnControl::new().with_delegated_usage(Arc::new(AtomicU64::new(u64::MAX)));
+        control.record_usage(&output(7));
+        assert_eq!(control.fresh_tokens_used(), 7);
+        assert!(!control.token_budget_wrap_up_due());
+        assert!(!control.token_budget_exhausted());
+        assert_eq!(control.model_checkpoint(), None);
+    }
+
+    #[test]
+    fn delegated_usage_saturates() {
+        let control = TurnControl::new()
+            .with_token_budget(TurnTokenBudget::new(10, 1))
+            .with_delegated_usage(Arc::new(AtomicU64::new(u64::MAX)));
+        assert_eq!(control.fresh_tokens_used(), u64::MAX);
+        assert_eq!(control.model_checkpoint(), Some(CancelReason::Budget));
     }
 }

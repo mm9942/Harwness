@@ -33,7 +33,7 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 use super::{ConnectionEnd, serve_connection, serve_connection_with};
 use crate::codec::CloseReason;
 use crate::dispatch::Ports;
-use crate::limits::WsLimits;
+use crate::limits::{RenewalLimits, WsLimits};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -582,6 +582,113 @@ async fn revoked_frame_closes_the_connection() -> TestResult {
         Received::Closed(Some(code)) if code == CloseReason::Revoked.code()
     ));
     assert_eq!(h.server.await?, ConnectionEnd::Closed(CloseReason::Revoked));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn age_limit_closes_as_draining_without_answering_a_running_submit() -> TestResult {
+    let limits = WsLimits {
+        renewal: Some(RenewalLimits {
+            max_age: Duration::from_secs(1),
+            ..RenewalLimits::DEFAULT
+        }),
+        ..WsLimits::default()
+    };
+    let mut h = harness(limits, 1, 8).await;
+    say_hello(&mut h.client).await?;
+    h.client
+        .send(request(
+            "a",
+            METHOD_SESSION_ATTACH,
+            serde_json::json!({"session_id": "aged"}),
+        )?)
+        .await?;
+    assert!(response(&mut h.client).await?.error.is_none());
+    h.client
+        .send(request(
+            "running",
+            METHOD_TURN_SUBMIT,
+            serde_json::json!({
+                "session_id": "aged", "text": "x",
+                "expect_head": {"generation": 0, "durable": 0, "live": 0},
+                "client_msg_id": "m"
+            }),
+        )?)
+        .await?;
+    // The outcome of the submit stays open; nothing may stand in for it.
+    assert!(matches!(
+        receive(&mut h.client).await?,
+        Received::Closed(Some(code)) if code == CloseReason::Draining.code()
+    ));
+    assert_eq!(
+        h.server.await?,
+        ConnectionEnd::Closed(CloseReason::Draining)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn outgoing_frames_count_towards_the_byte_limit() -> TestResult {
+    const QUEUED: u64 = 64;
+    let limits = WsLimits {
+        renewal: Some(RenewalLimits {
+            max_bytes: 4096,
+            ..RenewalLimits::DEFAULT
+        }),
+        ..WsLimits::default()
+    };
+    let mut h = harness(limits, 1, 64).await;
+    say_hello(&mut h.client).await?;
+    let s = session("busy")?;
+    h.client
+        .send(request(
+            "a",
+            METHOD_SESSION_ATTACH,
+            serde_json::json!({"session_id": s.as_str()}),
+        )?)
+        .await?;
+    assert!(response(&mut h.client).await?.error.is_none());
+    for n in 0..QUEUED {
+        h.senders[0].try_send(frame(&s, n))?;
+    }
+    let mut delivered = 0;
+    let code = loop {
+        match receive(&mut h.client).await? {
+            Received::Frame(_) => delivered += 1,
+            Received::Response(response) => {
+                return Err(format!("unexpected response {}", response.id).into());
+            }
+            Received::Closed(code) => break code,
+        }
+    };
+    assert_eq!(code, Some(CloseReason::Draining.code()));
+    assert!((1..QUEUED).contains(&delivered), "{delivered} frames");
+    assert_eq!(
+        h.server.await?,
+        ConnectionEnd::Closed(CloseReason::Draining)
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_without_a_policy_has_no_age_limit() -> TestResult {
+    let quiet = Duration::from_secs(24 * 60 * 60);
+    let limits = WsLimits {
+        hello_timeout: quiet,
+        ping_interval: quiet,
+        idle_timeout: quiet,
+        renewal: None,
+        ..WsLimits::default()
+    };
+    let mut h = harness(limits, 0, 1).await;
+    say_hello(&mut h.client).await?;
+    tokio::time::sleep(RenewalLimits::DEFAULT.max_age * 2).await;
+    h.client
+        .send(request("l", METHOD_SESSION_LIST, serde_json::Value::Null)?)
+        .await?;
+    let listed = response(&mut h.client).await?;
+    assert_eq!(listed.id, "l");
+    assert!(listed.error.is_none());
     Ok(())
 }
 

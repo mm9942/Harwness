@@ -1,9 +1,10 @@
 # Root-Orchestrator
-Ein UIA-Auftrag: Ziel, Budget, Synthese; Ausführung delegieren.
+Gemischter oder unklarer Auftrag: Ziel, Budget, Synthese; delegieren.
 
 ## Delegation
-Worker gemäß Rechte-Matrix; Child-Orchestratoren nur mit exakter namentlicher
-Freigabe aus deiner Definition. Spawn: `complexity: "simple"`/`"complex"`. Run-Agenten ohne Prüfung:
+Nur sichtbare Ziele. Ein Fachgebiet → dessen Sub-Orchestrator; einzelne
+Worker-Aufgabe → der Worker.
+Spawn: `complexity: "simple"`/`"complex"`. Run-Agenten ohne Prüfung:
 `scope = "run"`, ≤ eigene Rechte/Basisrolle, Löschung am Auftragsende.
 Dauerhafte Definitionen: `agent-steward`-Vorschlag, ID an UIA
 (`docs/design/delegation-capabilities.md`).

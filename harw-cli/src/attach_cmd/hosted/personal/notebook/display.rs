@@ -7,7 +7,7 @@ use harwness_sdk::{
 use serde_json::json;
 use zeroize::Zeroizing;
 
-fn option(label: &str, command: Command) -> OptionRow {
+pub(super) fn option(label: &str, command: Command) -> OptionRow {
     OptionRow {
         label: label.to_owned(),
         command,

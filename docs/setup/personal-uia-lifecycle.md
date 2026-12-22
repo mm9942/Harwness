@@ -32,6 +32,40 @@ The catalog stores each instance independently. A profile has a bounded
 roster of 64 installed entries and paginated discovery. Device grants filter
 the directory before display. A name never replaces the exact instance ID.
 
+To stop only new work, use `harw uia lifecycle pause-work` and later
+`resume-work` with the same preview and `--confirm` procedure. While new work
+is paused, the coordinator refuses new cycles including a start from a device,
+an explicit `launch` of a cycle, new WorkDriver jobs, confirmed DoD metadata
+analyses and model reflections. Scheduled research and setup checks wait. They
+run after a resume if their approval is still valid.
+
+Team contributions and peer requests are refused while either local assistant is
+paused. A contribution that was admitted but has not started waits: repeat
+`contribute` after the resume. Grants, publication, receipts and cancellation
+stay available, and a peer job that is already placed can still be executed.
+
+Conversation, previews, reading, other work already admitted and the configuration
+revision stay unchanged. Plain reminders and anniversaries continue because
+pausing contact is a separate setting. `status` shows `work_paused` and
+`work_revision`. Revision 0 means the setting was never changed. A value of
+`null` means the state is unreadable. New work is then refused.
+
+## Limit background work with a shared budget
+
+`pause-work` stops new work of one instance. A shared budget instead limits
+the daily background work of all your instances on this gateway. Work that
+does not fit waits. See [Share one daily budget](../cli.md#share-one-daily-budget)
+for `harw uia budget`, its limits and its accounting.
+
+Scheduled research and setup checks use no tokens. Each reserves up to 45
+seconds for research or 90 seconds for a setup check, and one parallel place.
+A check that must wait stays due. The gateway tries it again on its next pass,
+about every 20 seconds, while its approval is valid. Between passes it holds
+no place in the queue, and `budget status` does not list it under `waiting`.
+
+Reminders, anniversaries and notices that are already due are delivered
+without a reservation. Without a configured budget nothing changes.
+
 ## Hand over one authoritative volume
 
 This procedure preserves the logical coordinator, issuer, instance and

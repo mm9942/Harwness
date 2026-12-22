@@ -124,7 +124,7 @@ pub use research_toml::ResearchSection;
 pub use retention_toml::{RetentionClassToml, RetentionSection};
 pub use role_models::*;
 pub use scope::{FIELD_TABLE, FieldScope, MergeRule, Scope, SettingScope};
-pub use session_listener_toml::SessionListenerSection;
+pub use session_listener_toml::{RequiredTransportToml, SessionListenerSection};
 pub use skill_toml::SkillToml;
 pub use skills_toml::{
     DEFAULT_SKILLS_PER_SESSION_BYTES, DEFAULT_SKILLS_PER_TURN_BYTES, SkillsSection,

@@ -35,6 +35,14 @@
 //! an jeder Prüfstelle zwischen den Schritten gelesen
 //! ([`execute_memory_maintenance_with_cancel`]); [`run_memory_maintenance_job`]
 //! ist der gemeinsame asynchrone Treiber (Worker und In-Prozess-Ausführer).
+//!
+//! # Projektgedächtnis
+//! [`MemoryMaintenanceSpec::origin`] gibt neuen Projekt-Fakten ihre Herkunft;
+//! ohne Angabe bleibt sie unbekannt, nie allgemein. Liegt die Projekt-Wurzel im
+//! Anteil eines isolierten Projekts, prüft der Handler vor jedem Schreiben den
+//! Datensatz des Anteils: er muss aktiv sein und zur Herkunft passen, und der
+//! Job darf keine globale Wurzel nennen. Ein inzwischen gelöschter Anteil
+//! bekommt so nichts mehr. Fehlertexte nennen den Pfad des Anteils nicht.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,10 +51,12 @@ use std::time::Duration;
 use harw_job_runtime::{
     Budget, Job, JobKind, JobOutcome, JobScope, JobState, RetryPolicy, StoredJob, WorkId,
 };
-use harw_memory::capture::consolidate_memories_with_options;
+use harw_memory::capture::consolidate_memories_with_origin;
 use harw_memory::consolidation::{CancelFlag, ConsolidationError, Deadline};
 use harw_memory::promote::{GlobalPromotionError, promote_fact_to_global};
-use harw_memory::{FactScope, FactStore};
+use harw_memory::{
+    FactScope, FactStore, OriginLabel, PartId, PartState, ProjectId, ProjectPartStore,
+};
 use harw_operations::{OpContext, OpError, OpOutput};
 use harw_session_store::JobStore;
 use harw_types::{ApprovalActor, Principal};
@@ -86,7 +96,7 @@ impl MaintenanceScope {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MemoryMaintenanceOp {
-    /// Konsolidierung (`consolidate_memories_with_options`) einer Wurzel.
+    /// Konsolidierung (`consolidate_memories_with_origin`) einer Wurzel.
     Consolidate {
         /// Zu konsolidierende Wurzel.
         scope: MaintenanceScope,
@@ -142,6 +152,11 @@ pub struct MemoryMaintenanceSpec {
     pub deadline_secs: u64,
     /// Verfallsfenster der Konsolidierung (`[memory] max_unused_days`).
     pub max_unused_days: i64,
+    /// Projekt, dessen Herkunft neue Projekt-Fakten tragen; fehlt sie, ist sie
+    /// unbekannt.
+    // Nie als `null` schreiben: ältere Worker lehnen unbekannte Felder ab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ProjectId>,
 }
 
 impl MemoryMaintenanceSpec {
@@ -156,6 +171,7 @@ impl MemoryMaintenanceSpec {
             project_label: "project".to_owned(),
             deadline_secs,
             max_unused_days: harw_memory::capture::DECAY_MAX_UNUSED_DAYS,
+            origin: None,
         }
     }
 }
@@ -464,8 +480,78 @@ where
     }
 }
 
+/// Der Anteil eines isolierten Projekts, in dem die Projekt-Wurzel liegt.
+struct OwnPart {
+    dir: PathBuf,
+    project: ProjectId,
+}
+
+/// Zerlegt `<basis>/project-parts/<PartId>/<…>` in Anteil, Speicherwurzel und
+/// Kennung; `None` für jede andere Fakt-Wurzel.
+fn part_of(memories: &Path) -> Option<(&Path, &Path, PartId)> {
+    let dir = memories.parent()?;
+    let part = PartId::parse(dir.file_name()?.to_str()?).ok()?;
+    let parts_root = dir.parent()?;
+    let base = parts_root.parent()?;
+    (harw_home::project_parts_dir(base) == parts_root).then_some((dir, parts_root, part))
+}
+
+/// Prüft den Anteil des Jobs erneut; `None` (ohne Dateizugriff) bei einem
+/// gewöhnlichen Projekt.
+///
+/// # Errors
+/// [`MaintenanceFailure::Failed`] mit festem Text, wenn der Anteil fehlt, nicht
+/// aktiv oder nicht prüfbar ist, einem anderen Projekt gehört oder der Job auch
+/// eine globale Wurzel nennt.
+fn own_part(spec: &MemoryMaintenanceSpec) -> Result<Option<OwnPart>, MaintenanceFailure> {
+    let Some((dir, parts_root, part)) = spec.project_root.as_deref().and_then(part_of) else {
+        return Ok(None);
+    };
+    let refused = || {
+        MaintenanceFailure::Failed(
+            "das isolierte Projektgedächtnis ist für diesen Job nicht nutzbar".to_owned(),
+        )
+    };
+    if spec.global_root.is_some() {
+        return Err(refused());
+    }
+    // Nur laden: `create` nähme einen gelöschten Anteil wieder in Betrieb.
+    let record = ProjectPartStore::new(parts_root)
+        .load(&part)
+        .map_err(|_| refused())?
+        .filter(|record| record.state() == PartState::Active)
+        .filter(|record| {
+            spec.origin
+                .as_ref()
+                .is_none_or(|origin| origin == record.project())
+        })
+        .ok_or_else(refused)?;
+    Ok(Some(OwnPart {
+        dir: dir.to_path_buf(),
+        project: record.project().clone(),
+    }))
+}
+
 fn run_op(
     spec: &MemoryMaintenanceSpec,
+    deadline: Deadline,
+) -> Result<serde_json::Value, MaintenanceFailure> {
+    let Some(OwnPart { dir, project }) = own_part(spec)? else {
+        return run_checked_op(spec, spec.origin.clone(), deadline);
+    };
+    run_checked_op(spec, Some(project), deadline).map_err(|failure| match failure {
+        // Der Text geht ins Log und in den gespeicherten Job.
+        MaintenanceFailure::Failed(detail) => MaintenanceFailure::Failed(
+            detail.replace(&dir.display().to_string(), "<Projektgedächtnis>"),
+        ),
+        other => other,
+    })
+}
+
+/// Führt die Operation aus; `origin` ist die Herkunft neuer Projekt-Fakten.
+fn run_checked_op(
+    spec: &MemoryMaintenanceSpec,
+    origin: Option<ProjectId>,
     deadline: Deadline,
 ) -> Result<serde_json::Value, MaintenanceFailure> {
     match &spec.operation {
@@ -474,11 +560,12 @@ fn run_op(
                 MaintenanceScope::Project => spec.project_root.as_deref(),
                 MaintenanceScope::Global => spec.global_root.as_deref(),
             };
-            consolidate(root, scope.fact_scope(), spec, deadline)
+            consolidate(root, scope.fact_scope(), origin, spec, deadline)
         }
         MemoryMaintenanceOp::Sweep => consolidate(
             spec.project_root.as_deref(),
             FactScope::Project,
+            origin,
             spec,
             deadline,
         ),
@@ -535,6 +622,7 @@ fn interrupted(detail: &harw_memory::consolidation::DeadlineExceeded) -> Mainten
 fn consolidate(
     root: Option<&Path>,
     scope: FactScope,
+    origin: Option<ProjectId>,
     spec: &MemoryMaintenanceSpec,
     deadline: Deadline,
 ) -> Result<serde_json::Value, MaintenanceFailure> {
@@ -543,7 +631,11 @@ fn consolidate(
             "keine Fakt-Wurzel für den Scope {scope} aufgelöst"
         )));
     };
-    consolidate_memories_with_options(root, scope, deadline, spec.max_unused_days)
+    let label = match scope {
+        FactScope::Project => origin.map(OriginLabel::Project),
+        FactScope::Global => None,
+    };
+    consolidate_memories_with_origin(root, scope, deadline, spec.max_unused_days, label)
         .map(|report| {
             serde_json::json!({
                 "merged": report.merged,
@@ -1054,5 +1146,174 @@ mod tests {
             execute_memory_maintenance(&spec),
             Err(MaintenanceFailure::Failed(_))
         ));
+    }
+
+    // -- Projektgedächtnis --------------------------------------------------
+
+    use crate::project_memory::fixture::{IsolatedProject, Reads};
+    use harw_memory::{IncomingStore, Origin};
+
+    /// Text jeder Ablehnung durch [`own_part`].
+    const REFUSED: &str = "das isolierte Projektgedächtnis ist für diesen Job nicht nutzbar";
+
+    fn project_id(digit: &str) -> TestResult<ProjectId> {
+        ProjectId::parse(&digit.repeat(32)).map_err(ctx("project id"))
+    }
+
+    /// Der angelegte Anteil des Projekts und ein Konsolidierungs-Job darin.
+    fn part_job(project: &IsolatedProject) -> TestResult<(PathBuf, MemoryMaintenanceSpec)> {
+        project
+            .parts()
+            .create(&project.part()?, &project.project()?)
+            .map_err(ctx("create part"))?;
+        let part = project.layout()?.root;
+        let mut spec = MemoryMaintenanceSpec::new(
+            MemoryMaintenanceOp::Consolidate {
+                scope: MaintenanceScope::Project,
+            },
+            30,
+        );
+        spec.project_root = Some(part.join("memories"));
+        Ok((part, spec))
+    }
+
+    fn write_candidate(root: &Path) -> TestResult {
+        IncomingStore::open(root)
+            .map_err(ctx("open incoming"))?
+            .write_candidates(&[fact("tomaten", FactScope::Project)])
+            .map_err(ctx("write candidate"))
+    }
+
+    fn consolidated(root: &Path, origin: ProjectId) -> TestResult<Origin> {
+        let store = FactStore::open(root, FactScope::Project)
+            .map_err(ctx("open facts"))?
+            .with_origin(OriginLabel::Project(origin));
+        let fact = store
+            .read("tomaten")
+            .map_err(ctx("read fact"))?
+            .ok_or(TestError::Missing("consolidated fact"))?;
+        Ok(store.origin_of(&fact, |_| false))
+    }
+
+    #[test]
+    fn a_missing_origin_is_left_out_and_an_invalid_one_is_rejected() -> TestResult {
+        let mut spec = MemoryMaintenanceSpec::new(MemoryMaintenanceOp::Sweep, 30);
+        let old = serde_json::to_value(&spec).map_err(ctx("to_value"))?;
+        assert!(old.get("origin").is_none(), "{old}");
+        let back: MemoryMaintenanceSpec = serde_json::from_value(old).map_err(ctx("old job"))?;
+        assert_eq!(back, spec);
+
+        spec.origin = Some(project_id("a")?);
+        let mut value = serde_json::to_value(&spec).map_err(ctx("to_value"))?;
+        assert_eq!(value["origin"], "a".repeat(32));
+        let back: MemoryMaintenanceSpec =
+            serde_json::from_value(value.clone()).map_err(ctx("back"))?;
+        assert_eq!(back, spec);
+        value["origin"] = serde_json::json!("none");
+        assert!(serde_json::from_value::<MemoryMaintenanceSpec>(value).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_ordinary_job_labels_facts_only_with_the_given_origin() -> TestResult {
+        for origin in [None, Some(project_id("a")?)] {
+            let root = tempfile::tempdir().map_err(ctx("project"))?;
+            write_candidate(root.path())?;
+            let mut spec = MemoryMaintenanceSpec::new(MemoryMaintenanceOp::Sweep, 30);
+            spec.project_root = Some(root.path().to_path_buf());
+            spec.origin = origin.clone();
+            execute_memory_maintenance(&spec).map_err(|e| TestError::Unexpected(e.reason()))?;
+            let found = consolidated(root.path(), project_id("a")?)?;
+            let expected = match origin {
+                Some(id) => Origin::Project(Some(id)),
+                None => Origin::Unknown,
+            };
+            assert_eq!(found, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_isolated_job_labels_facts_with_the_project_of_the_part() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let (part, spec) = part_job(&project)?;
+        write_candidate(&part.join("memories"))?;
+        execute_memory_maintenance(&spec).map_err(|e| TestError::Unexpected(e.reason()))?;
+        let own = project.project()?;
+        assert_eq!(
+            consolidated(&part.join("memories"), own.clone())?,
+            Origin::Project(Some(own))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_deleted_part_gets_nothing_from_a_late_job() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let (part, spec) = part_job(&project)?;
+        write_candidate(&part.join("memories"))?;
+        let parts = project.parts();
+        parts
+            .begin_delete(&project.part()?, &project.project()?)
+            .map_err(ctx("begin delete"))?;
+        assert_eq!(
+            execute_memory_maintenance(&spec),
+            Err(MaintenanceFailure::Failed(REFUSED.to_owned()))
+        );
+        assert!(!part.join("memories/facts/tomaten.md").exists());
+        parts
+            .finish_delete(&project.part()?)
+            .map_err(ctx("finish delete"))?;
+        assert_eq!(
+            execute_memory_maintenance(&spec),
+            Err(MaintenanceFailure::Failed(REFUSED.to_owned()))
+        );
+        assert!(!part.join("memories").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_part_job_needs_its_record_its_own_origin_and_no_global_root() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let (part, spec) = part_job(&project)?;
+        write_candidate(&part.join("memories"))?;
+        let global = project.profile_dir().join("memories");
+
+        let mut foreign = spec.clone();
+        foreign.origin = Some(project_id("a")?);
+        let mut promote = spec.clone();
+        promote.operation = MemoryMaintenanceOp::PromoteToGlobal {
+            name: "tomaten".to_owned(),
+        };
+        promote.global_root = Some(global.clone());
+        let mut unrecorded = spec;
+        let missing = PartId::parse(&"c".repeat(64)).map_err(ctx("other part"))?;
+        let missing = project.parts().part_dir(&missing);
+        unrecorded.project_root = Some(missing.join("memories"));
+        for refused in [foreign, promote, unrecorded] {
+            assert_eq!(
+                execute_memory_maintenance(&refused),
+                Err(MaintenanceFailure::Failed(REFUSED.to_owned()))
+            );
+        }
+        assert!(!part.join("memories/facts/tomaten.md").exists());
+        assert!(!global.exists());
+        assert!(!missing.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn the_failure_of_a_part_job_hides_the_part() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let (part, spec) = part_job(&project)?;
+        // Eine Datei an Stelle des Verzeichnisses lässt den Store scheitern.
+        std::fs::write(part.join("memories"), "x").map_err(ctx("block memories"))?;
+        let Err(failure) = execute_memory_maintenance(&spec) else {
+            return Err(TestError::Missing("storage failure"));
+        };
+        let reason = failure.reason();
+        assert_ne!(reason, REFUSED);
+        assert!(!reason.contains(project.part()?.as_str()), "{reason}");
+        Ok(())
     }
 }

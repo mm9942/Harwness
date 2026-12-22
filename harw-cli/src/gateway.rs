@@ -403,7 +403,8 @@ type ActivityClock = Arc<Mutex<Instant>>;
 ///   der Montage folgen diesem cwd).
 /// - fehlgeschlagener Gateway-Montage ([`mount_gateway_assembly`], Präfix
 ///   `"gateway: "`): Konfiguration, Vertrauen (defekter Trust-Store, nicht
-///   vertrauensfähiges Projekt), **Provider fehlt/nicht baubar** — kein
+///   vertrauensfähiges Projekt), **Projekt mit eigenem Gedächtnis**
+///   ([`refuse_isolated_workspace`]), **Provider fehlt/nicht baubar** — kein
 ///   Echo-Fallback, G-048 — und **KEK fehlt** für einen aktivierten
 ///   `secrets:`-Provider (`"gateway: enabled sealed-secret provider requires
 ///   a configured KEK"`) bzw. nicht ladbares KEK-Material/nicht zu öffnender
@@ -422,6 +423,7 @@ pub fn run(
     crate::home::ensure_home(&home).map_err(|error| error.to_string())?;
     let cwd = std::env::current_dir()
         .map_err(|error| format!("gateway: Arbeitsverzeichnis nicht lesbar: {error}"))?;
+    refuse_isolated_workspace(&home, &cwd)?;
 
     // Profil vor der Montage auflösen: der Telegram-Verlaufsspeicher der
     // Assembly liegt unter der Session-Wurzel des Profils (`[session]
@@ -698,6 +700,17 @@ struct GatewayProviders {
     /// Modell der **eigenen** Dream-Montage (`GatewayAssemblies::dream`,
     /// Befunde G1/G3); geht an [`dream_scheduler`].
     dream: Arc<dyn ModelProvider>,
+}
+
+/// Lehnt den Start in einem Projekt mit eigenem Gedächtnis ab: Dream, Telegram
+/// und der Wissensspeicher des Gateways gehören dem Profil. Öffnet nichts.
+///
+/// # Errors
+/// `String` mit Präfix `"gateway: "`; bei einem nicht benutzbaren Ordner nennt
+/// er ihn und den Grund.
+fn refuse_isolated_workspace(home: &Path, cwd: &Path) -> Result<(), String> {
+    crate::runtime_entry::refuse_isolated(home, cwd, "harw gateway")
+        .map_err(|error| format!("gateway: {error}"))
 }
 
 /// Die vor dem Runtime-Eintritt aufgelösten Profil-Wurzeln eines
@@ -1096,12 +1109,18 @@ async fn supervise(
     // derselbe Kern wie `/dream run` (`harw_runtime::dream_run`), der Lauf
     // steht als `JobKind::Dream` im Profil-Ledger, der Zustand in
     // `knowledge/dreams/state.json` übersteht Neustarts.
-    let dream_launcher = harw_runtime::dream_run::RuntimeDreamLauncher::new(
+    // Er liest nur gewöhnliche Sitzungen; `DreamScope::Profile` lässt die der
+    // isolierten Projekte und die Sitzungen aus, die daraus gelesen haben.
+    let dream_launcher = harw_runtime::dream_run::RuntimeDreamLauncher::for_scope(
         Arc::clone(&dream_provider),
         Arc::new(knowledge.clone()),
         Some(Arc::new(harw_session_store::JobStore::new(&roots.profile))),
         roots.sessions.clone(),
         Arc::clone(&config),
+        harw_runtime::dream_run::DreamScope::Profile {
+            home: home.to_path_buf(),
+            profile_dir: roots.profile.clone(),
+        },
     );
     let dream = dream_scheduler(&dream_launcher, &activity);
 
@@ -2505,6 +2524,7 @@ async fn dream_scheduler(
     }
     let mut ticker = tokio::time::interval(DREAM_TICK);
     let mut reported_invalid = false;
+    let mut reported_error = None;
 
     loop {
         ticker.tick().await;
@@ -2536,6 +2556,7 @@ async fn dream_scheduler(
 
         match launcher.launch(trigger).await {
             Ok(outcome) => {
+                reported_error = None;
                 eprintln!(
                     "dream: Bericht abgelegt → {} ({} Vorschlag/Vorschläge, /dream review {})",
                     outcome.report_path.display(),
@@ -2547,9 +2568,22 @@ async fn dream_scheduler(
                 touch_activity(activity);
             }
             Err(DreamRunError::Busy) => {}
-            Err(error) => eprintln!("dream: Lauf fehlgeschlagen: {error}"),
+            // Eine anhaltende Ursache träfe jeden Takt; einmal genügt.
+            Err(error) => {
+                if let Some(text) = new_report(&mut reported_error, error.to_string()) {
+                    eprintln!("dream: Lauf fehlgeschlagen: {text}");
+                }
+            }
         }
     }
+}
+
+/// `text`, wenn es noch nicht gemeldet wurde; merkt es sich in `reported`.
+fn new_report(reported: &mut Option<String>, text: String) -> Option<&str> {
+    if reported.as_ref() == Some(&text) {
+        return None;
+    }
+    Some(reported.insert(text).as_str())
 }
 
 /// Keeps Telegram transcript provenance separate from CLI, worker, and Dream
@@ -3897,5 +3931,34 @@ unknown_command_fallback = "bogus"
 
         assert!(resolver.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn gateway_refuses_an_isolated_project_and_creates_nothing() -> TestResult {
+        use crate::runtime_entry::memory_fixture::{World, part_name, tree};
+
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let shop = world.folder("shop")?;
+        let part = part_name(&world.memory(&garden)?)?;
+        let before = (tree(&world.home)?, tree(&garden)?);
+        let error = refuse_isolated_workspace(&world.home, &garden)
+            .err()
+            .ok_or(TestError::Missing("refusal"))?;
+        assert!(error.starts_with("gateway: harw gateway ist"), "{error}");
+        assert!(!error.contains(&part), "{error}");
+        assert_eq!((tree(&world.home)?, tree(&garden)?), before);
+        assert_eq!(refuse_isolated_workspace(&world.home, &shop), Ok(()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_lasting_dream_error_is_reported_once() {
+        let mut reported = None;
+        assert_eq!(new_report(&mut reported, "a".to_owned()), Some("a"));
+        assert_eq!(new_report(&mut reported, "a".to_owned()), None);
+        assert_eq!(new_report(&mut reported, "b".to_owned()), Some("b"));
+        reported = None;
+        assert_eq!(new_report(&mut reported, "b".to_owned()), Some("b"));
     }
 }

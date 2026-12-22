@@ -11,7 +11,11 @@ use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 
 mod evidence;
+mod recurrence;
 pub use evidence::{Delta, Gap, Measurement, Observation, SetupHealth, measure};
+pub use recurrence::{
+    MAX_JITTER_SECS, MAX_OCCURRENCES, QuietHours, Recurrence, RecurrenceEnd, RecurrenceRule,
+};
 
 pub const MAX_SCHEDULES: usize = 128;
 pub const MAX_ACTIVE: usize = 32;
@@ -19,6 +23,8 @@ pub const MAX_WEB_PER_DAY: usize = 24;
 pub const MAX_WEB_BYTES: usize = 256 * 1024;
 pub const WEB_TIMEOUT_SECS: u64 = 12;
 pub const MAX_REMINDER_BYTES: usize = 4096;
+/// Bounded replay evidence. An older replay with a choice becomes a conflict.
+const MAX_LINK_RECEIPTS: usize = 64;
 const MAX_HORIZON: SignedDuration = SignedDuration::from_secs(366 * 86400);
 
 /// Only a digest of a host-resolved enrollment and a stable device ID.
@@ -75,12 +81,19 @@ pub struct Plan {
     pub id: WorkId,
     pub source: NoteRef,
     pub action: Action,
-    /// An unambiguous UTC instant, also the fixed-interval anchor. The zone
-    /// also determines the approved local day of an anniversary. A DST
-    /// change never duplicates or skips an occurrence.
+    /// An unambiguous UTC instant, also the fixed-interval anchor and the
+    /// first calendar anchor of a recurrence. The zone also determines the
+    /// approved local day of an anniversary. A DST change never duplicates
+    /// or skips an occurrence.
     pub due_at: Timestamp,
     pub timezone: String,
     pub expires_at: Timestamp,
+    /// Omitting it preserves the exact approval bytes of older schedules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrence: Option<Recurrence>,
+    /// Only for notices without an exact time (source and setup checks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_hours: Option<QuietHours>,
 }
 
 impl Plan {
@@ -141,6 +154,10 @@ impl Plan {
             } => {
                 let valid_budget = if source_turn.is_some() {
                     *max_runs == 1 && *interval_seconds == 0 && !*notify_changes
+                } else if self.recurrence.is_some() {
+                    // The calendar rule replaces the interval. Its budget is
+                    // checked in validate_calendar.
+                    true
                 } else {
                     (300..=90 * 86400).contains(interval_seconds) && (2..=64).contains(max_runs)
                 };
@@ -164,11 +181,7 @@ impl Plan {
                 let local = zone.to_datetime(self.due_at);
                 let from = *quiet_from;
                 let until = *quiet_until;
-                let quiet = if from < until {
-                    (from..until).contains(&local.time())
-                } else {
-                    local.time() >= from || local.time() < until
-                };
+                let quiet = QuietHours { from, until }.contains(local.time());
                 if !(1..=9999).contains(calendar_year)
                     || i32::from(local.year()) != *calendar_year
                     || local.date() != zone.to_datetime(self.expires_at).date()
@@ -187,12 +200,127 @@ impl Plan {
             }
             Action::Reminder => {}
         }
+        self.validate_calendar()
+    }
+
+    fn validate_calendar(&self) -> Result<(), &'static str> {
+        if self
+            .quiet_hours
+            .is_some_and(|quiet| self.exact() || !quiet.valid())
+        {
+            return Err(
+                "Eine Ruhezeit gilt nur für Prüfungen und benötigt zwei verschiedene Uhrzeiten in vollen Minuten.",
+            );
+        }
+        // The scheduler drops a held notice once the approval has expired. A
+        // window reaching the expiry would swallow a change found late, also
+        // by an interval check or a merged run without a fixed last instant.
+        if self.quiet_hours.is_some()
+            && self
+                .expires_at
+                .checked_sub(SignedDuration::from_nanos(1))
+                .ok()
+                .is_none_or(|last| self.quiet_until(last).is_some())
+        {
+            return Err(
+                "Die Freigabefrist darf weder in der Ruhezeit noch genau an deren Ende liegen, sonst ginge eine zurückgehaltene Meldung verloren.",
+            );
+        }
+        let Some(recurrence) = &self.recurrence else {
+            return Ok(());
+        };
+        let budget = match &self.action {
+            Action::Reminder if recurrence.jitter_seconds == 0 => None,
+            Action::Research {
+                source_turn: None,
+                interval_seconds: 0,
+                max_runs,
+                ..
+            } if (2..=64).contains(max_runs) => Some(usize::from(*max_runs)),
+            _ => {
+                return Err(
+                    "Eine Kalenderregel gilt nur für Erinnerungen ohne Streuung und für Recherchen mit 2 bis 64 Prüfungen ohne festen Abstand.",
+                );
+            }
+        };
+        let planned = recurrence.occurrences(self.due_at)?;
+        if recurrence.timezone != self.timezone
+            || planned.first() != Some(&self.due_at)
+            || budget.is_some_and(|runs| runs != planned.len())
+        {
+            return Err("Zeitzone, erster Termin oder Anzahl passt nicht zur Kalenderregel.");
+        }
+        let end = planned
+            .last()
+            .and_then(|last| {
+                last.checked_add(SignedDuration::from_secs(i64::from(
+                    recurrence.jitter_seconds,
+                )))
+                .ok()
+            })
+            .map(|last| self.quiet_until(last).unwrap_or(last));
+        if end.is_none_or(|end| end >= self.expires_at) {
+            return Err("Die Freigabefrist muss nach dem letzten Termin der Kalenderregel liegen.");
+        }
         Ok(())
     }
 
     #[must_use]
     pub fn research(&self) -> bool {
         matches!(self.action, Action::Research { .. })
+    }
+
+    /// The owner chose the exact time, so quiet hours never hold the notice.
+    #[must_use]
+    pub fn exact(&self) -> bool {
+        matches!(
+            self.action,
+            Action::Reminder | Action::PersonaAnniversary { .. }
+        )
+    }
+
+    /// Upper bound of the results this schedule can still record.
+    #[must_use]
+    pub fn max_runs(&self) -> u16 {
+        match (&self.action, &self.recurrence) {
+            (Action::Research { max_runs, .. } | Action::SetupHealth { max_runs, .. }, _) => {
+                *max_runs
+            }
+            (Action::Reminder, Some(recurrence)) => {
+                let planned = recurrence
+                    .occurrences(self.due_at)
+                    .map_or(MAX_OCCURRENCES, |planned| planned.len());
+                u16::try_from(planned).unwrap_or(u16::MAX)
+            }
+            (Action::Reminder | Action::PersonaAnniversary { .. }, _) => 1,
+        }
+    }
+
+    /// First execution, including the bounded delay of a recurring check.
+    #[must_use]
+    pub fn first_due(&self) -> Timestamp {
+        self.due_for(self.due_at)
+    }
+
+    fn due_for(&self, anchor: Timestamp) -> Timestamp {
+        self.recurrence
+            .as_ref()
+            .and_then(|rule| anchor.checked_add(rule.delay(&self.id, anchor)).ok())
+            .unwrap_or(anchor)
+    }
+
+    /// Earliest publication of a notice that falls into quiet hours. Without
+    /// a computable end it is held until the approval expires, never leaked.
+    #[must_use]
+    pub fn quiet_until(&self, at: Timestamp) -> Option<Timestamp> {
+        let quiet = self.quiet_hours?;
+        let Ok(zone) = TimeZone::get(&self.timezone) else {
+            return Some(self.expires_at);
+        };
+        if !quiet.contains(zone.to_datetime(at).time()) {
+            return None;
+        }
+        Some(quiet.end_after(&zone, at).unwrap_or(self.expires_at))
     }
 }
 
@@ -233,6 +361,23 @@ pub enum Notification {
     Suppressed,
 }
 
+/// The calendar occurrence a run belongs to. `skipped` counts later misses
+/// that were merged into the same run instead of being caught up one by one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Occurrence {
+    pub anchor: Timestamp,
+    pub skipped: u32,
+}
+
+/// Stable identity of a reserved occurrence. It excludes the revision, the
+/// due time and the delay, none of which make it a different occurrence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct OccurrenceKey<'a> {
+    schedule: &'a WorkId,
+    anchor: Timestamp,
+}
+
 /// Historical evidence with a link to the authoritative completed occurrence.
 /// Failures never replace the last comparable measurement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +391,53 @@ pub struct Run {
     pub delta: Option<Delta>,
     /// Publication to the durable inbox is independent of handset delivery.
     pub inbox: Notification,
+    /// Absent without a recurrence, which is distinct from zero misses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<Occurrence>,
+    /// Earliest publication of a notice held during quiet hours. Stored, so
+    /// that the wake time never depends on the installed zone data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_at: Option<Timestamp>,
+}
+
+impl Run {
+    fn publication(&self) -> Option<Timestamp> {
+        (self.inbox == Notification::Pending).then(|| self.notice_at.unwrap_or(self.completed_at))
+    }
+}
+
+/// What the owner decided for the schedules that use a changed note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkChoice {
+    /// End every linked schedule together with the change.
+    Cancel,
+    /// Keep them on the reviewed note revision. The approved plan, its target,
+    /// interval and end stay exactly as they were.
+    Detach,
+}
+
+/// The reviewed source of a schedule that outlives its note revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Detached {
+    pub at: Timestamp,
+    /// Exact reviewed text, only for actions that deliver it. Deleting the
+    /// note removes its whole history, so nothing else could supply it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+}
+
+/// One owner decision for the schedules of a changed note. It answers a
+/// repeated command without stopping or keeping anything a second time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkReceipt {
+    pub note: WorkId,
+    pub revision: u64,
+    pub choice: LinkChoice,
+    pub schedules: Vec<WorkId>,
+    pub receipt: ContentDigest,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,6 +452,14 @@ pub struct Entry {
     pub next_due: Option<Timestamp>,
     pub reservation: Option<Reservation>,
     pub runs: Vec<Run>,
+    /// Calendar anchor of `next_due`, only for a recurrence. The delay and a
+    /// snooze move `next_due` but never the anchor, so neither causes drift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Timestamp>,
+    /// Set only by the owner's choice to keep this schedule after a change of
+    /// its note. `plan.source` still names the reviewed revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached: Option<Detached>,
 }
 
 #[derive(Clone, Copy)]
@@ -278,13 +478,97 @@ impl Entry {
 
     #[must_use]
     pub fn wake(&self) -> Option<Timestamp> {
-        let publication = self
-            .runs
-            .iter()
-            .find(|run| run.inbox == Notification::Pending)
-            .map(|run| run.completed_at);
+        let publication = self.runs.iter().find_map(Run::publication);
         let execution = self.next_due.filter(|_| self.status == Status::Scheduled);
         publication.into_iter().chain(execution).min()
+    }
+
+    /// Whether the pending notice may be published now. A held notice does
+    /// not block the next check.
+    #[must_use]
+    pub fn notice_due(&self, now: Timestamp) -> bool {
+        self.runs
+            .iter()
+            .find_map(Run::publication)
+            .is_some_and(|at| at <= now)
+    }
+
+    /// Hold a pending notice that would be published inside quiet hours, for
+    /// example after downtime. Return true if the entry must be saved. This
+    /// is no owner change, so an active reservation keeps its revision.
+    pub fn defer_notice(&mut self, now: Timestamp) -> bool {
+        let Some(end) = self.plan.quiet_until(now) else {
+            return false;
+        };
+        let Some(run) = self
+            .runs
+            .iter_mut()
+            .find(|run| run.inbox == Notification::Pending)
+        else {
+            return false;
+        };
+        if run.notice_at.is_some_and(|at| at >= end) {
+            return false;
+        }
+        run.notice_at = Some(end);
+        true
+    }
+
+    /// The reserved calendar occurrence. None without a recurrence.
+    #[must_use]
+    pub fn occurrence_key(&self) -> Option<OccurrenceKey<'_>> {
+        self.reservation?;
+        Some(OccurrenceKey {
+            schedule: &self.plan.id,
+            anchor: self.anchor?,
+        })
+    }
+
+    /// A snooze may not reach the next calendar occurrence.
+    fn before_next_anchor(&self, at: Timestamp, now: Timestamp) -> bool {
+        match (&self.plan.recurrence, self.anchor) {
+            (None, None) => true,
+            (Some(recurrence), Some(anchor)) => recurrence
+                .following(anchor, now, self.runs.len().saturating_add(1))
+                .is_ok_and(|following| following.next.is_none_or(|next| at < next)),
+            _ => false,
+        }
+    }
+
+    /// Whether the reviewed source may still be used.
+    #[must_use]
+    pub fn source_live(&self, notes: &Notebook) -> bool {
+        self.detached.is_some() || notes.resolve(&self.plan.source).is_some()
+    }
+
+    /// The exact reviewed text. None for a detached schedule that never
+    /// delivers it, or once the source is gone.
+    #[must_use]
+    pub fn source_text<'a>(&'a self, notes: &'a Notebook) -> Option<&'a str> {
+        match &self.detached {
+            Some(detached) => detached.text.as_deref(),
+            None => notes
+                .resolve(&self.plan.source)
+                .map(|content| content.text.as_str()),
+        }
+    }
+
+    /// Forget the pinned text once nothing can deliver it any more. A caller
+    /// that settles the last pending notice calls this before its save.
+    pub fn release_source(&mut self) {
+        if self.status.active() || self.wake().is_some() || self.reservation.is_some() {
+            return;
+        }
+        if let Some(detached) = &mut self.detached {
+            detached.text = None;
+        }
+    }
+
+    /// Whether a change of this note affects the schedule.
+    fn follows(&self, note: &WorkId) -> bool {
+        &self.plan.source.id == note
+            && self.detached.is_none()
+            && (self.status.active() || self.wake().is_some() || self.reservation.is_some())
     }
 
     pub fn suppress_pending(&mut self) {
@@ -302,8 +586,10 @@ impl Entry {
             self.status = status;
             self.next_due = None;
             self.reservation = None;
+            self.anchor = None;
             self.revision = self.revision.saturating_add(1);
         }
+        self.release_source();
     }
 
     pub fn control(
@@ -329,7 +615,8 @@ impl Entry {
                 if matches!(self.plan.action, Action::Reminder)
                     && at > now
                     && at < self.plan.expires_at
-                    && self.next_due.is_some_and(|due| at > due) =>
+                    && self.next_due.is_some_and(|due| at > due)
+                    && self.before_next_anchor(at, now) =>
             {
                 self.next_due = Some(at);
             }
@@ -341,6 +628,7 @@ impl Entry {
 
     /// Apply one authenticated result. The subsequent due time is the first
     /// scheduled anchor strictly after completion, never completion + interval.
+    /// Calendar occurrences missed until then are merged into this run.
     pub fn finish(
         &mut self,
         reservation: Reservation,
@@ -425,6 +713,22 @@ impl Entry {
                 Gap::Refused | Gap::Redirect | Gap::Untrusted | Gap::Interrupted
             )
         );
+        // Everything fallible happens before the first change to the entry.
+        let following = match (&self.plan.recurrence, self.anchor) {
+            (None, None) => None,
+            (Some(recurrence), Some(anchor)) => {
+                let completed = self.runs.len().saturating_add(1);
+                Some((anchor, recurrence.following(anchor, now, completed)?))
+            }
+            _ => return Err("Der Termin passt nicht zu seiner Kalenderregel."),
+        };
+        let notice_at = if inbox && self.plan.quiet_hours.is_some() {
+            // The newer notice replaces a held one, so no burst follows.
+            self.suppress_pending();
+            self.plan.quiet_until(now)
+        } else {
+            None
+        };
         self.runs.push(Run {
             work_id,
             reservation,
@@ -437,30 +741,44 @@ impl Entry {
             } else {
                 Notification::None
             },
+            occurrence: following.as_ref().map(|(anchor, following)| Occurrence {
+                anchor: *anchor,
+                skipped: following.skipped,
+            }),
+            notice_at,
         });
         self.reservation = None;
         self.revision = self.revision.saturating_add(1);
-        self.next_due = match &self.plan.action {
-            Action::SetupHealth {
-                interval_seconds,
-                max_runs,
-                ..
-            }
-            | Action::Research {
-                interval_seconds,
-                max_runs,
-                ..
-            } if self.runs.len() < usize::from(*max_runs) => {
-                next_anchor(reservation.due_at, now, *interval_seconds)
-                    .filter(|next| *next < self.plan.expires_at)
-            }
-            _ => None,
-        };
+        if let Some((_, following)) = following {
+            self.next_due = following
+                .next
+                .map(|next| self.plan.due_for(next))
+                .filter(|due| *due < self.plan.expires_at);
+            self.anchor = following.next.filter(|_| self.next_due.is_some());
+        } else {
+            self.next_due = match &self.plan.action {
+                Action::SetupHealth {
+                    interval_seconds,
+                    max_runs,
+                    ..
+                }
+                | Action::Research {
+                    interval_seconds,
+                    max_runs,
+                    ..
+                } if self.runs.len() < usize::from(*max_runs) => {
+                    next_anchor(reservation.due_at, now, *interval_seconds)
+                        .filter(|next| *next < self.plan.expires_at)
+                }
+                _ => None,
+            };
+        }
         if self.next_due.is_none() {
             self.status = Status::Finished;
         } else if pause {
             self.status = Status::Paused;
         }
+        self.release_source();
         self.runs.last().ok_or("Fehlender Ergebnisbeleg.")
     }
 }
@@ -481,6 +799,8 @@ pub struct Agenda {
     // Independent of the mutable rows. Cancelling an admitted check cannot
     // refund its charge, even if a process died before recording the result.
     web_reservations: Vec<Timestamp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    link_receipts: Vec<LinkReceipt>,
 }
 
 impl Agenda {
@@ -491,6 +811,82 @@ impl Agenda {
 
     pub fn find_mut(&mut self, id: &WorkId) -> Option<&mut Entry> {
         self.entries.iter_mut().find(|row| &row.plan.id == id)
+    }
+
+    /// Schedules that a change of this note would affect.
+    pub fn linked(&self, note: &WorkId) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().filter(move |row| row.follows(note))
+    }
+
+    #[must_use]
+    pub fn link_receipt(&self, note: &WorkId, revision: u64) -> Option<&LinkReceipt> {
+        self.link_receipts
+            .iter()
+            .find(|row| &row.note == note && row.revision == revision)
+    }
+
+    /// Apply one owner decision to every schedule linked to the changed note.
+    /// `reviewed` is the revision and text before the change. An error leaves
+    /// the agenda unchanged. The caller fences the jobs of a cancelled
+    /// reservation first and saves note, schedules and receipt together.
+    pub fn resolve_links(
+        &mut self,
+        reviewed: Option<(&NoteRef, &str)>,
+        changed: &NoteRef,
+        choice: LinkChoice,
+        now: Timestamp,
+    ) -> Result<LinkReceipt, &'static str> {
+        let schedules = self
+            .linked(&changed.id)
+            .map(|row| row.plan.id.clone())
+            .collect::<Vec<_>>();
+        if choice == LinkChoice::Detach
+            && self
+                .linked(&changed.id)
+                .any(|row| reviewed.is_none_or(|(source, _)| &row.plan.source != source))
+        {
+            return Err("Ein verknüpfter Termin verwendet nicht die geprüfte Notizrevision.");
+        }
+        let bytes = serde_json::to_vec(&(
+            "harw.assistant.note-links/v1",
+            changed,
+            choice,
+            &schedules,
+        ))
+        .map_err(|_| "Der Beleg der Terminentscheidung ist nicht verfügbar.")?;
+        for row in &mut self.entries {
+            if !row.follows(&changed.id) {
+                continue;
+            }
+            match choice {
+                LinkChoice::Cancel => {
+                    row.suppress_pending();
+                    row.stop(Status::SourceChanged);
+                }
+                // The approval covers the plan, and an active reservation
+                // compares the entry revision. Both stay untouched.
+                LinkChoice::Detach => {
+                    row.detached = Some(Detached {
+                        at: now,
+                        text: reviewed
+                            .filter(|_| row.plan.exact())
+                            .map(|(_, text)| text.to_owned()),
+                    });
+                }
+            }
+        }
+        let receipt = LinkReceipt {
+            note: changed.id.clone(),
+            revision: changed.revision,
+            choice,
+            schedules,
+            receipt: ContentDigest::of(&bytes),
+        };
+        if self.link_receipts.len() >= MAX_LINK_RECEIPTS {
+            self.link_receipts.remove(0);
+        }
+        self.link_receipts.push(receipt.clone());
+        Ok(receipt)
     }
 
     /// The logical occurrence belongs to the entire instance. A second
@@ -541,7 +937,8 @@ impl Agenda {
             return Err("Die Terminobergrenze dieses Notizbuchs wurde erreicht.");
         }
         self.entries.push(Entry {
-            next_due: Some(plan.due_at),
+            next_due: Some(plan.first_due()),
+            anchor: plan.recurrence.is_some().then_some(plan.due_at),
             plan,
             binding,
             approval,
@@ -550,6 +947,7 @@ impl Agenda {
             status: Status::Scheduled,
             reservation: None,
             runs: Vec::new(),
+            detached: None,
         });
         Ok(true)
     }
@@ -566,7 +964,7 @@ impl Agenda {
         let row = self.find(id).ok_or("Termin nicht gefunden.")?;
         if &row.binding != binding
             || now >= row.plan.expires_at
-            || notes.resolve(&row.plan.source).is_none()
+            || !row.source_live(notes)
         {
             return Err("Die Terminfreigabe ist nicht mehr aktuell.");
         }
@@ -606,3 +1004,226 @@ impl Agenda {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use crate::test_support::{TestError, TestResult, ctx};
+    use harw_knowledge::workbench::assistant::{AssistantScope, NoteChange, NoteContent};
+
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::UNIX_EPOCH + SignedDuration::from_secs(seconds)
+    }
+
+    fn binding() -> Binding {
+        Binding {
+            device: DeviceId::from_str("owner"),
+            enrollment: 1,
+            grant_revision: std::num::NonZeroU64::MIN,
+            digest: ContentDigest::of(b"grant"),
+        }
+    }
+
+    fn content(text: &str) -> NoteContent {
+        NoteContent {
+            title: None,
+            text: text.into(),
+            tags: Vec::new(),
+            checklist: Vec::new(),
+        }
+    }
+
+    struct Fixture {
+        notes: Notebook,
+        agenda: Agenda,
+        note: WorkId,
+        id: WorkId,
+        reviewed: NoteRef,
+    }
+
+    impl Fixture {
+        fn new() -> TestResult<Self> {
+            let scope = AssistantScope::from_catalog_digest(ContentDigest::of(b"instance"));
+            let mut notes = Notebook::new(scope);
+            let note = WorkId::from_str("trip");
+            let reviewed = notes
+                .apply(
+                    &note,
+                    0,
+                    NoteChange::Create {
+                        author: Author::Owner,
+                        content: content("Buy the ticket"),
+                    },
+                    at(0),
+                )
+                .map_err(ctx("note"))?
+                .note;
+            let id = WorkId::from_str("one");
+            let plan = Plan {
+                id: id.clone(),
+                source: reviewed.clone(),
+                action: Action::Reminder,
+                due_at: at(10),
+                timezone: "UTC".into(),
+                expires_at: at(86400),
+                recurrence: None,
+                quiet_hours: None,
+            };
+            let mut agenda = Agenda::default();
+            agenda
+                .register(
+                    plan,
+                    &notes,
+                    binding(),
+                    ContentDigest::of(b"owner confirm"),
+                    at(0),
+                    at(86400),
+                )
+                .map_err(ctx("register"))?;
+            Ok(Self {
+                notes,
+                agenda,
+                note,
+                id,
+                reviewed,
+            })
+        }
+
+        fn change(&mut self, expected: u64, change: NoteChange) -> TestResult<NoteRef> {
+            Ok(self
+                .notes
+                .apply(&self.note, expected, change, at(1))
+                .map_err(ctx("change"))?
+                .note)
+        }
+
+        fn entry(&self) -> TestResult<&Entry> {
+            self.agenda
+                .find(&self.id)
+                .ok_or(TestError::Missing("entry"))
+        }
+    }
+
+    #[test]
+    fn cancel_ends_the_schedule_and_leaves_one_receipt() -> TestResult {
+        let mut row = Fixture::new()?;
+        let changed = row.change(1, NoteChange::Delete)?;
+        let receipt = row
+            .agenda
+            .resolve_links(None, &changed, LinkChoice::Cancel, at(1))
+            .map_err(ctx("cancel"))?;
+        assert_eq!(receipt.schedules, [row.id.clone()]);
+        assert_eq!(row.agenda.link_receipt(&row.note, 2), Some(&receipt));
+        assert_eq!(row.entry()?.status, Status::SourceChanged);
+        assert_eq!(row.entry()?.wake(), None);
+        assert_eq!(row.agenda.linked(&row.note).count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_detached_reminder_survives_edit_and_deletion_until_its_last_notice() -> TestResult {
+        let mut row = Fixture::new()?;
+        let changed = row.change(
+            1,
+            NoteChange::Replace {
+                content: content("Something else"),
+            },
+        )?;
+        let before = row.entry()?.clone();
+        let reviewed = row.reviewed.clone();
+        row.agenda
+            .resolve_links(
+                Some((&reviewed, "Buy the ticket")),
+                &changed,
+                LinkChoice::Detach,
+                at(1),
+            )
+            .map_err(ctx("detach"))?;
+        let kept = row.entry()?;
+        assert_eq!(kept.plan, before.plan);
+        assert_eq!(kept.approval, before.approval);
+        assert_eq!(kept.revision, before.revision);
+        assert_eq!(row.agenda.linked(&row.note).count(), 0);
+        row.change(2, NoteChange::Delete)?;
+        assert_eq!(row.entry()?.source_text(&row.notes), Some("Buy the ticket"));
+        let reservation = row
+            .agenda
+            .reserve(&row.id, &binding(), &row.notes, at(10))
+            .map_err(ctx("reserve"))?
+            .ok_or(TestError::Missing("reservation"))?;
+        let entry = row
+            .agenda
+            .find_mut(&row.id)
+            .ok_or(TestError::Missing("entry"))?;
+        entry
+            .finish(
+                reservation,
+                WorkId::from_str("work"),
+                at(11),
+                Observation::Reminder,
+                at(11),
+            )
+            .map_err(ctx("finish"))?;
+        // The finished run still owes its notice.
+        assert_eq!(entry.status, Status::Finished);
+        assert_eq!(entry.source_text(&row.notes), Some("Buy the ticket"));
+        for run in &mut entry.runs {
+            run.inbox = Notification::Published;
+        }
+        entry.release_source();
+        assert_eq!(entry.source_text(&row.notes), None);
+        assert!(entry.detached.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_wrong_reviewed_revision_detaches_nothing() -> TestResult {
+        let mut row = Fixture::new()?;
+        let changed = row.change(1, NoteChange::Pin { pinned: true })?;
+        let before = row.entry()?.clone();
+        for reviewed in [None, Some((&changed, "Buy the ticket"))] {
+            assert!(
+                row.agenda
+                    .resolve_links(reviewed, &changed, LinkChoice::Detach, at(1))
+                    .is_err()
+            );
+        }
+        assert_eq!(row.entry()?, &before);
+        assert_eq!(row.agenda.link_receipt(&row.note, 2), None);
+        Ok(())
+    }
+
+    #[test]
+    fn an_agenda_without_the_new_fields_keeps_its_exact_bytes() -> TestResult {
+        let row = Fixture::new()?;
+        let stored = serde_json::to_string(&row.agenda).map_err(ctx("write"))?;
+        assert!(!stored.contains("detached") && !stored.contains("link_receipts"));
+        let loaded: Agenda = serde_json::from_str(&stored).map_err(ctx("read"))?;
+        assert_eq!(
+            serde_json::to_string(&loaded).map_err(ctx("write"))?,
+            stored
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn link_receipts_are_bounded_and_drop_the_oldest() -> TestResult {
+        let mut row = Fixture::new()?;
+        for revision in 1..=MAX_LINK_RECEIPTS as u64 + 1 {
+            let changed = NoteRef {
+                id: WorkId::from_str("other"),
+                revision,
+                receipt: ContentDigest::of(b"other"),
+            };
+            row.agenda
+                .resolve_links(None, &changed, LinkChoice::Cancel, at(1))
+                .map_err(ctx("receipt"))?;
+        }
+        let other = WorkId::from_str("other");
+        assert_eq!(row.agenda.link_receipts.len(), MAX_LINK_RECEIPTS);
+        assert!(row.agenda.link_receipt(&other, 1).is_none());
+        assert!(row.agenda.link_receipt(&other, 2).is_some());
+        assert_eq!(row.entry()?.status, Status::Scheduled);
+        Ok(())
+    }
+}

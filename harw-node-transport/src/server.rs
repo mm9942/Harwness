@@ -28,6 +28,7 @@ use crate::handshake::{
 use crate::identity::{LocalNode, NodeVerifier};
 use crate::owner_process_channel::{LiveOwnerProcessChannel, ServerOwnerProcessBinding};
 use crate::tls;
+use crate::transport_class::ObservedTransport;
 use crate::wire::{read_frame, write_frame};
 
 /// The TLS stream of an accepted, authenticated connection.
@@ -258,7 +259,13 @@ impl NodeTransportServer {
         tcp: TcpStream,
     ) -> Result<(AuthenticatedPeer, ServerTlsStream), TransportError> {
         let _ = tcp.set_nodelay(true);
-        let accepted = accept_node(&self.inner, tcp, self.inner.options.handshake_timeout).await?;
+        let accepted = accept_node(
+            &self.inner,
+            tcp,
+            self.inner.options.handshake_timeout,
+            ObservedTransport::REMOTE_TLS,
+        )
+        .await?;
         Ok((accepted.peer, accepted.stream))
     }
 
@@ -273,7 +280,13 @@ impl NodeTransportServer {
         ),
         TransportError,
     > {
-        let accepted = accept_node(&self.inner, io, self.inner.options.handshake_timeout).await?;
+        let accepted = accept_node(
+            &self.inner,
+            io,
+            self.inner.options.handshake_timeout,
+            ObservedTransport::ENCRYPTED_IPC,
+        )
+        .await?;
         Ok((accepted.peer, accepted.stream))
     }
 
@@ -384,22 +397,27 @@ async fn accept_node<I>(
     inner: &ServerInner,
     io: I,
     timeout: Duration,
+    observed: ObservedTransport,
 ) -> Result<AcceptedNode<I>, TransportError>
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    tokio::time::timeout(timeout, accept_untimed(inner, io))
+    tokio::time::timeout(timeout, accept_untimed(inner, io, observed))
         .await
         .map_err(|_| TransportError::HandshakeTimeout)?
 }
 
-async fn accept_untimed<I>(inner: &ServerInner, io: I) -> Result<AcceptedNode<I>, TransportError>
+async fn accept_untimed<I>(
+    inner: &ServerInner,
+    io: I,
+    observed: ObservedTransport,
+) -> Result<AcceptedNode<I>, TransportError>
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut stream = inner.acceptor.accept(io).await?;
     let binding = tls::server_channel_binding(stream.get_ref().1)?;
-    match server_handshake(inner, &mut stream, binding).await {
+    match server_handshake(inner, &mut stream, binding, observed).await {
         Ok((peer, peer_key_fingerprint)) => Ok(AcceptedNode {
             peer,
             peer_key_fingerprint,
@@ -418,6 +436,7 @@ async fn server_handshake<S>(
     inner: &ServerInner,
     stream: &mut S,
     binding: [u8; crate::handshake::CHANNEL_BINDING_LEN],
+    observed: ObservedTransport,
 ) -> Result<(AuthenticatedPeer, Option<[u8; 32]>), TransportError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -443,6 +462,9 @@ where
         &inner.replay,
         now_unix_ms(),
     )?;
+    // The peer is authenticated but not yet accepted: refusing here means
+    // that no application byte is exchanged.
+    inner.local.admit_transport(observed)?;
     write_frame(stream, &encode_server_accept()).await?;
     Ok(verified)
 }
@@ -471,7 +493,7 @@ where
         peer,
         peer_key_fingerprint,
         stream,
-    } = accept_node(&inner, io, handshake_timeout).await?;
+    } = accept_node(&inner, io, handshake_timeout, ObservedTransport::REMOTE_TLS).await?;
     tracing::debug!(peer = %peer.node_id, "node transport peer authenticated");
     let exporter = tls::server_owner_process_exporter(stream.get_ref().1)?;
     let (_live_channel, owner_process_channel) =

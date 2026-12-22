@@ -250,8 +250,9 @@ impl MobilePersonalUiaVisit {
                     action,
                 };
                 request.validate().map_err(|_| Status::Denied)?;
-                let reply = self.exchange_memory(request, (writing, until)).await?;
-                (memory::project(reply, search)?, writing)
+                // Only this exact connection can say whether it knows shared memory.
+                let (reply, share) = self.exchange_memory(request, (writing, until)).await?;
+                (memory::project(reply, search, share)?, writing)
             }
         };
         let Projection {

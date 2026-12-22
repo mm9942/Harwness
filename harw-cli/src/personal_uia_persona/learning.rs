@@ -40,6 +40,8 @@ pub(super) use state::State;
 use state::{Check, Evidence, Observation, Policy, Verdict};
 
 const MAX_BUDGET: u16 = 64;
+/// Limit for devices that are not Owner devices. An Owner policy ends with
+/// its device grant instead.
 const MAX_TTL: SignedDuration = SignedDuration::from_secs(86_400);
 
 pub(crate) fn parse<T: DeserializeOwned>(text: &str) -> Result<T, String> {
@@ -58,6 +60,31 @@ fn digest(value: &impl Serialize) -> Result<ContentDigest, HostError> {
     serde_json::to_vec(value)
         .map(|bytes| ContentDigest::of(&bytes))
         .map_err(|_| HostError::Revoked)
+}
+
+/// The default is the exact grant deadline. A value relative to the clock
+/// would give the preview and its confirmation different tokens.
+fn policy_expiry(
+    owner: bool,
+    requested: Option<Timestamp>,
+    grant: Timestamp,
+    now: Timestamp,
+) -> Result<Timestamp, HostError> {
+    let expiry = match requested {
+        Some(expiry) => expiry,
+        None if owner => grant,
+        None => {
+            return Err(HostError::Denied(
+                "Ohne Owner-Gerät ist --expires-at innerhalb von 24 Stunden erforderlich.".into(),
+            ));
+        }
+    };
+    if expiry <= now || expiry > grant || (!owner && expiry.duration_since(now) > MAX_TTL) {
+        return Err(HostError::Denied(
+            "Lernfreigabe liegt außerhalb des erlaubten Zeitraums.".into(),
+        ));
+    }
+    Ok(expiry)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -134,9 +161,11 @@ enum Action {
         slot: Slot,
         #[arg(long = "learning-mode", value_enum)]
         mode: Mode,
-        /// Absolute RFC 3339 deadline within 24 hours and the current device grant.
+        /// Absolute RFC 3339 deadline within the current device grant. An Owner device may
+        /// omit it to keep the policy until revocation or the end of that grant. Any other
+        /// device must name a deadline within 24 hours.
         #[arg(long)]
-        expires_at: String,
+        expires_at: Option<String>,
         #[arg(long, default_value_t = 8)]
         budget: u16,
         #[arg(long, default_value_t = 60)]
@@ -338,18 +367,19 @@ impl Context<'_> {
                     return Err(HostError::Revoked);
                 }
                 let binding = self.binding(Some(&current))?;
-                let expires_at = expires_at.parse::<Timestamp>().map_err(|_| {
-                    HostError::Protocol("RFC-3339-Zeitstempel erforderlich.".into())
-                })?;
-                let now = Timestamp::now();
-                if expires_at <= now
-                    || expires_at > current.expires_at
-                    || expires_at > now.checked_add(MAX_TTL).map_err(|_| HostError::Revoked)?
-                {
-                    return Err(HostError::Denied(
-                        "Lernfreigabe liegt außerhalb des erlaubten Zeitraums.".into(),
-                    ));
-                }
+                let requested = expires_at
+                    .as_deref()
+                    .map(str::parse::<Timestamp>)
+                    .transpose()
+                    .map_err(|_| {
+                        HostError::Protocol("RFC-3339-Zeitstempel erforderlich.".into())
+                    })?;
+                let expires_at = policy_expiry(
+                    self.owner_device()?,
+                    requested,
+                    current.expires_at,
+                    Timestamp::now(),
+                )?;
                 if *allow_model {
                     route = Some(processor(&config, self.record)?);
                 }

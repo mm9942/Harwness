@@ -34,6 +34,8 @@ pub(super) enum LaunchOutcome {
     SpawnFailed,
     NotRequested,
     Uncertain,
+    /// The job stays Ready, without a ticket or attempt.
+    OwnerBudget,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +88,14 @@ pub(super) fn start_with_spawner(
     }
     let home = home.canonicalize()?;
     let cwd = workspace.canonicalize()?;
+    if let Err(reason) = crate::personal_uia_budget::preflight(
+        target.remote_dir(),
+        &target.record().instance,
+        &record,
+    ) {
+        tracing::warn!(%reason, "Personal UIA cycle was not started because of the owner budget");
+        return Ok(LaunchOutcome::OwnerBudget);
+    }
     let profile = target.profile_name();
     let scope = launch_scope(&home, profile, &cwd)?;
     let store = launch_store(jobs)?;
@@ -207,63 +217,87 @@ fn run_detached_in_scope(
         }
         Ok(())
     };
-    // A withdrawn grant, replaced ticket or competing claim ends this
-    // wait. No caller/launch locks and no credential resolution while idle.
-    let admission = crate::job_worker::personal_admission(&home, &jobs, &job, || {
+    // The shared owner budget comes before the profile lane, which holds the
+    // profile-wide writer, and before the claim. It replaces none of the checks.
+    let budget = crate::personal_uia_budget::admit(
+        target.remote_dir(),
+        &target.record().instance,
+        &jobs,
+        &job,
+        || {
+            check_ticket()?;
+            prepared
+                .with_current(&home, &cwd, &jobs, &target, &job, || Ok(()))
+                .map_err(|error| error.to_string())
+        },
+    )?;
+    let run = || -> Result<(), String> {
+        // A withdrawn grant, replaced ticket or competing claim ends this
+        // wait. No caller/launch locks and no credential resolution while idle.
+        let admission = crate::job_worker::personal_admission(&home, &jobs, &job, || {
+            check_ticket()?;
+            prepared
+                .with_current(&home, &cwd, &jobs, &target, &job, || Ok(()))
+                .map_err(|error| error.to_string())
+        })?;
+        let launch_lock = store
+            .lock(&lock_id(&work))
+            .map_err(|error| error.to_string())?;
         check_ticket()?;
-        prepared
-            .with_current(&home, &cwd, &jobs, &target, &job, || Ok(()))
-            .map_err(|error| error.to_string())
-    })?;
-    let launch_lock = store
-        .lock(&lock_id(&work))
-        .map_err(|error| error.to_string())?;
-    check_ticket()?;
-    let ttl = SignedDuration::from_secs(LEASE_TTL_SECONDS);
-    let claim = prepared
-        .with_current(&home, &cwd, &jobs, &target, &job, || {
-            save_state(
-                &store,
-                &work,
-                &LaunchState {
-                    phase: Phase::Consumed,
-                    ..expected
-                },
-            )?;
-            // CAS verifies the entire reviewed Ready record under its job lock.
-            let claim = jobs.claim_exact(
-                &job,
-                &ClaimRequest {
-                    worker_id: crate::job_worker::PERSONAL_CYCLE_WORKER_ID.to_owned(),
-                    lease_ttl: ttl,
-                    now: Timestamp::now(),
-                },
-            )?;
-            Ok(claim)
-        })
-        .map_err(|error| error.to_string())?;
-    drop(launch_lock);
-    let _permit = admission
-        .activate(&claim)
-        .map_err(|error| error.to_string())?;
-    let transcript_root = jobs.root().join("transcripts");
-    let context = Arc::new(JobWorkerContext {
-        transcript_root,
-        configured_submitters: Arc::new(BTreeSet::new()),
-        runtime_root: Some(JobRuntimeRoot { home, cwd }),
-        knowledge: None,
-        verify_runner: None,
-    });
-    // No provider is loaded outside the actual Personal execution. The
-    // existing durable runner handles this one lease, including heartbeat,
-    // cancellation, budget and final commit.
-    runtime.block_on(run_admitted_personal_cycle(
-        jobs,
-        context,
-        job,
-        claim.token,
-        ttl,
-    ))
+        let ttl = SignedDuration::from_secs(LEASE_TTL_SECONDS);
+        let claim = prepared
+            .with_current(&home, &cwd, &jobs, &target, &job, || {
+                save_state(
+                    &store,
+                    &work,
+                    &LaunchState {
+                        phase: Phase::Consumed,
+                        ..expected.clone()
+                    },
+                )?;
+                // CAS verifies the entire reviewed Ready record under its job lock.
+                let claim = jobs.claim_exact(
+                    &job,
+                    &ClaimRequest {
+                        worker_id: crate::job_worker::PERSONAL_CYCLE_WORKER_ID.to_owned(),
+                        lease_ttl: ttl,
+                        now: Timestamp::now(),
+                    },
+                )?;
+                Ok(claim)
+            })
+            .map_err(|error| error.to_string())?;
+        drop(launch_lock);
+        let _permit = admission
+            .activate(&claim)
+            .map_err(|error| error.to_string())?;
+        let transcript_root = jobs.root().join("transcripts");
+        let context = Arc::new(JobWorkerContext {
+            transcript_root,
+            configured_submitters: Arc::new(BTreeSet::new()),
+            runtime_root: Some(JobRuntimeRoot {
+                home: home.clone(),
+                cwd: cwd.clone(),
+            }),
+            knowledge: None,
+            verify_runner: None,
+        });
+        // No provider is loaded outside the actual Personal execution. The
+        // existing durable runner handles this one lease, including heartbeat,
+        // cancellation, budget and final commit.
+        runtime.block_on(run_admitted_personal_cycle(
+            Arc::clone(&jobs),
+            context,
+            job.clone(),
+            claim.token,
+            ttl,
+        ))
+    };
+    let result = run();
+    if let Some(permit) = budget {
+        permit.settle(&jobs);
+    }
+    result
 }
 
 fn ready_scope(job: &StoredJob) -> Result<(ContentDigest, PathBuf), HostError> {
@@ -460,6 +494,15 @@ mod tests {
         record.job.attempts = 0;
         record.lease_epoch = 1;
         assert!(ready_scope(&record).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_budget_refusal_is_a_separate_launch_outcome() -> TestResult {
+        assert_eq!(
+            serde_json::to_value([LaunchOutcome::NotRequested, LaunchOutcome::OwnerBudget])?,
+            serde_json::json!(["not_requested", "owner_budget"])
+        );
         Ok(())
     }
 

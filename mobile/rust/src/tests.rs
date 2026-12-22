@@ -117,6 +117,8 @@ struct Driver {
     calls: AtomicUsize,
     transcripts: Arc<MemoryTranscripts>,
     approvals: Arc<MemoryApprovals>,
+    #[cfg(feature = "local-host")]
+    media: prompt_images::Media,
 }
 
 impl Driver {
@@ -137,6 +139,11 @@ impl Driver {
 }
 
 impl TurnDriver for Driver {
+    #[cfg(feature = "local-host")]
+    fn archive_media_store(&self) -> Option<&harw_media::MediaStore> {
+        self.media.store()
+    }
+
     fn prepare_execution(&self, _: &SessionId, _: ExecutionAdmission) -> DriverFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
@@ -156,8 +163,8 @@ impl TurnDriver for Driver {
             let mut content = vec![ContentPart::Text {
                 text: input.text.clone(),
             }];
-            content.extend(input.images.iter().map(|image| ContentPart::ImageUrl {
-                url: format!("data:{};base64,{}", image.mime, image.data_b64),
+            content.extend(input.images.iter().cloned().map(|media| ContentPart::Media {
+                media,
                 detail: None,
             }));
             self.persist(
@@ -308,6 +315,8 @@ impl HostFixture {
             calls: AtomicUsize::new(0),
             transcripts: Arc::new(MemoryTranscripts::new()),
             approvals: Arc::new(MemoryApprovals::new()),
+            #[cfg(feature = "local-host")]
+            media: prompt_images::Media::open(dir.path())?,
         });
         let host = Arc::new(SessionHost::open(
             HostConfig::new(dir.path().join("host")),
@@ -1789,6 +1798,10 @@ pub(super) async fn check_chat_files_roundtrip(
             first.mime.clone(),
         )
         .map_err(at("repeat upload"))?;
+    if cfg!(not(feature = "local-host")) {
+        // The test host only has a media store in builds that link `harw-media`.
+        return Ok(());
+    }
     let image = PromptImage {
         mime: "image/png".into(),
         data_b64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==".into(),
@@ -1828,4 +1841,336 @@ async fn remote_chat_files_roundtrip() -> TestResult {
         fixture.dir.path(),
     )
     .await
+}
+
+/// Images of a message against a real host: inline, uploaded, cut off and refused.
+#[cfg(feature = "local-host")]
+mod prompt_images {
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Mutex, PoisonError};
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use harw_types::ContentDigest;
+
+    use super::*;
+
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    /// Media store of the test driver.
+    pub(super) struct Media {
+        store: harw_media::MediaStore,
+        /// While connecting this makes an older host: images, but no uploaded ones.
+        hidden: AtomicBool,
+        /// Runs once, when the host next asks for the store.
+        on_use: Mutex<Option<Hook>>,
+    }
+
+    impl Media {
+        pub(super) fn open(dir: &Path) -> TestResult<Self> {
+            Ok(Self {
+                store: harw_media::MediaStore::open(dir.join("media"))?,
+                hidden: AtomicBool::new(false),
+                on_use: Mutex::new(None),
+            })
+        }
+
+        pub(super) fn store(&self) -> Option<&harw_media::MediaStore> {
+            let hook = self.hook().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            (!self.hidden.load(Ordering::SeqCst)).then_some(&self.store)
+        }
+
+        fn hook(&self) -> std::sync::MutexGuard<'_, Option<Hook>> {
+            self.on_use.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    fn png(seed: u8, filler: usize) -> Vec<u8> {
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&u32::try_from(data.len()).unwrap_or(0).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&[0; 4]); // the media store does not check the CRC
+        }
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(&mut out, b"IHDR", &[0, 0, 0, 4, 0, 0, 0, 4, 8, 2, 0, 0, 0]);
+        chunk(&mut out, b"IDAT", &vec![seed; filler]);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    fn picture(bytes: &[u8]) -> PromptImage {
+        PromptImage {
+            mime: "image/png".into(),
+            data_b64: STANDARD.encode(bytes),
+        }
+    }
+
+    /// Different images of 180,000 bytes and what must arrive for them.
+    fn pictures(count: u8) -> (Vec<PromptImage>, Vec<ContentDigest>) {
+        (0..count)
+            .map(|seed| {
+                let bytes = png(seed, 179_943);
+                assert_eq!(bytes.len(), 180_000);
+                (picture(&bytes), ContentDigest::of(&bytes))
+            })
+            .unzip()
+    }
+
+    async fn open_chat(core: &MobileCore) -> TestResult<(String, SessionCursor)> {
+        let id = core.create_session(None)?.session_id;
+        core.open_session(id.clone())?;
+        let head = wait_for(core, &id, |view| view.can_submit)
+            .await?
+            .head
+            .ok_or("session head")?;
+        Ok((id, head))
+    }
+
+    async fn answered(core: &MobileCore, id: &str) -> TestResult {
+        wait_for(core, id, |view| {
+            view.online
+                && view.running_turn_id.is_none()
+                && view
+                    .transcript
+                    .iter()
+                    .any(|entry| entry.kind == TranscriptKind::Assistant)
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// The images of the first message, in the order the host stored them.
+    fn arrived(driver: &Driver, id: &str) -> TestResult<Vec<ContentDigest>> {
+        let records = driver
+            .transcripts
+            .read_from(&SessionId::try_from_str(id)?, 0, 10)?;
+        let first = records.first().ok_or("missing prompt")?;
+        let TurnItem::UserMessage(user) = serde_json::from_value(first.payload.clone())? else {
+            return Err("wrong prompt type".into());
+        };
+        Ok(user
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Media { media, .. } => Some(*media.digest()),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Whether the host ever stored an upload.
+    fn uploads_exist(fixture: &HostFixture) -> bool {
+        fixture
+            .dir
+            .path()
+            .join("host/hosted-sessions/session-files-v1")
+            .exists()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn many_images_arrive_in_order_and_a_small_one_stays_inline() -> TestResult {
+        let fixture = HostFixture::start().await?;
+        let core = &fixture.core;
+        core.connect(fixture.profile.clone())?;
+
+        let (id, head) = open_chat(core).await?;
+        let small = png(1, 64);
+        let receipt = core.submit_with_images(
+            id.clone(),
+            "small".into(),
+            head,
+            "small".into(),
+            vec![picture(&small)],
+        )?;
+        assert_eq!(receipt.outcome, SubmitOutcome::Accepted);
+        answered(core, &id).await?;
+        assert_eq!(arrived(&fixture.driver, &id)?, [ContentDigest::of(&small)]);
+        assert!(!uploads_exist(&fixture));
+
+        let (id, head) = open_chat(core).await?;
+        let (images, expected) = pictures(12);
+        let receipt =
+            core.submit_with_images(id.clone(), "many".into(), head, "many".into(), images)?;
+        assert_eq!(receipt.outcome, SubmitOutcome::Accepted);
+        assert_eq!(core.prompt_image_progress("many".into()), None);
+        answered(core, &id).await?;
+        assert_eq!(arrived(&fixture.driver, &id)?, expected);
+        assert_eq!(fixture.driver.calls.load(Ordering::SeqCst), 2);
+        assert!(uploads_exist(&fixture));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cut_upload_is_a_plain_error_and_a_new_send_continues() -> TestResult {
+        let fixture = HostFixture::start().await?;
+        let core = &fixture.core;
+        core.connect(fixture.profile.clone())?;
+        let (id, head) = open_chat(core).await?;
+        let (images, expected) = pictures(40);
+        let sending = tokio::task::spawn_blocking({
+            let (core, id, images) = (Arc::clone(core), id.clone(), images.clone());
+            move || core.submit_with_images(id, "cut".into(), head, "cut-1".into(), images)
+        });
+        tokio::time::timeout(WAIT, async {
+            while core
+                .prompt_image_progress("cut-1".into())
+                .is_none_or(|progress| progress.done < 2)
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
+        core.disconnect();
+        let cut = sending.await?;
+        assert!(matches!(cut, Err(MobileError::Disconnected)), "{cut:?}");
+        assert_eq!(core.prompt_image_progress("cut-1".into()), None);
+        assert_eq!(core.submission_entries(), 0);
+        assert_eq!(fixture.driver.calls.load(Ordering::SeqCst), 0);
+
+        core.reconnect()?;
+        let head = wait_for(core, &id, |view| view.can_submit)
+            .await?
+            .head
+            .ok_or("head after the reconnect")?;
+        let receipt =
+            core.submit_with_images(id.clone(), "cut".into(), head, "cut-2".into(), images)?;
+        assert_eq!(receipt.outcome, SubmitOutcome::Accepted);
+        answered(core, &id).await?;
+        assert_eq!(arrived(&fixture.driver, &id)?, expected);
+        assert_eq!(fixture.driver.calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_answer_stays_ambiguous_and_is_never_sent_again() -> TestResult {
+        let fixture = HostFixture::start().await?;
+        let core = &fixture.core;
+        core.connect(fixture.profile.clone())?;
+        let (id, head) = open_chat(core).await?;
+        // The host has the message in hand when the connection ends.
+        let phone = Arc::downgrade(core);
+        *fixture.driver.media.hook() = Some(Box::new(move || {
+            if let Some(phone) = phone.upgrade() {
+                phone.disconnect();
+            }
+        }));
+        let send = || {
+            core.submit_with_images(
+                id.clone(),
+                "lost".into(),
+                head,
+                "lost".into(),
+                vec![picture(&png(1, 64))],
+            )
+        };
+        let lost = send();
+        assert!(matches!(lost, Err(MobileError::Ambiguous { .. })), "{lost:?}");
+
+        core.reconnect()?;
+        wait_for(core, &id, |view| view.online).await?;
+        let again = send();
+        assert!(matches!(again, Err(MobileError::Ambiguous { .. })), "{again:?}");
+        assert!(fixture.driver.calls.load(Ordering::SeqCst) <= 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_host_takes_four_images_and_five_are_refused_unsent() -> TestResult {
+        let fixture = HostFixture::start().await?;
+        let core = &fixture.core;
+        let media = &fixture.driver.media;
+        media.hidden.store(true, Ordering::SeqCst);
+        core.connect(fixture.profile.clone())?;
+        media.hidden.store(false, Ordering::SeqCst);
+        assert!(core.supports_images());
+        let (id, head) = open_chat(core).await?;
+
+        let (five, _) = pictures(5);
+        let refused = core.submit_with_images(id.clone(), "five".into(), head, "five".into(), five);
+        let Err(MobileError::Denied { detail }) = refused else {
+            return Err(format!("expected a refusal, got {refused:?}").into());
+        };
+        assert!(detail.contains("ungefähr 4 dieser Bilder"), "{detail}");
+        assert!(detail.contains("Es wurde nichts gesendet"), "{detail}");
+        assert_eq!(core.submission_entries(), 0);
+        assert_eq!(core.list_sessions()?.len(), 1);
+        assert_eq!(fixture.driver.calls.load(Ordering::SeqCst), 0);
+
+        let (four, expected) = pictures(4);
+        let receipt =
+            core.submit_with_images(id.clone(), "four".into(), head, "four".into(), four)?;
+        assert_eq!(receipt.outcome, SubmitOutcome::Accepted);
+        answered(core, &id).await?;
+        assert_eq!(arrived(&fixture.driver, &id)?, expected);
+        assert!(!uploads_exist(&fixture));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_with_a_file_carries_many_images() -> TestResult {
+        let fixture = HostFixture::start().await?;
+        let core = &fixture.core;
+        core.connect(fixture.profile.clone())?;
+        let (id, head) = open_chat(core).await?;
+        let scope = core.chat_file_scope(Some(fixture.profile.clone()), id.clone())?;
+        let note = fixture.dir.path().join("note");
+        std::fs::write(&note, CHAT_FILE_MARKER)?;
+        let file = core.stage_chat_file(
+            Arc::clone(&scope),
+            note.to_string_lossy().into_owned(),
+            "Notiz.txt".into(),
+            "text/plain".into(),
+        )?;
+        let (images, expected) = pictures(12);
+        let receipt = core.submit_chat_files(
+            scope,
+            "file and images".into(),
+            head,
+            "file-images".into(),
+            images,
+            vec![file],
+            None,
+        )?;
+        assert_eq!(receipt.outcome, SubmitOutcome::Accepted);
+        answered(core, &id).await?;
+        assert_eq!(arrived(&fixture.driver, &id)?, expected);
+        assert_eq!(fixture.driver.calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cloud_library_message_carries_many_images() -> TestResult {
+        let fixture = HostFixture::start().await?;
+        let core = &fixture.core;
+        let dir = fixture.dir.path();
+        let state = dir.join("host");
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))?;
+        let key = dir.join("library-key");
+        std::fs::write(&key, [7; 32])?;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
+        fixture
+            .host
+            .install_cloud_library(&dir.join("profile"), &key)?;
+        core.connect(fixture.profile.clone())?;
+        let (id, head) = open_chat(core).await?;
+        let scope = core.cloud_library_scope().ok_or("Cloud Library scope")?;
+        let (images, expected) = pictures(12);
+        let receipt = core.submit_cloud_library_images(
+            scope,
+            id.clone(),
+            "library images".into(),
+            head,
+            "library".into(),
+            images,
+        )?;
+        assert_eq!(receipt.outcome, SubmitOutcome::Accepted);
+        answered(core, &id).await?;
+        assert_eq!(arrived(&fixture.driver, &id)?, expected);
+        assert_eq!(fixture.driver.calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
 }

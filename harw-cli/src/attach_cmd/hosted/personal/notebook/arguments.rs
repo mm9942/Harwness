@@ -1,12 +1,18 @@
 //! Note bodies and private search terms enter only through bounded stdin.
+//! A review value from the complete notebook also selects its route.
 
 use std::io::{IsTerminal as _, Read as _};
 
-use clap::{Args, Subcommand};
-use harwness_sdk::ASSISTANT_NOTE_BYTES;
+use clap::{Args, Subcommand, ValueEnum};
+use harw_tui::hosted::personal::FullNote;
+use harwness_sdk::{
+    ASSISTANT_NOTE_BYTES, AssistantNotebook2Edit as Change, AssistantScheduleChoice,
+};
 use zeroize::Zeroizing;
 
-use super::NotebookCommand;
+use super::{NotebookCommand, full};
+
+const STRUCTURED_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Args)]
 pub(in super::super) struct Arguments {
@@ -31,9 +37,54 @@ enum Operation {
         id: String,
     },
     /// Exakten Text von stdin speichern. Revision 0 legt eine neue Notiz an.
-    Save(Edit),
+    ///
+    /// Ohne --structured bleiben Titel, Tags und Checkliste einer vorhandenen Notiz erhalten.
+    Save {
+        #[command(flatten)]
+        edit: Edit,
+        /// Vollständigen Inhalt als JSON mit text und optional title, tags und checklist lesen.
+        #[arg(long)]
+        structured: bool,
+        #[command(flatten)]
+        links: Links,
+    },
+    /// Einen Eintrag der Checkliste abhaken.
+    Check {
+        #[command(flatten)]
+        edit: Edit,
+        /// Position ab 1.
+        #[arg(long,value_parser=clap::value_parser!(u16).range(1..=64))]
+        item: u16,
+        #[arg(long)]
+        undo: bool,
+        #[command(flatten)]
+        links: Links,
+    },
+    /// Eine Notiz anheften oder mit --undo lösen.
+    Pin {
+        #[command(flatten)]
+        edit: Edit,
+        #[arg(long)]
+        undo: bool,
+        #[command(flatten)]
+        links: Links,
+    },
+    /// Eine Notiz archivieren oder mit --undo wieder öffnen.
+    Archive {
+        #[command(flatten)]
+        edit: Edit,
+        #[arg(long)]
+        undo: bool,
+        #[command(flatten)]
+        links: Links,
+    },
     /// Eine ungeschützte Notiz einschließlich früherer Revisionen löschen.
-    Delete(Edit),
+    Delete {
+        #[command(flatten)]
+        edit: Edit,
+        #[command(flatten)]
+        links: Links,
+    },
     /// Termine mit der letzten verfügbaren Beobachtung lesen.
     Scheduled(Page),
 }
@@ -61,6 +112,70 @@ struct Edit {
     confirm: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Linked {
+    /// Beendet die verknüpften Termine dieser Notiz.
+    Cancel,
+    /// Behält sie mit dem geprüften Text bis zu ihrem Ende, auch wenn die Notiz gelöscht wird.
+    Detach,
+}
+
+#[derive(Debug, Args)]
+struct Links {
+    /// Entscheidung für verknüpfte Termine. Ohne sie werden sie nur aufgelistet.
+    #[arg(long, value_enum)]
+    linked: Option<Linked>,
+}
+
+/// One reviewed change of a complete note.
+pub(super) struct Input {
+    pub(super) id: String,
+    pub(super) expected: u64,
+    pub(super) edit: InputEdit,
+    pub(super) schedules: Option<AssistantScheduleChoice>,
+    pub(super) review: String,
+    pub(super) confirm: Option<String>,
+}
+
+pub(super) enum InputEdit {
+    Exact(Change),
+    /// Replaces only the text of an existing note.
+    Text(Zeroizing<String>),
+}
+
+pub(super) enum Request {
+    /// The command and the confirmation of its preview.
+    Command(NotebookCommand, Option<String>),
+    Change(Input),
+}
+
+impl Edit {
+    fn change(self, edit: InputEdit, links: Links) -> Result<Request, String> {
+        if !full::token(&self.review) {
+            return Err(
+                "Hierfür ist ein aktueller Prüfwert des vollständigen Notizbuchs aus list oder get nötig."
+                    .into(),
+            );
+        }
+        Ok(Request::Change(Input {
+            id: self.id,
+            expected: self.revision,
+            edit,
+            schedules: links.linked.map(|choice| match choice {
+                Linked::Cancel => AssistantScheduleChoice::Cancel,
+                Linked::Detach => AssistantScheduleChoice::Detach,
+            }),
+            review: self.review,
+            confirm: self.confirm,
+        }))
+    }
+
+    /// A change of the first notebook version keeps its earlier command line.
+    fn first_version(&self, links: &Links) -> bool {
+        !full::token(&self.review) && links.linked.is_none()
+    }
+}
+
 pub(in super::super) fn read(limit: usize) -> Result<Zeroizing<String>, String> {
     let input = std::io::stdin();
     if input.is_terminal() {
@@ -82,29 +197,78 @@ fn bounded(input: impl std::io::Read, limit: usize) -> Result<Zeroizing<String>,
 }
 
 impl Arguments {
-    pub(super) fn command(self) -> Result<(NotebookCommand, Option<String>), String> {
+    pub(super) fn request(self) -> Result<Request, String> {
         let mut confirmation = None;
         let command = match self.operation {
             Operation::List {
                 filter_stdin,
                 archived,
                 page,
-            } => NotebookCommand::List {
-                query: if filter_stdin {
+            } => {
+                let query = if filter_stdin {
                     read(256)?
                 } else {
                     Zeroizing::default()
-                },
-                archived,
-                offset: page.offset,
-                review: page.review,
-            },
+                };
+                match page.review {
+                    Some(review) if full::token(&review) => {
+                        NotebookCommand::Full(FullNote::List {
+                            query,
+                            archived,
+                            offset: page.offset,
+                            review,
+                        })
+                    }
+                    review => NotebookCommand::List {
+                        query,
+                        archived,
+                        offset: page.offset,
+                        review,
+                    },
+                }
+            }
             Operation::Get { id } => NotebookCommand::Get { id, review: None },
             Operation::Scheduled(page) => NotebookCommand::Scheduled {
                 offset: page.offset,
                 review: page.review,
             },
-            Operation::Save(edit) => {
+            Operation::Save {
+                edit,
+                structured: true,
+                links,
+            } => {
+                let body = read(STRUCTURED_BYTES)?;
+                let content = serde_json::from_str(&body)
+                    .map_err(|_| "Ungültiger strukturierter Notizinhalt.")?;
+                return edit.change(InputEdit::Exact(Change::Save { content }), links);
+            }
+            Operation::Save { edit, links, .. } if !edit.first_version(&links) => {
+                let text = read(ASSISTANT_NOTE_BYTES)?;
+                return edit.change(InputEdit::Text(text), links);
+            }
+            Operation::Check {
+                edit,
+                item,
+                undo,
+                links,
+            } => {
+                let change = Change::Check {
+                    index: item.saturating_sub(1),
+                    done: !undo,
+                };
+                return edit.change(InputEdit::Exact(change), links);
+            }
+            Operation::Pin { edit, undo, links } => {
+                return edit.change(InputEdit::Exact(Change::Pin { pinned: !undo }), links);
+            }
+            Operation::Archive { edit, undo, links } => {
+                let change = Change::Archive { archived: !undo };
+                return edit.change(InputEdit::Exact(change), links);
+            }
+            Operation::Delete { edit, links } if !edit.first_version(&links) => {
+                return edit.change(InputEdit::Exact(Change::Delete {}), links);
+            }
+            Operation::Save { edit, .. } => {
                 confirmation = edit.confirm;
                 NotebookCommand::Save {
                     id: edit.id,
@@ -113,7 +277,7 @@ impl Arguments {
                     review: edit.review,
                 }
             }
-            Operation::Delete(edit) => {
+            Operation::Delete { edit, .. } => {
                 confirmation = edit.confirm;
                 NotebookCommand::Delete {
                     id: edit.id,
@@ -122,12 +286,57 @@ impl Arguments {
                 }
             }
         };
-        Ok((command, confirmation))
+        Ok(Request::Command(command, confirmation))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{Arguments, InputEdit, NotebookCommand, Request};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Line {
+        #[command(flatten)]
+        arguments: Arguments,
+    }
+
+    fn request(line: &[&str]) -> Result<Request, String> {
+        Line::try_parse_from([&["notebook"][..], line].concat())
+            .map_err(|error| error.to_string())?
+            .arguments
+            .request()
+    }
+
+    #[test]
+    fn the_review_value_selects_the_route_and_old_lines_keep_working() -> Result<(), String> {
+        let exact = ["--id", "trip", "--revision", "2", "--review"];
+        let line = |head: &[&'static str], review: &'static str, tail: &[&'static str]| {
+            request(&[head, &exact, &[review], tail].concat())
+        };
+        assert!(matches!(
+            line(&["delete"], "1.2.3.proof", &["--confirm", "seen"])?,
+            Request::Command(NotebookCommand::Delete { expected: 2, .. }, Some(seen)) if seen == "seen"
+        ));
+        assert!(matches!(
+            line(&["delete"], "n2.1.2.3.proof", &["--linked", "detach"])?,
+            Request::Change(input) if input.schedules.is_some()
+                && matches!(input.edit, InputEdit::Exact(super::Change::Delete {}))
+        ));
+        assert!(matches!(
+            line(&["check", "--item", "1"], "n2.1.2.3.proof", &["--undo"])?,
+            Request::Change(input) if matches!(
+                input.edit,
+                InputEdit::Exact(super::Change::Check { index: 0, done: false })
+            )
+        ));
+        // A review of the first version never authorizes a complete change.
+        assert!(line(&["delete"], "1.2.3.proof", &["--linked", "cancel"]).is_err());
+        assert!(line(&["pin"], "1.2.3.proof", &[]).is_err());
+        assert!(line(&["check", "--item", "0"], "n2.1.2.3.proof", &[]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn private_input_preserves_bytes_and_checks_bounds() -> Result<(), String> {
         let source = "  a\nß\n";

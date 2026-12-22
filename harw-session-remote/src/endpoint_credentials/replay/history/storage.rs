@@ -232,11 +232,11 @@ fn request(
     pending: Option<&Event>,
 ) -> Result<(EndpointApprovalReview, Event), Error> {
     let next = history.transition(candidate)?;
-    if pending.is_some_and(|p| p != &next) || !next.revoked && !next.pair.current(clock()?) {
+    if pending.is_some_and(|p| !p.same(&next)) || !next.revoked && !next.pair.current(clock()?) {
         return Err(Error::NotAdmitted);
     }
     let prior = history.rows.last();
-    let changed = prior != Some(&next);
+    let changed = !prior.is_some_and(|row| row.same(&next));
     let approval = ContentDigest::of(&encode(&(
         "harw.approve-sealed-endpoints/v1",
         history.head()?,
@@ -309,12 +309,26 @@ impl ChildInfoJournal {
         let _floor = store.floor.lock()?;
         let _archive = store.archive.lock()?;
         let (mut history, pending) = store.load(layout.slot)?;
-        let (review, next) = request(&history, candidate, pending.as_ref())?;
+        let (review, mut next) = request(&history, candidate, pending.as_ref())?;
         if let Some(token) = approval {
             if review.approval != token || !current() {
                 return Err(Error::Conflict);
             }
             if review.changed {
+                let replaces = self == Self::Recipient
+                    && !next.revoked
+                    && history.rows.last().is_some_and(|prior| {
+                        !prior.revoked && next.pair.replaces_recipient_key(&prior.pair)
+                    });
+                if replaces {
+                    // A resumed write keeps its first time. A later one would
+                    // admit more.
+                    let first = pending.as_ref().and_then(|row| row.replaced_at_ms);
+                    next.replaced_at_ms = Some(match first {
+                        Some(time) => time,
+                        None => NonZeroU64::new(clock()?).ok_or(Error::NotAdmitted)?,
+                    });
+                }
                 history.rows.push(next);
                 store.publish(history, || {
                     current()
@@ -332,6 +346,55 @@ impl ChildInfoJournal {
         config: &Path,
         verified: &EndpointApproval,
     ) -> Result<EndpointApprovalPin, Error> {
+        let (pin, ()) = self.pin_rows(config, |rows| {
+            let current = rows.last().ok_or(Error::NotAdmitted)?;
+            if current.revoked || current.pair != verified.0 {
+                return Err(Error::NotAdmitted);
+            }
+            Ok((current.pair.not_before_ms, current.pair.not_after_ms, ()))
+        })?;
+        Ok(pin)
+    }
+
+    /// Pin the current pair together with the exact one whose recipient key it
+    /// replaced, and return the retained time of that replacement.
+    pub fn pin_replaced(
+        self,
+        config: &Path,
+        current: &EndpointApproval,
+        previous: &EndpointApproval,
+    ) -> Result<(EndpointApprovalPin, NonZeroU64), Error> {
+        if self != Self::Recipient {
+            return Err(Error::NotAdmitted);
+        }
+        self.pin_rows(config, |rows| {
+            let [.., prior, active] = rows else {
+                return Err(Error::NotAdmitted);
+            };
+            if active.revoked
+                || prior.revoked
+                || active.pair != current.0
+                || prior.pair != previous.0
+                || !active.pair.replaces_recipient_key(&prior.pair)
+            {
+                return Err(Error::NotAdmitted);
+            }
+            let replaced_at = active.replaced_at_ms.ok_or(Error::NotAdmitted)?;
+            Ok((
+                active.pair.not_before_ms,
+                active.pair.not_after_ms,
+                replaced_at,
+            ))
+        })
+    }
+
+    /// `admit` checks the committed rows and names the start and the deadline
+    /// of the pin.
+    fn pin_rows<T>(
+        self,
+        config: &Path,
+        admit: impl FnOnce(&[Event]) -> Result<(u64, u64, T), Error>,
+    ) -> Result<(EndpointApprovalPin, T), Error> {
         let layout = Layout::new(config, self)?;
         let store = layout.open()?;
         let _floor = store.floor.lock()?;
@@ -339,20 +402,20 @@ impl ChildInfoJournal {
         let archive = Pin::capture(&store.archive, ARCHIVE)?;
         let floor = Pin::capture(&store.floor, HEAD)?;
         let (history, pending) = store.load(layout.slot)?;
-        let current = history.rows.last().ok_or(Error::NotAdmitted)?;
-        if pending.is_some() || current.revoked || current.pair != verified.0 {
+        if pending.is_some() {
             return Err(Error::NotAdmitted);
         }
+        let (start, deadline, admitted) = admit(&history.rows)?;
         let pin = EndpointApprovalPin {
             store,
             archive,
             floor,
-            start: current.pair.not_before_ms,
-            deadline: current.pair.not_after_ms,
+            start,
+            deadline,
         };
         if !pin.current() {
             return Err(Error::NotAdmitted);
         }
-        Ok(pin)
+        Ok((pin, admitted))
     }
 }

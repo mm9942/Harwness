@@ -1,5 +1,7 @@
 //! Fullscreen client for a pinned, hosted session source.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use harw_protocol::{PortError, PortFuture, SessionPort};
@@ -44,8 +46,32 @@ pub fn chat_features() -> Vec<String> {
         features::EXACT_TURN_INTERRUPT_V1,
     ]
     .into_iter()
+    .chain(harw_session_client::attachment_features())
     .map(str::to_owned)
     .collect()
+}
+
+/// Wait for the renewal of one connection.
+pub type RenewalWait<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// Lifetime of one open connection that a fresh handshake replaces in time.
+pub trait ConnectionRenewal: Send + Sync {
+    /// Identifies the underlying connection while it is alive. A shared
+    /// channel can hand out the same one again.
+    fn connection(&self) -> usize;
+
+    /// Resolves when a successor should be opened; pending without a policy.
+    /// Must be cancel-safe.
+    fn due(&self) -> RenewalWait<'_>;
+
+    /// The successor failed: postpone the next attempt.
+    fn failed(&self);
+}
+
+/// One open connection and its renewal schedule, if it has one.
+pub struct HostedConnection {
+    pub port: Arc<dyn SessionPort>,
+    pub renewal: Option<Arc<dyn ConnectionRenewal>>,
 }
 
 /// Redial only the authenticated source selected by the caller. A permanent
@@ -107,6 +133,17 @@ pub trait HostedConnector: Send + Sync {
     /// Open the pinned connection. The driver calls hello once. A transport
     /// that already negotiated hello must return its cached result.
     fn connect(&self) -> PortFuture<'_, Arc<dyn SessionPort>>;
+
+    /// The same pinned path as [`Self::connect`], plus the renewal schedule of
+    /// the opened connection. Local ports have none.
+    fn connect_renewable(&self) -> PortFuture<'_, HostedConnection> {
+        Box::pin(async move {
+            Ok(HostedConnection {
+                port: self.connect().await?,
+                renewal: None,
+            })
+        })
+    }
 }
 
 /// Held until a hosted mutation receives a definite response. Dropping the

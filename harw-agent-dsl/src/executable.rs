@@ -38,6 +38,9 @@
 use crate::authority::AuthorityCeiling;
 use crate::error::DslError;
 use crate::ids::DefinitionId;
+use crate::ir_v2::{
+    Selection, admits_any_child_orchestrator, clamp_child_orchestrators, clamp_pass_on_tools,
+};
 use crate::persona::PersonaDefinition;
 use crate::resolved::{ResolutionTrace, ResolvedAgentDefinition};
 use crate::roles::AgentRoleId;
@@ -372,6 +375,10 @@ pub struct ExecutableAgentIr {
     /// path from [`ResolvedAgentDefinition`], defaults, test builders).
     pub work_driver: Option<crate::ir_v2::WorkDriverSpec>,
 
+    /// `[selection]`: what this agent is for. `None` without the table.
+    /// Clamping keeps it unchanged.
+    selection: Option<Selection>,
+
     /// Provenance from the resolved definition; carried through unchanged.
     /// NOTE: `trace` is excluded from the snapshot hash (contains timestamps).
     trace: ResolutionTrace,
@@ -440,6 +447,12 @@ pub struct SpawnContract {
     /// Exact registered role names of child orchestrators this definition may
     /// create. An empty list denies child-orchestrator delegation by default.
     child_orchestrators: Vec<String>,
+    /// Tools this agent may pass on to children without holding them itself.
+    pass_on_tools: Vec<String>,
+    /// `[delegation] targets`; `None` = no filter stated.
+    delegation_targets: Option<Vec<String>>,
+    /// Whether a user-interface definition stated `child_orchestrators`.
+    child_orchestrators_stated: bool,
 }
 
 /// Job template — the shape of the work unit this agent runs.
@@ -653,13 +666,17 @@ const SNAPSHOT_HASH_DOMAIN: &str = "harwness.executable-ir.snapshot/v6";
 /// werden bei ihrer Teilstruktur eingefügt, nicht hinten angehängt — und jede
 /// solche Änderung erfordert eine Erhöhung von [`SNAPSHOT_HASH_DOMAIN`], weil
 /// sie sämtliche Digests verschiebt. Wer die Reihenfolge ändert, ändert die
-/// Adressierung aller Snapshots. Die optionale Persona verwendet stattdessen
-/// einen markierten Anhang, der bei fehlender Persona keine Bytes beiträgt.
+/// Adressierung aller Snapshots. Die optionale Persona, `[selection]`,
+/// `pass_on_tools` und die Angabe `child_orchestrators_stated` verwenden
+/// stattdessen je einen markierten Anhang, der ohne Angabe keine Bytes beiträgt.
 ///
 /// ## Was bewusst nicht gehasht wird
 /// `trace` (enthält Wanduhr-Zeitstempel) und `snapshot_id` selbst bleiben außen
 /// vor: der Digest muss über Wiederholungen des Lowerings stabil bleiben und
-/// darf sich nicht selbst referenzieren.
+/// darf sich nicht selbst referenzieren. Ebenso fehlen `work_driver` und
+/// `spawn_contract.delegation_targets`: bestehende Definitionen führen sie
+/// bereits, ihr v6-Digest würde sich verschieben. Der v7-Snapshot von
+/// [`crate::ir_v2::AgentIr`] deckt beide ab.
 ///
 /// ## Sortiert vs. reihenfolgetreu
 /// `authority.capabilities`, `tool_surface.admitted` und `tool_surface.forbidden`
@@ -730,6 +747,12 @@ fn compute_snapshot_id(ir: &ExecutableAgentIr) -> SnapshotId {
         for s in v {
             hash_str(h, s);
         }
+    }
+    // Set semantics: the declaration order does not reach the digest.
+    fn hash_set(h: &mut blake3::Hasher, v: &[String]) {
+        let mut sorted = v.to_vec();
+        sorted.sort();
+        hash_str_vec(h, &sorted);
     }
     // Stabile, von `Debug` unabhängige Kurzform je `DetailMode`-Variante —
     // anders als bei `role` (§ Kopffelder) bewusst nicht über `{:?}`, weil
@@ -827,13 +850,33 @@ fn compute_snapshot_id(ir: &ExecutableAgentIr) -> SnapshotId {
 
     if let Some(persona) = &ir.persona {
         hash_str(&mut hasher, "harwness.executable-ir.persona/v1");
-        // The validated persona schema uses only structs, closed enums and
-        // scalar/list fields with deterministic JSON serialization.
+        // The validated persona schema uses only structs, closed enums, sorted
+        // maps and scalar/list fields with deterministic JSON serialization.
         hash_bytes(
             &mut hasher,
             &serde_json::to_vec(persona).unwrap_or_default(),
         );
         hash_opt_str(&mut hasher, ir.persona_name.as_deref());
+    }
+    // Marked appendices like the persona: unset values add no bytes, so older
+    // digests stay valid under v6. `delegation_targets` is deliberately not
+    // hashed here (see the function docs).
+    if let Some(selection) = &ir.selection {
+        hash_str(&mut hasher, "harwness.executable-ir.selection/v1");
+        hash_set(&mut hasher, &selection.task_kinds);
+        hash_set(&mut hasher, &selection.keywords);
+        hash_bool(&mut hasher, selection.generic);
+        hash_set(&mut hasher, &selection.requires);
+    }
+    if !ir.spawn_contract.pass_on_tools.is_empty() {
+        hash_str(&mut hasher, "harwness.executable-ir.pass-on-tools/v1");
+        hash_set(&mut hasher, &ir.spawn_contract.pass_on_tools);
+    }
+    if ir.spawn_contract.child_orchestrators_stated {
+        hash_str(
+            &mut hasher,
+            "harwness.executable-ir.child-orchestrators-stated/v1",
+        );
     }
     SnapshotId(hasher.finalize().to_hex().to_string())
 }
@@ -932,6 +975,15 @@ impl ExecutableAgentIr {
         &self.return_pipeline
     }
 
+    /// Returns what this agent is for (`[selection]`).
+    ///
+    /// # Returns
+    /// `Some`, if the definition has the table, even if it is empty.
+    #[must_use]
+    pub fn selection(&self) -> Option<&Selection> {
+        self.selection.as_ref()
+    }
+
     /// Returns the lowering provenance.
     pub fn trace(&self) -> &ResolutionTrace {
         &self.trace
@@ -976,14 +1028,21 @@ impl ExecutableAgentIr {
     ///   `self`, gilt der der Decke. Die Effort-Obergrenze übernimmt die
     ///   niedrigere Stufe (`low` < `medium` < `high`); ein unbekanntes Label
     ///   fällt auf das der Decke zurück.
-    /// - `spawn_contract.child_orchestrators`: Schnittmenge.
+    /// - `spawn_contract.child_orchestrators`: Schnittmenge; `"*"` in der
+    ///   Decke lässt jeden genannten Namen zu, `"*"` bei `self` bleibt nur,
+    ///   wenn die Decke es ebenfalls führt.
+    /// - `spawn_contract.child_orchestrators_stated`: gilt bei einer UIA ohne
+    ///   eigene Angabe auch dann, wenn die Decke eine Liste ohne `"*"` angibt.
+    /// - `spawn_contract.pass_on_tools`: nur Werkzeuge, die die Decke selbst
+    ///   admittiert oder weitergeben darf.
     /// - `authority`: Schnittmenge, sofern die Decke überhaupt Capabilities
     ///   nennt (eine leere Decke trifft keine Aussage).
     /// - `lifecycle_machine`: `allow_pause`/`allow_rerun` nur, wenn beide
     ///   Seiten es erlauben; `max_attempts` als Minimum.
     ///
     /// Identität (`id`, `role`, `specialization`), Skills, Kontextprogramm,
-    /// Rückgabevertrag und Trace bleiben die von `self`. Der
+    /// Rückgabevertrag, `selection`, `delegation_targets` und Trace bleiben
+    /// die von `self`. Der
     /// [`SnapshotId`] wird über den geklemmten Inhalt neu berechnet.
     ///
     /// # Arguments
@@ -1006,12 +1065,26 @@ impl ExecutableAgentIr {
     /// schreibender Worker = Analyst-Decke plus `fs.write`/`fs.edit`).
     ///
     /// `extra_allowed` erweitert nie `self`: ein Werkzeug, das `self` nicht
-    /// admittiert oder selbst verbietet, bleibt draußen.
+    /// admittiert oder selbst verbietet, bleibt draußen. Weitergabewerkzeuge
+    /// lässt es nicht zu, siehe [`Self::clamped_to_with_pass_on`].
     #[must_use]
     pub fn clamped_to_with(
         &self,
         ceiling: &ExecutableAgentIr,
         extra_allowed: &[&str],
+    ) -> ExecutableAgentIr {
+        self.clamped_to_with_pass_on(ceiling, extra_allowed, &[])
+    }
+
+    /// Wie [`Self::clamped_to_with`], behandelt aber `extra_pass_on` so, als
+    /// dürfte die Decke diese Werkzeuge weitergeben. Erweitert nie `self`:
+    /// nur Werkzeuge aus dessen eigenem `pass_on_tools` bleiben.
+    #[must_use]
+    pub fn clamped_to_with_pass_on(
+        &self,
+        ceiling: &ExecutableAgentIr,
+        extra_allowed: &[&str],
+        extra_pass_on: &[&str],
     ) -> ExecutableAgentIr {
         let is_extra = |tool: &String| extra_allowed.contains(&tool.as_str());
         let forbidden: Vec<String> = {
@@ -1053,13 +1126,20 @@ impl ExecutableAgentIr {
                 ),
             }),
         };
-        let child_orchestrators: Vec<String> = self
-            .spawn_contract
-            .child_orchestrators
-            .iter()
-            .filter(|name| ceiling.spawn_contract.child_orchestrators.contains(name))
-            .cloned()
-            .collect();
+        let child_orchestrators = clamp_child_orchestrators(
+            &self.spawn_contract.child_orchestrators,
+            &ceiling.spawn_contract.child_orchestrators,
+        );
+        let child_orchestrators_stated = self.spawn_contract.child_orchestrators_stated
+            || (self.role == AgentRoleId::UserInterface
+                && ceiling.spawn_contract.child_orchestrators_stated
+                && !admits_any_child_orchestrator(&ceiling.spawn_contract.child_orchestrators));
+        let pass_on_tools = clamp_pass_on_tools(
+            &self.spawn_contract.pass_on_tools,
+            &ceiling.tool_surface.admitted,
+            &ceiling.spawn_contract.pass_on_tools,
+            extra_pass_on,
+        );
         let authority = if ceiling.authority.capabilities.is_empty() {
             self.authority.clone()
         } else {
@@ -1080,6 +1160,9 @@ impl ExecutableAgentIr {
                 budget,
                 max_depth,
                 child_orchestrators,
+                pass_on_tools,
+                delegation_targets: self.spawn_contract.delegation_targets.clone(),
+                child_orchestrators_stated,
             },
             job_template: self.job_template.clone(),
             context_program: self.context_program.clone(),
@@ -1099,6 +1182,7 @@ impl ExecutableAgentIr {
             },
             return_pipeline: self.return_pipeline.clone(),
             work_driver: self.work_driver.clone(),
+            selection: self.selection.clone(),
             trace: self.trace.clone(),
             snapshot_id: SnapshotId(String::new()),
         };
@@ -1223,8 +1307,36 @@ impl SpawnContract {
         &self.child_orchestrators
     }
 
+    /// Returns the tools this agent may pass on to its children without
+    /// holding them itself (`[delegation] pass_on_tools`).
+    #[must_use]
+    pub fn pass_on_tools(&self) -> &[String] {
+        &self.pass_on_tools
+    }
+
+    /// Returns the named delegation targets (`[delegation] targets`).
+    ///
+    /// # Returns
+    /// `None` without a statement (no filter); `Some(&[])` means none.
+    #[must_use]
+    pub fn delegation_targets(&self) -> Option<&[String]> {
+        self.delegation_targets.as_deref()
+    }
+
+    /// Returns whether a user-interface definition stated
+    /// `child_orchestrators` at all. `false` there means the runtime default;
+    /// other roles always return `false`.
+    #[must_use]
+    pub fn child_orchestrators_stated(&self) -> bool {
+        self.child_orchestrators_stated
+    }
+
     /// Tests whether this definition explicitly grants spawning `role_name` as
     /// a child orchestrator.
+    ///
+    /// Only exact names match. The runtime expands
+    /// [`crate::ir_v2::ANY_CHILD_ORCHESTRATOR`] to names beforehand; here it
+    /// grants nothing.
     #[must_use]
     pub fn permits_child_orchestrator(&self, role_name: &str) -> bool {
         self.child_orchestrators
@@ -1502,6 +1614,10 @@ impl ReturnPipeline {
 /// ansprechbar (`[spawn]` oder `[spawn_contract]` usw.):
 ///
 /// - `[spawn]`: `workspace_hint` (String), `max_depth` (u32), `child_orchestrators` (exact role-name list)
+///   (bei der Rolle `user-interface` zusätzlich, ob der Schlüssel überhaupt vorkommt)
+/// - `[delegation]`: `targets` (Liste), `pass_on_tools` (Liste)
+/// - `[selection]`: `task_kinds` (Liste), `keywords` (Liste), `generic` (bool),
+///   `requires` (Liste)
 /// - `[spawn.budget]`: `max_tokens` (u64), `max_tool_calls` (u32),
 ///   `max_wall_secs` (u64), `effort_cap` (String)
 /// - `[job]`: `goal_kind` (String)
@@ -1517,7 +1633,8 @@ impl ReturnPipeline {
 /// gelten bewusst als nicht vorhanden: die aufgelöste Config ist eine
 /// freiformige Kompatibilitätsschicht, die typisierte IR darf daraus keine
 /// Werte erfinden. Die Booleans fallen auf `false` zurück — für `allow_pause`
-/// ist das die fail-closed-Richtung.
+/// ist das die fail-closed-Richtung. Ausnahme ist `delegation.targets`: fehlende
+/// Ziele heißen „kein Filter", daher ergibt ein falscher Typ eine leere Liste.
 ///
 /// # Arguments
 /// - `resolved` (`&ResolvedAgentDefinition`): the fully resolved definition to lower.
@@ -1593,7 +1710,27 @@ pub fn lower(resolved: &ResolvedAgentDefinition) -> Result<ExecutableAgentIr, Ds
             &["spawn", "spawn_contract"],
             "child_orchestrators",
         ),
+        pass_on_tools: config_strings(&resolved.config, &["delegation"], "pass_on_tools"),
+        delegation_targets: config_delegation_targets(&resolved.config),
+        child_orchestrators_stated: resolved.role == AgentRoleId::UserInterface
+            && ["spawn", "spawn_contract"].iter().any(|name| {
+                resolved
+                    .config
+                    .get(*name)
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|table| table.contains_key("child_orchestrators"))
+            }),
     };
+    let selection = resolved
+        .config
+        .get("selection")
+        .filter(|value| value.is_table())
+        .map(|_| Selection {
+            task_kinds: config_strings(&resolved.config, &["selection"], "task_kinds"),
+            keywords: config_strings(&resolved.config, &["selection"], "keywords"),
+            generic: config_bool(&resolved.config, &["selection"], "generic").unwrap_or(false),
+            requires: config_strings(&resolved.config, &["selection"], "requires"),
+        });
     let job_template = JobTemplate {
         goal_kind: config_string(&resolved.config, &["job", "job_template"], "goal_kind"),
     };
@@ -1688,6 +1825,7 @@ pub fn lower(resolved: &ResolvedAgentDefinition) -> Result<ExecutableAgentIr, Ds
         // No `ir_v2::AgentIr` is available on this path — `lower` builds
         // straight from `ResolvedAgentDefinition`, which has no work_driver.
         work_driver: None,
+        selection,
         trace: resolved.trace.clone(),
         // Populated below after content fields are finalized.
         snapshot_id: SnapshotId(String::new()),
@@ -1734,6 +1872,9 @@ impl From<&crate::ir_v2::AgentIr> for ExecutableAgentIr {
                 }),
                 max_depth: ir.spawn.max_depth,
                 child_orchestrators: ir.spawn.child_orchestrators.clone(),
+                pass_on_tools: ir.spawn.pass_on_tools.clone(),
+                delegation_targets: ir.spawn.delegation_targets.clone(),
+                child_orchestrators_stated: ir.spawn.child_orchestrators_stated,
             },
             job_template: JobTemplate {
                 goal_kind: ir.job.goal_kind.clone(),
@@ -1761,6 +1902,7 @@ impl From<&crate::ir_v2::AgentIr> for ExecutableAgentIr {
                     .map(|contract| contract.as_str().to_owned()),
             },
             work_driver: ir.work_driver.clone(),
+            selection: ir.selection.clone(),
             trace: ResolutionTrace {
                 steps: ir
                     .trace
@@ -1820,6 +1962,24 @@ fn config_strings(config: &toml::Table, table_names: &[&str], field: &str) -> Ve
                 })
         })
         .unwrap_or_default()
+}
+
+/// Reads `[delegation] targets`. `None` means "no filter", so only an absent
+/// key yields it; a value of the wrong type becomes an empty list.
+fn config_delegation_targets(config: &toml::Table) -> Option<Vec<String>> {
+    let Some(delegation) = config.get("delegation")?.as_table() else {
+        return Some(Vec::new());
+    };
+    let targets = delegation.get("targets")?;
+    Some(
+        targets
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+    )
 }
 
 /// Reads a boolean field from one of the supported executable-config tables.
@@ -1988,6 +2148,7 @@ mod tests {
             research: None,
             verification: None,
             work_driver,
+            selection: None,
             skills: crate::ir_v2::Skills::default(),
             binary: crate::ir_v2::Binary {
                 name: "test-worker".to_owned(),

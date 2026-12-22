@@ -172,11 +172,15 @@ private class DodAlertObservation(
                     findings = DodAlertTracker()
                     previousDrops = null
                     notifications.cancel(scope, DodNotificationKind.High)
+                    notifications.cancel(scope, DodNotificationKind.Medium)
                     notifications.cancel(scope, DodNotificationKind.Coverage)
                     DodAlertUpdate(emptySet())
                 }
                 val snapshot = result.value.snapshot
-                if (result.value.feedSupported) postFindings(update, snapshot, replay?.after)
+                if (result.value.feedSupported) {
+                    postFindings(update, snapshot, replay?.after)
+                    postMedium(dodMediumFindings(snapshot.feed, replay, findings.cursor), replay?.after)
+                }
                 val audit = dodDefenseAuditView(
                     snapshot.defenseAuditState, snapshot.defenseAudit, snapshot.asOfUnix,
                     android.os.SystemClock.elapsedRealtime() - requestedAt,
@@ -225,6 +229,7 @@ private class DodAlertObservation(
             }
             DodReadResult.Unavailable -> {
                 notifications.cancel(scope, DodNotificationKind.High)
+                notifications.cancel(scope, DodNotificationKind.Medium)
                 notifications.cancel(scope, DodNotificationKind.Dispatch)
                 notifications.cancel(scope, DodNotificationKind.Enforcement)
                 updateInbox(null, authoritative = false)
@@ -262,6 +267,17 @@ private class DodAlertObservation(
                 }
             }
         }
+    }
+
+    /** Runs after the priority alerts of the same page. The policy check in post
+     * keeps it off until the user turns it on for this node. */
+    private fun postMedium(rows: List<MobileDodFinding>, after: MobileDodCursor?) {
+        val newest = rows.lastOrNull() ?: return
+        val cursor = MobileDodCursor(newest.instance ?: return, newest.sequence ?: return)
+        if (!current()) return
+        notifications.post(scope, DodNotificationKind.Medium,
+            DodAlertDestination.Finding(cursor, newest.recordDigest, after),
+            key = dodDeliveryKey("medium"), additional = rows.size - 1, grouped = rows.size)
     }
 
     private fun updateInbox(
@@ -397,9 +413,12 @@ internal enum class DodNotificationKind(
     val importance: Int,
     val title: Int,
     val message: Int,
+    val onByDefault: Boolean = true,
 ) {
     High(1101, "dod_high", R.string.dod_alert_high_channel, NotificationManager.IMPORTANCE_HIGH,
         R.string.dod_alert_high_title, R.string.dod_alert_high_message),
+    Medium(1107, "dod_medium", R.string.dod_medium_channel, NotificationManager.IMPORTANCE_LOW,
+        R.string.dod_medium_title, R.string.dod_medium_message, onByDefault = false),
     Coverage(1102, "dod_coverage", R.string.dod_alert_health_channel, NotificationManager.IMPORTANCE_DEFAULT,
         R.string.dod_alert_health_title, R.string.dod_alert_health_message),
     Question(1103, "dod_questions", R.string.dod_alert_questions_channel, NotificationManager.IMPORTANCE_HIGH,
@@ -415,11 +434,12 @@ internal sealed interface DodNotificationMute {
     data class Channels(val count: Int) : DodNotificationMute
 }
 
-/** Reads Android's delivery settings without creating channels or requesting permission. */
+/** Reads Android's delivery settings without creating channels or requesting permission.
+ * A blocked channel that is off by default hides nothing the user expects. */
 internal fun readDodNotificationMute(context: Context): DodNotificationMute? {
     val manager = context.getSystemService(NotificationManager::class.java) ?: return null
     if (!manager.areNotificationsEnabled()) return DodNotificationMute.App
-    val muted = DodNotificationKind.entries.count { manager.blocks(it) }
+    val muted = DodNotificationKind.entries.count { it.onByDefault && manager.blocks(it) }
     return if (muted > 0) DodNotificationMute.Channels(muted) else null
 }
 
@@ -450,6 +470,7 @@ private class DodNotificationRenderer(private val service: Service, private val 
     private var binding: DodAlertScope? = null
     private var policy: DodAlertPolicy? = null
     private var policyRevision = -1L
+    private var groupedTotal = 0
 
     fun install(scope: DodAlertScope?) {
         val context = service.harwDisplayContext()
@@ -489,6 +510,7 @@ private class DodNotificationRenderer(private val service: Service, private val 
         message: Int = kind.message,
         timeout: Long = 0L,
         additional: Int = 0,
+        grouped: Int = 0,
     ): Boolean {
         // A category disabled in the app or a stale binding is no refusal by Android.
         val session = delivery ?: return false
@@ -505,7 +527,8 @@ private class DodNotificationRenderer(private val service: Service, private val 
                 val context = service.harwDisplayContext()
                 installDodChannel(context, manager, kind)
                 try {
-                    val notification = NotificationCompat.Builder(service, kind.channel)
+                    val total = if (grouped > 0) dodGroupedTotal(groupedTotal, grouped, visible(scope, slot)) else 0
+                    val builder = NotificationCompat.Builder(service, kind.channel)
                         .setSmallIcon(R.drawable.ic_harw_notification)
                         .setContentTitle(context.getString(kind.title))
                         .setContentText(context.getString(message))
@@ -513,11 +536,17 @@ private class DodNotificationRenderer(private val service: Service, private val 
                         .setAutoCancel(true)
                         .setTimeoutAfter(timeout)
                         // Alerting once per slot would also mute a distinct warning that reuses it.
-                        .setSilent(silent)
+                        .setSilent(silent || grouped > 0)
                         .setCategory(NotificationCompat.CATEGORY_STATUS)
                         .setVisibility(NotificationCompat.VISIBILITY_SECRET)
-                        .build()
-                    manager.notify(scope.tag(), slot, notification)
+                    if (grouped > 0) {
+                        val count = context.resources.getQuantityString(R.plurals.dod_medium_count, total, total)
+                        // Its own group keeps Android from stacking it with silent priority updates.
+                        builder.setContentText(count).setNumber(total).setGroup(kind.channel)
+                            .setStyle(NotificationCompat.BigTextStyle().bigText("$count\n${context.getString(message)}"))
+                    }
+                    manager.notify(scope.tag(), slot, builder.build())
+                    if (grouped > 0) groupedTotal = total
                     true
                 } catch (failure: Exception) {
                     dodAlertLinks.withdraw(scope to slot)
@@ -526,6 +555,9 @@ private class DodNotificationRenderer(private val service: Service, private val 
             }
         }
     }
+
+    private fun visible(scope: DodAlertScope, slot: Int) =
+        manager.activeNotifications.any { it.tag == scope.tag() && it.id == slot }
 
     private fun openIntent(scope: DodAlertScope, slot: Int, route: DodRoute): PendingIntent {
         val uri = Uri.parse(dodAlertLinks.issue(scope to slot, route))

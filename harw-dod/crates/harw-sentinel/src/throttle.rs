@@ -83,7 +83,7 @@
 //!
 //! # Fehler
 //! Keine nach außen. Lade- und Schreibfehler werden geloggt (die erste
-//! Schreibstörung als `warn`, Wiederholungen als `debug`) und beim nächsten
+//! Schreibstörung als `warn`, danach höchstens stündlich) und beim nächsten
 //! fälligen Zyklus erneut versucht.
 //!
 //! # Examples
@@ -102,7 +102,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harw_dod_signals::{AuthOutcome, DriftSeverity, EventKind, Hardness, SecurityEvent, Severity};
 use harw_types::ContentDigest;
@@ -110,6 +110,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::health_export;
+use crate::log_gate::{LogGate, LogStep};
 
 /// Vorgabe der Abklingzeit in Sekunden (10 min); `--finding-cooldown-secs`.
 pub const DEFAULT_COOLDOWN_SECS: u64 = 600;
@@ -729,8 +730,8 @@ pub struct FindingThrottle {
     emitted_since_persist: bool,
     // Zeitpunkt des letzten Schreibversuchs.
     last_persist: Option<Timestamp>,
-    // Der letzte Schreibversuch scheiterte (begrenzt die Warnungen).
-    failing: bool,
+    // Begrenzt die Zeilen über gescheiterte Schreibversuche.
+    log: LogGate,
 }
 
 impl FindingThrottle {
@@ -757,7 +758,7 @@ impl FindingThrottle {
             dirty: false,
             emitted_since_persist: false,
             last_persist: None,
-            failing: false,
+            log: LogGate::new(),
         };
         let Some(path) = throttle.state_path.clone() else {
             return throttle;
@@ -888,22 +889,22 @@ impl FindingThrottle {
         match result {
             Ok(()) => {
                 self.dirty = false;
-                if self.failing {
-                    tracing::info!("finding throttle state writable again");
+                if let Some(unlogged) = self.log.recovered() {
+                    tracing::info!(unlogged, "finding throttle state writable again");
                 }
-                self.failing = false;
                 true
             }
             Err(error) => {
-                if self.failing {
+                let step = self.log.hit(Instant::now());
+                if step == LogStep::Quiet {
                     tracing::debug!(error = %error, "finding throttle state still not writable");
                 } else {
                     tracing::warn!(
                         error = %error,
+                        occurrences = step.occurrences(),
                         "finding throttle state not writable; repeats may be reported again after a restart"
                     );
                 }
-                self.failing = true;
                 false
             }
         }

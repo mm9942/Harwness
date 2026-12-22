@@ -1,12 +1,17 @@
 //! Channel acquisition and fencing. Application operations are outside the
 //! manager and are never retained or replayed here.
+//!
+//! A long-lived connection that reached its renewal limit is replaced the same
+//! way: the next acquisition opens and authenticates a candidate while the old
+//! connection stays in service, then the row is swapped. The old connection
+//! drains with its holders. Nothing is moved to or resent on the successor.
 
 use std::collections::HashMap;
 use std::future::Future;
 #[cfg(feature = "onion")]
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -21,6 +26,12 @@ use crate::{
     ConnectCancellation, ConnectFailure, ConnectFailureKind, ConnectOptions, ConnectStage,
     RemoteConnection,
 };
+
+pub(crate) mod renewal;
+mod status;
+
+pub use status::ChannelFamilyStatus;
+use status::{FamilyCounters, counted};
 
 const MAX_WAITERS_PER_CHANNEL: usize = 32;
 const MAX_RECOVERY_ATTEMPTS: usize = 2;
@@ -227,6 +238,20 @@ impl Hash for CarrierFence {
 pub trait ReusableChannel: Send + Sync + 'static {
     fn ended(&self) -> Option<ConnectFailureKind>;
     fn retire(&self);
+
+    /// A freshly authenticated successor should replace this live channel.
+    fn renewal_due(&self) -> bool {
+        false
+    }
+
+    /// The last successor failed; the channel paces the next attempt.
+    fn renewal_failed(&self) {}
+
+    /// A successor took this channel's row. Its running work still finishes.
+    fn supersede(&self) {}
+
+    /// Continue the observed read position of `_previous`, never its requests.
+    fn continue_from(&self, _previous: &Self) {}
 }
 
 impl ReusableChannel for RemoteConnection {
@@ -242,6 +267,24 @@ impl ReusableChannel for RemoteConnection {
 
     fn retire(&self) {
         self.abort_transport();
+    }
+
+    // The inherent methods share these names; the paths below select them.
+    fn renewal_due(&self) -> bool {
+        RemoteConnection::renewal_due(self)
+    }
+
+    fn renewal_failed(&self) {
+        RemoteConnection::renewal_failed(self);
+    }
+
+    fn supersede(&self) {
+        RemoteConnection::supersede(self);
+    }
+
+    fn continue_from(&self, previous: &Self) {
+        // Another host epoch keeps no cursor; its holders attach afresh.
+        let _ = RemoteConnection::continue_from(self, previous);
     }
 }
 
@@ -386,6 +429,11 @@ impl DialSlots {
 struct State<T: ReusableChannel> {
     network: NonZeroU64,
     entries: HashMap<ChannelKey, Entry<T>>,
+    /// Superseded connections that holders may still use. They are outside
+    /// `entries`, but every retirement of their key must still end them.
+    draining: Vec<(ChannelKey, Weak<T>)>,
+    /// Totals per family. A retirement or network change never resets them.
+    families: HashMap<ChannelFamily, FamilyCounters>,
     #[cfg(feature = "onion")]
     network_fence: ConnectCancellation,
     #[cfg(feature = "onion")]
@@ -408,17 +456,58 @@ impl<T: ReusableChannel> Drop for DedicatedChannel<T> {
 }
 
 impl<T: ReusableChannel> State<T> {
+    fn refused(&mut self, family: ChannelFamily, kind: ConnectFailureKind) {
+        self.families.entry(family).or_default().refused(kind);
+    }
+
+    fn retries(&mut self, family: ChannelFamily) -> Arc<AtomicU64> {
+        self.families.entry(family).or_default().retries.clone()
+    }
+
     fn channel_count(&self) -> usize {
-        let count = self.entries.len();
+        let renewing = self
+            .entries
+            .values()
+            .filter(|entry| entry.renewing().is_some())
+            .count();
+        let draining = self
+            .draining
+            .iter()
+            .filter(|(_, connection)| connection.strong_count() > 0)
+            .count();
+        let count = self.entries.len() + renewing + draining;
         #[cfg(feature = "onion")]
         let count = count + self.dedicated;
         count
+    }
+
+    /// Remove every matching row and every matching superseded connection.
+    /// The caller retires them after releasing the manager lock.
+    fn take_matching(&mut self, matches: impl Fn(&ChannelKey) -> bool) -> Vec<Entry<T>> {
+        let mut taken: Vec<_> = self
+            .entries
+            .extract_if(|key, _| matches(key))
+            .map(|(_, entry)| entry)
+            .collect();
+        self.draining.retain(|(key, connection)| {
+            if !matches(key) {
+                return true;
+            }
+            taken.extend(
+                connection
+                    .upgrade()
+                    .map(|connection| Entry::Ready(connection, None)),
+            );
+            false
+        });
+        taken
     }
 }
 
 enum Entry<T: ReusableChannel> {
     Connecting(Arc<Flight<T>>),
-    Ready(Arc<T>),
+    /// A usable connection and the running negotiation of its successor.
+    Ready(Arc<T>, Option<Arc<Flight<T>>>),
     Terminal(ConnectStage, ConnectFailureKind),
 }
 
@@ -516,6 +605,8 @@ impl<T: ReusableChannel> ChannelManager<T> {
             state: Mutex::new(State {
                 network: generation,
                 entries: HashMap::new(),
+                draining: Vec::new(),
+                families: HashMap::new(),
                 #[cfg(feature = "onion")]
                 network_fence: ConnectCancellation::new(),
                 #[cfg(feature = "onion")]
@@ -565,9 +656,9 @@ impl<T: ReusableChannel> ChannelManager<T> {
                 std::mem::replace(&mut state.network_fence, ConnectCancellation::new()).cancel();
                 std::mem::take(&mut state.optional_route).0.cancel();
             }
-            std::mem::take(&mut state.entries)
+            state.take_matching(|_| true)
         };
-        for entry in entries.into_values() {
+        for entry in entries {
             entry.retire();
         }
         Ok(())
@@ -585,11 +676,7 @@ impl<T: ReusableChannel> ChannelManager<T> {
         let entries = {
             let mut state = self.0.lock();
             std::mem::take(&mut state.optional_route).0.cancel();
-            state
-                .entries
-                .extract_if(|key, _| key.optional_route.is_some())
-                .map(|(_, entry)| entry)
-                .collect::<Vec<_>>()
+            state.take_matching(|key| key.optional_route.is_some())
         };
         for entry in entries {
             entry.retire();
@@ -608,8 +695,8 @@ impl<T: ReusableChannel> ChannelManager<T> {
     /// Retire the exact configured authorization scope. A new enrollment
     /// acquires under its new profile revision and independently checked pin.
     pub fn retire(&self, key: &ChannelKey) {
-        let entry = self.0.lock().entries.remove(key);
-        if let Some(entry) = entry {
+        let entries = self.0.lock().take_matching(|current| current == key);
+        for entry in entries {
             entry.retire();
         }
     }
@@ -621,15 +708,7 @@ impl<T: ReusableChannel> ChannelManager<T> {
         let entries = {
             let mut state = self.0.lock();
             carrier.0.cancel();
-            let keys: Vec<_> = state
-                .entries
-                .keys()
-                .filter(|key| key.carrier.as_ref() == Some(carrier))
-                .cloned()
-                .collect();
-            keys.into_iter()
-                .filter_map(|key| state.entries.remove(&key))
-                .collect::<Vec<_>>()
+            state.take_matching(|key| key.carrier.as_ref() == Some(carrier))
         };
         for entry in entries {
             entry.retire();
@@ -685,6 +764,9 @@ impl<T: ReusableChannel> ChannelManager<T> {
 
     /// Reuse a ready channel or start one bounded single-flight negotiation.
     /// `dial` establishes this exact route. It sends no application effects.
+    /// A channel that is due for renewal is replaced through the same `dial`;
+    /// Session callers briefly wait for the successor, all others get the
+    /// current channel and find the successor on a later acquisition.
     pub async fn acquire<F, Fut>(
         &self,
         key: ChannelKey,
@@ -732,7 +814,8 @@ impl<T: ReusableChannel> ChannelManager<T> {
         if deadline <= Instant::now() {
             return Err(failure(ConnectFailureKind::Timeout));
         }
-        let (waiter, launch, previous) = {
+        let class = key.dial_class();
+        let plan = {
             let mut state = self.0.lock();
             // A visit cancels before removing its cached key. Recheck under
             // this lock so that removal cannot race a late insertion.
@@ -745,78 +828,144 @@ impl<T: ReusableChannel> ChannelManager<T> {
             if deadline <= Instant::now() {
                 return Err(failure(ConnectFailureKind::Timeout));
             }
-            match state.entries.get(&key) {
-                Some(Entry::Ready(connection)) => match connection.ended() {
-                    None => return Ok(connection.clone()),
-                    Some(kind) if terminal(kind) => {
-                        state
-                            .entries
-                            .insert(key, Entry::Terminal(ConnectStage::Upgrade, kind));
-                        return Err(ConnectFailure::new(ConnectStage::Upgrade, kind));
-                    }
-                    Some(_) => {}
-                },
+            let ready = match state.entries.get(&key) {
+                Some(Entry::Ready(connection, _)) => Some((connection.clone(), connection.ended())),
                 Some(Entry::Terminal(stage, kind)) => {
                     return Err(ConnectFailure::new(*stage, *kind));
                 }
-                _ => {}
-            }
-            let existing = match state.entries.get(&key) {
-                Some(Entry::Connecting(flight)) if !flight.cancel.is_cancelled() => {
-                    flight.join()?
-                }
                 _ => None,
             };
-            if let Some(waiter) = existing {
-                (waiter, false, None)
-            } else {
-                if !self.0.can_admit(&state, key.dial_class()) && !state.entries.contains_key(&key)
-                {
-                    return Err(failure(ConnectFailureKind::Unavailable));
-                }
-                let waiter = Flight::new_waiter();
-                let previous = state
+            if let Some((_, Some(kind))) = &ready
+                && terminal(*kind)
+            {
+                let kind = *kind;
+                let row = state
                     .entries
-                    .insert(key.clone(), Entry::Connecting(waiter.0.clone()));
-                (waiter, true, previous)
+                    .insert(key, Entry::Terminal(ConnectStage::Upgrade, kind));
+                drop(state);
+                if let Some(row) = row {
+                    row.retire();
+                }
+                return Err(ConnectFailure::new(ConnectStage::Upgrade, kind));
+            }
+            // A successor under negotiation also serves the callers of a
+            // connection that ended meanwhile.
+            let running = state.entries.get(&key).and_then(Entry::running);
+            if let Some((connection, None)) = ready {
+                match running {
+                    // A Session caller holds its connection for long, so it
+                    // waits for the successor. Others take the current one.
+                    Some(flight) if class == DialClass::Session => match flight.join() {
+                        Ok(Some(waiter)) => Plan::Renew(waiter, connection, false),
+                        Ok(None) | Err(_) => return Ok(connection),
+                    },
+                    None if connection.renewal_due() => {
+                        // The candidate is one more channel until the old one
+                        // has drained.
+                        if !self.0.can_admit(&state, class) {
+                            connection.renewal_failed();
+                            return Ok(connection);
+                        }
+                        let waiter = Flight::new_waiter();
+                        if let Some(Entry::Ready(_, renewal)) = state.entries.get_mut(&key) {
+                            *renewal = Some(waiter.0.clone());
+                        }
+                        Plan::Renew(waiter, connection, true)
+                    }
+                    _ => return Ok(connection),
+                }
+            } else {
+                let existing = match running {
+                    Some(flight) => flight.join()?,
+                    None => None,
+                };
+                if let Some(waiter) = existing {
+                    Plan::Connect(waiter, None, false)
+                } else {
+                    if !self.0.can_admit(&state, class) && !state.entries.contains_key(&key) {
+                        state.refused(key.family, ConnectFailureKind::Unavailable);
+                        return Err(failure(ConnectFailureKind::Unavailable));
+                    }
+                    let waiter = Flight::new_waiter();
+                    let previous = state
+                        .entries
+                        .insert(key.clone(), Entry::Connecting(waiter.0.clone()));
+                    Plan::Connect(waiter, previous, true)
+                }
             }
         };
-        if let Some(previous) = previous {
-            previous.retire();
-        }
-        if launch {
-            let dial = dial
-                .take()
-                .ok_or_else(|| failure(ConnectFailureKind::Cancelled))?;
-            let manager = Arc::downgrade(&self.0);
-            let slots = self.0.slots.clone();
-            let flight = waiter.0.clone();
-            let jitter = self.0.jitter.fetch_add(1, Ordering::Relaxed) % 191;
-            let key = key.clone();
-            tokio::spawn(async move {
-                let attempt = recover(
-                    slots,
-                    key.dial_class(),
-                    &flight.cancel,
-                    deadline,
-                    jitter,
-                    dial,
-                );
-                let result = tokio::select! {
-                    biased;
-                    () = flight.cancel.cancelled() => Err(failure(ConnectFailureKind::Cancelled)),
-                    () = tokio::time::sleep_until(deadline) => Err(failure(ConnectFailureKind::Timeout)),
-                    result = attempt => result,
+        let value = match plan {
+            Plan::Connect(waiter, previous, launch) => {
+                if let Some(previous) = previous {
+                    previous.retire();
+                }
+                if launch {
+                    let dial = dial
+                        .take()
+                        .ok_or_else(|| failure(ConnectFailureKind::Cancelled))?;
+                    let dial = counted(dial, self.0.lock().retries(key.family));
+                    let manager = Arc::downgrade(&self.0);
+                    let slots = self.0.slots.clone();
+                    let flight = waiter.0.clone();
+                    let jitter = self.0.jitter.fetch_add(1, Ordering::Relaxed) % 191;
+                    let key = key.clone();
+                    tokio::spawn(async move {
+                        let cancel = &flight.cancel;
+                        let result = negotiate(slots, class, cancel, deadline, jitter, dial).await;
+                        complete(manager, key, flight, result);
+                    });
+                }
+                waiter.result(deadline, cancellation).await?
+            }
+            Plan::Renew(waiter, current, launch) => {
+                let mut waiter = Some(waiter);
+                if launch && let Some(owner) = waiter.take() {
+                    let dial = dial
+                        .take()
+                        .ok_or_else(|| failure(ConnectFailureKind::Cancelled))?;
+                    if class == DialClass::Session {
+                        waiter = owner.0.join().ok().flatten();
+                    }
+                    let dial = counted(dial, self.0.lock().retries(key.family));
+                    let manager = Arc::downgrade(&self.0);
+                    let slots = self.0.slots.clone();
+                    let jitter = self.0.jitter.fetch_add(1, Ordering::Relaxed) % 191;
+                    let key = key.clone();
+                    let old = Arc::downgrade(&current);
+                    // The task owns a waiter: nobody else has to stay for the
+                    // candidate. It never outlives the deadline of this dial.
+                    tokio::spawn(async move {
+                        let cancel = &owner.0.cancel;
+                        let result = negotiate(slots, class, cancel, deadline, jitter, dial).await;
+                        complete_renewal(manager, key, &owner.0, old, result);
+                    });
+                }
+                let Some(waiter) = waiter else {
+                    return Ok(current);
                 };
-                complete(manager, key, flight, result);
-            });
-        }
-        let value = waiter.result(deadline, cancellation).await?;
+                // `current` stays leased, so idle expiry cannot end the row
+                // and with it the negotiation this caller waits for.
+                let now = Instant::now();
+                let patience = now + deadline.saturating_duration_since(now) / 2;
+                match waiter.result(patience, cancellation).await {
+                    Ok(value) => value,
+                    Err(error) => match self.live(&key, cancellation)? {
+                        Some(connection) => return Ok(connection),
+                        // The old connection ended meanwhile, so only the
+                        // candidate is left to wait for.
+                        None if error.kind() == ConnectFailureKind::Timeout => {
+                            waiter.result(deadline, cancellation).await?
+                        }
+                        None => return Err(error),
+                    },
+                }
+            }
+        };
         let state = self.0.lock();
         if cancellation.is_cancelled()
             || state.network != key.network_generation
             || key.retired()
-            || !matches!(state.entries.get(&key), Some(Entry::Ready(current)) if Arc::ptr_eq(current, &value))
+            || !matches!(state.entries.get(&key), Some(Entry::Ready(current, _)) if Arc::ptr_eq(current, &value))
         {
             return Err(failure(ConnectFailureKind::Cancelled));
         }
@@ -825,6 +974,33 @@ impl<T: ReusableChannel> ChannelManager<T> {
         }
         Ok(value)
     }
+
+    /// The live connection of an exact, still admitted key.
+    fn live(
+        &self,
+        key: &ChannelKey,
+        cancellation: &ConnectCancellation,
+    ) -> Result<Option<Arc<T>>, ConnectFailure> {
+        let state = self.0.lock();
+        if cancellation.is_cancelled() || key.network_generation != state.network || key.retired() {
+            return Err(failure(ConnectFailureKind::Cancelled));
+        }
+        Ok(match state.entries.get(key) {
+            Some(Entry::Ready(connection, _)) if connection.ended().is_none() => {
+                Some(connection.clone())
+            }
+            _ => None,
+        })
+    }
+}
+
+/// What one acquisition does after releasing the manager lock. The flag marks
+/// the caller whose dial starts the negotiation.
+enum Plan<T: ReusableChannel> {
+    /// Wait for a missing connection; the replaced row is retired first.
+    Connect(Waiter<T>, Option<Entry<T>>, bool),
+    /// Replace the given live connection.
+    Renew(Waiter<T>, Arc<T>, bool),
 }
 
 impl<T: ReusableChannel> Manager<T> {
@@ -863,7 +1039,7 @@ impl<T: ReusableChannel> Drop for Manager<T> {
             .state
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for entry in std::mem::take(&mut state.entries).into_values() {
+        for entry in state.take_matching(|_| true) {
             entry.retire();
         }
     }
@@ -872,10 +1048,53 @@ impl<T: ReusableChannel> Drop for Manager<T> {
 impl<T: ReusableChannel> Entry<T> {
     fn retire(self) {
         match self {
-            Self::Ready(connection) => connection.retire(),
+            Self::Ready(connection, renewal) => {
+                if let Some(flight) = renewal {
+                    flight.cancel.cancel();
+                }
+                connection.retire();
+            }
             Self::Connecting(flight) => flight.cancel.cancel(),
             Self::Terminal(..) => {}
         }
+    }
+
+    /// The running renewal of a ready connection.
+    fn renewing(&self) -> Option<Arc<Flight<T>>> {
+        match self {
+            Self::Ready(_, Some(flight)) if !flight.cancel.is_cancelled() => Some(flight.clone()),
+            _ => None,
+        }
+    }
+
+    /// The running negotiation of this row, first connection or renewal.
+    fn running(&self) -> Option<Arc<Flight<T>>> {
+        match self {
+            Self::Connecting(flight) if !flight.cancel.is_cancelled() => Some(flight.clone()),
+            _ => self.renewing(),
+        }
+    }
+}
+
+/// Run one bounded negotiation until its deadline or cancellation.
+async fn negotiate<T, F, Fut>(
+    slots: DialSlots,
+    class: DialClass,
+    cancellation: &ConnectCancellation,
+    deadline: Instant,
+    jitter: usize,
+    dial: F,
+) -> Result<T, ConnectFailure>
+where
+    F: Fn(ConnectCancellation) -> Fut,
+    Fut: Future<Output = Result<T, ConnectFailure>>,
+{
+    let attempt = recover(slots, class, cancellation, deadline, jitter, dial);
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Err(failure(ConnectFailureKind::Cancelled)),
+        () = tokio::time::sleep_until(deadline) => Err(failure(ConnectFailureKind::Timeout)),
+        result = attempt => result,
     }
 }
 
@@ -928,11 +1147,14 @@ fn complete<T: ReusableChannel>(
             && flight.waiters.load(Ordering::Acquire) > 0
             && matches!(state.entries.get(&key), Some(Entry::Connecting(current)) if Arc::ptr_eq(current, &flight));
         if current {
+            if let Err(error) = &outcome {
+                state.refused(key.family, error.kind());
+            }
             match &outcome {
                 Ok(connection) => {
                     state
                         .entries
-                        .insert(key.clone(), Entry::Ready(connection.clone()));
+                        .insert(key.clone(), Entry::Ready(connection.clone(), None));
                     let idle = owner.limits.idle;
                     tokio::spawn(expire_idle(manager, key, Arc::downgrade(connection), idle));
                 }
@@ -962,6 +1184,75 @@ fn complete<T: ReusableChannel>(
         .send_replace(Some(Err(Arc::new(failure(ConnectFailureKind::Cancelled)))));
 }
 
+/// Put an authenticated candidate in the place of `old`, or keep `old` in
+/// service when the candidate failed. A failed negotiation is no evidence
+/// against the live bearer, whatever its kind: it never marks the row as
+/// terminal. The hard limit of `old` bounds how long it can stay.
+fn complete_renewal<T: ReusableChannel>(
+    manager: Weak<Manager<T>>,
+    key: ChannelKey,
+    flight: &Arc<Flight<T>>,
+    old: Weak<T>,
+    result: Result<T, ConnectFailure>,
+) {
+    let candidate = result.and_then(|connection| match connection.ended() {
+        None => Ok(Arc::new(connection)),
+        Some(kind) => Err(ConnectFailure::new(ConnectStage::Upgrade, kind)),
+    });
+    let mut unused = candidate.as_ref().ok().cloned();
+    let mut outcome = Err(Arc::new(failure(ConnectFailureKind::Cancelled)));
+    // This reference and the replaced row outlive the lock below, so no
+    // connection is dropped while it is held.
+    let previous = old.upgrade();
+    let mut row = None;
+    if let (Some(owner), Some(previous)) = (manager.upgrade(), previous.as_ref()) {
+        let mut state = owner.lock();
+        let current = state.network == key.network_generation
+            && !key.retired()
+            && !flight.cancel.is_cancelled()
+            && matches!(state.entries.get(&key), Some(Entry::Ready(connection, Some(running)))
+                if Arc::ptr_eq(connection, previous) && Arc::ptr_eq(running, flight));
+        if current {
+            match (previous.ended().filter(|kind| terminal(*kind)), candidate) {
+                (Some(kind), _) => {
+                    row = state
+                        .entries
+                        .insert(key, Entry::Terminal(ConnectStage::Upgrade, kind));
+                    outcome = Err(Arc::new(ConnectFailure::new(ConnectStage::Upgrade, kind)));
+                }
+                (None, Ok(candidate)) => {
+                    unused = None;
+                    candidate.continue_from(previous);
+                    row = state
+                        .entries
+                        .insert(key.clone(), Entry::Ready(candidate.clone(), None));
+                    state
+                        .draining
+                        .retain(|(_, connection)| connection.strong_count() > 0);
+                    state.draining.push((key.clone(), old));
+                    previous.supersede();
+                    let idle = owner.limits.idle;
+                    tokio::spawn(expire_idle(manager, key, Arc::downgrade(&candidate), idle));
+                    outcome = Ok(candidate);
+                }
+                (None, Err(error)) => {
+                    if let Some(Entry::Ready(_, renewal)) = state.entries.get_mut(&key) {
+                        *renewal = None;
+                    }
+                    previous.renewal_failed();
+                    state.refused(key.family, error.kind());
+                    outcome = Err(Arc::new(error));
+                }
+            }
+        }
+    }
+    drop(row);
+    if let Some(candidate) = unused {
+        candidate.retire();
+    }
+    flight.outcome.send_replace(Some(outcome));
+}
+
 async fn expire_idle<T: ReusableChannel>(
     manager: Weak<Manager<T>>,
     key: ChannelKey,
@@ -975,19 +1266,29 @@ async fn expire_idle<T: ReusableChannel>(
             return;
         };
         let mut state = manager.lock();
-        let Some(Entry::Ready(connection)) = state.entries.get(&key) else {
+        let Some(entry) = state.entries.get(&key) else {
+            return;
+        };
+        let Entry::Ready(connection, _) = entry else {
             return;
         };
         if !Weak::ptr_eq(&Arc::downgrade(connection), &channel) {
             return;
         }
         if let Some(kind) = connection.ended() {
-            if terminal(kind) {
+            let row = if terminal(kind) {
                 state
                     .entries
-                    .insert(key, Entry::Terminal(ConnectStage::Upgrade, kind));
+                    .insert(key, Entry::Terminal(ConnectStage::Upgrade, kind))
+            } else if entry.renewing().is_some() {
+                // The candidate can still take this row.
+                continue;
             } else {
-                state.entries.remove(&key);
+                state.entries.remove(&key)
+            };
+            drop(state);
+            if let Some(row) = row {
+                row.retire();
             }
             return;
         }
@@ -1030,7 +1331,30 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
     #[derive(Debug, Default)]
-    struct TestConnection(AtomicBool);
+    struct TestConnection(AtomicBool, RenewalFlags);
+
+    #[derive(Debug, Default)]
+    struct RenewalFlags {
+        due: AtomicBool,
+        superseded: AtomicBool,
+        failed: AtomicUsize,
+    }
+
+    impl TestConnection {
+        fn due() -> Self {
+            let connection = Self::default();
+            connection.1.due.store(true, Ordering::Release);
+            connection
+        }
+
+        fn superseded(&self) -> bool {
+            self.1.superseded.load(Ordering::Acquire)
+        }
+
+        fn failed(&self) -> usize {
+            self.1.failed.load(Ordering::Acquire)
+        }
+    }
 
     impl ReusableChannel for TestConnection {
         fn ended(&self) -> Option<ConnectFailureKind> {
@@ -1041,6 +1365,27 @@ mod tests {
 
         fn retire(&self) {
             self.0.store(true, Ordering::Release);
+        }
+
+        fn renewal_due(&self) -> bool {
+            self.1.due.load(Ordering::Acquire)
+        }
+
+        fn renewal_failed(&self) {
+            // The real connection hides `due` while its retry pause runs.
+            self.1.due.store(false, Ordering::Release);
+            self.1.failed.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn supersede(&self) {
+            self.1.superseded.store(true, Ordering::Release);
+        }
+    }
+
+    /// Let spawned negotiations that need no timer run to their end.
+    async fn settle() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
         }
     }
 
@@ -1651,6 +1996,375 @@ mod tests {
             )
             .await?;
         assert!(!Arc::ptr_eq(&held, &next));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn due_auxiliary_channel_is_replaced_for_the_next_caller() -> TestResult {
+        let manager = ChannelManager::<TestConnection>::default();
+        let files = key(ClientChannel::Files, manager.network_generation())?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let cancel = ConnectCancellation::new();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let old = manager
+            .acquire(files.clone(), deadline, &cancel, |_| {
+                std::future::ready(Ok(TestConnection::due()))
+            })
+            .await?;
+        let current = manager
+            .acquire(files.clone(), deadline, &cancel, {
+                let dials = dials.clone();
+                move |_| {
+                    dials.fetch_add(1, Ordering::AcqRel);
+                    std::future::ready(Ok(TestConnection::default()))
+                }
+            })
+            .await?;
+        assert!(Arc::ptr_eq(&old, &current));
+        settle().await;
+        let next = manager
+            .acquire(files, deadline, &cancel, |_| async {
+                panic!("the negotiated successor must be reused")
+            })
+            .await?;
+        assert!(!Arc::ptr_eq(&old, &next));
+        assert_eq!(dials.load(Ordering::Acquire), 1);
+        assert!(old.superseded());
+        assert!(old.ended().is_none());
+        assert!(next.ended().is_none());
+        assert!(!next.superseded());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_session_callers_wait_for_one_successor() -> TestResult {
+        let manager = ChannelManager::<TestConnection>::default();
+        let chat = key(ClientChannel::Session, manager.network_generation())?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let cancel = ConnectCancellation::new();
+        let old = manager
+            .acquire(chat.clone(), deadline, &cancel, |_| {
+                std::future::ready(Ok(TestConnection::due()))
+            })
+            .await?;
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dial = {
+            let dials = dials.clone();
+            move |_| {
+                dials.fetch_add(1, Ordering::AcqRel);
+                async {
+                    settle().await;
+                    Ok(TestConnection::default())
+                }
+            }
+        };
+        let (first, second) = tokio::join!(
+            manager.acquire(chat.clone(), deadline, &cancel, dial.clone()),
+            manager.acquire(chat, deadline, &cancel, dial),
+        );
+        let (first, second) = (first?, second?);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&old, &first));
+        assert_eq!(dials.load(Ordering::Acquire), 1);
+        assert!(old.superseded());
+        assert!(old.ended().is_none());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_successor_keeps_the_live_connection_and_its_row() -> TestResult {
+        for channel in [ClientChannel::Files, ClientChannel::Session] {
+            for kind in [
+                ConnectFailureKind::Unavailable,
+                ConnectFailureKind::PinMismatch,
+                ConnectFailureKind::AuthorityRevoked,
+            ] {
+                let manager = ChannelManager::<TestConnection>::default();
+                let scope = key(channel, manager.network_generation())?;
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let cancel = ConnectCancellation::new();
+                let old = manager
+                    .acquire(scope.clone(), deadline, &cancel, |_| {
+                        std::future::ready(Ok(TestConnection::due()))
+                    })
+                    .await?;
+                let current = manager
+                    .acquire(scope.clone(), deadline, &cancel, move |_| {
+                        std::future::ready(Err(ConnectFailure::new(ConnectStage::Trust, kind)))
+                    })
+                    .await?;
+                assert!(Arc::ptr_eq(&old, &current));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert_eq!(old.failed(), 1);
+                assert!(!old.superseded());
+                assert!(old.ended().is_none());
+                let again = manager
+                    .acquire(scope, deadline, &cancel, |_| async {
+                        panic!("a paused renewal must not dial")
+                    })
+                    .await?;
+                assert!(Arc::ptr_eq(&old, &again));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_retirement_ends_draining_connections_and_running_renewals() -> TestResult {
+        let retirements = if cfg!(feature = "onion") { 3 } else { 2 };
+        for retirement in 0..retirements {
+            let manager = ChannelManager::<TestConnection>::default();
+            let network = manager.network_generation();
+            let files = key(ClientChannel::Files, network)?;
+            #[cfg(feature = "onion")]
+            let carrier = CarrierFence::default();
+            #[cfg(feature = "onion")]
+            let files = files.for_carrier(carrier.clone());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let cancel = ConnectCancellation::new();
+            let due = |_| std::future::ready(Ok(TestConnection::due()));
+            let draining = manager
+                .acquire(files.clone(), deadline, &cancel, due)
+                .await?;
+            manager
+                .acquire(files.clone(), deadline, &cancel, due)
+                .await?;
+            settle().await;
+            assert!(draining.superseded());
+
+            let negotiation = Arc::new(Mutex::new(None));
+            let current = manager
+                .acquire(files.clone(), deadline, &cancel, {
+                    let negotiation = negotiation.clone();
+                    move |attempt: ConnectCancellation| {
+                        if let Ok(mut slot) = negotiation.lock() {
+                            *slot = Some(attempt);
+                        }
+                        std::future::pending::<Result<TestConnection, ConnectFailure>>()
+                    }
+                })
+                .await?;
+            settle().await;
+            let attempt = negotiation
+                .lock()
+                .map_err(|_| "negotiation fixture")?
+                .take()
+                .ok_or("the renewal did not dial")?;
+            assert!(!attempt.is_cancelled());
+            assert!(draining.ended().is_none());
+
+            match retirement {
+                0 => manager.retire(&files),
+                1 => manager.advance_network(
+                    network
+                        .checked_add(1)
+                        .ok_or("network generation overflow")?,
+                )?,
+                #[cfg(feature = "onion")]
+                _ => manager.retire_carrier(&carrier),
+                #[cfg(not(feature = "onion"))]
+                _ => {}
+            }
+            assert!(draining.ended().is_some());
+            assert!(current.ended().is_some());
+            assert!(attempt.is_cancelled());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_manager_keeps_the_due_connection_without_a_dial() -> TestResult {
+        let manager = ChannelManager::<TestConnection>::new(
+            NonZeroU64::MIN,
+            ChannelLimits {
+                channels: 1,
+                parallel_dials: 1,
+                ..ChannelLimits::default()
+            },
+        )?;
+        let chat = key(ClientChannel::Session, manager.network_generation())?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let cancel = ConnectCancellation::new();
+        let old = manager
+            .acquire(chat.clone(), deadline, &cancel, |_| {
+                std::future::ready(Ok(TestConnection::due()))
+            })
+            .await?;
+        let current = manager
+            .acquire(chat, deadline, &cancel, |_| async {
+                panic!("a candidate must count against the channel limit")
+            })
+            .await?;
+        assert!(Arc::ptr_eq(&old, &current));
+        assert_eq!(old.failed(), 1);
+        Ok(())
+    }
+
+    /// Read the one row this manager has for `channel`.
+    fn row(
+        manager: &ChannelManager<TestConnection>,
+        channel: ClientChannel,
+    ) -> Result<ChannelFamilyStatus, &'static str> {
+        manager
+            .status()
+            .into_iter()
+            .find(|row| row.family == ChannelFamily::Client(channel))
+            .ok_or("missing family row")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_repeated_dial_is_a_retry_and_not_a_refusal() -> TestResult {
+        let manager = ChannelManager::<TestConnection>::default();
+        assert!(manager.status().is_empty());
+        let network = manager.network_generation();
+        let files = key(ClientChannel::Files, network)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let cancel = ConnectCancellation::new();
+        let dials = AtomicUsize::new(0);
+        let connection = manager
+            .acquire(files, deadline, &cancel, move |_| {
+                std::future::ready(if dials.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Err(failure(ConnectFailureKind::Unavailable))
+                } else {
+                    Ok(TestConnection::default())
+                })
+            })
+            .await?;
+        assert!(connection.ended().is_none());
+        let mut expected = ChannelFamilyStatus {
+            family: ChannelFamily::Client(ClientChannel::Files),
+            open: 1,
+            pending: 0,
+            retries: 1,
+            refusals: Vec::new(),
+        };
+        assert_eq!(manager.status(), std::slice::from_ref(&expected));
+
+        // The totals outlive the connections of the old network.
+        manager.advance_network(network.checked_add(1).ok_or("network fixture")?)?;
+        expected.open = 0;
+        assert_eq!(manager.status(), [expected]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_terminal_failure_and_a_full_manager_count_by_class() -> TestResult {
+        let manager = ChannelManager::<TestConnection>::new(
+            NonZeroU64::MIN,
+            ChannelLimits {
+                channels: 1,
+                parallel_dials: 1,
+                ..ChannelLimits::default()
+            },
+        )?;
+        let network = manager.network_generation();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let cancel = ConnectCancellation::new();
+        let denied = manager
+            .acquire(
+                key(ClientChannel::Files, network)?,
+                deadline,
+                &cancel,
+                |_| std::future::ready(Err(failure(ConnectFailureKind::PinMismatch))),
+            )
+            .await;
+        assert!(denied.is_err());
+        let files = row(&manager, ClientChannel::Files)?;
+        assert_eq!((files.open, files.pending, files.retries), (0, 0, 0));
+        assert_eq!(files.refusals, [(ConnectFailureKind::PinMismatch, 1)]);
+
+        let full = manager
+            .acquire(
+                key(ClientChannel::Dod, network)?,
+                deadline,
+                &cancel,
+                |_| async { panic!("a full manager must not dial") },
+            )
+            .await;
+        assert!(full.is_err());
+        let dod = row(&manager, ClientChannel::Dod)?;
+        assert_eq!(dod.open, 0);
+        assert_eq!(dod.refusals, [(ConnectFailureKind::Unavailable, 1)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_negotiations_are_no_refusals_and_draining_stays_open() -> TestResult {
+        let manager = ChannelManager::<TestConnection>::default();
+        let files = key(ClientChannel::Files, manager.network_generation())?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let cancel = ConnectCancellation::new();
+        let acquiring = manager.acquire(files.clone(), deadline, &cancel, |_| {
+            std::future::pending::<Result<TestConnection, ConnectFailure>>()
+        });
+        let (result, pending) = tokio::join!(acquiring, async {
+            settle().await;
+            let pending = row(&manager, ClientChannel::Files).map(|row| row.pending);
+            manager.retire(&files);
+            pending
+        });
+        assert!(result.is_err());
+        assert_eq!(pending?, 1);
+        settle().await;
+        let after = row(&manager, ClientChannel::Files)?;
+        assert_eq!((after.open, after.pending), (0, 0));
+        assert!(after.refusals.is_empty());
+
+        let old = manager
+            .acquire(files.clone(), deadline, &cancel, |_| {
+                std::future::ready(Ok(TestConnection::due()))
+            })
+            .await?;
+        manager
+            .acquire(files, deadline, &cancel, |_| {
+                std::future::ready(Ok(TestConnection::default()))
+            })
+            .await?;
+        settle().await;
+        assert!(old.superseded());
+        assert_eq!(row(&manager, ClientChannel::Files)?.open, 2);
+        drop(old);
+        assert_eq!(row(&manager, ClientChannel::Files)?.open, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn successor_serves_callers_after_the_old_connection_ended() -> TestResult {
+        let manager = ChannelManager::<TestConnection>::default();
+        let files = key(ClientChannel::Files, manager.network_generation())?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let cancel = ConnectCancellation::new();
+        let old = manager
+            .acquire(files.clone(), deadline, &cancel, |_| {
+                std::future::ready(Ok(TestConnection::due()))
+            })
+            .await?;
+        let ready = Arc::new(Notify::new());
+        manager
+            .acquire(files.clone(), deadline, &cancel, {
+                let ready = ready.clone();
+                move |_| {
+                    let ready = ready.clone();
+                    async move {
+                        ready.notified().await;
+                        Ok(TestConnection::default())
+                    }
+                }
+            })
+            .await?;
+        old.retire();
+        let (next, ()) = tokio::join!(
+            manager.acquire(files, deadline, &cancel, |_| async {
+                panic!("the running renewal must be joined")
+            }),
+            async {
+                settle().await;
+                ready.notify_one();
+            },
+        );
+        let next = next?;
+        assert!(!Arc::ptr_eq(&old, &next));
+        assert!(next.ended().is_none());
         Ok(())
     }
 

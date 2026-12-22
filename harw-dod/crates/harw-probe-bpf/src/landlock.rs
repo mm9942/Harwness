@@ -34,8 +34,8 @@
 //! die der Lade-, Anheft- und Lesepfad nach der Durchsetzung noch braucht
 //! (`main::KERNEL_INTERFACE_ROOTS`, gefiltert auf vorhandene Verzeichnisse
 //! von `main::fs_scope_roots`): `/proc/self`, `/sys/kernel/btf`,
-//! `/sys/kernel/tracing`, `/sys/kernel/debug/tracing`,
-//! `/sys/devices/system/cpu`. Das eBPF-Objektverzeichnis
+//! `/sys/devices/system/cpu`. Ein Trace-Verzeichnis gehört nicht dazu:
+//! BTF-Tracepoints und `fentry` brauchen zum Anheften keines. Das eBPF-Objektverzeichnis
 //! (`--*-program-path`, `$HARW_DOD_BPF_DIR`, `/usr/local/lib/harw-dod/bpf`)
 //! gehört **nicht** dazu: `main::run` liest alle vier Objekte vor dem Aufruf
 //! dieser Funktion vollständig in den Speicher

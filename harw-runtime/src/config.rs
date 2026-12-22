@@ -268,6 +268,8 @@ pub fn load_config_embedded_with_agents(
                 instructions: (!ir.instructions.text.is_empty())
                     .then(|| ir.instructions.text.clone()),
                 delegation_targets: ir.spawn.delegation_targets.clone(),
+                // The least trusted origin until the caller states a better one.
+                origin: harw_registry_defaults::config_agents::AgentOrigin::Run,
             },
         );
     }
@@ -863,6 +865,11 @@ required_env = ["EMBEDDED_TEST_MISSING_VAR"]
             .ok_or(TestError::Missing("agent_irs[root]"))?;
         assert_eq!(ir.specialization, "embedded-cfg");
         assert!(agents.executable_agents.contains_key(&root_id));
+        let meta = agents
+            .agent_definition_meta
+            .get(&root_id)
+            .ok_or(TestError::Missing("agent_definition_meta[root]"))?;
+        assert_eq!(meta.origin, harw_registry_defaults::AgentOrigin::Run);
         Ok(())
     }
 

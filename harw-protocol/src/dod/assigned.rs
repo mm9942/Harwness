@@ -237,6 +237,7 @@ impl Snapshot {
                     sensor: row.sensor.filter(|_| assignment.ticket.is_some()),
                     record_digest: row.record_digest,
                     containment: None,
+                    attribution: None,
                 })
             })
             .collect();

@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use super::{
     ConfirmationEffect, FACT_DESCRIPTION, MAX_STDIN_BYTES, MemoryAction, MemoryRecord,
     confirmation_token, fact_text_projection_digest, observation_processor, read_fact_body,
-    storage, valid_fact_name,
+    storage, valid_fact_name, with_term,
 };
 #[cfg(test)]
 use super::{GrantInput, ObservationArgs, SignedDuration};
@@ -395,15 +395,16 @@ fn report(
         Change::Correction(body) if confirmation.is_some() => Some(body.as_str()),
         _ => None,
     };
-    let mut value = json!({
+    let value = json!({
         "state": state, "action": "correct", "fact": selected.fact_name,
         "instance": record.instance.instance_id, "canonical_session": record.canonical_session,
-        "model_route": record.model_route, "expires_at": selected.expires_at,
+        "model_route": record.model_route,
         "allow_canonical_readership": true,
         "previous_fact_digest": previous.fact_digest, "fact_digest": selected.fact_digest,
         "revision": selected.revision, "source": observation,
         "replacement_preview": preview, "confirmation": confirmation,
     });
+    let mut value = with_term(value, Some(selected.expires_at));
     if let Change::Feedback(_, outcome) = change {
         value["action"] = json!("feedback");
         value["feedback"] = json!(outcome);
@@ -483,7 +484,7 @@ pub(crate) fn seed_fixture(
             let expiry = Timestamp::now()
                 .checked_add(SignedDuration::from_secs(600))
                 .map_err(|error| HostError::Protocol(error.to_string()))?;
-            let mut grant = GrantInput::new(body, expiry, None)?;
+            let mut grant = GrantInput::new(body, Some(expiry), None)?;
             grant.allow_corrections = true;
             let preview =
                 super::review(&target, directory, catalog, &home, fact, Some(&grant), None)?;

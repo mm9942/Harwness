@@ -5,10 +5,15 @@
 mod authority;
 mod calendar;
 mod driver;
+mod feedback;
 mod inbox;
+mod kinds;
+pub(crate) mod notices;
 mod policy;
+mod reflection;
 mod remote;
 mod storage;
+mod work;
 
 #[cfg(test)]
 mod tests;
@@ -59,7 +64,8 @@ enum Command {
     Status,
     /// Review or authorize a low-risk remembered topic. No message is sent by this command.
     Enable(Enable),
-    /// Review or revoke remote controls for this exact owner device.
+    /// Review or revoke remote contact controls, or the notice inbox with --notices,
+    /// for this exact owner device. Neither includes the other.
     Share(remote::Args),
     /// Stop new openings and cancel queued or composing ones. Reminders are independent.
     Off,
@@ -123,9 +129,10 @@ struct Enable {
     /// Earliest eligible instant, RFC-3339. No guaranteed send.
     #[arg(long)]
     not_before: Option<String>,
-    /// Absolute deadline within 24 hours and all source disclosure deadlines.
+    /// Absolute deadline within the device grant and all source disclosures. Omit it to
+    /// keep the rule until revocation or until the first of these ends.
     #[arg(long)]
-    expires_at: String,
+    expires_at: Option<String>,
     /// I reviewed the topic as non-sensitive and suitable for spontaneous contact.
     #[arg(long)]
     low_risk: bool,
@@ -152,7 +159,13 @@ impl Enable {
             interval_hours: self.interval_hours,
             weekly_limit: self.weekly_limit,
             not_before: self.not_before.as_deref().map(timestamp).transpose()?,
-            expires_at: timestamp(&self.expires_at)?,
+            // Without a date the reviewed authorization supplies the deadline.
+            expires_at: self
+                .expires_at
+                .as_deref()
+                .map(timestamp)
+                .transpose()?
+                .unwrap_or(Timestamp::MAX),
         })
     }
 }
@@ -235,10 +248,15 @@ fn run_json(home: &Path, target: &Target, command: &Command) -> Result<Value, Ho
         Command::Share(args) => remote::manage(home, target, args),
         Command::Enable(request) => target.with_current_work_directory_at_live_epoch(
             |dir, _, record, epoch| {
-                let timing = request.timing()?;
+                let mut timing = request.timing()?;
                 authority::with_evidence(home, target, dir, record, &request.topic, |input| {
                     let mut store = Transaction::<Outbox>::begin(dir, &record.instance)?;
                     let auth = input.authorization;
+                    // Bound to the evidence, never to the clock: the preview and
+                    // its confirmation must review the same deadline.
+                    if request.expires_at.is_none() {
+                        timing.expires_at = auth.expires_at;
+                    }
                     let token = digest(&(
                         "harw.personal-uia.review-opening/v1", target.profile_name(),
                         target.directory_identity()?, epoch, store.data.revision, &auth, &timing,
@@ -261,7 +279,7 @@ fn run_json(home: &Path, target: &Target, command: &Command) -> Result<Value, Ho
                         "persona_revision": auth.persona_revision, "definition": record.definition,
                         "config_revision": record.config_revision, "model": record.model_route,
                         "processor": auth.processor, "audience": "authorized_canonical_readers",
-                        "timing": timing, "policy_revision": store.data.revision,
+                        "timing": readable(&timing), "policy_revision": store.data.revision,
                         "max_attempts": 1, "push": false, "confirmation": (!applied).then_some(token),
                     }))
                 })
@@ -365,6 +383,19 @@ fn run_json(home: &Path, target: &Target, command: &Command) -> Result<Value, Ho
     }
 }
 
+fn readable(timing: &Timing) -> Value {
+    readable_term(json!(timing), timing.expires_at)
+}
+
+/// For display only. The journal and the confirmation use the exact deadline.
+fn readable_term(mut row: Value, expires_at: Timestamp) -> Value {
+    if expires_at == Timestamp::MAX {
+        row["expires_at"] = Value::Null;
+        row["until_revoked"] = Value::Bool(true);
+    }
+    row
+}
+
 fn status(store: &Outbox, record: &PersonalUiaRecord) -> Value {
     let mut recent = Vec::new();
     for row in store
@@ -387,7 +418,7 @@ fn status(store: &Outbox, record: &PersonalUiaRecord) -> Value {
             state => json!(state),
         };
         recent.push(json!({
-            "occurrence": row.occurrence, "timing": row.timing, "outcome": outcome,
+            "occurrence": row.occurrence, "timing": readable(&row.timing), "outcome": outcome,
             "policy_revision": row.policy_revision, "attempted_at": row.attempted_at,
         }));
     }

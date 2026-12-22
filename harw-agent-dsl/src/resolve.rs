@@ -12,6 +12,12 @@
 //! - Mixins müssen auffindbar sein, sonst `DslError::MissingMixin`.
 //! - Authority-Patches dürfen nur reduzieren, sonst `DslError::AuthorityElevation`.
 //! - Mixins dürfen die Rolle nicht ändern.
+//! - `[selection]` and `delegation.pass_on_tools` are never inherited through
+//!   `extends` and never come from a mixin or patch
+//!   (`DslError::InvalidSelectionSource`).
+//! - An own `delegation.targets` or `spawn.child_orchestrators` replaces the
+//!   inherited list, also with `[]`; a higher layer replaces all four values
+//!   it states (`StatedLists`). Every other table keeps the general merge.
 //!
 //! # Nebenläufigkeit
 //! `resolve_definition` ist zustandslos und thread-sicher.
@@ -23,7 +29,8 @@ use crate::error::{DiagLocation, DslError, DslResult};
 use crate::ids::DefinitionId;
 use crate::layers::DefinitionLayer;
 use crate::merge::{MergeOp, PATCH_OPERATOR_KEYS, apply_merge_op};
-use crate::raw::RawAgentDefinition;
+use crate::persona::PersonaDefinition;
+use crate::raw::{PERSONA_KEY, RawAgentDefinition};
 use crate::resolved::{ResolutionStep, ResolutionTrace, ResolvedAgentDefinition};
 use crate::skills::{SKILLS_CONFIG_KEY, union_skills, validate_skill_list, validate_skill_name};
 
@@ -89,6 +96,8 @@ fn check_schema(
 /// - [`DslError::SchemaMismatch`]: wenn eine Ziel- oder Basisdefinition nicht
 ///   `harwness.agent/v1` bzw. ein Mixin weder `harwness.mixin/v1` noch
 ///   `harwness.agent/v1` deklariert.
+/// - [`DslError::InvalidSelectionSource`]: wenn ein Mixin oder Patch
+///   `[selection]` oder `delegation.pass_on_tools` setzt.
 /// - `DslError::Patch*`: wenn ein Patch-Pfad oder -Operator ungültig ist (§7).
 ///
 /// # Nebenläufigkeit
@@ -158,12 +167,13 @@ pub fn resolve_definition(
     for definition in &target_layers {
         check_schema(definition, AGENT_SCHEMAS)?;
         definition.validate_persona_source()?;
+        check_selection_source(definition, false)?;
     }
-    let persona = target_layers
-        .iter()
-        .rev()
-        .find_map(|definition| definition.persona.clone());
-    if persona.is_some() && authoritative_role != crate::roles::AgentRoleId::UserInterface {
+    if authoritative_role != crate::roles::AgentRoleId::UserInterface
+        && target_layers
+            .iter()
+            .any(|definition| definition.states_persona())
+    {
         return Err(crate::raw::persona_error(
             target_id,
             "persona",
@@ -184,15 +194,27 @@ pub fn resolve_definition(
     // 4–5. Ziel-Layer aufsteigend komponieren. Höhere Layer sind Overlays.
     for (layer_index, definition) in target_layers.iter().enumerate() {
         let mut active_extends = vec![(definition.id.clone(), definition.version.clone())];
+        // A higher layer usually repeats `extends`, which runs the base chain
+        // again over the lower layers. What those layers stated must survive:
+        // a list they narrowed would otherwise become the base's wide one.
+        // The values stay in place while the chain runs, so that patches of
+        // the base still find the paths they name.
+        let kept = (layer_index > 0 && definition.extends.is_some())
+            .then(|| StatedLists::take(&mut ctx.config.clone()));
         resolve_extends(definition, &mut ctx, &mut active_extends)?;
+        if let Some(kept) = kept {
+            kept.put(&mut ctx.config);
+        }
         apply_mixins(definition, authoritative_role, &mut ctx)?;
         apply_definition_content(
             definition,
             &mut ctx,
             layer_index > 0 || base_target.extends.is_some(),
             layer_index > 0,
+            false,
         )?;
     }
+    let persona = own_persona(&target_layers, &sorted, target_id, &mut Vec::new())?;
 
     // Skills liegen unter einem reservierten Config-Schlüssel (siehe
     // `crate::skills`); nur eingetragen, wenn überhaupt eine Ebene Skills
@@ -302,17 +324,128 @@ fn resolve_extends(
 
     check_schema(base, AGENT_SCHEMAS)?;
     base.validate_persona_source()?;
+    check_selection_source(base, false)?;
     active_extends.push((base.id.clone(), base.version.clone()));
     resolve_extends(base, ctx, active_extends)?;
     active_extends.pop();
     apply_mixins(base, base.role, ctx)?;
-    apply_definition_content(base, ctx, base.extends.is_some(), false)?;
+    apply_definition_content(base, ctx, base.extends.is_some(), false, true)?;
     ctx.steps.push(ResolutionStep {
         source: base.id.to_string(),
         kind: "base".to_owned(),
         applied_at: ctx.now,
     });
     Ok(())
+}
+
+/// Position and layer of a definition taken from `sorted`.
+fn locate(
+    sorted: &[&(DefinitionLayer, RawAgentDefinition)],
+    definition: &RawAgentDefinition,
+) -> Option<(usize, DefinitionLayer)> {
+    let index = sorted
+        .iter()
+        .position(|(_, candidate)| std::ptr::eq(candidate, definition))?;
+    sorted.get(index).map(|(layer, _)| (index, *layer))
+}
+
+/// The persona stated by the highest layer in `stack` that says anything.
+///
+/// `stack` holds the layers of one definition in ascending order. A whole
+/// `[persona]` stands alone. `[patch.persona]` starts from the layers below it,
+/// or from the nearest base with a persona if those are silent. Without either
+/// declaration a base persona is never imported. A patch can narrow the
+/// inherited learning and evolution limits, and widen them only in the owner's
+/// own layer.
+fn own_persona(
+    stack: &[&RawAgentDefinition],
+    sorted: &[&(DefinitionLayer, RawAgentDefinition)],
+    target_id: &DefinitionId,
+    active_bases: &mut Vec<(DefinitionId, crate::ids::Version)>,
+) -> DslResult<Option<PersonaDefinition>> {
+    let Some((index, definition)) = stack
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, definition)| definition.states_persona())
+    else {
+        return Ok(None);
+    };
+    let Some(patch) = definition.persona_patch() else {
+        return Ok(definition.persona.clone());
+    };
+    let inherited = match own_persona(&stack[..index], sorted, target_id, active_bases)? {
+        Some(persona) => persona,
+        None => {
+            base_persona(&stack[..=index], sorted, target_id, active_bases)?.ok_or_else(|| {
+                crate::raw::persona_error(
+                    &definition.id,
+                    "patch.persona",
+                    "there is no inherited persona to patch",
+                )
+            })?
+        }
+    };
+    // Only this label always belongs to the owner. `Project` can be a foreign
+    // repository and `RunLocal` a single run, so they only narrow.
+    let may_widen =
+        locate(sorted, definition).is_some_and(|(_, layer)| layer == DefinitionLayer::UserGlobal);
+    crate::persona::patch::apply(inherited, patch, may_widen)
+        .map(Some)
+        .map_err(|fault| fault.into_error(&definition.id))
+}
+
+/// The persona of the nearest base that has one, following `extends` from the
+/// highest layer in `stack` that declares it.
+fn base_persona(
+    stack: &[&RawAgentDefinition],
+    sorted: &[&(DefinitionLayer, RawAgentDefinition)],
+    target_id: &DefinitionId,
+    active_bases: &mut Vec<(DefinitionId, crate::ids::Version)>,
+) -> DslResult<Option<PersonaDefinition>> {
+    let Some(base_ref) = stack
+        .iter()
+        .rev()
+        .find_map(|definition| definition.extends.as_ref())
+    else {
+        return Ok(None);
+    };
+    let missing = || DslError::MissingBase {
+        of: Box::new(target_id.clone()),
+        referenced: Box::new(base_ref.clone()),
+        location: DiagLocation::field("extends"),
+    };
+    let base = find_reference(sorted, base_ref).ok_or_else(missing)?;
+    let base_key = (base.id.clone(), base.version.clone());
+    if active_bases.contains(&base_key) {
+        let mut cycle: Vec<DefinitionId> = active_bases.iter().map(|(id, _)| id.clone()).collect();
+        cycle.push(base.id.clone());
+        return Err(DslError::InheritanceCycle {
+            cycle,
+            location: DiagLocation::field("extends"),
+        });
+    }
+    // The selected base can itself be an overlay that only patches. Everything
+    // below it belongs to the same definition, also within the same layer: the
+    // home directory and the owner's profile share one.
+    let (base_index, _) = locate(sorted, base).ok_or_else(missing)?;
+    let base_stack: Vec<&RawAgentDefinition> = sorted
+        .iter()
+        .take(base_index + 1)
+        .filter(|(_, definition)| definition.id == base.id)
+        .map(|(_, definition)| definition)
+        .collect();
+    for definition in &base_stack {
+        check_schema(definition, AGENT_SCHEMAS)?;
+        definition.validate_persona_source()?;
+    }
+    active_bases.push(base_key);
+    let persona = match own_persona(&base_stack, sorted, target_id, active_bases)? {
+        Some(persona) => Some(persona),
+        None => base_persona(&base_stack, sorted, target_id, active_bases)?,
+    };
+    active_bases.pop();
+    Ok(persona)
 }
 
 /// Applies the mixins declared by one definition in declaration order.
@@ -333,13 +466,14 @@ fn apply_mixins(
             })?;
         check_schema(mixin, MIXIN_SCHEMAS)?;
         mixin.validate_persona_source()?;
-        if mixin.persona.is_some() {
+        if mixin.states_persona() {
             return Err(crate::raw::persona_error(
                 &mixin.id,
                 "persona",
                 "persona cannot be contributed through a mixin",
             ));
         }
+        check_selection_source(mixin, true)?;
         // Mixins dürfen die Rolle nicht ändern (§6)
         if mixin.role != authoritative_role {
             return Err(DslError::IllegalRoleForMixin {
@@ -364,12 +498,14 @@ fn apply_mixins(
 /// Applies the patch and free-form tables belonging to one definition.
 ///
 /// Nimmt den geteilten Pipeline-Zustand gebündelt über `ctx` entgegen
-/// (siehe [`ResolveCtx`]).
+/// (siehe [`ResolveCtx`]). `is_base` marks an `extends` ancestor, whose
+/// selection data and pass-on tools are not inherited.
 fn apply_definition_content(
     definition: &RawAgentDefinition,
     ctx: &mut ResolveCtx<'_>,
     has_inherited_authority: bool,
     is_layer_overlay: bool,
+    is_base: bool,
 ) -> DslResult<()> {
     if let Some(definition_authority) = extract_authority_from_table(&definition.tables) {
         if has_inherited_authority {
@@ -400,11 +536,12 @@ fn apply_definition_content(
         &authority_before_patch,
     )?;
 
-    if is_layer_overlay {
-        merge_overlay_tables(&mut ctx.config, &definition.tables);
-    } else {
-        merge_tables(&mut ctx.config, &definition.tables);
-    }
+    merge_definition_tables(
+        &mut ctx.config,
+        &definition.tables,
+        is_layer_overlay,
+        is_base,
+    );
 
     // Zuletzt anwenden: die eigene Aussage dieser Definition ist innerhalb
     // ihrer Ebene die spezifischste und überschreibt, was Basis/Mixins zuvor
@@ -445,6 +582,231 @@ fn find_reference<'a>(
                 .then_with(|| left.version.0.cmp(&right.version.0))
         })
         .map(|(_, definition)| definition)
+}
+
+/// Table of the selection data (`[selection]`).
+const SELECTION_TABLE: &str = "selection";
+
+/// Table of the delegation targets and pass-on tools (`[delegation]`).
+const DELEGATION_TABLE: &str = "delegation";
+
+/// `[delegation]` key of the named delegation targets.
+const TARGETS_KEY: &str = "targets";
+
+/// `[delegation]` key of the tools a definition may only pass on.
+const PASS_ON_TOOLS_KEY: &str = "pass_on_tools";
+
+/// The spawn table and its alias, in lookup order.
+const SPAWN_TABLES: [&str; 2] = ["spawn", "spawn_contract"];
+
+/// Spawn-table key of the granted child orchestrators.
+const CHILD_ORCHESTRATORS_KEY: &str = "child_orchestrators";
+
+/// The four values a definition replaces as a whole when it states them,
+/// instead of merging them like every other table.
+///
+/// Merging can only keep or extend an inherited list. Rights must be
+/// narrowable, so a stated value wins over the inherited one, also when it
+/// is empty.
+struct StatedLists {
+    /// The whole `[selection]` table.
+    selection: Option<toml::Value>,
+    /// `delegation.pass_on_tools`.
+    pass_on_tools: Option<toml::Value>,
+    /// `delegation.targets`.
+    targets: Option<toml::Value>,
+    /// `child_orchestrators` of `[spawn]`, else of `[spawn_contract]`.
+    child_orchestrators: Option<toml::Value>,
+}
+
+impl StatedLists {
+    /// Removes the four values from `tables`. Tables left empty stay.
+    fn take(tables: &mut toml::Table) -> Self {
+        let mut remove = |table: &str, key: &str| {
+            tables
+                .get_mut(table)
+                .and_then(toml::Value::as_table_mut)
+                .and_then(|table| table.remove(key))
+        };
+        let pass_on_tools = remove(DELEGATION_TABLE, PASS_ON_TOOLS_KEY);
+        let targets = remove(DELEGATION_TABLE, TARGETS_KEY);
+        let [spawn, alias] = SPAWN_TABLES.map(|table| remove(table, CHILD_ORCHESTRATORS_KEY));
+        Self {
+            selection: tables.remove(SELECTION_TABLE),
+            pass_on_tools,
+            targets,
+            child_orchestrators: spawn.or(alias),
+        }
+    }
+
+    /// Writes the stated values into `config`; a value that was not stated
+    /// leaves `config` unchanged.
+    ///
+    /// `child_orchestrators` goes into every spawn table present, whatever
+    /// its name, so that no table keeps the replaced list.
+    fn put(self, config: &mut toml::Table) {
+        if let Some(selection) = self.selection {
+            config.insert(SELECTION_TABLE.to_owned(), selection);
+        }
+        if let Some(tools) = self.pass_on_tools {
+            insert_into_table(config, DELEGATION_TABLE, PASS_ON_TOOLS_KEY, tools);
+        }
+        if let Some(targets) = self.targets {
+            insert_into_table(config, DELEGATION_TABLE, TARGETS_KEY, targets);
+        }
+        if let Some(names) = self.child_orchestrators {
+            let present: Vec<&str> = SPAWN_TABLES
+                .into_iter()
+                .filter(|table| config.get(*table).is_some_and(toml::Value::is_table))
+                .collect();
+            let tables = if present.is_empty() {
+                vec![SPAWN_TABLES[0]]
+            } else {
+                present
+            };
+            for table in tables {
+                insert_into_table(config, table, CHILD_ORCHESTRATORS_KEY, names.clone());
+            }
+        }
+    }
+}
+
+/// Sets `config[table][key]`, creating the table if it is missing or no table.
+fn insert_into_table(config: &mut toml::Table, table: &str, key: &str, value: toml::Value) {
+    if let Some(existing) = config.get_mut(table).and_then(toml::Value::as_table_mut) {
+        existing.insert(key.to_owned(), value);
+        return;
+    }
+    let created = toml::Table::from_iter([(key.to_owned(), value)]);
+    config.insert(table.to_owned(), toml::Value::Table(created));
+}
+
+/// Merges the own tables of one definition into `config`: the four
+/// [`StatedLists`] values replace what is there, every other value is merged
+/// as before ([`merge_overlay_tables`] for a higher layer, else
+/// [`merge_tables`]).
+///
+/// For a base (`is_base`) selection data and pass-on tools are dropped: every
+/// definition states them itself.
+fn merge_definition_tables(
+    config: &mut toml::Table,
+    source: &toml::Table,
+    is_layer_overlay: bool,
+    is_base: bool,
+) {
+    let mut rest = source.clone();
+    let mut stated = StatedLists::take(&mut rest);
+    if is_base {
+        stated.selection = None;
+        stated.pass_on_tools = None;
+    }
+    if is_emptied(source, &rest, DELEGATION_TABLE) {
+        rest.remove(DELEGATION_TABLE);
+    }
+    // An own `[spawn_contract]` that states nothing but `child_orchestrators`
+    // narrows an inherited `[spawn]` (and the reverse) without leaving both
+    // names behind. A source with both names keeps them: that is an error.
+    let [spawn, alias] = SPAWN_TABLES;
+    for (table, other) in [(spawn, alias), (alias, spawn)] {
+        if is_emptied(source, &rest, table)
+            && config.contains_key(other)
+            && !source.contains_key(other)
+        {
+            rest.remove(table);
+        }
+    }
+    if is_layer_overlay {
+        merge_overlay_tables(config, &rest);
+    } else {
+        merge_tables(config, &rest);
+    }
+    stated.put(config);
+}
+
+/// `true` if `key` is a non-empty table in `before` and an empty one in `after`.
+fn is_emptied(before: &toml::Table, after: &toml::Table, key: &str) -> bool {
+    let is_empty = |tables: &toml::Table| {
+        tables
+            .get(key)
+            .and_then(toml::Value::as_table)
+            .map(toml::Table::is_empty)
+    };
+    is_empty(before) == Some(false) && is_empty(after) == Some(true)
+}
+
+/// A copy of the top-level `value` without the keys that an own statement
+/// replaces ([`StatedLists`]): what remains can be shadowed by a base.
+pub(crate) fn merged_rest(key: &str, value: &toml::Value) -> toml::Value {
+    let mut rest = value.clone();
+    if let Some(table) = rest.as_table_mut() {
+        if key == DELEGATION_TABLE {
+            table.remove(TARGETS_KEY);
+            table.remove(PASS_ON_TOOLS_KEY);
+        } else if SPAWN_TABLES.contains(&key) {
+            table.remove(CHILD_ORCHESTRATORS_KEY);
+        }
+    }
+    rest
+}
+
+/// Refuses `[selection]` and `delegation.pass_on_tools` from a patch and, for
+/// a mixin, from its tables: both must be stated by the definition itself.
+///
+/// # Errors
+/// [`DslError::InvalidSelectionSource`] with the path of the declaration.
+fn check_selection_source(definition: &RawAgentDefinition, is_mixin: bool) -> DslResult<()> {
+    let refuse = |path: String, reason: &'static str| {
+        Err(DslError::InvalidSelectionSource {
+            of: Box::new(definition.id.clone()),
+            reason,
+            location: DiagLocation::field(path),
+        })
+    };
+    let states_pass_on = |value: &toml::Value| {
+        value
+            .as_table()
+            .is_some_and(|table| table.contains_key(PASS_ON_TOOLS_KEY))
+    };
+
+    const PATCH_REASON: &str = "a patch cannot set them, state them in the definition itself";
+    if definition.patch.contains_key(SELECTION_TABLE) {
+        return refuse(format!("patch.{SELECTION_TABLE}"), PATCH_REASON);
+    }
+    if let Some(patch) = definition.patch.get(DELEGATION_TABLE) {
+        if states_pass_on(patch) {
+            return refuse(
+                format!("patch.{DELEGATION_TABLE}.{PASS_ON_TOOLS_KEY}"),
+                PATCH_REASON,
+            );
+        }
+        // An operator on the whole table: `[patch.delegation] replace = {…}`.
+        for (operator, value) in patch.as_table().into_iter().flatten() {
+            if is_operator_key(operator) && states_pass_on(value) {
+                return refuse(
+                    format!("patch.{DELEGATION_TABLE}.{operator}.{PASS_ON_TOOLS_KEY}"),
+                    PATCH_REASON,
+                );
+            }
+        }
+    }
+
+    if is_mixin {
+        const MIXIN_REASON: &str = "a mixin cannot set them, state them in the definition itself";
+        if definition.tables.contains_key(SELECTION_TABLE) {
+            return refuse(SELECTION_TABLE.to_owned(), MIXIN_REASON);
+        }
+        if definition
+            .tables
+            .get(DELEGATION_TABLE)
+            .is_some_and(states_pass_on)
+        {
+            return refuse(
+                format!("{DELEGATION_TABLE}.{PASS_ON_TOOLS_KEY}"),
+                MIXIN_REASON,
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Merged `source`-Tabelle in `target`: existierende Keys bleiben erhalten,
@@ -528,7 +890,7 @@ fn merge_overlay_tables(target: &mut toml::Table, source: &toml::Table) {
 /// wirkt also auf `context.must_include` (§7). Beides zugleich ist
 /// mehrdeutig und ein Fehler. `[patch.skills]` hat einen eigenen Pfad
 /// ([`apply_skills_patch`]), `[patch.authority]` ebenfalls
-/// ([`apply_authority_patch`]).
+/// ([`apply_authority_patch`]), ebenso `[patch.persona]` ([`own_persona`]).
 fn apply_patches(
     config: &mut toml::Table,
     authority: &mut AuthorityCeiling,
@@ -539,6 +901,10 @@ fn apply_patches(
     for (field, patch_value) in patch {
         if field == SKILLS_CONFIG_KEY {
             // Eigener Pfad: `apply_skills_patch` (typisierte Liste statt Config).
+            continue;
+        }
+        if field == PERSONA_KEY {
+            // Eigener Pfad: `own_persona` (typisierte Persona statt Config).
             continue;
         }
         if field == "authority" {

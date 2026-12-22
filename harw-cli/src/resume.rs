@@ -14,8 +14,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
+use harw_home::SessionBinding;
 use harw_session_store::meta::{self, SessionMeta};
+use harw_session_store::{
+    PartId, SessionStoreError, SessionStoreResult, TranscriptStore, list_sessions,
+    part_sessions_root, session_part,
+};
 use harw_types::SessionId;
+
+use crate::runtime_entry::LocalMemory;
 
 /// A durable transcript discovered beneath a sessions directory.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +40,10 @@ pub struct DiscoveredSession {
     /// Session wird in diesem Fall trotzdem gelistet, nur ohne Titel,
     /// Projekt-Zuordnung oder Turn-Zahl (siehe [`discover_sessions`]).
     pub meta: Option<SessionMeta>,
+    /// Die gespeicherten Metadaten sind unlesbar. `meta` enthält dann höchstens
+    /// aus dem Transcript abgeleitete Anzeigewerte ohne Projekt-Zuordnung; der
+    /// Sidecar bleibt unverändert.
+    pub metadata_unreadable: bool,
 }
 
 /// Errors produced while discovering or selecting durable transcripts.
@@ -157,30 +168,200 @@ pub fn discover_sessions(sessions_dir: &Path) -> ResumeResult<Vec<DiscoveredSess
         // Ein fehlender oder defekter Sidecar darf die Session nicht aus der
         // Liste werfen (Schritt 7: "Fehler → warn! und Eintrag trotzdem
         // listen") — nur Titel, Projekt-Zuordnung und Turn-Zahl fehlen dann.
-        let meta = match meta::load_or_derive(sessions_dir, &id) {
-            Ok(meta) => Some(meta),
-            Err(error) => {
-                tracing::warn!(
-                    session = %id,
-                    %error,
-                    "resume: Sitzungs-Metadaten konnten nicht geladen/abgeleitet werden"
-                );
-                None
-            }
-        };
+        let loaded = load_metadata(sessions_dir, &id);
+        if let Some(error) = &loaded.error {
+            tracing::warn!(
+                session = %id,
+                %error,
+                "resume: Sitzungs-Metadaten konnten nicht geladen/abgeleitet werden"
+            );
+        }
 
         let mut session = DiscoveredSession {
             id,
             path,
             modified_at,
-            meta,
+            meta: loaded.meta,
+            metadata_unreadable: loaded.unreadable,
         };
-        backfill_project_key(sessions_dir, &mut session);
+        if loaded.error.is_none() {
+            backfill_project_key(sessions_dir, &mut session);
+        }
         sessions.push(session);
     }
 
     sort_sessions(&mut sessions);
     Ok(sessions)
+}
+
+/// Ergebnis von [`load_metadata`].
+struct LoadedMetadata {
+    meta: Option<SessionMeta>,
+    unreadable: bool,
+    error: Option<SessionStoreError>,
+}
+
+/// Lädt die Metadaten einer Session. Scheitert das, bleiben die aus dem
+/// Transcript ableitbaren Anzeigewerte; ein unlesbarer Sidecar wird nie
+/// ersetzt.
+fn load_metadata(sessions_root: &Path, id: &SessionId) -> LoadedMetadata {
+    match meta::load_or_derive(sessions_root, id) {
+        Ok(meta) => LoadedMetadata {
+            meta: Some(meta),
+            unreadable: false,
+            error: None,
+        },
+        Err(error) => {
+            let meta = meta::peek(sessions_root, id).ok();
+            LoadedMetadata {
+                unreadable: meta.is_none()
+                    || matches!(error, SessionStoreError::CorruptRecord { .. }),
+                meta,
+                error: Some(error),
+            }
+        }
+    }
+}
+
+/// Wie [`discover_sessions`], aber genau die Sessions des isolierten Projekts
+/// `part` unter `sessions_root`. Ordnet nichts nachträglich zu.
+///
+/// Ein Projekt ohne gebundene Session ergibt eine leere Liste.
+///
+/// # Errors
+/// [`ResumeError::Io`], wenn die Sessions nicht lesbar sind oder ihre Zuordnung
+/// nicht prüfbar ist. Der Text nennt keinen Pfad des Projektteils.
+pub(crate) fn discover_part_sessions(
+    sessions_root: &Path,
+    part: &PartId,
+) -> ResumeResult<Vec<DiscoveredSession>> {
+    let Some(directory) = in_part(part_sessions_root(sessions_root, part))? else {
+        return Ok(Vec::new());
+    };
+    let mut sessions = Vec::new();
+    for id in in_part(list_sessions(sessions_root, Some(part)))? {
+        let path = directory.join(format!("{id}.jsonl"));
+        let modified_at = match fs::symlink_metadata(&path).and_then(|found| found.modified()) {
+            Ok(modified_at) => modified_at,
+            // Seit der Auflistung gelöscht.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return in_part(Err(SessionStoreError::Io(error))),
+        };
+        let loaded = load_metadata(sessions_root, &id);
+        if loaded.error.is_some() {
+            tracing::warn!(
+                session = %id,
+                "resume: Sitzungs-Metadaten konnten nicht geladen/abgeleitet werden"
+            );
+        }
+        sessions.push(DiscoveredSession {
+            id,
+            path,
+            modified_at,
+            meta: loaded.meta,
+            metadata_unreadable: loaded.unreadable,
+        });
+    }
+    sort_sessions(&mut sessions);
+    Ok(sessions)
+}
+
+/// Meldet einen Fehler beim Lesen eines Projektteils ohne dessen Pfad.
+fn in_part<T>(result: SessionStoreResult<T>) -> ResumeResult<T> {
+    result.map_err(|error| ResumeError::Io {
+        action: "Sessions des isolierten Projekts lesen",
+        source: match error {
+            SessionStoreError::Io(source) => source.kind().into(),
+            _ => std::io::Error::other("die Zuordnung der Sessions ist nicht prüfbar"),
+        },
+    })
+}
+
+/// Die Sessions, die im Ordner von `memory` sichtbar sind: in einem isolierten
+/// Projekt genau seine eigenen, sonst nur gewöhnliche. Ohne `memory` wie
+/// [`discover_sessions`].
+///
+/// # Errors
+/// Wie [`discover_sessions`] und [`discover_part_sessions`].
+pub(crate) fn visible_sessions(
+    sessions_root: &Path,
+    memory: Option<&LocalMemory>,
+) -> Result<Vec<DiscoveredSession>, String> {
+    match memory.map(LocalMemory::session_part).transpose()?.flatten() {
+        Some(part) => discover_part_sessions(sessions_root, &part),
+        None => discover_sessions(sessions_root),
+    }
+    .map_err(|error| error.to_string())
+}
+
+/// Löst `selector` unter den sichtbaren `sessions` auf und prüft, dass die
+/// Session in diesem Ordner weitergehen darf.
+///
+/// Eine vollständige ID aus einem anderen Projekt wird mit dessen Ordner
+/// abgelehnt. Ein Präfix sucht nur unter den sichtbaren Sessions und verrät
+/// keine anderen.
+///
+/// # Errors
+/// Wie [`resolve_session_selector`] und [`LocalMemory::check_session`].
+pub(crate) fn resolve_visible_session(
+    sessions_root: &Path,
+    sessions: &[DiscoveredSession],
+    selector: &str,
+    memory: Option<&LocalMemory>,
+) -> Result<SessionId, String> {
+    let resolved = resolve_session_selector(sessions, selector);
+    if let Some(memory) = memory {
+        let hidden = match &resolved {
+            Err(ResumeError::UnknownSelector { selector }) => {
+                hidden_session(sessions_root, selector, memory.is_isolated())
+            }
+            _ => None,
+        };
+        if let Some(id) = resolved.as_ref().ok().or(hidden.as_ref()) {
+            memory.check_session(Some(id))?;
+        }
+    }
+    resolved.map_err(|error| error.to_string())
+}
+
+/// Die Session, deren vollständige ID `selector` ist, wenn sie zu einem anderen
+/// Projekt gehört oder ihre Zuordnung nicht prüfbar ist. Alles andere — auch ein
+/// Präfix, eine unzulässige ID und ein Symlink — bleibt unbekannt.
+pub(crate) fn hidden_session(
+    sessions_root: &Path,
+    selector: &str,
+    isolated: bool,
+) -> Option<SessionId> {
+    let id = SessionId::try_from(selector.trim().to_owned()).ok()?;
+    let hidden = match harw_runtime::session_binding(sessions_root, &id) {
+        SessionBinding::New => false,
+        SessionBinding::Part(_) => true,
+        SessionBinding::Ordinary => {
+            isolated
+                && TranscriptStore::new(sessions_root)
+                    .transcript_path(&id)
+                    .is_ok_and(|path| {
+                        fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_file())
+                    })
+        }
+        SessionBinding::Unverifiable => !matches!(
+            session_part(sessions_root, &id),
+            Err(SessionStoreError::UnsafeTranscriptPath(_))
+        ),
+    };
+    hidden.then_some(id)
+}
+
+/// Hinweis für Sessions mit unlesbaren Metadaten in der Sprache von `home`.
+pub(crate) fn metadata_unreadable_label(home: &Path) -> &'static str {
+    // Eine unlesbare Spracheinstellung darf die Liste nicht verhindern.
+    let language =
+        crate::onboarding::setup_language(home).unwrap_or(harw_config::UiLanguage::English);
+    harw_tui::i18n::tr_for(
+        language,
+        "pickers.session_meta_unreadable",
+        "metadata unreadable",
+    )
 }
 
 /// Resolves an explicit full ID or unique ID prefix without terminal I/O.
@@ -244,8 +425,12 @@ fn discover_and_resolve_session(sessions_dir: &Path, selector: &str) -> ResumeRe
 /// Diese Funktion bleibt nur noch der Fallback,
 /// wenn `stdin`/`stdout` kein Terminal sind (z. B. Pipes, nicht-interaktive
 /// Tests) — dort ist kein Vollbild-Picker möglich.
+///
+/// `unreadable` markiert Sessions mit unlesbaren Metadaten
+/// ([`metadata_unreadable_label`]).
 pub fn prompt_for_session<R: BufRead, W: Write>(
     sessions: &[DiscoveredSession],
+    unreadable: &str,
     input: &mut R,
     output: &mut W,
 ) -> ResumeResult<Option<SessionId>> {
@@ -255,7 +440,11 @@ pub fn prompt_for_session<R: BufRead, W: Write>(
 
     writeln!(output, "Verfügbare Sessions:").map_err(output_error)?;
     for (index, session) in sessions.iter().enumerate() {
-        writeln!(output, "  {}. {}", index + 1, session.id).map_err(output_error)?;
+        write!(output, "  {}. {}", index + 1, session.id).map_err(output_error)?;
+        if session.metadata_unreadable {
+            write!(output, " ({unreadable})").map_err(output_error)?;
+        }
+        writeln!(output).map_err(output_error)?;
     }
     write!(
         output,
@@ -338,8 +527,10 @@ fn effective_last_active(session: &DiscoveredSession) -> SystemTime {
 /// Projekt-Sessions erschienen ohne `Ctrl+A`). [`discover_sessions`] versucht
 /// vorher bereits, fehlende `project_key`s aus dem Transcript nachzutragen
 /// ([`backfill_project_key`]); nur echt unbestimmbare Alt-Sessions bleiben
-/// hier untagged und sind dann ausschließlich über `--all` erreichbar. Wird
-/// von `ProfileResumeSelector::available_sessions` (`chat.rs`) sowie vom
+/// hier untagged und sind dann ausschließlich über `--all` erreichbar. Eine
+/// Session mit unlesbaren Metadaten passt immer: ihr Projekt ist unbekannt, und
+/// die Liste nennt den Grund. Wird von
+/// `ProfileResumeSelector::available_sessions` (`chat.rs`) sowie vom
 /// Non-TTY-Fallback in `chat.rs` verwendet, damit beide Auswahlwege denselben
 /// Projektfilter anwenden (Contract §4: "`harw -r` zeigt standardmäßig die
 /// Sessions des aktuellen Projekts").
@@ -348,6 +539,9 @@ pub fn session_matches_project(
     session: &DiscoveredSession,
     current_project_key: Option<&str>,
 ) -> bool {
+    if session.metadata_unreadable {
+        return true;
+    }
     match session
         .meta
         .as_ref()
@@ -364,16 +558,17 @@ pub fn session_matches_project(
 /// Leer ist eine Sitzung nur, wenn ihr Sidecar **sowohl** keine Runde
 /// (`turns == 0`) **als auch** keine erste Nutzernachricht kennt
 /// (`first_user_message` wird von `meta::load_or_derive` aus dem Transcript
-/// nachgetragen). Ohne Sidecar ist nichts sicher — die Sitzung gilt dann
-/// nicht als leer. Der Picker blendet leere Sitzungen aus
-/// (`ProfileResumeSelector::available_sessions`, `chat.rs`); über `--all`
+/// nachgetragen). Ohne Sidecar oder mit unlesbaren Metadaten ist nichts
+/// sicher — die Sitzung gilt dann nicht als leer. Der Picker blendet leere
+/// Sitzungen aus (`ProfileResumeSelector::available_sessions`, `chat.rs`); über `--all`
 /// oder eine explizite ID bleiben sie erreichbar.
 #[must_use]
 pub fn is_empty_session(session: &DiscoveredSession) -> bool {
-    session
-        .meta
-        .as_ref()
-        .is_some_and(|meta| meta.turns == 0 && meta.first_user_message.is_none())
+    !session.metadata_unreadable
+        && session
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.turns == 0 && meta.first_user_message.is_none())
 }
 
 /// Obergrenze für den Transcript-Scan in [`backfill_project_key`]: nur der
@@ -613,6 +808,7 @@ pub fn backfill_projects(
             path,
             modified_at,
             meta: Some(meta),
+            metadata_unreadable: false,
         };
         let Some((project_root, key)) = detect_project(&session) else {
             report.untagged += 1;
@@ -775,6 +971,7 @@ fn output_error(source: std::io::Error) -> ResumeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_entry::memory_fixture::World;
     use crate::test_support::{TestError, TestResult, ctx};
     use std::fs::File;
     use std::time::Duration;
@@ -785,6 +982,7 @@ mod tests {
             path: PathBuf::from(format!("{id}.jsonl")),
             modified_at: SystemTime::UNIX_EPOCH + Duration::from_secs(modified_after_epoch),
             meta: None,
+            metadata_unreadable: false,
         })
     }
 
@@ -982,7 +1180,7 @@ mod tests {
         let mut output = Vec::new();
 
         assert_eq!(
-            prompt_for_session(&sessions, &mut input, &mut output)
+            prompt_for_session(&sessions, "unlesbar", &mut input, &mut output)
                 .map_err(ctx("EOF is cancellation"))?,
             None
         );
@@ -1148,6 +1346,7 @@ mod tests {
             path: transcript_path,
             modified_at: SystemTime::now(),
             meta: Some(meta),
+            metadata_unreadable: false,
         };
 
         backfill_project_key(sessions_dir.path(), &mut session);
@@ -1207,6 +1406,7 @@ mod tests {
             path: transcript_path,
             modified_at: SystemTime::now(),
             meta: Some(meta),
+            metadata_unreadable: false,
         };
 
         backfill_project_key(sessions_dir.path(), &mut session);
@@ -1289,5 +1489,118 @@ mod tests {
             Ok("2026-01-02T00:00:00Z".to_owned())
         );
         assert!(parse_since_date("gestern").is_err());
+    }
+
+    // -- Unlesbare Metadaten und isolierte Projekte -------------------------
+
+    #[test]
+    fn a_session_with_unreadable_metadata_stays_listed_marked_and_unchanged() -> TestResult {
+        let world = World::new()?;
+        let shop = world.folder("shop")?;
+        let broken = world.session(&shop, "broken-1")?;
+        let healthy = world.session(&shop, "healthy-1")?;
+        let sessions_root = world.sessions()?;
+        let sidecar = meta::meta_path(&sessions_root, &broken);
+        fs::write(&sidecar, "{broken").map_err(ctx("damage sidecar"))?;
+
+        let sessions = discover_sessions(&sessions_root).map_err(ctx("discover"))?;
+        let find = |id: &SessionId| {
+            sessions
+                .iter()
+                .find(|session| session.id == *id)
+                .ok_or(TestError::Missing("listed session"))
+        };
+        let marked = find(&broken)?;
+        assert!(marked.metadata_unreadable);
+        assert!(session_matches_project(marked, Some("some-project")));
+        assert!(!is_empty_session(marked));
+        let shown = marked
+            .meta
+            .as_ref()
+            .ok_or(TestError::Missing("values from the transcript"))?;
+        assert_eq!(shown.first_user_message.as_deref(), Some("Hallo"));
+        assert_eq!(shown.project_key, None);
+        assert!(!find(&healthy)?.metadata_unreadable);
+
+        let mut output = Vec::new();
+        prompt_for_session(
+            &sessions,
+            "unlesbar",
+            &mut std::io::Cursor::new(Vec::<u8>::new()),
+            &mut output,
+        )
+        .map_err(ctx("prompt"))?;
+        let output = String::from_utf8(output).map_err(ctx("utf-8"))?;
+        assert!(output.contains(". broken-1 (unlesbar)\n"), "{output}");
+        assert!(output.contains(". healthy-1\n"), "{output}");
+        assert_eq!(
+            fs::read(&sidecar).map_err(ctx("read sidecar"))?,
+            b"{broken"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sessions_of_another_project_are_never_listed_and_only_a_full_id_is_explained() -> TestResult
+    {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let shop = world.folder("shop")?;
+        world.session(&garden, "garden-1")?;
+        world.session(&shop, "shop-1")?;
+        let sessions_root = world.sessions()?;
+        let target = world.home.join("target.jsonl");
+        File::create(&target).map_err(ctx("symlink target"))?;
+        std::os::unix::fs::symlink(&target, sessions_root.join("linked-1.jsonl"))
+            .map_err(ctx("symlinked transcript"))?;
+
+        for (folder, visible, hidden) in
+            [(&garden, "garden-1", "shop-1"), (&shop, "shop-1", "garden-1")]
+        {
+            let memory = world.memory(folder)?;
+            let sessions = visible_sessions(&sessions_root, Some(&memory))
+                .map_err(TestError::Unexpected)?;
+            let ids: Vec<_> = sessions.iter().map(|session| session.id.as_str()).collect();
+            assert_eq!(ids, [visible]);
+            let resolve = |selector: &str| {
+                resolve_visible_session(&sessions_root, &sessions, selector, Some(&memory))
+            };
+            // Ein Präfix der sichtbaren Session genügt.
+            let prefix = visible.trim_end_matches("-1");
+            assert_eq!(
+                resolve(prefix).map_err(TestError::Unexpected)?.as_str(),
+                visible
+            );
+            let error = resolve(hidden)
+                .err()
+                .ok_or(TestError::Missing("refusal of a full id"))?;
+            assert!(error.contains(&garden.display().to_string()), "{error}");
+            for selector in [
+                hidden.trim_end_matches("-1"),
+                "missing-1",
+                "linked-1",
+                "../shop-1",
+            ] {
+                assert_eq!(
+                    resolve(selector).err(),
+                    Some(format!("unbekannte Session-Auswahl: {selector}"))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_isolated_project_without_a_session_has_an_empty_list() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let shop = world.folder("shop")?;
+        world.session(&shop, "shop-1")?;
+        let memory = world.memory(&garden)?;
+        let sessions = visible_sessions(&world.sessions()?, Some(&memory))
+            .map_err(TestError::Unexpected)?;
+        assert!(sessions.is_empty());
+        Ok(())
     }
 }

@@ -399,7 +399,14 @@ fn remove_files_if_present(paths: &[PathBuf]) -> Result<(), ServiceError> {
 /// Erzeugt die `[Unit]`/`[Service]`/`[Install]`-Abschnitte aus `spec`:
 /// `ExecStart` aus `spec.exec`, `WorkingDirectory`, je eine `Environment=`-Zeile
 /// pro Variable, `Delegate=yes`, `DelegateSubgroup=harw-main`,
-/// `Restart=always`, `RestartSec=<restart_sec>` und `WantedBy=default.target`.
+/// `Restart=always`, `RestartSec=<restart_sec>`, `LogRateLimitIntervalSec=30s`,
+/// `LogRateLimitBurst=500` und `WantedBy=default.target`.
+///
+/// Die Log-Grenze verwirft im Journal mehr als 500 Zeilen je 30 Sekunden,
+/// damit ein Dienst in einer Fehlerschleife weder Journal noch Syslog füllt.
+/// systemd liest beide Schlüssel auch in User-Units; je nach Version wendet
+/// journald dort aber nur seine hostweite Grenze an. Den eigentlichen Schutz
+/// geben deshalb harws eigene Grenzen (`docs/setup/logs.md`).
 ///
 /// `Delegate=yes` (PL-97 E3): der User-Manager übergibt dem Dienst seine
 /// eigene cgroup R. `harw serve` (Job-Worker und Verifier) legt darunter je
@@ -438,7 +445,11 @@ fn render_systemd_unit(spec: &ServiceSpec) -> String {
     // Muss `harw_job_runtime::host::DELEGATE_SUBGROUP` entsprechen.
     out.push_str("DelegateSubgroup=harw-main\n");
     out.push_str("Restart=always\n");
-    out.push_str(&format!("RestartSec={}\n\n", spec.restart_sec));
+    out.push_str(&format!("RestartSec={}\n", spec.restart_sec));
+    // `harw-cli` (`lifecycle::without_log_limits`) erkennt ältere eigene Units
+    // am Fehlen genau dieser Zeilen.
+    out.push_str("LogRateLimitIntervalSec=30s\n");
+    out.push_str("LogRateLimitBurst=500\n\n");
     out.push_str("[Install]\n");
     out.push_str("WantedBy=default.target\n");
     out
@@ -511,6 +522,29 @@ mod tests {
         assert!(service.contains("Delegate=yes\n"), "{unit}");
         // harw selbst in einem Blatt, die Wurzel bleibt prozessfrei.
         assert!(service.contains("DelegateSubgroup=harw-main\n"), "{unit}");
+    }
+
+    #[test]
+    fn test_render_unit_limits_the_log_rate_inside_the_service_section() {
+        let unit = render_systemd_unit(&spec());
+        let service = unit
+            .split("[Service]")
+            .nth(1)
+            .and_then(|rest| rest.split("[Install]").next())
+            .unwrap_or_default();
+        for wanted in ["LogRateLimitIntervalSec=30s", "LogRateLimitBurst=500"] {
+            for text in [unit.as_str(), service] {
+                assert_eq!(
+                    text.lines().filter(|line| *line == wanted).count(),
+                    1,
+                    "{unit}"
+                );
+            }
+        }
+        assert!(
+            unit.contains("LogRateLimitBurst=500\n\n[Install]\n"),
+            "{unit}"
+        );
     }
 
     #[test]

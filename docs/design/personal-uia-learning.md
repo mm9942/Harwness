@@ -14,13 +14,15 @@ Explicit owner fields take precedence over learning. For learned values, explici
 
 ## Enable one field and purpose
 
-The default is no learning grant. The installed definition may disable learning or individual fields. Use an active UIA, its local writer and a device with live read and send access. A policy requires an expiry within 24 hours and the device grant. The budget permits 1 to 64 checks. The minimum interval between checks can be set from 1 to 86400 seconds.
+The default is no learning grant. The installed definition may disable learning or individual fields. Use an active UIA, its local writer and a device with live read and send access. On an Owner device a policy lasts until it is revoked, at most until the device grant ends. Use `--expires-at RFC3339_TIME` to choose an earlier end. A date past the device grant is refused. Any other device must name an expiry within 24 hours and its device grant. The budget permits 1 to 64 checks. The minimum interval between checks can be set from 1 to 86400 seconds.
 
 ```sh
 harw uia persona --device DEVICE --instance UIA learning configure \
   --scope explain --field communication-style --learning-mode propose \
-  --budget 4 --interval-seconds 60 --expires-at RFC3339_TIME
+  --budget 4 --interval-seconds 60
 ```
+
+The example is for an Owner device. Elsewhere add `--expires-at RFC3339_TIME`. A policy without an end date shows `until_revoked: true` and an empty `expires_at`.
 
 Inspect the previous and proposed policy. Repeat with the same arguments and `--confirm TOKEN` using the preview’s `confirmation` value. The stored policy returns a fresh directive tag. Earlier chat messages cannot fill a newly granted slot. A replaced policy needs its new tag. A device, coordinator, grant or configuration change can invalidate the policy.
 
@@ -67,10 +69,10 @@ The owner can opt one exact device into remote review of a message-based field. 
 ```sh
 harw uia persona --device DEVICE --instance UIA learning configure \
   --scope explain --field communication-style --learning-mode propose \
-  --allow-remote-review --expires-at RFC3339_TIME
+  --allow-remote-review
 ```
 
-This requires an active owner device with approval and steering authority, discovery, conversation read access and send permission. It is available for only `communication-style` and `interests` in proposal mode. Existing policies remain local unless the owner explicitly replaces them. Model evaluation, automatic changes, work evidence and Persona disclosure each retain their own authorization boundaries.
+`--expires-at RFC3339_TIME` is optional here too. Remote review requires an active owner device with approval and steering authority, discovery, conversation read access and send permission. It is available for only `communication-style` and `interests` in proposal mode. Existing policies remain local unless the owner explicitly replaces them. Model evaluation, automatic changes, work evidence and Persona disclosure each retain their own authorization boundaries.
 
 After sending a verified directive, use Ctrl+L in the full-screen client or request the pending choices.
 
@@ -104,6 +106,8 @@ harw uia persona --device DEVICE --instance UIA learning unpin --field communica
 harw uia persona --device DEVICE --instance UIA learning revoke --field communication-style --scope explain
 harw uia persona --device DEVICE --instance UIA learning forget --field communication-style --scope explain
 ```
+
+A policy ends on revocation, when its device grant ends or is replaced, when the device loses its Owner role, or when the budget is used up. After a lost Owner role, only a propose policy with at most 24 hours left can finish, as on any other device. An existing policy with a date keeps that date until the owner configures it again.
 
 A pause keeps current values. A pin protects every scope of that field against learning. Revocation ends the selected policy and clears pending events for it. To undo a change while retaining the history, use the [reviewed Persona restore](personal-uia-persona-disclosure.md#review-and-restore-a-revision). To remove learned values for a field and scope from all restorable revisions, use `forget`. It also removes that policy. Check receipts and per-source replay protection remain. The operation cannot erase past disclosures, canonical messages, external backups or data still present in an older journal image.
 

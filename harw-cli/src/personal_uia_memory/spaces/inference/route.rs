@@ -11,6 +11,15 @@ const LOCAL_GGUF: &str = "local-gguf";
 const INVALID: &str =
     "Gewähltes Modell, Anbieterziel oder lokale Modellbindung ist nicht verfügbar.";
 
+/// Installed adapters with an exact one-shot route. Responses requests are
+/// sent with `store: false` and never refer to a server-side conversation.
+fn supported_api(api: &str) -> bool {
+    matches!(
+        api,
+        "openai-chat" | "openai-responses" | "ollama" | "anthropic-messages"
+    )
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in super::super) struct Destination {
@@ -35,14 +44,12 @@ impl Destination {
                 && self.endpoint == "in-process"
                 && valid_fact_name(self.model.as_str());
         }
-        matches!(
-            self.api.as_str(),
-            "openai-chat" | "ollama" | "anthropic-messages"
-        ) && reqwest::Url::parse(&self.endpoint).is_ok_and(|url| {
-            url.host_str().is_some()
-                && matches!(url.scheme(), "http" | "https")
-                && url.origin().ascii_serialization() == self.endpoint
-        })
+        supported_api(&self.api)
+            && reqwest::Url::parse(&self.endpoint).is_ok_and(|url| {
+                url.host_str().is_some()
+                    && matches!(url.scheme(), "http" | "https")
+                    && url.origin().ascii_serialization() == self.endpoint
+            })
     }
 
     #[cfg(feature = "onion-internal-probe")]
@@ -273,10 +280,7 @@ fn api(
         .and_then(|policy| policy.load())
         .map_err(|_| INVALID)?;
     let installed = config.providers.get(provider.as_str()).ok_or(INVALID)?;
-    if !matches!(
-        installed.api.as_str(),
-        "openai-chat" | "ollama" | "anthropic-messages"
-    ) {
+    if !supported_api(&installed.api) {
         return Err(INVALID.into());
     }
     let endpoint = harw_provider_http::ExactRequestAdmission::effective_endpoint(installed)
@@ -413,7 +417,202 @@ mod embedded {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        fs,
+        io::{self, BufRead as _, BufReader, Read as _, Write as _},
+        net::{TcpListener, TcpStream},
+        sync::mpsc,
+    };
+
     use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+    /// Request line, lowercased headers and parsed body.
+    type Received = (String, String, Value);
+
+    const PROVIDER: &str = "fixture-provider";
+    const MODEL: &str = "fixture-model";
+
+    fn install(home: &Path, api: &str, base_url: &str) -> TestResult {
+        let profile = harw_home::profile_dir(home, &harw_home::active_profile_name(home))?;
+        for subdir in ["providers", "models"] {
+            fs::create_dir_all(profile.join(subdir))?;
+        }
+        fs::write(profile.join("Cargo.toml"), "[workspace]\n")?;
+        fs::write(
+            profile.join("config.toml"),
+            format!("default_provider = '{PROVIDER}'\ndefault_model = '{MODEL}'\n"),
+        )?;
+        fs::write(
+            profile.join("providers/fixture-provider.toml"),
+            format!(
+                "name = '{PROVIDER}'\napi = '{api}'\nbase_url = '{base_url}'\n\
+                 auth_header = 'none'\n",
+            ),
+        )?;
+        fs::write(
+            profile.join("models/fixture-model.toml"),
+            format!("id = '{MODEL}'\nprovider = '{PROVIDER}'\ncontext_window = 32768\n"),
+        )?;
+        Ok(())
+    }
+
+    fn receive(stream: &TcpStream) -> io::Result<Received> {
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let mut headers = String::new();
+        // The blank line before the body has only its line ending.
+        while reader.read_line(&mut headers)? > 2 {}
+        headers.make_ascii_lowercase();
+        let length = headers
+            .lines()
+            .find_map(|header| header.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body)?;
+        Ok((line, headers, serde_json::from_slice(&body)?))
+    }
+
+    /// Answer one connection per reply. Each request is reported before its
+    /// reply, so it is visible to the test once `infer` returned.
+    fn serve(
+        listener: &TcpListener,
+        replies: &[Value],
+        requests: &mpsc::Sender<Received>,
+    ) -> io::Result<()> {
+        for reply in replies {
+            let (mut stream, _) = listener.accept()?;
+            let request = receive(&stream)?;
+            if requests.send(request).is_err() {
+                break;
+            }
+            let reply = reply.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len(),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn responses_route_binds_the_exact_installed_destination() -> TestResult {
+        const URL: &str = "http://127.0.0.1:9/private-segment/v1";
+        const API: &str = "openai-responses";
+        let root = tempfile::tempdir()?;
+        let home = root.path().canonicalize()?.join("home");
+        let select = |mode, model, allow| Resolved::select(&home, mode, PROVIDER, model, allow);
+
+        install(&home, API, URL)?;
+        let route = select(Mode::Local, MODEL, true)?;
+        assert_eq!(route.destination.api, API);
+        assert_eq!(route.destination.endpoint, "http://127.0.0.1:9");
+        assert!(route.destination.valid_remote_use());
+        assert!(route.current(&home));
+
+        assert!(select(Mode::Private, MODEL, true).is_err());
+        assert!(select(Mode::Hosted, MODEL, true).is_err());
+        assert!(select(Mode::Local, MODEL, false).is_err());
+        assert!(select(Mode::Local, "uncataloged-model", true).is_err());
+
+        // Neither another adapter, path nor port inherits the selection.
+        for (api, url) in [
+            ("openai-chat", URL),
+            (API, "http://127.0.0.1:9/other-segment/v1"),
+            (API, "http://127.0.0.1:10/private-segment/v1"),
+        ] {
+            install(&home, api, url)?;
+            assert!(select(Mode::Local, MODEL, true).is_ok(), "{api} {url}");
+            assert!(!route.current(&home), "{api} {url}");
+        }
+        install(&home, API, URL)?;
+        assert!(route.current(&home));
+
+        for api in ["openai-chatgpt-plan", "unknown-api", LOCAL_GGUF] {
+            install(&home, api, URL)?;
+            assert!(select(Mode::Local, MODEL, true).is_err(), "{api}");
+            let mut foreign = route.destination.clone();
+            foreign.api = api.to_owned();
+            assert!(!foreign.valid_remote_use(), "{api}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn responses_turn_is_sent_once_without_storage_or_tools() -> TestResult {
+        let message = |text: &str| {
+            json!({"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":text}]})
+        };
+        let replies = [
+            json!({"status":"completed","output":[message("Indigo.")]}),
+            json!({"status":"completed","output":[{"type":"function_call",
+                "call_id":"call-1","name":"fixture_lookup","arguments":"{}"}]}),
+            json!({"status":"incomplete","output":[message("Indi")],
+                "incomplete_details":{"reason":"max_output_tokens"}}),
+            // Spare reply. An unexpected resend would be received, not refused.
+            json!({"status":"completed","output":[message("Unexpected.")]}),
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let (sender, requests) = mpsc::channel();
+        // Not joined: the server keeps waiting for the spare request.
+        std::thread::spawn(move || serve(&listener, &replies, &sender));
+        let idle = || matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        let root = tempfile::tempdir()?;
+        let home = root.path().canonicalize()?.join("home");
+        install(&home, "openai-responses", &format!("http://{address}/v1"))?;
+        let route = Resolved::select(&home, Mode::Local, PROVIDER, MODEL, true)?;
+        let infer =
+            |allowed| route.infer(&home, "fixture prompt", false, Arc::new(move || allowed));
+
+        let answer = infer(true)?;
+        assert_eq!(answer.as_str(), "Indigo.");
+        let (line, headers, body) = requests.recv_timeout(Duration::from_secs(5))?;
+        assert!(line.starts_with("POST /v1/responses "), "{line}");
+        assert!(
+            !headers
+                .lines()
+                .any(|header| header.starts_with("authorization:"))
+        );
+        assert_eq!(body["model"], MODEL);
+        assert_eq!(body["store"], false);
+        assert_eq!(body["stream"], false);
+        assert_eq!(body["instructions"], RULES);
+        assert_eq!(body["max_output_tokens"], 768);
+        let input = body["input"].as_array().ok_or("missing input")?;
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["role"], "user");
+        assert_eq!(input[0]["content"][0]["text"], "fixture prompt");
+        for absent in [
+            "tools",
+            "tool_choice",
+            "previous_response_id",
+            "conversation",
+            "background",
+        ] {
+            assert!(body.get(absent).is_none(), "{absent}");
+        }
+        assert!(idle());
+
+        // A tool call and a truncated reply both fail without another send.
+        for case in ["tool call", "incomplete"] {
+            assert!(infer(true).is_err(), "{case}");
+            requests.recv_timeout(Duration::from_secs(5))?;
+            assert!(idle(), "{case}");
+        }
+
+        // Without a current approval nothing leaves the device.
+        assert!(infer(false).is_err());
+        assert!(idle());
+        Ok(())
+    }
 
     #[test]
     fn private_and_unapproved_local_requests_never_resolve_an_http_profile() {

@@ -188,6 +188,117 @@ fn interruption_reserves_budget_and_reconciliation_never_reenters_composition() 
     Ok(())
 }
 
+/// Device grant, source disclosures and the rule all stand until revoked.
+pub(super) fn standing(fact: &str, now: Timestamp) -> TestResult<(Authorization, Timing)> {
+    let mut authorization = approved(fact, now)?;
+    authorization.expires_at = Timestamp::MAX;
+    authorization.send_expires_at = Timestamp::MAX;
+    let mut rule = timing(now)?;
+    rule.expires_at = Timestamp::MAX;
+    Ok((authorization, rule))
+}
+
+#[test]
+fn standing_rule_outlives_a_day_and_still_obeys_every_control() -> TestResult {
+    let now = timestamp("2026-05-01T10:00:00Z")?;
+    let later = now.checked_add(SignedDuration::from_hours(48))?;
+    let (authorization, rule) = standing("sketch", now)?;
+    let issued = || -> TestResult<Outbox> {
+        let mut outbox = Outbox::default();
+        outbox.issue(authorization.clone(), rule.clone(), now)?;
+        assert!(outbox.valid());
+        Ok(serde_json::from_slice(&serde_json::to_vec(&outbox)?)?)
+    };
+    let mut outbox = issued()?;
+    assert!(outbox.valid() && outbox.events[0].timing.expires_at == Timestamp::MAX);
+    assert!(!outbox.recover(later));
+    assert!(outbox.permitted(&outbox.events[0], later)?);
+    let night = later.checked_add(SignedDuration::from_hours(12))?;
+    assert!(!outbox.permitted(&outbox.events[0], night)?);
+    let resume = later.checked_add(SignedDuration::from_secs(20))?;
+    outbox.pause(resume);
+    assert!(!outbox.permitted(&outbox.events[0], later)?);
+    assert!(outbox.permitted(&outbox.events[0], resume)?);
+    outbox.mute(&authorization.topic)?;
+    assert!(matches!(
+        outbox.events[0].state,
+        State::Suppressed {
+            reason: Suppression::Muted
+        }
+    ));
+    let mut stopped = issued()?;
+    stopped.stop();
+    assert!(!stopped.permitted(&stopped.events[0], later)?);
+    Ok(())
+}
+
+#[test]
+fn a_rule_never_outlives_its_authorization_and_a_timed_rule_keeps_its_date() -> TestResult {
+    let now = timestamp("2026-05-01T10:00:00Z")?;
+    let (open, rule) = standing("sketch", now)?;
+    let timed = approved("sketch", now)?;
+    let mut outbox = Outbox::default();
+    assert!(outbox.issue(timed.clone(), rule.clone(), now).is_err());
+    for (expires_at, send_expires_at) in [
+        (timed.expires_at, Timestamp::MAX),
+        (Timestamp::MAX, timed.send_expires_at),
+    ] {
+        let bounded = Authorization {
+            expires_at,
+            send_expires_at,
+            ..open.clone()
+        };
+        assert!(outbox.issue(bounded, rule.clone(), now).is_err());
+    }
+    assert!(outbox.events.is_empty());
+    // A date chosen by the owner holds even when the grants stand longer.
+    let rule = timing(now)?;
+    let end = rule.expires_at;
+    outbox.issue(open, rule, now)?;
+    let before = end.checked_sub(SignedDuration::from_secs(1))?;
+    assert!(!outbox.recover(before) && outbox.permitted(&outbox.events[0], before)?);
+    assert!(!outbox.permitted(&outbox.events[0], end)?);
+    assert!(outbox.recover(end));
+    Ok(())
+}
+
+#[test]
+fn an_omitted_deadline_is_standing_and_readable_but_never_skips_the_review_flags() -> TestResult {
+    let mut request = Enable {
+        topic: Topic {
+            space: "ideas".into(),
+            fact: "sketch".into(),
+        },
+        time_zone: "Europe/Berlin".into(),
+        quiet_from: "22:00".into(),
+        quiet_until: "08:00".into(),
+        interval_hours: 24,
+        weekly_limit: 3,
+        not_before: None,
+        expires_at: None,
+        low_risk: true,
+        allow_canonical_readership: true,
+        confirm: None,
+    };
+    let rule = request.timing()?;
+    assert_eq!(rule.expires_at, Timestamp::MAX);
+    let shown = readable(&rule);
+    assert!(shown["expires_at"].is_null() && shown["until_revoked"] == true);
+    request.expires_at = Some("2026-05-01T10:00:00Z".into());
+    let rule = request.timing()?;
+    assert_eq!(rule.expires_at, timestamp("2026-05-01T10:00:00Z")?);
+    assert_eq!(readable(&rule), serde_json::to_value(&rule)?);
+    request.expires_at = Some("tomorrow".into());
+    assert!(request.timing().is_err());
+    request.expires_at = None;
+    request.low_risk = false;
+    assert!(request.timing().is_err());
+    request.low_risk = true;
+    request.allow_canonical_readership = false;
+    assert!(request.timing().is_err());
+    Ok(())
+}
+
 pub(super) fn private_directory() -> TestResult<(tempfile::TempDir, File)> {
     let folder = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))

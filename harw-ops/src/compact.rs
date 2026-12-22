@@ -1,21 +1,18 @@
 //! `/compact` — Session-Kontext-Kompaktierungsoperation.
 //!
 //! # Verantwortungsbereich
-//! Dieses Modul implementiert den `/compact`-Slash-Command (`CompactOperation`).
-//! Die Operation initiiert die Kompaktierung der aktuellen Session-Historie:
-//! Sie erstellt eine Zusammenfassung des bisherigen Konversationsverlaufs und
-//! setzt den Turn-Kontext zurück, sodass nachfolgende Turns mit einem schlankeren
-//! Kontext arbeiten können.
+//! Dieses Modul beschreibt den `/compact`-Slash-Command (`CompactOperation`):
+//! ältere Nachrichten der laufenden Sitzung werden zusammengefasst, die
+//! neuesten bleiben wörtlich.
 //!
-//! Der eigentliche Session-Store-Aufruf und der Provider-Summarize-Call sind
-//! noch nicht angebunden. Die Operation schlägt deshalb für jede Invocation
-//! geschlossen mit [`OpError::NotAvailable`] fehl und weist dabei auf den
-//! automatischen Verdichtungsweg hin (`harw_core::compaction`/`auto_compact`):
-//! Verdichtung läuft automatisch beim Erreichen der Kontextschwelle; in der
-//! TUI führt `/compact` sie sofort aus.
+//! Die Verdichtung braucht die Sitzung selbst, und die hat ein `OpContext`
+//! nicht. Deshalb führen die Eigentümer der Sitzung den Command aus, bevor er
+//! hier ankommt: die TUI für ihre eigene, der Session-Host für jede gehostete
+//! Sitzung (`harw_session_host::ops::session_command_action`). Überall sonst
+//! endet er mit [`OpError::NotAvailable`] und dem Hinweis, wo es geht.
 //!
 //! # Schlüsseltypen
-//! - [`CompactArgs`] — optionale Zusatzanweisung für den Kompaktierungs-Lauf.
+//! - [`CompactArgs`] — optionale Zusatzanweisung, wird nicht verarbeitet.
 //! - `CompactOperation` — generierter Unit-Struct (via `#[operation]`-Makro).
 //!
 //! # Nebenläufigkeit
@@ -23,8 +20,7 @@
 //! generiert durch `#[operation]`-Makro).
 //!
 //! # Fehlertypen
-//! Solange Session-Mutation und Provider-Summarization nicht angebunden sind,
-//! wird jede Invocation mit [`OpError::NotAvailable`] abgewiesen.
+//! Jede Invocation dieser Operation endet mit [`OpError::NotAvailable`].
 //!
 //! # Beispiel
 //! ```rust,no_run
@@ -44,9 +40,8 @@ use harw_operations::{OpContext, OpError, OpOutput};
 /// Argumente für die `/compact`-Operation.
 ///
 /// # Beschreibung
-/// Der Parameter [`CompactArgs::instruction`] ist optional und wird für die
-/// spätere Kompaktierungs-Zusammenfassung aufbewahrt. Die derzeit nicht
-/// verfügbare Operation verarbeitet ihn nicht.
+/// Der Parameter [`CompactArgs::instruction`] ist optional und wird nicht
+/// verarbeitet.
 ///
 /// # Deserialiserung
 /// Das `#[operation]`-Makro deserialisiert `input.json_args` via `serde_json` in
@@ -69,11 +64,7 @@ use harw_operations::{OpContext, OpError, OpOutput};
 /// ```
 #[derive(Default, serde::Deserialize, harw_macros::FromRawArgs)]
 pub struct CompactArgs {
-    /// Optionale Zusatzanweisung für einen späteren
-    /// Kompaktierungs-Zusammenfassungslauf.
-    ///
-    /// Sie wird derzeit nicht verarbeitet, da die Operation fail-closed
-    /// abgewiesen wird.
+    /// Optionale Zusatzanweisung; wird nicht verarbeitet.
     #[serde(default)]
     #[raw(join)]
     pub instruction: Option<String>,
@@ -81,36 +72,20 @@ pub struct CompactArgs {
 
 // ── Operation ─────────────────────────────────────────────────────────────────
 
-/// Komprimiert die aktuelle Session-Historie (Zusammenfassung + Reset des Turn-Kontexts).
+/// Verdichtet den Verlauf der laufenden Sitzung.
 ///
 /// # Beschreibung
-/// Initiiert die Kompaktierung des laufenden Session-Kontexts. In der
-/// Produktionsimplementierung wird diese Operation:
-///
-/// 1. Den aktuellen Konversationsverlauf aus dem Session-Store auslesen.
-/// 2. Einen Provider-Summarize-Call ausführen, der eine kompakte Zusammenfassung
-///    des bisherigen Verlaufs erstellt.
-/// 3. Den Turn-Kontext zurücksetzen und die Zusammenfassung als neuen Startpunkt
-///    einsetzen, sodass nachfolgende Turns mit weniger Token-Aufwand arbeiten.
-///
-/// Die Session-Store-Anbindung und der eigentliche Summarize-Call sind noch
-/// nicht verfügbar. Daher wird die Operation fail-closed abgewiesen, statt
-/// eine erfolgreiche Kompaktierung zu behaupten.
+/// TUI und Session-Host führen `/compact` selbst aus (siehe Moduldoku). Hier
+/// kommen nur Aufrufe ohne Zugriff auf eine Sitzung an; sie werden abgewiesen,
+/// statt eine erfolgreiche Verdichtung zu behaupten.
 ///
 /// # Argumente
-/// - `_ctx` (`&OpContext`): Ausführungskontext für die noch anzubindende
-///   Session-Mutation und Provider-Summarization.
-/// - `args` (`CompactArgs`): Optionale Zusatzanweisung für die spätere
-///   Summarization; sie wird derzeit nicht verarbeitet.
-///
-/// # Rückgabe
-/// - `Err(OpError::NotAvailable)`: Session-Mutation und Provider-Summarization
-///   sind noch nicht verfügbar.
+/// - `_ctx` (`&OpContext`): unbenutzt.
+/// - `_args` (`CompactArgs`): unbenutzt.
 ///
 /// # Fehler
-/// Die Operation gibt derzeit immer `Err(OpError::NotAvailable)` zurück. Die
-/// optionale Zusatzanweisung wird nicht in die Fehlermeldung aufgenommen, da
-/// sie sensible Inhalte enthalten kann.
+/// Immer `Err(OpError::NotAvailable)`. Die Zusatzanweisung steht nicht in der
+/// Meldung, da sie sensible Inhalte enthalten kann.
 ///
 /// # Nebenläufigkeit
 /// Zustandslos; sicher aus mehreren Threads aufrufbar.
@@ -121,7 +96,7 @@ pub struct CompactArgs {
 /// ```
 #[operation(
     name = "compact",
-    summary = "Komprimiert die aktuelle Session-Historie (Zusammenfassung + Reset des Turn-Kontexts).",
+    summary = "Verdichtet den Verlauf der laufenden Sitzung: ältere Nachrichten werden zusammengefasst, die neuesten bleiben wörtlich.",
     domain = "session",
     permission = "operator",
     command(path = "/compact", visibility = "channel_parity")
@@ -130,9 +105,8 @@ async fn compact(_ctx: &OpContext, _args: CompactArgs) -> Result<OpOutput, OpErr
     Err(OpError::NotAvailable(COMPACT_HINT.to_owned()))
 }
 
-/// Deutscher Hinweistext für `/compact` — sowohl für [`compact`] als auch für
-/// `UnavailableCompactOperation` in `crate::compact_unavailable_output`.
-pub(crate) const COMPACT_HINT: &str = "Verdichtung läuft automatisch beim Erreichen der Kontextschwelle; in der TUI führt /compact sie sofort aus.";
+/// Hinweistext für `/compact` ohne Zugriff auf eine Sitzung.
+pub(crate) const COMPACT_HINT: &str = "Verdichtung läuft automatisch beim Erreichen der Kontextschwelle; in der TUI und in gehosteten Sitzungen führt /compact sie sofort aus.";
 
 #[cfg(test)]
 mod tests {

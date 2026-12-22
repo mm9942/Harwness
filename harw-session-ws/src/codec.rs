@@ -254,6 +254,34 @@ fn bounded_assistant_request(request: &RequestEnvelope) -> bool {
                                 | harw_protocol::channel::ASSISTANT_PLANNING_FEATURE
                                 | harw_protocol::channel::ASSISTANT_OUTREACH_FEATURE
                                 | harw_protocol::channel::ASSISTANT_SCHEDULING_FEATURE
+                                | harw_protocol::channel::ASSISTANT_PERSONA_EDITOR_FEATURE
+                                | harw_protocol::channel::ASSISTANT_LEARNING_CONTROL_FEATURE
+                                | harw_protocol::channel::ASSISTANT_CHAT_SETTINGS_FEATURE
+                                | harw_protocol::channel::ASSISTANT_THREADS_FEATURE
+                                | harw_protocol::channel::ASSISTANT_INTENTS_FEATURE
+                                | harw_protocol::channel::ASSISTANT_CAPABILITIES_FEATURE
+                                | harw_protocol::channel::ASSISTANT_PROVISIONING_FEATURE
+                                | harw_protocol::channel::ASSISTANT_NOTICES_FEATURE
+                                | harw_protocol::channel::ASSISTANT_APPROVALS_FEATURE
+                                | harw_protocol::channel::ASSISTANT_WORK_LIST_FEATURE
+                                | harw_protocol::channel::ASSISTANT_WORK_CONTROL_FEATURE
+                                | harw_protocol::channel::ASSISTANT_WATCHES_FEATURE
+                                | harw_protocol::channel::ASSISTANT_CONTACT_FEATURE
+                                | harw_protocol::channel::ASSISTANT_POLICY_FEATURE
+                                | harw_protocol::channel::ASSISTANT_DEVICES_FEATURE
+                                | harw_protocol::channel::ASSISTANT_NOTEBOOK_FEATURE
+                                | harw_protocol::channel::ASSISTANT_AUTOMATION_FEATURE
+                                | harw_protocol::channel::ASSISTANT_TOPICS_FEATURE
+                                | harw_protocol::channel::ASSISTANT_RESULT_DECISION_FEATURE
+                                | harw_protocol::channel::ASSISTANT_COOPERATION_FEATURE
+                                | harw_protocol::channel::ASSISTANT_DEFENSE_FEATURE
+                                | harw_protocol::channel::ASSISTANT_SESSION_CONTROL_FEATURE
+                                | harw_protocol::channel::ASSISTANT_SUBMIT_V2_FEATURE
+                                | harw_protocol::channel::ASSISTANT_HISTORY_V2_FEATURE
+                                | harw_protocol::channel::ASSISTANT_TURN_LIVE_FEATURE
+                                | harw_protocol::channel::ASSISTANT_ATTACHMENT_PUT_FEATURE
+                                | harw_protocol::channel::ASSISTANT_ATTACHMENT_READ_FEATURE
+                                | harw_protocol::channel::ASSISTANT_ATTACHMENT_CAPABILITY_FEATURE
                                 | ASSISTANT_SETTINGS_FEATURE
                                 | ASSISTANT_LIFECYCLE_FEATURE
                                 | harw_protocol::endpoint::FEATURE
@@ -262,6 +290,23 @@ fn bounded_assistant_request(request: &RequestEnvelope) -> bool {
                 })
             }),
         _ => false,
+    }
+}
+
+/// Own request limit of a conversation method whose references, escaped text
+/// or file part exceed the common Assistant limit.
+fn conversation_limit(method: &str) -> Option<usize> {
+    match method {
+        harw_protocol::methods::METHOD_ASSISTANT_SUBMIT_V2 => {
+            Some(harw_protocol::uia::MAX_ASSISTANT_SUBMIT_V2_MESSAGE_BYTES)
+        }
+        harw_protocol::methods::METHOD_ASSISTANT_TURN_LIVE => {
+            Some(harw_protocol::uia::MAX_ASSISTANT_LIVE_MESSAGE_BYTES)
+        }
+        harw_protocol::methods::METHOD_ASSISTANT_ATTACHMENT_PUT => {
+            Some(harw_protocol::uia::MAX_ASSISTANT_ATTACHMENT_MESSAGE_BYTES)
+        }
+        _ => None,
     }
 }
 
@@ -301,7 +346,14 @@ pub fn decode(message: Message, limits: &WsLimits) -> Result<Inbound, CodecError
                     return Err(CodecError::TooBig);
                 }
                 WireMessage::Request(request)
-                    if request.method != harw_protocol::methods::METHOD_ASSISTANT_WORKBENCH
+                    if conversation_limit(&request.method)
+                        .is_some_and(|limit| text.len() > limit) =>
+                {
+                    return Err(CodecError::TooBig);
+                }
+                WireMessage::Request(request)
+                    if conversation_limit(&request.method).is_none()
+                        && request.method != harw_protocol::methods::METHOD_ASSISTANT_WORKBENCH
                         && harw_protocol::channel::AssistantReview::from_method(
                             &request.method,
                         )
@@ -561,6 +613,67 @@ mod tests {
             CodecError::TooBig.close_reason(),
             CloseReason::MessageTooBig
         );
+    }
+
+    #[test]
+    fn conversation_methods_keep_their_own_exact_limits() -> TestResult {
+        use harw_protocol::{methods, uia};
+
+        // Trailing whitespace counts like every other byte of the request.
+        let sized = |method: &str, features: &str, bytes: usize| -> TestResult<Message> {
+            let mut text = format!(
+                r#"{{"jsonrpc":"2.0","id":"1","method":"{method}","params":{{{features}}},"protocol":{{"major":1,"minor":1}}}}"#
+            );
+            let missing = bytes
+                .checked_sub(text.len())
+                .ok_or("the limit is below the fixture")?;
+            text.push_str(&" ".repeat(missing));
+            Ok(Message::text(text))
+        };
+        let limits = WsLimits::default();
+        for (method, limit) in [
+            (
+                methods::METHOD_ASSISTANT_SUBMIT_V2,
+                uia::MAX_ASSISTANT_SUBMIT_V2_MESSAGE_BYTES,
+            ),
+            (
+                methods::METHOD_ASSISTANT_TURN_LIVE,
+                uia::MAX_ASSISTANT_LIVE_MESSAGE_BYTES,
+            ),
+            (
+                methods::METHOD_ASSISTANT_ATTACHMENT_PUT,
+                uia::MAX_ASSISTANT_ATTACHMENT_MESSAGE_BYTES,
+            ),
+            // The other methods of the version stay on the common limit.
+            (
+                methods::METHOD_ASSISTANT_HISTORY_V2,
+                uia::MAX_ASSISTANT_SUBMIT_MESSAGE_BYTES,
+            ),
+            (
+                methods::METHOD_ASSISTANT_SUBMIT,
+                uia::MAX_ASSISTANT_SUBMIT_MESSAGE_BYTES,
+            ),
+        ] {
+            assert!(decode(sized(method, "", limit)?, &limits).is_ok());
+            assert!(matches!(
+                decode(sized(method, "", limit + 1)?, &limits),
+                Err(CodecError::TooBig)
+            ));
+        }
+        for feature in [
+            harw_protocol::channel::ASSISTANT_SUBMIT_V2_FEATURE,
+            harw_protocol::channel::ASSISTANT_TURN_LIVE_FEATURE,
+        ] {
+            let features = format!(r#""features":["{feature}"]"#);
+            let hello = |bytes| sized("session.hello", &features, bytes);
+            let limit = MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES;
+            assert!(decode(hello(limit)?, &limits).is_ok());
+            assert!(matches!(
+                decode(hello(limit + 1)?, &limits),
+                Err(CodecError::TooBig)
+            ));
+        }
+        Ok(())
     }
 
     #[test]

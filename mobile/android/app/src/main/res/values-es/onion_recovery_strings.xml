@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="harw_onion_recovery_scan">Escanear códigos de recuperación</string>
+    <string name="harw_onion_recovery_scan_title">Escanear códigos de recuperación</string>
+    <string name="harw_onion_recovery_scan_hint">Apunta la cámara a los códigos cambiantes que muestra tu operador. El orden no importa. Harw comprueba el historial firmado antes de usar una dirección nueva.</string>
+    <string name="harw_onion_recovery_scan_progress">%1$s de %2$s códigos</string>
+    <string name="harw_onion_recovery_scan_foreign">Este código no pertenece a esta recuperación. Los códigos ya escaneados se conservan mientras el recuento no empiece de nuevo.</string>
+    <string name="harw_onion_recovery_scan_unavailable">No hay acceso a la cámara. Vuelve atrás y usa un archivo de recuperación.</string>
+    <string name="harw_onion_recovery_service_fetch">Consultar el servicio de recuperación</string>
+    <string name="harw_onion_recovery_service_fetching">Consultando el servicio de recuperación a través de Tor …</string>
+    <string name="harw_onion_recovery_service_empty">El servicio de recuperación no tiene cambios de dirección guardados para este teléfono. La dirección guardada no ha cambiado.</string>
+    <string name="harw_onion_recovery_service_unusable">El servicio de recuperación no envió nada que Harw pueda usar en este teléfono. La dirección guardada no ha cambiado.</string>
+    <string name="harw_onion_recovery_service_add">Añadir servicio de recuperación</string>
+    <string name="harw_onion_recovery_service_replace">Sustituir servicio de recuperación</string>
+    <string name="harw_onion_recovery_service_review">Revisar servicio de recuperación</string>
+    <string name="harw_onion_recovery_service_compare">Compara estos datos con tu operador por un segundo canal de confianza. Harw solo pide a este servicio cambios de dirección firmados. El servicio no puede elegir por sí mismo una dirección nueva.</string>
+    <string name="harw_onion_recovery_service_address">Dirección: %1$s</string>
+    <string name="harw_onion_recovery_service_node">ID del nodo: %1$s</string>
+    <string name="harw_onion_recovery_service_fingerprint">Huella de la clave: %1$s</string>
+    <string name="harw_onion_recovery_service_previous">Sustituye al servicio con la huella de clave: %1$s</string>
+    <string name="harw_onion_recovery_service_save">Usar este servicio</string>
+    <string name="harw_onion_recovery_service_saved">Servicio de recuperación guardado.</string>
+    <string name="harw_onion_recovery_service_invalid">Este archivo no describe un servicio de recuperación independiente para este servidor. No se ha cambiado nada.</string>
+    <string name="harw_onion_recovery_service_failed">La recuperación no se completó. La dirección guardada no ha cambiado.</string>
+</resources>

@@ -1,6 +1,7 @@
-//! Independently enrolled, all-required Client recipients. The primary
+//! Independently enrolled, all-required recipients of one plane. The primary
 //! controller owns publication. Every recipient has its own signer, history,
-//! probe, receipt and independently retained checkpoint.
+//! probe, receipt and independently retained checkpoint. The Client and the
+//! Internal plane share this state machine, never a membership or a signer.
 use harw_node_listener::rollover::{
     CommitReceiptAction, CommitReceiptRequest, RolloverAdmission, RolloverAdmissionOwner,
     RolloverProbeOwner, RolloverProbeRoute,
@@ -13,10 +14,15 @@ use tokio::sync::watch;
 use super::{recovery_export::RecoveryExport, runtime::routes, store::View, *};
 
 mod config;
+#[cfg(feature = "onion-internal-probe")]
+pub(super) mod internal;
 mod policy;
+#[path = "operator/removal.rs"]
+mod removal;
 mod review;
 mod wal;
 pub(crate) use config::Controller;
+pub(super) use removal::remove;
 pub(crate) use review::{Arguments, run};
 
 const LIMIT: usize = 8;
@@ -129,14 +135,16 @@ impl Participant {
         journal.current()?;
         Ok(Member {
             journal,
-            export,
             joined_high_water: self.genesis_high_water,
             skipped_aborts: Vec::new(),
-            owner: None,
-            probes: None,
-            active: None,
-            next: None,
-            stage: None,
+            link: Client {
+                export,
+                owner: None,
+                probes: None,
+                active: None,
+                next: None,
+                stage: None,
+            },
         })
     }
 }
@@ -194,11 +202,25 @@ pub(crate) fn verify_enrollment(
 }
 
 type Probe = (RolloverProbeOwner, RolloverProbeRoute);
-struct Member {
+/// The live side of one recipient. A plane admits, exports and authorizes on
+/// its own terms while the signed histories follow the same rules.
+pub(super) trait Link: Sized {
+    type Authority;
+    type Lease;
+    fn current(authority: &Self::Authority) -> Result<Self::Lease>;
+    /// Forget the undecided attempt, then export and publish the journal.
+    fn aborted(&mut self, journal: &Journal) -> Result<()>;
+}
+
+struct Member<L: Link = Client> {
     journal: Journal,
-    export: RecoveryExport,
     joined_high_water: u64,
     skipped_aborts: Vec<RouteVersion>,
+    link: L,
+}
+
+pub(super) struct Client {
+    export: RecoveryExport,
     owner: Option<RolloverAdmissionOwner>,
     probes: Option<watch::Sender<Vec<RolloverProbeRoute>>>,
     active: Option<Probe>,
@@ -206,19 +228,25 @@ struct Member {
     stage: Option<RolloverStageObservation>,
 }
 
-impl Member {
-    fn probe(&self, offer: SignedOffer) -> Result<Probe> {
-        RolloverProbeOwner::authorize(
-            self.journal.scope(),
-            self.journal.public_key(),
-            self.journal.anchor()?,
-            offer,
-        )
-        .map_err(|_| "invalid required recipient probe")
+impl Link for Client {
+    type Authority = policy::Authorization;
+    type Lease = (File, File);
+
+    fn current(authority: &Self::Authority) -> Result<Self::Lease> {
+        authority.current()
     }
 
-    fn publish(&self, expose_pending: bool, drain: bool) -> Result<()> {
-        let view = self.journal.current()?;
+    fn aborted(&mut self, journal: &Journal) -> Result<()> {
+        self.next = None;
+        self.stage = None;
+        self.export.publish(&journal.current()?)?;
+        self.publish(journal, false, false)
+    }
+}
+
+impl Client {
+    fn publish(&self, journal: &Journal, expose_pending: bool, drain: bool) -> Result<()> {
+        let view = journal.current()?;
         if let Some(probes) = &self.probes {
             probes.send_replace(
                 self.active
@@ -233,16 +261,31 @@ impl Member {
         }
         Ok(())
     }
+}
 
+impl Member {
+    fn probe(&self, offer: SignedOffer) -> Result<Probe> {
+        RolloverProbeOwner::authorize(
+            self.journal.scope(),
+            self.journal.public_key(),
+            self.journal.anchor()?,
+            offer,
+        )
+        .map_err(|_| "invalid required recipient probe")
+    }
+
+    fn publish(&self, expose_pending: bool, drain: bool) -> Result<()> {
+        self.link.publish(&self.journal, expose_pending, drain)
+    }
+}
+
+impl<L: Link> Member<L> {
     fn abort(&mut self) -> Result<()> {
         let view = self.journal.current()?;
         if view.pending.is_some() {
             self.journal.abort(view.revision)?;
         }
-        self.next = None;
-        self.stage = None;
-        self.export.publish(&self.journal.current()?)?;
-        self.publish(false, false)
+        self.link.aborted(&self.journal)
     }
 
     fn unmatched<'a>(&self, main: &'a View, view: &View) -> Result<&'a [HandoverState]> {
@@ -376,8 +419,7 @@ impl Member {
             self.journal.abort(self.journal.current()?.revision)?;
         }
         self.skipped_aborts.clear();
-        self.export.publish(&self.journal.current()?)?;
-        self.publish(false, false)
+        self.link.aborted(&self.journal)
     }
 }
 
@@ -392,10 +434,102 @@ fn same_outcome(a: Option<&SignedDecision>, b: Option<&SignedDecision>) -> bool 
     }
 }
 
-#[derive(Default)]
-pub(super) struct Group {
-    authorization: Option<Arc<policy::Authorization>>,
-    members: Vec<Member>,
+pub(super) struct Group<L: Link = Client> {
+    authorization: Option<Arc<L::Authority>>,
+    members: Vec<Member<L>>,
+}
+
+impl<L: Link> Default for Group<L> {
+    fn default() -> Self {
+        Self {
+            authorization: None,
+            members: Vec::new(),
+        }
+    }
+}
+
+impl<L: Link> Group<L> {
+    pub(super) fn guard(&self) -> Result<Option<L::Lease>> {
+        self.authorization
+            .as_ref()
+            .map(|approval| L::current(approval))
+            .transpose()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    /// Reserve the same candidate in every signed history. `each` receives the
+    /// member together with its own offer.
+    fn reserve(
+        &mut self,
+        offer: &SignedOffer,
+        predecessor: &OnionPublication,
+        mut each: impl FnMut(&mut Member<L>, SignedOffer) -> Result<()>,
+    ) -> Result<()> {
+        let Some(approval) = &self.authorization else {
+            return Ok(());
+        };
+        let _guards = L::current(approval)?;
+        let target = locator(&offer.offer.candidate)?;
+        let lifetime = offer
+            .offer
+            .expires_at_ms
+            .checked_sub(offer.offer.not_before_ms)
+            .ok_or(OUT_OF_SYNC)?;
+        for member in &mut self.members {
+            member.consume_aborts(predecessor)?;
+            let view = member.journal.current()?;
+            if !offer.offer.is_live(now_ms()?)
+                || view.active != offer.offer.prior
+                || view.next_generation()? != offer.offer.candidate.generation
+            {
+                return Err(OUT_OF_SYNC);
+            }
+            let own = member
+                .journal
+                .reserve(view.revision, predecessor, &target, lifetime)?;
+            if own.offer.candidate != offer.offer.candidate {
+                return Err(OUT_OF_SYNC);
+            }
+            each(member, own)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn progress(&self) -> Result<(u16, u16, u16)> {
+        self.progress_for(None)
+    }
+
+    pub(super) fn progress_for(&self, planned: Option<u64>) -> Result<(u16, u16, u16)> {
+        let mut progress = (0, 0, 0);
+        for member in &self.members {
+            let view = member.journal.current()?;
+            // A later Abort (including one still to be replayed locally)
+            // cannot hide the active Commit or its late confirmation.
+            let counts = member_progress(
+                planned.unwrap_or(view.active.generation),
+                member.joined_high_water,
+                view.active.generation,
+                view.active_handover().map(|state| state.progress),
+                view.pending
+                    .as_ref()
+                    .map(|offer| (offer.offer.candidate.generation, view.staged)),
+            )?;
+            progress.0 += counts.0;
+            progress.1 += counts.1;
+            progress.2 += counts.2;
+        }
+        Ok(progress)
+    }
+
+    pub(super) fn abort(&mut self) -> Result<()> {
+        for member in &mut self.members {
+            member.abort()?;
+        }
+        Ok(())
+    }
 }
 
 impl Group {
@@ -436,24 +570,13 @@ impl Group {
         for member in &mut group.members {
             member.finish_abort(&main)?;
             let view = member.journal.current()?;
-            member.export.publish(&view)?;
-            member.active = view
+            member.link.export.publish(&view)?;
+            member.link.active = view
                 .active_handover()
                 .map(|state| member.probe(state.offer.clone()))
                 .transpose()?;
         }
         Ok(group)
-    }
-
-    pub(super) fn guard(&self) -> Result<Option<(File, File)>> {
-        self.authorization
-            .as_ref()
-            .map(|approval| approval.current())
-            .transpose()
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.members.is_empty()
     }
 
     pub(super) fn require_remote(&self, remote: &Path) -> Result<()> {
@@ -478,9 +601,9 @@ impl Group {
                 routes(&view, false, false),
             )
             .map_err(|_| OUT_OF_SYNC)?;
-            member.owner = Some(owner);
+            member.link.owner = Some(owner);
             let (sender, receiver) = watch::channel(Vec::new());
-            member.probes = Some(sender);
+            member.link.probes = Some(sender);
             member.publish(false, false)?;
             others.push((child, receiver));
         }
@@ -497,35 +620,11 @@ impl Group {
         offer: &SignedOffer,
         predecessor: &OnionPublication,
     ) -> Result<()> {
-        let Some(approval) = &self.authorization else {
-            return Ok(());
-        };
-        let _guards = approval.current()?;
-        let target = locator(&offer.offer.candidate)?;
-        let lifetime = offer
-            .offer
-            .expires_at_ms
-            .checked_sub(offer.offer.not_before_ms)
-            .ok_or(OUT_OF_SYNC)?;
-        for member in &mut self.members {
-            member.consume_aborts(predecessor)?;
-            let view = member.journal.current()?;
-            if !offer.offer.is_live(now_ms()?)
-                || view.active != offer.offer.prior
-                || view.next_generation()? != offer.offer.candidate.generation
-            {
-                return Err(OUT_OF_SYNC);
-            }
-            let own = member
-                .journal
-                .reserve(view.revision, predecessor, &target, lifetime)?;
-            if own.offer.candidate != offer.offer.candidate {
-                return Err(OUT_OF_SYNC);
-            }
-            member.next = Some(member.probe(own)?);
-            member.stage = None;
-        }
-        Ok(())
+        self.reserve(offer, predecessor, |member, own| {
+            member.link.next = Some(member.probe(own)?);
+            member.link.stage = None;
+            Ok(())
+        })
     }
 
     pub(super) fn publish(&self, expose_pending: bool, drain: bool) -> Result<()> {
@@ -538,32 +637,6 @@ impl Group {
         Ok(())
     }
 
-    pub(super) fn progress(&self) -> Result<(u16, u16, u16)> {
-        self.progress_for(None)
-    }
-
-    pub(super) fn progress_for(&self, planned: Option<u64>) -> Result<(u16, u16, u16)> {
-        let mut progress = (0, 0, 0);
-        for member in &self.members {
-            let view = member.journal.current()?;
-            // A later Abort (including one still to be replayed locally)
-            // cannot hide the active Commit or its late confirmation.
-            let counts = member_progress(
-                planned.unwrap_or(view.active.generation),
-                member.joined_high_water,
-                view.active.generation,
-                view.active_handover().map(|state| state.progress),
-                view.pending
-                    .as_ref()
-                    .map(|offer| (offer.offer.candidate.generation, view.staged)),
-            )?;
-            progress.0 += counts.0;
-            progress.1 += counts.1;
-            progress.2 += counts.2;
-        }
-        Ok(progress)
-    }
-
     pub(super) async fn ready(&mut self, candidate: &OnionPublication) -> Result<bool> {
         let Some(approval) = &self.authorization else {
             return Ok(true);
@@ -571,7 +644,7 @@ impl Group {
         let _guard = approval.current()?;
         let mut ready = true;
         for member in &mut self.members {
-            if member.stage.is_some() {
+            if member.link.stage.is_some() {
                 let now = now_ms()?;
                 if member
                     .journal
@@ -583,7 +656,12 @@ impl Group {
                 }
                 continue;
             }
-            let Some(stage) = member.next.as_ref().and_then(|(owner, _)| owner.staged()) else {
+            let Some(stage) = member
+                .link
+                .next
+                .as_ref()
+                .and_then(|(owner, _)| owner.staged())
+            else {
                 ready = false;
                 continue;
             };
@@ -592,17 +670,10 @@ impl Group {
                 .journal
                 .record_staged(view.revision, candidate, &stage)
                 .await?;
-            member.stage = Some(stage);
+            member.link.stage = Some(stage);
             member.publish(true, false)?;
         }
         Ok(ready)
-    }
-
-    pub(super) fn abort(&mut self) -> Result<()> {
-        for member in &mut self.members {
-            member.abort()?;
-        }
-        Ok(())
     }
 
     pub(super) async fn receipt(

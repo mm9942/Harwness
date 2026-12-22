@@ -21,6 +21,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -89,9 +91,10 @@ internal fun importModels(catalog: CloudCatalog, provider: CloudProvider): List<
     return if (preferred == null) all else listOf(preferred) + (all - preferred)
 }
 
+@Composable
 private fun importBlocker(provider: CloudProvider): String? = when {
-    kindForCatalogApi(provider.api) == null -> "Protokoll „${provider.api}“ wird lokal nicht unterstützt"
-    provider.baseUrl.isBlank() -> "Keine Basis-URL im Katalog"
+    kindForCatalogApi(provider.api) == null -> stringResource(R.string.library_screen_cloud_protocol_unsupported, provider.api)
+    provider.baseUrl.isBlank() -> stringResource(R.string.library_screen_cloud_no_base_url)
     else -> null
 }
 
@@ -118,19 +121,13 @@ internal fun CloudImportCard(
 
     Surface(tonalElevation = 2.dp, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Aus Cloud importieren", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "Kopiert Name, Protokoll, Basis-URL und Modelle des Servers in die lokalen Provider. " +
-                    "Schlüssel überträgt der Server nie: importierte Routen zeigen „Schlüssel fehlt“; " +
-                    "trage den Schlüssel lokal ein oder nutze den Login (ChatGPT direkt, Codex, Claude). " +
-                    "Vorhandene lokale Routen werden nie überschrieben, der Import legt dann einen Namen mit Suffix an.",
-                style = MaterialTheme.typography.bodySmall,
-            )
+            Text(stringResource(R.string.provider_screen_import_from_cloud), style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.library_screen_cloud_intro), style = MaterialTheme.typography.bodySmall)
             state.manage.catalogError?.let { StatusMessage(it, error = true) }
             if (catalog == null) {
-                if (state.manage.catalogError == null) StatusMessage("Provider-Katalog wird geladen …")
+                if (state.manage.catalogError == null) StatusMessage(stringResource(R.string.library_screen_cloud_catalog_loading))
             } else {
-                if (catalog.providers.isEmpty()) StatusMessage("Keine Provider auf dem Server.")
+                if (catalog.providers.isEmpty()) StatusMessage(stringResource(R.string.library_screen_cloud_no_providers))
                 catalog.providers.forEach { provider ->
                     CloudImportProviderRow(
                         catalog, provider, taken, checked = provider.name in selected, busy = busy,
@@ -149,7 +146,7 @@ internal fun CloudImportCard(
                             onImported()
                         }
                     },
-                ) { Text("Ausgewählte importieren") }
+                ) { Text(stringResource(R.string.library_screen_cloud_import_selected)) }
             }
             report.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
         }
@@ -172,15 +169,22 @@ private fun CloudImportProviderRow(
         Checkbox(checked = checked, enabled = blocker == null && !busy, onCheckedChange = onCheckedChange)
         Column(Modifier.weight(1f)) {
             Text(provider.name, style = MaterialTheme.typography.titleSmall)
-            Text("${provider.api} · ${provider.baseUrl.ifBlank { "keine URL" }}", style = MaterialTheme.typography.bodySmall)
+            val noUrl = stringResource(R.string.library_screen_cloud_no_url)
+            Text("${provider.api} · ${provider.baseUrl.ifBlank { noUrl }}", style = MaterialTheme.typography.bodySmall)
             Text(
-                if (models.isEmpty()) "Keine Modelle im Katalog" else "${models.size} Modelle, Standard ${models.first()}",
+                if (models.isEmpty()) {
+                    stringResource(R.string.library_screen_cloud_no_models)
+                } else {
+                    pluralStringResource(
+                        R.plurals.library_screen_cloud_model_summary, models.size, models.size, models.first(),
+                    )
+                },
                 style = MaterialTheme.typography.bodySmall,
             )
             if (blocker != null) {
                 Text(blocker, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             } else if (target != provider.name) {
-                Text("Name lokal vergeben – wird als „$target“ angelegt", style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.library_screen_cloud_name_taken, target), style = MaterialTheme.typography.bodySmall)
             }
         }
     }
@@ -211,10 +215,13 @@ private suspend fun importSelectedRoutes(
             withContext(Dispatchers.IO) { store.importRoute(route, models) }
             addImportedRoute(context, id)
             used += id
-            lines += "„${provider.name}“ importiert als $id – Schlüssel fehlt"
+            lines += context.getString(R.string.library_screen_cloud_imported, provider.name, id)
         } catch (e: Exception) {
-            lines += "„${provider.name}“ nicht importiert: " +
-                friendlyProviderError((e as? uniffi.harw_mobile_ffi.MobileException)?.message ?: "Fehler")
+            val message = (e as? uniffi.harw_mobile_ffi.MobileException)?.message
+                ?: context.getString(R.string.library_screen_cloud_error)
+            lines += context.getString(
+                R.string.library_screen_cloud_import_failed, provider.name, friendlyProviderError(context, message),
+            )
         }
     }
     return lines

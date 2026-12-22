@@ -60,7 +60,7 @@ impl OwnerStatusDevice {
 
 // Only report the local phase. Never carry transport diagnostics, peer names
 // or key material through the single-use status error.
-fn owner_handshake_stage(error: TransportError) -> Stage {
+pub(super) fn owner_handshake_stage(error: TransportError) -> Stage {
     match error {
         TransportError::HandshakeTimeout => Stage::OwnerHandshakeTimeout,
         TransportError::Io(_) | TransportError::Http(_) => Stage::OwnerTransport,

@@ -12,7 +12,7 @@ use std::{
 use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, OpenMode, ensure_owned_directory,
     ensure_private_regular, mkdir_at, open_beneath, open_dir_at, open_dir_nofollow,
-    write_atomic_at_with_outcome,
+    read_dir_names, write_atomic_at_with_outcome,
 };
 use harw_protocol::uia::{AssistantInstanceKey, DefinitionRef};
 use harw_session_host::{
@@ -183,14 +183,20 @@ pub(super) fn require_current(
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct JobLink {
-    work: WorkOrigin,
-    job: WorkId,
+pub(super) struct JobLink {
+    pub(super) work: WorkOrigin,
+    pub(super) job: WorkId,
+}
+
+impl JobLink {
+    fn file_name(job: &WorkId) -> String {
+        format!("job-{}.json", ContentDigest::of(job.as_str().as_bytes()))
+    }
 }
 
 pub(super) fn link_job(directory: &File, work: &WorkOrigin, job: &WorkId) -> Result<(), HostError> {
     let store = open_store(directory, false)?.ok_or(HostError::Revoked)?;
-    let name = format!("job-{}.json", ContentDigest::of(job.as_str().as_bytes()));
+    let name = JobLink::file_name(job);
     persist_once(
         &store,
         &name,
@@ -208,7 +214,7 @@ pub(super) fn require_job(
     job: &WorkId,
 ) -> Result<(), HostError> {
     let store = open_store(directory, false)?.ok_or(HostError::Revoked)?;
-    let name = format!("job-{}.json", ContentDigest::of(job.as_str().as_bytes()));
+    let name = JobLink::file_name(job);
     let link = JobLink {
         work: work.clone(),
         job: job.clone(),
@@ -217,6 +223,64 @@ pub(super) fn require_job(
         return Err(HostError::Revoked);
     }
     Ok(())
+}
+
+/// Recorded jobs of one instance. Links of other instances are skipped.
+pub(super) struct Linked {
+    pub(super) jobs: Vec<JobLink>,
+    pub(super) truncated: bool,
+    /// At least one record was unreadable or did not match its name or work.
+    pub(super) damaged: bool,
+}
+
+/// List at most `limit` links in name order. Work of an older configuration
+/// still belongs to this instance, so this is no proof for a new effect. Use
+/// [`require_current`] and [`require_job`] for that.
+pub(super) fn linked_jobs(
+    directory: &File,
+    record: &PersonalUiaRecord,
+    limit: usize,
+) -> Result<Linked, HostError> {
+    let mut linked = Linked {
+        jobs: Vec::new(),
+        truncated: false,
+        damaged: false,
+    };
+    let Some(store) = open_store(directory, false)? else {
+        return Ok(linked);
+    };
+    let names = read_dir_names(store.as_fd())?;
+    let mut links = names
+        .iter()
+        .filter_map(|name| name.to_str())
+        .filter(|name| name.starts_with("job-") && name.ends_with(".json"));
+    for name in links.by_ref().take(limit) {
+        match read_link(&store, name, record) {
+            Ok(Some(link)) => linked.jobs.push(link),
+            Ok(None) => {}
+            Err(_) => linked.damaged = true,
+        }
+    }
+    linked.truncated = links.next().is_some();
+    Ok(linked)
+}
+
+fn read_link(
+    store: &File,
+    name: &str,
+    record: &PersonalUiaRecord,
+) -> Result<Option<JobLink>, HostError> {
+    let link = read::<JobLink>(store, name)?.ok_or(HostError::Revoked)?;
+    if name != JobLink::file_name(&link.job) {
+        return Err(HostError::Revoked);
+    }
+    if !link.work.same_instance(record) {
+        return Ok(None);
+    }
+    if read::<WorkOrigin>(store, &link.work.file_name())?.as_ref() != Some(&link.work) {
+        return Err(HostError::Revoked);
+    }
+    Ok(Some(link))
 }
 
 fn open_store(parent: &File, create: bool) -> io::Result<Option<File>> {
@@ -305,18 +369,16 @@ mod tests {
     use harw_types::{ModelId, NodeId, ProviderId, TenantId};
     use std::num::NonZeroU64;
 
-    #[test]
-    fn exact_work_origin_cannot_rebind_and_conversation_remains_separate()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let temp = tempfile::tempdir()?;
-        let directory = File::open(temp.path())?;
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn record(instance: &str) -> TestResult<PersonalUiaRecord> {
         let node = NodeId::try_from_str("fixture-node")?;
-        let record = PersonalUiaRecord {
+        Ok(PersonalUiaRecord {
             created_at: None,
             lifecycle: Default::default(),
             profile_policy: None,
             instance: AssistantInstanceKey {
-                instance_id: AssistantInstanceId::parse("fixture-personal")?,
+                instance_id: AssistantInstanceId::parse(instance)?,
                 scope: AssistantScope {
                     issuer: node.clone(),
                     issuer_key_fingerprint: [1; 32],
@@ -337,7 +399,15 @@ mod tests {
                 provider: ProviderId::try_from_str("fixture-provider")?,
                 model: ModelId::try_from_str("fixture-model")?,
             }),
-        };
+        })
+    }
+
+    #[test]
+    fn exact_work_origin_cannot_rebind_and_conversation_remains_separate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let directory = File::open(temp.path())?;
+        let record = record("fixture-personal")?;
         let workspace = temp.path().join("workspace");
         let other_workspace = temp.path().join("other-workspace");
         std::fs::create_dir(&workspace)?;
@@ -374,6 +444,56 @@ mod tests {
         changed.config_revision = NonZeroU64::MIN.checked_add(1).ok_or("revision")?;
         assert!(require_current(&directory, &changed, &work).is_err());
         assert!(latest(&directory, &changed)?.as_ref() == Some(&work));
+        Ok(())
+    }
+
+    #[test]
+    fn only_intact_links_of_this_instance_are_listed() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let directory = File::open(temp.path())?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace)?;
+        let home = temp.path().join("home");
+        harw_home::trust::trust_project(&home, &workspace)?;
+        let (own, other) = (record("own")?, record("other")?);
+        assert!(linked_jobs(&directory, &own, 8)?.jobs.is_empty());
+
+        let link = |record: &PersonalUiaRecord| -> TestResult<WorkId> {
+            let work = WorkOrigin::new(record, SessionId::new(), &home, &workspace)?;
+            publish(&directory, record, &work)?;
+            let job = WorkId::new();
+            link_job(&directory, &work, &job)?;
+            Ok(job)
+        };
+        let mut expected = [link(&own)?, link(&own)?];
+        link(&other)?;
+        expected.sort_by_key(JobLink::file_name);
+        let listed = |linked: &Linked| -> Vec<WorkId> {
+            linked.jobs.iter().map(|link| link.job.clone()).collect()
+        };
+        let found = linked_jobs(&directory, &own, 8)?;
+        assert_eq!(listed(&found), expected);
+        assert!(!found.truncated && !found.damaged);
+        assert_eq!(linked_jobs(&directory, &other, 8)?.jobs.len(), 1);
+        let bounded = linked_jobs(&directory, &own, 2)?;
+        assert!(bounded.truncated && bounded.jobs.len() <= 2);
+
+        // Past work of an older configuration stays visible, but it proves
+        // nothing for a new effect.
+        let mut changed = own.clone();
+        changed.config_revision = NonZeroU64::MIN.checked_add(1).ok_or("revision")?;
+        let past = linked_jobs(&directory, &changed, 8)?;
+        assert_eq!(listed(&past), expected);
+        assert!(require_current(&directory, &changed, &past.jobs[0].work).is_err());
+
+        let store = temp.path().join(DIRECTORY);
+        std::fs::rename(
+            store.join(JobLink::file_name(&expected[0])),
+            store.join(JobLink::file_name(&WorkId::new())),
+        )?;
+        let moved = linked_jobs(&directory, &own, 8)?;
+        assert_eq!(listed(&moved), expected[1..]);
+        assert!(moved.damaged);
         Ok(())
     }
 }

@@ -21,7 +21,11 @@
 //!   "profile": "host",
 //!   "sensors": [
 //!     {"id": "cpu-0", "health": "bound", "last_ok_at": "2026-10-28T10:00:00Z",
-//!      "readings_total": 12, "errors_total": 0},
+//!      "readings_total": 12, "errors_total": 0,
+//!      "detail": {"family": "cpu", "capability": "read-proc-stat",
+//!                 "configured": true, "provenance": "procfs",
+//!                 "last_poll_at": "2026-10-28T10:00:00Z", "dropped_total": 0,
+//!                 "history": [{"at": "2026-10-28T09:59:00Z", "health": "bound"}]}},
 //!     {"id": "gpu-0", "health": "degraded", "degrade_reason": "permanent",
 //!      "readings_total": 0, "errors_total": 1}
 //!   ],
@@ -54,6 +58,20 @@
 //!   observations and probe degradation reports received since startup.
 //!   The row uses the same schema with reasons `unsupported`, `stale`
 //!   and `probe_degraded`.
+//! - `sensors[].detail` (additive) describes the sensor behind a row. Every
+//!   field the sentinel does not know is absent, never `0` or a guess:
+//!   `family`, `capability` and `provenance` come from the fixed roster of
+//!   this binary ([`sensor_descriptor`]) and are absent for any other id;
+//!   `configured` says whether the id is on the roster frozen before the
+//!   first poll; `last_poll_at` is the latest attempt, successful or not,
+//!   and is absent for a pushing probe, which is never polled;
+//!   `dropped_total` is `0` while no stage the sensor's observations pass
+//!   has lost anything, and absent afterwards, because those losses are
+//!   only counted over all sensors (`ipc`, `ring`), and always absent for a
+//!   probe without an admitted account; `history` lists the most
+//!   recent changes of `health`, oldest first, at most
+//!   [`MAX_SENSOR_HISTORY`] per sensor and about [`MAX_HISTORY_ENTRIES`]
+//!   per document. It is absent for the pushing probe.
 //! - `ipc.peers_rejected_total` (PL-100 WP0.5, additive) counts probe
 //!   socket connections closed because their `SO_PEERCRED` uid is not on
 //!   the probe allowlist (`crate::peer_allow`). Expected: `0`.
@@ -118,9 +136,9 @@
 //! # Errors
 //! A failed write never stops the sentinel: it is counted
 //! ([`HealthExporter::failures`], metric [`HEALTH_EXPORT_FAILURE_TOTAL`]),
-//! logged with `tracing::warn!` once when the export starts failing (repeats
-//! go to `debug`, so a missing directory does not flood the journal every
-//! cycle), and retried on the next cycle.
+//! logged with `tracing::warn!` when the export starts failing, then as a
+//! count at most once an hour, then the recovery ([`crate::log_gate`]; the
+//! path only at `debug`), and retried on the next cycle.
 //!
 //! # Concurrency
 //! Lives exclusively in the collection thread (`&mut self`), like
@@ -132,7 +150,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
+use harw_dod_cap::Capability;
 use harw_dod_sentinel::{DegradeReason, SensorHealth};
 #[cfg(any(target_os = "linux", test))]
 use harw_dod_signals::{EventKind, SecurityEvent};
@@ -142,6 +162,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 
 use crate::listener_state::ListenerHistoryHealth;
+use crate::log_gate::{LogGate, LogStep};
 use crate::sandbox::LandlockReport;
 use crate::spool_writer::{SpoolCounters, SpoolFailure, SpoolStats};
 
@@ -164,6 +185,14 @@ const HEALTH_WINDOW: SignedDuration = SignedDuration::from_secs(HEALTH_WINDOW_SE
 /// Most per-cycle counter snapshots kept for the sliding window (bounds the
 /// memory even with a very short `--interval-secs`).
 pub const MAX_WINDOW_SNAPSHOTS: usize = 4096;
+
+/// Most health changes kept and reported per sensor (`detail.history`).
+pub const MAX_SENSOR_HISTORY: usize = 8;
+
+/// Health changes shared by all sensors of one document. Keeps a large
+/// roster below the 64 KiB the reader accepts; every sensor keeps at least
+/// its latest change.
+const MAX_HISTORY_ENTRIES: usize = 96;
 
 harw_macros::metrics! {
     /// How often the health document could not be written since process
@@ -369,12 +398,109 @@ pub const fn degrade_reason_label(reason: DegradeReason) -> &'static str {
     }
 }
 
+/// The degrade reason of a [`SensorHealth`] state, only when degraded.
+const fn degrade_reason_of(health: &SensorHealth) -> Option<&'static str> {
+    match health {
+        SensorHealth::Degraded { reason } => Some(degrade_reason_label(*reason)),
+        SensorHealth::Bound | SensorHealth::Retrying { .. } => None,
+    }
+}
+
+/// Id of the health row that stands for the kernel Audit probe.
+const AUTH_PROBE_ROW_ID: &str = "audit-auth-ipc";
+
+/// What the fixed roster of this binary says about one sensor id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SensorDescriptor {
+    /// Group a reader lists the sensor under.
+    family: &'static str,
+    /// Capability its observations are collected with.
+    capability: Capability,
+    /// Where the observed data comes from.
+    provenance: &'static str,
+}
+
+/// The descriptor of a sensor this binary can register
+/// (`crate::sensors::build_with_listener`) or of the Audit probe row.
+///
+/// # Returns
+/// `None` for any other id: its family, capability and provenance are
+/// unknown, not guessed from the spelling.
+fn sensor_descriptor(id: &str) -> Option<SensorDescriptor> {
+    let (family, capability, provenance) = match id {
+        "cpu-0" => ("cpu", Capability::ReadProcStat, "procfs"),
+        "memory-0" => ("memory", Capability::ReadProcMeminfo, "procfs"),
+        "thermal-0" => ("thermal", Capability::ReadSysfsThermal, "sysfs"),
+        "gpu-0" => ("gpu", Capability::ReadSysfsDrm, "sysfs"),
+        "blockio-0" => ("block_io", Capability::ReadSysfsBlock, "sysfs"),
+        "cgroup-0" => ("process_cgroup", Capability::ReadCgroupV2, "cgroupfs"),
+        "listener-0" => ("network", Capability::ReadProcNet, "procfs"),
+        "netcounters-0" => ("network", Capability::ReadProcNetDev, "procfs"),
+        "workspace-drift-0" => ("integrity", Capability::ReadWorkspaceGraph, "local_files"),
+        "scanreport-0" => ("integrity", Capability::ReadScanReports, "local_files"),
+        "container-machine" | "container-system" => {
+            ("container", Capability::ReadContainerScopes, "cgroupfs")
+        }
+        crate::sensors::ADVISORY_SENSOR_ID => {
+            ("advisory", Capability::ReadWorkspaceGraph, "local_files")
+        }
+        AUTH_PROBE_ROW_ID => ("probe", Capability::ReadAuditNetlink, "probe_ipc"),
+        _ => return None,
+    };
+    Some(SensorDescriptor {
+        family,
+        capability,
+        provenance,
+    })
+}
+
+/// One change of a sensor's health (`detail.history`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct SensorTransition {
+    at: Timestamp,
+    health: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    degrade_reason: Option<&'static str>,
+}
+
 /// Per-sensor poll counters accumulated by [`SensorTracker`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SensorCounters {
     readings_total: u64,
     errors_total: u64,
     last_ok_at: Option<Timestamp>,
+    /// Latest attempt, successful or not.
+    last_poll_at: Option<Timestamp>,
+    /// Latest health changes, oldest first, at most [`MAX_SENSOR_HISTORY`].
+    history: VecDeque<SensorTransition>,
+}
+
+impl SensorCounters {
+    /// Accounts one poll at `now` that left the sensor in `health`.
+    fn note_poll(&mut self, health: &SensorHealth, now: Timestamp) {
+        self.last_poll_at = Some(now);
+        if matches!(health, SensorHealth::Bound) {
+            self.readings_total = self.readings_total.saturating_add(1);
+            self.last_ok_at = Some(now);
+        } else {
+            self.errors_total = self.errors_total.saturating_add(1);
+        }
+        let label = health_label(health);
+        if self
+            .history
+            .back()
+            .is_none_or(|latest| latest.health != label)
+        {
+            if self.history.len() >= MAX_SENSOR_HISTORY {
+                self.history.pop_front();
+            }
+            self.history.push_back(SensorTransition {
+                at: now,
+                health: label,
+                degrade_reason: degrade_reason_of(health),
+            });
+        }
+    }
 }
 
 /// Derives per-sensor success/failure counts from two health snapshots.
@@ -418,12 +544,7 @@ impl SensorTracker {
             if !previous.is_due(now) {
                 continue;
             }
-            if matches!(next, SensorHealth::Bound) {
-                counters.readings_total = counters.readings_total.saturating_add(1);
-                counters.last_ok_at = Some(now);
-            } else {
-                counters.errors_total = counters.errors_total.saturating_add(1);
-            }
+            counters.note_poll(next, now);
         }
     }
 
@@ -443,6 +564,81 @@ struct SensorLine<'a> {
     last_ok_at: Option<Timestamp>,
     readings_total: u64,
     errors_total: u64,
+    detail: SensorDetailLine,
+}
+
+/// The `detail` object of a sensor row. An absent field is unknown.
+#[derive(Debug, Default, Serialize)]
+struct SensorDetailLine {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    family: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capability: Option<Capability>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    configured: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_poll_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dropped_total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<Vec<SensorTransition>>,
+}
+
+impl SensorDetailLine {
+    /// What is known about `id` without its polls.
+    ///
+    /// # Arguments
+    /// - `id`: the row's sensor id.
+    /// - `expected`: the frozen roster, if it is valid.
+    /// - `dropped_total`: from [`known_drops`].
+    fn of(id: &str, expected: Option<&[String]>, dropped_total: Option<u64>) -> Self {
+        let descriptor = sensor_descriptor(id);
+        Self {
+            family: descriptor.map(|sensor| sensor.family),
+            capability: descriptor.map(|sensor| sensor.capability),
+            configured: expected.map(|ids| ids.iter().any(|entry| entry == id)),
+            provenance: descriptor.map(|sensor| sensor.provenance),
+            last_poll_at: None,
+            dropped_total,
+            history: None,
+        }
+    }
+
+    /// Adds the latest poll and the newest `limit` health changes.
+    fn with_polls(self, counters: &SensorCounters, limit: usize) -> Self {
+        let skipped = counters.history.len().saturating_sub(limit);
+        Self {
+            last_poll_at: counters.last_poll_at,
+            history: Some(counters.history.iter().skip(skipped).cloned().collect()),
+            ..self
+        }
+    }
+}
+
+/// Observations one sensor lost inside the sentinel.
+///
+/// # Description
+/// Losses are counted over all sensors. A total of zero therefore holds for
+/// each of them, while any loss cannot be attributed to a single one.
+///
+/// # Arguments
+/// - `ring`: evictions before evaluation, relevant for every sensor.
+/// - `ipc`: the receive path, only for a sensor that reports through it.
+///
+/// # Returns
+/// `Some(0)` or `None` (unknown).
+const fn known_drops(ring: RingCounters, ipc: Option<IpcCounters>) -> Option<u64> {
+    let ipc_lost = match ipc {
+        Some(ipc) => ipc.dropped_total > 0 || ipc.decode_errors_total > 0,
+        None => false,
+    };
+    if ipc_lost || ring.overflow_samples_total > 0 || ring.overflow_events_total > 0 {
+        None
+    } else {
+        Some(0)
+    }
 }
 
 /// Freshness of a witnessed login event, matching the Audit probe's
@@ -498,7 +694,7 @@ impl AuthProbeCoverage {
             None
         };
         SensorLine {
-            id: "audit-auth-ipc",
+            id: AUTH_PROBE_ROW_ID,
             health: if degrade_reason.is_some() {
                 "degraded"
             } else {
@@ -508,6 +704,7 @@ impl AuthProbeCoverage {
             last_ok_at,
             readings_total: self.counters.readings_total,
             errors_total: self.counters.errors_total,
+            detail: SensorDetailLine::default(),
         }
     }
 }
@@ -796,25 +993,40 @@ pub fn encode_document(inputs: &DocumentInputs<'_>) -> Result<String, serde_json
         coverage,
         now,
     } = *inputs;
+    let history_limit = MAX_HISTORY_ENTRIES
+        .checked_div(snapshot.len())
+        .unwrap_or(MAX_SENSOR_HISTORY)
+        .clamp(1, MAX_SENSOR_HISTORY);
     let sensors = snapshot
         .iter()
         .enumerate()
         .map(|(index, (id, health))| {
             let counters = tracker.counters(index);
-            let degrade_reason = match health {
-                SensorHealth::Degraded { reason } => Some(degrade_reason_label(*reason)),
-                SensorHealth::Bound | SensorHealth::Retrying { .. } => None,
-            };
             SensorLine {
                 id: id.as_str(),
                 health: health_label(health),
-                degrade_reason,
+                degrade_reason: degrade_reason_of(health),
                 last_ok_at: counters.last_ok_at,
                 readings_total: counters.readings_total,
                 errors_total: counters.errors_total,
+                detail: SensorDetailLine::of(
+                    id.as_str(),
+                    expected_sensors,
+                    known_drops(ring, None),
+                )
+                .with_polls(&counters, history_limit),
             }
         })
-        .chain(auth_probe.map(|probe| probe.line(now)))
+        .chain(auth_probe.map(|probe| SensorLine {
+            // The probe pushes its events: there is no poll to report.
+            detail: SensorDetailLine::of(
+                AUTH_PROBE_ROW_ID,
+                expected_sensors,
+                // Without an admitted account nobody saw what it sent.
+                known_drops(ring, Some(ipc)).filter(|_| probe.uid.is_some()),
+            ),
+            ..probe.line(now)
+        }))
         .collect();
     let document = HealthDocument {
         schema_version: HEALTH_SCHEMA_VERSION,
@@ -1051,8 +1263,8 @@ pub struct HealthExporter {
     coverage: Option<Coverage>,
     written: u64,
     failures: u64,
-    /// Whether the previous write failed (rate-limits the warning).
-    failing: bool,
+    /// Limits the lines about failed writes.
+    log: LogGate,
 }
 
 impl HealthExporter {
@@ -1072,7 +1284,7 @@ impl HealthExporter {
             coverage: None,
             written: 0,
             failures: 0,
-            failing: false,
+            log: LogGate::new(),
         }
     }
 
@@ -1085,7 +1297,7 @@ impl HealthExporter {
         }
         let mut ids: Vec<_> = ids.take(65).map(str::to_owned).collect();
         if self.auth_probe.is_some() {
-            ids.push("audit-auth-ipc".to_owned());
+            ids.push(AUTH_PROBE_ROW_ID.to_owned());
         }
         ids.sort_unstable();
         self.expected_sensors = harw_types::dod_health::valid_sensor_inventory(&ids).then_some(ids);
@@ -1252,10 +1464,13 @@ impl HealthExporter {
         match result {
             Ok(()) => {
                 self.written = self.written.saturating_add(1);
-                if self.failing {
-                    tracing::info!(path = %self.path.display(), "health export recovered");
+                if let Some(unlogged) = self.log.recovered() {
+                    tracing::info!(
+                        unlogged,
+                        failures = self.failures,
+                        "health export recovered"
+                    );
                 }
-                self.failing = false;
                 true
             }
             Err(error) => {
@@ -1268,22 +1483,21 @@ impl HealthExporter {
     fn record_failure(&mut self, sink: &dyn TelemetrySink, error: &io::Error) {
         self.failures = self.failures.saturating_add(1);
         sink.record(&HEALTH_EXPORT_FAILURE_TOTAL, MetricValue::Count(1), &[]);
-        if self.failing {
-            tracing::debug!(
-                error = %error,
-                path = %self.path.display(),
-                failures = self.failures,
-                "health export still failing"
-            );
-        } else {
+        let step = self.log.hit(Instant::now());
+        if step != LogStep::Quiet {
             tracing::warn!(
                 error = %error,
-                path = %self.path.display(),
                 failures = self.failures,
+                occurrences = step.occurrences(),
                 "health export failed; retrying every poll cycle"
             );
         }
-        self.failing = true;
+        tracing::debug!(
+            error = %error,
+            path = %self.path.display(),
+            failures = self.failures,
+            "health export failure detail"
+        );
     }
 }
 
@@ -1359,6 +1573,27 @@ mod tests {
         last_ok_at: Option<Timestamp>,
         readings_total: u64,
         errors_total: u64,
+        detail: Detail,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Detail {
+        family: Option<String>,
+        capability: Option<String>,
+        configured: Option<bool>,
+        provenance: Option<String>,
+        last_poll_at: Option<Timestamp>,
+        dropped_total: Option<u64>,
+        history: Option<Vec<Transition>>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Transition {
+        at: Timestamp,
+        health: String,
+        degrade_reason: Option<String>,
     }
 
     #[derive(Debug, Deserialize)]
@@ -1501,6 +1736,180 @@ mod tests {
         assert_eq!(row.health, "degraded");
         assert_eq!(row.degrade_reason.as_deref(), Some("unsupported"));
         assert_eq!(row.last_ok_at, None);
+        assert_eq!(row.detail.configured, Some(true));
+        assert_eq!(row.detail.dropped_total, None);
+        Ok(())
+    }
+
+    /// The fixed roster table must describe exactly the sensors this binary
+    /// registers; a new sensor without a row fails here.
+    #[test]
+    fn test_every_registered_sensor_has_a_matching_descriptor() -> TestResult {
+        use crate::container_plan::{ContainerLayout, PlannedLayout};
+
+        let sensors = crate::sensors::build_sensors(&crate::sensors::SensorRoots {
+            proc_root: PathBuf::from("/proc"),
+            thermal_root: PathBuf::from("/sys/class/thermal"),
+            workspace_root: Some(PathBuf::from("/nonexistent-harw-sentinel-workspace")),
+            blockio_root: PathBuf::from("/sys/block"),
+            gpu_root: PathBuf::from("/sys/class/drm"),
+            cgroup_root: PathBuf::from("/sys/fs/cgroup"),
+            home: PathBuf::from("/nonexistent-harw-sentinel-home"),
+            containers: ContainerLayout::ALL
+                .into_iter()
+                .map(|layout| PlannedLayout {
+                    layout,
+                    missing_slice: harw_dod_container::MissingRoot::Unavailable,
+                })
+                .collect(),
+            advisory: None,
+        });
+        for sensor in &sensors {
+            let handle = sensor.handle();
+            let descriptor = sensor_descriptor(handle.id().as_str())
+                .ok_or(TestError::Missing("descriptor of a registered sensor"))?;
+            assert_eq!(
+                descriptor.capability,
+                handle.capability(),
+                "{:?}",
+                handle.id()
+            );
+        }
+        assert!(sensor_descriptor(crate::sensors::ADVISORY_SENSOR_ID).is_some());
+        assert_eq!(sensor_descriptor("cpu-1"), None, "never guessed");
+        Ok(())
+    }
+
+    #[test]
+    fn test_sensor_detail_reports_only_what_the_sentinel_knows() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join(DEFAULT_HEALTH_FILE_NAME);
+        let mut exporter = HealthExporter::new(path.clone(), identity()).with_auth_probe(Some(992));
+        exporter.register_sensors(["cpu-0"].into_iter());
+        let snapshot = vec![
+            (id("cpu-0"), SensorHealth::Bound),
+            (id("other"), SensorHealth::Bound),
+        ];
+        let mut cycle = |ipc, ring, second| -> TestResult<Document> {
+            assert!(exporter.record_cycle(&NullSink, &snapshot, &snapshot, ipc, ring, at(second)?));
+            read_document(&path)
+        };
+
+        let clean = cycle(IpcCounters::default(), RingCounters::default(), 10)?;
+        let [cpu, other, probe] = clean.sensors.as_slice() else {
+            return Err(TestError::Missing("three sensor rows"));
+        };
+        assert_eq!(cpu.detail.family.as_deref(), Some("cpu"));
+        assert_eq!(cpu.detail.capability.as_deref(), Some("read-proc-stat"));
+        assert_eq!(cpu.detail.provenance.as_deref(), Some("procfs"));
+        assert_eq!(cpu.detail.configured, Some(true));
+        assert_eq!(cpu.detail.last_poll_at, Some(at(10)?));
+        assert_eq!(cpu.detail.dropped_total, Some(0));
+        assert_eq!(cpu.detail.history.as_ref().map(Vec::len), Some(1));
+        assert_eq!(other.detail.family, None);
+        assert_eq!(other.detail.capability, None);
+        assert_eq!(other.detail.provenance, None);
+        assert_eq!(other.detail.configured, Some(false));
+        assert_eq!(probe.detail.family.as_deref(), Some("probe"));
+        assert_eq!(probe.detail.provenance.as_deref(), Some("probe_ipc"));
+        assert_eq!(probe.detail.configured, Some(true));
+        assert_eq!(probe.detail.last_poll_at, None, "it is never polled");
+        assert_eq!(probe.detail.dropped_total, Some(0));
+        assert!(probe.detail.history.is_none());
+
+        // An IPC loss concerns the probe only, a ring loss every sensor.
+        let (ipc, _) = counters(1, 0);
+        let lossy = cycle(ipc, RingCounters::default(), 15)?;
+        assert_eq!(lossy.sensors[0].detail.dropped_total, Some(0));
+        assert_eq!(lossy.sensors[2].detail.dropped_total, None);
+        let (_, ring) = counters(0, 1);
+        let overflow = cycle(IpcCounters::default(), ring, 20)?;
+        assert!(
+            overflow
+                .sensors
+                .iter()
+                .all(|row| row.detail.dropped_total.is_none())
+        );
+        assert_eq!(
+            overflow.sensors[0].detail.history.as_ref().map(Vec::len),
+            Some(1),
+            "an unchanged state adds no entry"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_history_keeps_the_newest_changes_and_the_document_stays_readable() -> TestResult {
+        let names: Vec<SensorId> = (0..64)
+            .map(|index| id(&format!("sensor-{index}")))
+            .collect();
+        let all = |health: &SensorHealth| -> Vec<(SensorId, SensorHealth)> {
+            names
+                .iter()
+                .map(|name| (name.clone(), health.clone()))
+                .collect()
+        };
+        let mut tracker = SensorTracker::default();
+        let mut before = all(&SensorHealth::Bound);
+        for second in 1..=20 {
+            let now = at(second)?;
+            let after = all(&if second % 2 == 0 {
+                SensorHealth::Bound
+            } else {
+                SensorHealth::Retrying {
+                    failures: 1,
+                    next_attempt: now,
+                }
+            });
+            tracker.observe(&before, &after, now);
+            before = after;
+        }
+        let gone = all(&SensorHealth::Degraded {
+            reason: DegradeReason::Permanent,
+        });
+        tracker.observe(&before, &gone, at(21)?);
+        // A degraded sensor is not polled again.
+        tracker.observe(&gone, &gone, at(22)?);
+
+        let kept = tracker.counters(0);
+        assert_eq!(kept.history.len(), MAX_SENSOR_HISTORY);
+        assert_eq!(kept.last_poll_at, Some(at(21)?));
+        assert_eq!(
+            kept.history.back(),
+            Some(&SensorTransition {
+                at: at(21)?,
+                health: "degraded",
+                degrade_reason: Some("permanent"),
+            })
+        );
+        assert_eq!(kept.history.front().map(|row| row.at), Some(at(14)?));
+
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join(DEFAULT_HEALTH_FILE_NAME);
+        let encoded = encode_document(&DocumentInputs::new(
+            &identity(),
+            &gone,
+            &tracker,
+            &WindowDeltas::default(),
+            at(22)?,
+        ))
+        .map_err(ctx("encode"))?;
+        fs::write(&path, encoded).map_err(ctx("write health"))?;
+        let document = read_document(&path)?;
+        let history = document.sensors[0]
+            .detail
+            .history
+            .as_ref()
+            .ok_or(TestError::Missing("history"))?;
+        assert_eq!(history.len(), 1, "a large roster shares the budget");
+        assert_eq!(history[0].at, at(21)?);
+        assert_eq!(history[0].health, "degraded");
+        assert_eq!(history[0].degrade_reason.as_deref(), Some("permanent"));
+        let report = harw_dod_client::read_health(&path)
+            .map_err(ctx("client reader"))?
+            .ok_or(TestError::Missing("client report"))?;
+        assert_eq!(report.sensors.len(), 64);
+        assert!(report.sensors.iter().all(|row| row.detail.is_some()));
         Ok(())
     }
 

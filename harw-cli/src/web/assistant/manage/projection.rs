@@ -13,7 +13,7 @@ pub(super) fn outcome(answer: Answer) -> Result<Value> {
             };
             Ok(json!({"status":status, "revision":reply.persona_revision.to_string()}))
         }
-        Answer::Memory(reply) => match reply.result {
+        Answer::Memory(reply, _) => match reply.result {
             Facts::Changed { revision, replay } => Ok(json!({
                 "status":"applied", "revision":revision.to_string(), "replay":replay,
             })),
@@ -50,6 +50,17 @@ pub(super) fn outcome(answer: Answer) -> Result<Value> {
     }
 }
 
+/// Attribution only. Neither text nor digest of a shared record is shown.
+fn shared_records(rows: &[SharedRecord]) -> Vec<Value> {
+    rows.iter()
+        .map(|row| {
+            json!({"fact":row.fact,"revision":row.revision.to_string(),
+                "updated":row.updated.to_string(),"author":row.author.as_str(),
+                "purpose":row.purpose})
+        })
+        .collect()
+}
+
 impl Visit {
     pub(super) fn index(&mut self, target: Target) -> Result<String> {
         let handle = token()?;
@@ -84,6 +95,8 @@ impl Visit {
         self.handles.clear();
         self.memory_revision = None;
         self.write_space = None;
+        self.shared_at = None;
+        self.offer = None;
         self.preview = None;
         self.next = None;
         match (read, answer) {
@@ -102,9 +115,16 @@ impl Visit {
                     json!({"status":"learning","rows":rows,"revision":reply.persona_revision.to_string()}),
                 )
             }
-            (read, Answer::Memory(reply)) => {
-                let mut value = self.memory_projection(read, reply.result)?;
+            (read, Answer::Memory(reply, shared)) => {
+                let result = match reply.result {
+                    Facts::Shared { result } => {
+                        return self.shared_projection(read, result, reply.checked_at);
+                    }
+                    result => result,
+                };
+                let mut value = self.memory_projection(read, result)?;
                 value["access"] = json!(reply.access);
+                value["access"]["share"] = json!(shared);
                 if matches!(value["status"].as_str(), Some("memory" | "facts")) {
                     value["partial"] = json!(reply.partial);
                 }
@@ -163,6 +183,133 @@ impl Visit {
             (Read::Record(_), Facts::Record { .. }) => Ok(json!({"status":"conflict"})),
             _ => Err(Failure::Changed),
         }
+    }
+
+    pub(super) fn shared_projection(
+        &mut self,
+        read: Read,
+        result: SharedView,
+        checked: Timestamp,
+    ) -> Result<Value> {
+        match (read, result) {
+            (
+                Read::Shared,
+                SharedView::Spaces {
+                    revision,
+                    rows,
+                    assistants,
+                },
+            ) => {
+                self.shared_at = Some(checked);
+                let spaces = rows
+                    .into_iter()
+                    .map(|row| {
+                        let mut value = json!({"space":row.space,"records":row.records,
+                            "readers":row.readers,"writers":row.writers});
+                        value["handle"] = json!(self.index(Target::Space(row.space))?);
+                        Ok(value)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let assistants = assistants
+                    .into_iter()
+                    .map(|row| {
+                        let mut value = json!({"instance":row.instance.as_str(),
+                            "active":row.active,"provider":row.provider,"model":row.model});
+                        value["handle"] = json!(self.index(Target::Recipient(row))?);
+                        Ok(value)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(json!({"status":"shared","revision":revision.to_string(),
+                    "spaces":spaces,"assistants":assistants}))
+            }
+            (
+                Read::SharedSpace(expected),
+                SharedView::Space {
+                    space,
+                    grants,
+                    records,
+                },
+            ) if space.space == expected => {
+                if records.len() != space.records as usize {
+                    return Err(Failure::Changed);
+                }
+                let grants = grants
+                    .into_iter()
+                    .map(|row| {
+                        let mut value = json!({"instance":row.instance.as_str(),
+                            "right":row.right,"purpose":row.purpose,
+                            "revision":row.revision.to_string(),
+                            "expires_at":row.expires_at.map(|end| end.to_string()),
+                            "state":row.state,"provider":row.provider,"model":row.model});
+                        value["handle"] = json!(self.index(Target::Share {
+                            space: expected.clone(),
+                            row,
+                        })?);
+                        Ok(value)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(json!({"status":"shared_space",
+                    "space":{"space":space.space,"records":space.records,
+                        "readers":space.readers,"writers":space.writers},
+                    "grants":grants,"records":shared_records(&records)}))
+            }
+            _ => Err(Failure::Changed),
+        }
+    }
+
+    /// Keeps the previewed grant with its proof in this visit. The browser
+    /// gets every record of the effect, the device a complete summary.
+    pub(super) fn share_effect(&mut self, result: Facts) -> Result<(Value, String)> {
+        let Facts::Shared {
+            result:
+                SharedView::Preview {
+                    space,
+                    instance,
+                    right,
+                    purpose,
+                    expires_at,
+                    provider,
+                    model,
+                    records,
+                    current_revision,
+                    proof,
+                },
+        } = result
+        else {
+            return Err(Failure::Review);
+        };
+        let processor = match (right, &provider, &model) {
+            (ShareRight::Read, Some(provider), Some(model)) => {
+                format!(" · verarbeitet durch {provider}/{model} · spätere Einträge eingeschlossen")
+            }
+            (ShareRight::Write, None, None) => String::new(),
+            _ => return Err(Failure::Review),
+        };
+        let end = expires_at.map(|end| end.to_string());
+        let summary = format!(
+            "Geteiltes Gedächtnis {space} · Assistent {} · {} für {}{processor} · {} · {} vorhandene Einträge",
+            instance.as_str(),
+            changes::right_name(right),
+            changes::purpose_name(purpose),
+            end.as_ref().map_or_else(
+                || "bis auf Widerruf".to_owned(),
+                |end| format!("gültig bis {end}")
+            ),
+            records.len()
+        );
+        let effect = json!({"space":space,"instance":instance.as_str(),"right":right,
+            "purpose":purpose,"expires_at":end,"provider":provider,"model":model,
+            "replaces":current_revision.map(|revision| revision.to_string()),
+            "records":shared_records(&records)});
+        self.offer = Some(Shared::Grant {
+            space,
+            instance,
+            right,
+            purpose,
+            expires_at,
+            proof,
+        });
+        Ok((effect, summary))
     }
 
     pub(super) fn planning_projection(&mut self, offset: u16, result: Goals) -> Result<Value> {

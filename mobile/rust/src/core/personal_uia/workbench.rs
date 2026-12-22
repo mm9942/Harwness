@@ -1,6 +1,10 @@
 //! Optional, explicit owner-shared notes and schedules. A one-use native
 //! review pins the grant, sharing policy and selected row. The UI can never
 //! supply the expected revision or substitute a different object for an edit.
+//!
+//! Full notes use the second notes version. Each edit is first previewed by
+//! the host, and only the exact previewed change can be applied. An older
+//! server answers the first list with the first version instead.
 use std::sync::Arc;
 
 use super::{MobilePersonalUiaSettingsStatus as Status, MobilePersonalUiaVisit};
@@ -9,7 +13,12 @@ use super::{MobilePersonalUiaSettingsStatus as Status, MobilePersonalUiaVisit};
 use {
     super::PersonalUiaReader,
     harw_protocol::uia::{
-        AssistantNoteAuthor, AssistantNoteRow, AssistantPermissionsRequest, AssistantScheduleKind,
+        AssistantAutomationKind, AssistantAutomationStatus, AssistantChecklistItem,
+        AssistantLinkedSchedule, AssistantNoteAuthor, AssistantNoteContent, AssistantNoteRow,
+        AssistantNotebook2Action as NotebookAction, AssistantNotebook2Change,
+        AssistantNotebook2Edit as Edit, AssistantNotebook2Reply, AssistantNotebook2Request,
+        AssistantNotebook2Result as NotebookOutcome, AssistantNotebook2Row,
+        AssistantPermissionsRequest, AssistantScheduleChoice, AssistantScheduleKind,
         AssistantScheduleRow, AssistantScheduleStatus, AssistantWorkbenchAction as Action,
         AssistantWorkbenchReply, AssistantWorkbenchRequest, AssistantWorkbenchResult as Outcome,
     },
@@ -20,15 +29,54 @@ use {
     },
 };
 
+/// `FullNotes` falls back to the first notes version on an older server. The
+/// commands from `NewNote` to `ChooseSchedules` only request a preview.
+/// `ApplyChange` is the only write among the full note commands.
 #[derive(uniffi::Enum)]
 pub enum MobilePersonalUiaWorkbenchCommand {
-    Notes { query: String, archived: bool },
+    Notes {
+        query: String,
+        archived: bool,
+    },
     Scheduled,
     Next,
-    Open { index: u32 },
-    Create { id: String, text: String },
-    Save { text: String },
+    Open {
+        index: u32,
+    },
+    Create {
+        id: String,
+        text: String,
+    },
+    Save {
+        text: String,
+    },
     Delete,
+    FullNotes {
+        query: String,
+        archived: bool,
+    },
+    NewNote {
+        id: String,
+        content: MobilePersonalUiaNoteContent,
+    },
+    EditNote {
+        content: MobilePersonalUiaNoteContent,
+    },
+    CheckItem {
+        index: u32,
+        done: bool,
+    },
+    PinNote {
+        pinned: bool,
+    },
+    ArchiveNote {
+        archived: bool,
+    },
+    DeleteNote,
+    ChooseSchedules {
+        choice: MobilePersonalUiaNoteScheduleChoice,
+    },
+    ApplyChange,
 }
 
 #[derive(uniffi::Enum)]
@@ -59,6 +107,127 @@ pub enum MobilePersonalUiaWorkbenchResult {
         rows: Vec<MobilePersonalUiaSchedule>,
         more: bool,
     },
+    FullNotes {
+        rows: Vec<MobilePersonalUiaFullNote>,
+        more: bool,
+    },
+    FullNote {
+        note: MobilePersonalUiaFullNote,
+        content: MobilePersonalUiaNoteContent,
+        schedules: Vec<MobilePersonalUiaNoteSchedule>,
+    },
+    /// The host accepted this preview and nothing was changed yet. Revision
+    /// zero is a new note. The schedules are those to which the choice applies.
+    ChangeReview {
+        id: String,
+        revision: u64,
+        change: MobilePersonalUiaNoteChange,
+        choice: Option<MobilePersonalUiaNoteScheduleChoice>,
+        schedules: Vec<MobilePersonalUiaNoteSchedule>,
+    },
+    /// Nothing was changed. The owner must first decide about these schedules.
+    ScheduleChoice {
+        id: String,
+        revision: u64,
+        change: MobilePersonalUiaNoteChange,
+        schedules: Vec<MobilePersonalUiaNoteSchedule>,
+    },
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct MobilePersonalUiaChecklistItem {
+    pub text: String,
+    pub done: bool,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct MobilePersonalUiaNoteContent {
+    pub title: Option<String>,
+    pub text: String,
+    pub tags: Vec<String>,
+    pub checklist: Vec<MobilePersonalUiaChecklistItem>,
+}
+
+#[derive(uniffi::Record)]
+pub struct MobilePersonalUiaFullNote {
+    pub id: String,
+    pub revision: u64,
+    pub title: Option<String>,
+    pub excerpt: String,
+    pub tags: Vec<String>,
+    pub checklist_total: u16,
+    pub checklist_done: u16,
+    pub assistant_authored: bool,
+    pub updated_at: String,
+    pub archived: bool,
+    pub pinned: bool,
+    /// Decided by the host alone.
+    pub editable: bool,
+    /// Active schedules that use this note.
+    pub schedules: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobilePersonalUiaNoteScheduleChoice {
+    /// Stop the listed schedules with the change.
+    Cancel,
+    /// Keep them on the note revision that was already reviewed.
+    Detach,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobilePersonalUiaNoteScheduleKind {
+    Reminder,
+    Research,
+    SetupHealth,
+    PersonaAnniversary,
+    Briefing,
+    Reflect,
+    GoalRevisit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobilePersonalUiaNoteScheduleStatus {
+    Scheduled,
+    Paused,
+    Cancelled,
+    Finished,
+    Expired,
+    SourceChanged,
+    SourceForgotten,
+    Revoked,
+}
+
+#[derive(uniffi::Record)]
+pub struct MobilePersonalUiaNoteSchedule {
+    pub id: String,
+    pub revision: u64,
+    pub kind: MobilePersonalUiaNoteScheduleKind,
+    pub status: MobilePersonalUiaNoteScheduleStatus,
+    /// None if the host knows no next time.
+    pub next_due: Option<String>,
+    pub busy: bool,
+}
+
+#[derive(uniffi::Enum)]
+pub enum MobilePersonalUiaNoteChange {
+    Create {
+        content: MobilePersonalUiaNoteContent,
+    },
+    Save {
+        content: MobilePersonalUiaNoteContent,
+    },
+    Check {
+        item: String,
+        done: bool,
+    },
+    Archive {
+        archived: bool,
+    },
+    Pin {
+        pinned: bool,
+    },
+    Delete,
 }
 
 #[derive(uniffi::Record)]
@@ -152,10 +321,235 @@ enum Page {
     Scheduled {
         next: Option<u16>,
     },
+    FullNotes {
+        query: String,
+        archived: bool,
+        ids: Vec<String>,
+        next: Option<u16>,
+    },
+    FullNote {
+        id: String,
+        revision: u64,
+        editable: bool,
+        /// Checklist texts in order.
+        items: Vec<String>,
+    },
+    /// Refused until the owner decides about linked schedules.
+    Choice(Pending),
+    /// Accepted by the host and ready to be applied unchanged.
+    Change {
+        pending: Pending,
+        review: String,
+        review_until: jiff::Timestamp,
+    },
+}
+
+#[cfg(feature = "onion")]
+impl Page {
+    fn full(&self) -> bool {
+        matches!(
+            self,
+            Self::FullNotes { .. } | Self::FullNote { .. } | Self::Choice(_) | Self::Change { .. }
+        )
+    }
+}
+
+/// The exact change sent to the host, with the text of a checked item for
+/// display. The wire names that item only by its index.
+#[cfg(feature = "onion")]
+#[derive(Clone)]
+struct Pending {
+    change: AssistantNotebook2Change,
+    item: Option<String>,
+}
+
+#[cfg(feature = "onion")]
+impl Pending {
+    fn view(&self) -> Result<MobilePersonalUiaNoteChange, Status> {
+        use MobilePersonalUiaNoteChange as View;
+        Ok(match &self.change.edit {
+            Edit::Save { content } if self.change.expected == 0 => View::Create {
+                content: content.clone().into(),
+            },
+            Edit::Save { content } => View::Save {
+                content: content.clone().into(),
+            },
+            Edit::Check { done, .. } => View::Check {
+                item: self.item.clone().ok_or(Status::Unavailable)?,
+                done: *done,
+            },
+            Edit::Archive { archived } => View::Archive {
+                archived: *archived,
+            },
+            Edit::Pin { pinned } => View::Pin { pinned: *pinned },
+            Edit::Delete {} => View::Delete,
+        })
+    }
+
+    fn preview(self) -> (NotebookAction, Option<String>) {
+        let Self { change, item } = self;
+        (NotebookAction::Preview { change }, item)
+    }
+}
+
+/// An unknown feature is refused as `Denied` by an older host and as
+/// `Unsupported` after a partial negotiation. Nothing else proves an older
+/// server, a network fault in particular does not.
+#[cfg(feature = "onion")]
+fn older_server(status: Status) -> bool {
+    matches!(status, Status::Denied | Status::Unsupported)
 }
 
 #[cfg(feature = "onion")]
 impl Binding {
+    /// The next request on a full notes page, with the text of a checked item.
+    fn notebook_action(
+        &self,
+        command: MobilePersonalUiaWorkbenchCommand,
+        now: Instant,
+    ) -> Result<(NotebookAction, Option<String>), Status> {
+        use MobilePersonalUiaWorkbenchCommand as Command;
+        if now >= self.valid_until {
+            return Err(Status::RefreshRequired);
+        }
+        let edit = |id: &str, expected: u64, edit: Edit| Pending {
+            change: AssistantNotebook2Change {
+                id: id.to_owned(),
+                expected,
+                edit,
+                schedules: None,
+            },
+            item: None,
+        };
+        match (&self.page, command) {
+            (
+                Page::FullNotes {
+                    query,
+                    archived,
+                    next: Some(offset),
+                    ..
+                },
+                Command::Next,
+            ) => Ok((
+                NotebookAction::List {
+                    query: query.clone(),
+                    archived: *archived,
+                    offset: *offset,
+                },
+                None,
+            )),
+            (Page::FullNotes { ids, .. }, Command::Open { index }) => {
+                let index = usize::try_from(index).map_err(|_| Status::RefreshRequired)?;
+                let id = ids.get(index).ok_or(Status::RefreshRequired)?.clone();
+                Ok((NotebookAction::Get { id }, None))
+            }
+            (Page::FullNotes { .. }, Command::NewNote { id, content }) if self.writable => {
+                let content = content.into();
+                Ok(edit(&id, 0, Edit::Save { content }).preview())
+            }
+            (
+                Page::FullNote {
+                    id,
+                    revision,
+                    editable: true,
+                    ..
+                },
+                Command::EditNote { content },
+            ) if self.writable => {
+                let content = content.into();
+                Ok(edit(id, *revision, Edit::Save { content }).preview())
+            }
+            (
+                Page::FullNote {
+                    id,
+                    revision,
+                    editable: true,
+                    items,
+                },
+                Command::CheckItem { index, done },
+            ) if self.writable => {
+                let position = usize::try_from(index).map_err(|_| Status::RefreshRequired)?;
+                let item = items.get(position).ok_or(Status::RefreshRequired)?.clone();
+                let index = u16::try_from(index).map_err(|_| Status::RefreshRequired)?;
+                let mut pending = edit(id, *revision, Edit::Check { index, done });
+                pending.item = Some(item);
+                Ok(pending.preview())
+            }
+            (
+                Page::FullNote {
+                    id,
+                    revision,
+                    editable: true,
+                    ..
+                },
+                Command::PinNote { pinned },
+            ) if self.writable => Ok(edit(id, *revision, Edit::Pin { pinned }).preview()),
+            (
+                Page::FullNote {
+                    id,
+                    revision,
+                    editable: true,
+                    ..
+                },
+                Command::ArchiveNote { archived },
+            ) if self.writable => Ok(edit(id, *revision, Edit::Archive { archived }).preview()),
+            (
+                Page::FullNote {
+                    id,
+                    revision,
+                    editable: true,
+                    ..
+                },
+                Command::DeleteNote,
+            ) if self.writable => Ok(edit(id, *revision, Edit::Delete {}).preview()),
+            (Page::Choice(pending), Command::ChooseSchedules { choice }) if self.writable => {
+                let mut pending = pending.clone();
+                pending.change.schedules = Some(choice.into());
+                Ok(pending.preview())
+            }
+            // New content may affect the schedules differently, so an earlier
+            // choice does not carry over.
+            (
+                Page::Choice(pending) | Page::Change { pending, .. },
+                Command::EditNote { content },
+            ) if self.writable && matches!(pending.change.edit, Edit::Save { .. }) => {
+                let content = content.into();
+                let AssistantNotebook2Change { id, expected, .. } = &pending.change;
+                Ok(edit(id, *expected, Edit::Save { content }).preview())
+            }
+            (
+                Page::Change {
+                    pending,
+                    review,
+                    review_until,
+                },
+                Command::ApplyChange,
+            ) if self.writable => Ok((
+                NotebookAction::Apply {
+                    change: pending.change.clone(),
+                    review: review.clone(),
+                    review_until: *review_until,
+                },
+                pending.item.clone(),
+            )),
+            (
+                _,
+                Command::NewNote { .. }
+                | Command::EditNote { .. }
+                | Command::CheckItem { .. }
+                | Command::PinNote { .. }
+                | Command::ArchiveNote { .. }
+                | Command::DeleteNote
+                | Command::ChooseSchedules { .. }
+                | Command::ApplyChange
+                | Command::Create { .. }
+                | Command::Save { .. }
+                | Command::Delete,
+            ) => Err(Status::Denied),
+            _ => Err(Status::RefreshRequired),
+        }
+    }
+
     fn action(
         &self,
         command: MobilePersonalUiaWorkbenchCommand,
@@ -280,6 +674,130 @@ impl From<AssistantScheduleRow> for MobilePersonalUiaSchedule {
 }
 
 #[cfg(feature = "onion")]
+impl From<AssistantNoteContent> for MobilePersonalUiaNoteContent {
+    fn from(content: AssistantNoteContent) -> Self {
+        Self {
+            title: content.title,
+            text: content.text,
+            tags: content.tags,
+            checklist: content
+                .checklist
+                .into_iter()
+                .map(|item| MobilePersonalUiaChecklistItem {
+                    text: item.text,
+                    done: item.done,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<MobilePersonalUiaNoteContent> for AssistantNoteContent {
+    fn from(content: MobilePersonalUiaNoteContent) -> Self {
+        Self {
+            title: content.title,
+            text: content.text,
+            tags: content.tags,
+            checklist: content
+                .checklist
+                .into_iter()
+                .map(|item| AssistantChecklistItem {
+                    text: item.text,
+                    done: item.done,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantNotebook2Row> for MobilePersonalUiaFullNote {
+    fn from(row: AssistantNotebook2Row) -> Self {
+        Self {
+            id: row.id,
+            revision: row.revision,
+            title: row.title,
+            excerpt: row.excerpt,
+            tags: row.tags,
+            checklist_total: row.checklist_total,
+            checklist_done: row.checklist_done,
+            assistant_authored: matches!(row.author, AssistantNoteAuthor::Assistant),
+            updated_at: row.updated_at.to_string(),
+            archived: row.archived,
+            pinned: row.pinned,
+            editable: row.editable,
+            schedules: row.schedules,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantLinkedSchedule> for MobilePersonalUiaNoteSchedule {
+    fn from(row: AssistantLinkedSchedule) -> Self {
+        use AssistantAutomationKind as Kind;
+        use AssistantAutomationStatus as State;
+        use MobilePersonalUiaNoteScheduleKind as MobileKind;
+        use MobilePersonalUiaNoteScheduleStatus as MobileState;
+        Self {
+            id: row.id,
+            revision: row.revision,
+            kind: match row.kind {
+                Kind::Reminder => MobileKind::Reminder,
+                Kind::Research => MobileKind::Research,
+                Kind::SetupHealth => MobileKind::SetupHealth,
+                Kind::PersonaAnniversary => MobileKind::PersonaAnniversary,
+                Kind::Briefing => MobileKind::Briefing,
+                Kind::Reflect => MobileKind::Reflect,
+                Kind::GoalRevisit => MobileKind::GoalRevisit,
+            },
+            status: match row.status {
+                State::Scheduled => MobileState::Scheduled,
+                State::Paused => MobileState::Paused,
+                State::Cancelled => MobileState::Cancelled,
+                State::Finished => MobileState::Finished,
+                State::Expired => MobileState::Expired,
+                State::SourceChanged => MobileState::SourceChanged,
+                State::SourceForgotten => MobileState::SourceForgotten,
+                State::Revoked => MobileState::Revoked,
+            },
+            next_due: row.next_due.map(|time| time.to_string()),
+            busy: row.busy,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantScheduleChoice> for MobilePersonalUiaNoteScheduleChoice {
+    fn from(choice: AssistantScheduleChoice) -> Self {
+        match choice {
+            AssistantScheduleChoice::Cancel => Self::Cancel,
+            AssistantScheduleChoice::Detach => Self::Detach,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<MobilePersonalUiaNoteScheduleChoice> for AssistantScheduleChoice {
+    fn from(choice: MobilePersonalUiaNoteScheduleChoice) -> Self {
+        match choice {
+            MobilePersonalUiaNoteScheduleChoice::Cancel => Self::Cancel,
+            MobilePersonalUiaNoteScheduleChoice::Detach => Self::Detach,
+        }
+    }
+}
+
+/// What a checked reply of either notes version proves for the next step.
+#[cfg(feature = "onion")]
+struct Proof {
+    grant: NonZeroU64,
+    sharing: NonZeroU64,
+    writable: bool,
+    expires_at: jiff::Timestamp,
+    valid_for_millis: u64,
+}
+
+#[cfg(feature = "onion")]
 impl MobilePersonalUiaVisit {
     async fn reviewed_workbench(
         &self,
@@ -301,6 +819,13 @@ impl MobilePersonalUiaVisit {
                 .ok()
                 .and_then(|mut slot| slot.take())
                 .ok_or(Status::RefreshRequired)?;
+            if saved.page.full() {
+                let step = saved.notebook_action(command, started)?;
+                let sharing = Some(saved.sharing);
+                return self
+                    .notebook(started, saved.grant, sharing, step, Some(saved.valid_until))
+                    .await;
+            }
             (
                 saved.grant,
                 Some(saved.sharing),
@@ -310,12 +835,22 @@ impl MobilePersonalUiaVisit {
         } else {
             // Only a new read is allowed to widen from the prior sharing
             // revision. It obtains a fresh device grant before discovery.
-            let initial = match command {
-                Command::Notes { query, archived } => Action::List {
-                    query,
-                    archived,
+            let full = match &command {
+                Command::FullNotes { query, archived } => Some(NotebookAction::List {
+                    query: query.clone(),
+                    archived: *archived,
                     offset: 0,
-                },
+                }),
+                _ => None,
+            };
+            let initial = match command {
+                Command::Notes { query, archived } | Command::FullNotes { query, archived } => {
+                    Action::List {
+                        query,
+                        archived,
+                        offset: 0,
+                    }
+                }
                 Command::Scheduled => Action::Scheduled { offset: 0 },
                 _ => return Err(Status::RefreshRequired),
             };
@@ -329,6 +864,17 @@ impl MobilePersonalUiaVisit {
                     false,
                 )
                 .await?;
+            if let Some(list) = full {
+                // Only this first read may continue with the first version,
+                // which checks its own right again.
+                match self
+                    .notebook(started, permissions.grant_revision, None, (list, None), None)
+                    .await
+                {
+                    Err(status) if older_server(status) => {}
+                    reply => return reply,
+                }
+            }
             (permissions.grant_revision, None, initial, None)
         };
         let request = AssistantWorkbenchRequest {
@@ -358,9 +904,13 @@ impl MobilePersonalUiaVisit {
         reply: AssistantWorkbenchReply,
     ) -> Result<MobilePersonalUiaWorkbench, Status> {
         use MobilePersonalUiaWorkbenchResult as View;
-        let valid_for_millis =
-            super::valid_interval(reply.checked_at, reply.expires_at).min(90_000);
-        let valid_until = started + Duration::from_millis(valid_for_millis);
+        let proof = Proof {
+            grant: reply.grant_revision,
+            sharing: reply.sharing_revision,
+            writable: reply.writable,
+            expires_at: reply.expires_at,
+            valid_for_millis: super::valid_interval(reply.checked_at, reply.expires_at).min(90_000),
+        };
         let (result, page) = match reply.result {
             Outcome::Notes { rows, next_offset } => {
                 let (query, archived) = list.ok_or(Status::Unavailable)?;
@@ -422,6 +972,194 @@ impl MobilePersonalUiaVisit {
             ),
             Outcome::Protected { id } => (View::Protected { id }, None),
         };
+        self.publish(started, proof, result, page)
+    }
+
+    /// Send one full notes request exactly once. `step` carries the action
+    /// and the text of a checked item, which the reply does not repeat.
+    async fn notebook(
+        &self,
+        started: Instant,
+        grant_revision: NonZeroU64,
+        sharing_revision: Option<NonZeroU64>,
+        step: (NotebookAction, Option<String>),
+        until: Option<Instant>,
+    ) -> Result<MobilePersonalUiaWorkbench, Status> {
+        let (action, item) = step;
+        let request = AssistantNotebook2Request {
+            instance: self.reader.expected.clone(),
+            definition: self.definition.clone(),
+            config_revision: self.config_revision,
+            grant_revision,
+            sharing_revision,
+            action,
+        };
+        request.validate().map_err(|_| Status::Denied)?;
+        let writing = request.action.writes();
+        let action = request.action.clone();
+        let reply = self.exchange_notebook2(request, (writing, until)).await?;
+        self.project_notebook(started, (action, item), reply)
+    }
+
+    fn project_notebook(
+        &self,
+        started: Instant,
+        step: (NotebookAction, Option<String>),
+        reply: AssistantNotebook2Reply,
+    ) -> Result<MobilePersonalUiaWorkbench, Status> {
+        use MobilePersonalUiaWorkbenchResult as View;
+        let mut proof = Proof {
+            grant: reply.grant_revision,
+            sharing: reply.sharing_revision,
+            writable: reply.writable,
+            expires_at: reply.expires_at,
+            valid_for_millis: super::valid_interval(reply.checked_at, reply.expires_at).min(90_000),
+        };
+        let (action, item) = step;
+        let (result, page) = match (reply.result, action) {
+            (
+                NotebookOutcome::Notes { rows, next_offset },
+                NotebookAction::List {
+                    query, archived, ..
+                },
+            ) => {
+                let ids = rows.iter().map(|row| row.id.clone()).collect();
+                (
+                    View::FullNotes {
+                        rows: rows.into_iter().map(Into::into).collect(),
+                        more: next_offset.is_some(),
+                    },
+                    Some(Page::FullNotes {
+                        query,
+                        archived,
+                        ids,
+                        next: next_offset,
+                    }),
+                )
+            }
+            (
+                NotebookOutcome::Note {
+                    note,
+                    content,
+                    schedules,
+                    ..
+                },
+                NotebookAction::Get { .. },
+            ) => {
+                let page = Page::FullNote {
+                    id: note.id.clone(),
+                    revision: note.revision,
+                    editable: note.editable,
+                    items: content
+                        .checklist
+                        .iter()
+                        .map(|item| item.text.clone())
+                        .collect(),
+                };
+                (
+                    View::FullNote {
+                        note: (*note).into(),
+                        content: content.into(),
+                        schedules: schedules.into_iter().map(Into::into).collect(),
+                    },
+                    Some(page),
+                )
+            }
+            (
+                NotebookOutcome::Review {
+                    review,
+                    review_until,
+                    schedules,
+                },
+                NotebookAction::Preview { change },
+            ) => {
+                proof.valid_for_millis = proof
+                    .valid_for_millis
+                    .min(super::valid_interval(reply.checked_at, review_until));
+                let pending = Pending { change, item };
+                (
+                    View::ChangeReview {
+                        id: pending.change.id.clone(),
+                        revision: pending.change.expected,
+                        change: pending.view()?,
+                        choice: pending.change.schedules.map(Into::into),
+                        schedules: schedules.into_iter().map(Into::into).collect(),
+                    },
+                    Some(Page::Change {
+                        pending,
+                        review,
+                        review_until,
+                    }),
+                )
+            }
+            // Also the answer to an apply if a schedule was linked after the
+            // preview. Nothing was changed then either.
+            (
+                NotebookOutcome::ChoiceRequired { id, schedules },
+                NotebookAction::Preview { change } | NotebookAction::Apply { change, .. },
+            ) => {
+                let pending = Pending { change, item };
+                (
+                    View::ScheduleChoice {
+                        id,
+                        revision: pending.change.expected,
+                        change: pending.view()?,
+                        schedules: schedules.into_iter().map(Into::into).collect(),
+                    },
+                    Some(Page::Choice(pending)),
+                )
+            }
+            (
+                NotebookOutcome::Applied {
+                    id,
+                    revision,
+                    current_revision,
+                    replay,
+                    deleted,
+                    ..
+                },
+                NotebookAction::Apply { .. },
+            ) => (
+                View::Saved {
+                    id,
+                    revision,
+                    current_revision,
+                    replay,
+                    deleted,
+                },
+                None,
+            ),
+            (
+                NotebookOutcome::Conflict {
+                    id,
+                    current_revision,
+                },
+                NotebookAction::Preview { .. } | NotebookAction::Apply { .. },
+            ) => (
+                View::Conflict {
+                    id,
+                    current_revision,
+                },
+                None,
+            ),
+            (
+                NotebookOutcome::Protected { id },
+                NotebookAction::Preview { .. } | NotebookAction::Apply { .. },
+            ) => (View::Protected { id }, None),
+            _ => return Err(Status::Unavailable),
+        };
+        self.publish(started, proof, result, page)
+    }
+
+    fn publish(
+        &self,
+        started: Instant,
+        proof: Proof,
+        result: MobilePersonalUiaWorkbenchResult,
+        page: Option<Page>,
+    ) -> Result<MobilePersonalUiaWorkbench, Status> {
+        use MobilePersonalUiaWorkbenchResult as View;
+        let valid_until = started + Duration::from_millis(proof.valid_for_millis);
         if Instant::now() >= valid_until {
             return Err(if matches!(result, View::Saved { .. }) {
                 Status::Unconfirmed
@@ -433,21 +1171,21 @@ impl MobilePersonalUiaVisit {
             Arc::new(MobilePersonalUiaWorkbenchReview {
                 reader: Arc::downgrade(&self.reader),
                 saved: Mutex::new(Some(Binding {
-                    grant: reply.grant_revision,
-                    sharing: reply.sharing_revision,
+                    grant: proof.grant,
+                    sharing: proof.sharing,
                     valid_until,
-                    writable: reply.writable,
+                    writable: proof.writable,
                     page,
                 })),
             })
         });
         Ok(MobilePersonalUiaWorkbench {
             status: Status::Ready,
-            valid_for_millis,
-            grant_revision: Some(reply.grant_revision.get()),
-            sharing_revision: Some(reply.sharing_revision.get()),
-            expires_at: Some(reply.expires_at.to_string()),
-            writable: reply.writable,
+            valid_for_millis: proof.valid_for_millis,
+            grant_revision: Some(proof.grant.get()),
+            sharing_revision: Some(proof.sharing.get()),
+            expires_at: Some(proof.expires_at.to_string()),
+            writable: proof.writable,
             result: Some(result),
             review,
         })
@@ -573,5 +1311,289 @@ mod tests {
         assert!(schedule.action(Command::Next, now).is_err());
         assert!(schedule.action(Command::Open { index: 0 }, now).is_err());
         assert!(schedule.action(Command::Delete, now).is_err());
+    }
+
+    fn content(text: &str) -> MobilePersonalUiaNoteContent {
+        MobilePersonalUiaNoteContent {
+            title: Some("Trip".into()),
+            text: text.into(),
+            tags: vec!["a, b".into()],
+            checklist: vec![MobilePersonalUiaChecklistItem {
+                text: "passport".into(),
+                done: true,
+            }],
+        }
+    }
+
+    fn save(expected: u64, schedules: Option<AssistantScheduleChoice>) -> Pending {
+        Pending {
+            change: AssistantNotebook2Change {
+                id: "trip".into(),
+                expected,
+                edit: Edit::Save {
+                    content: content("old").into(),
+                },
+                schedules,
+            },
+            item: None,
+        }
+    }
+
+    fn listing() -> Page {
+        Page::FullNotes {
+            query: "needle".into(),
+            archived: true,
+            ids: vec!["a".into(), "b".into()],
+            next: Some(20),
+        }
+    }
+
+    fn opened(editable: bool) -> Page {
+        Page::FullNote {
+            id: "trip".into(),
+            revision: 17,
+            editable,
+            items: vec!["passport".into(), "ticket".into()],
+        }
+    }
+
+    fn proposed(pending: Pending) -> Page {
+        Page::Change {
+            pending,
+            review: "cd".repeat(32),
+            review_until: jiff::Timestamp::UNIX_EPOCH,
+        }
+    }
+
+    fn full_edits() -> Vec<Command> {
+        vec![
+            Command::NewNote {
+                id: "c".into(),
+                content: content("new"),
+            },
+            Command::EditNote {
+                content: content("new"),
+            },
+            Command::CheckItem {
+                index: 0,
+                done: true,
+            },
+            Command::PinNote { pinned: true },
+            Command::ArchiveNote { archived: true },
+            Command::DeleteNote,
+            Command::ChooseSchedules {
+                choice: MobilePersonalUiaNoteScheduleChoice::Cancel,
+            },
+            Command::ApplyChange,
+        ]
+    }
+
+    #[test]
+    fn full_pages_pin_filters_ids_revisions_and_checklist_items() {
+        let now = Instant::now();
+        let list = review(listing(), true);
+        assert!(matches!(list.notebook_action(Command::Next, now),
+            Ok((NotebookAction::List { query, archived: true, offset: 20 }, None)) if query == "needle"));
+        assert!(
+            matches!(list.notebook_action(Command::Open { index: 1 }, now),
+            Ok((NotebookAction::Get { id }, None)) if id == "b")
+        );
+        assert!(matches!(
+            list.notebook_action(Command::Open { index: 2 }, now),
+            Err(Status::RefreshRequired)
+        ));
+        let create = || Command::NewNote {
+            id: "c".into(),
+            content: content("new"),
+        };
+        assert!(
+            matches!(list.notebook_action(create(), now), Ok((NotebookAction::Preview { change }, None))
+            if change.id == "c" && change.expected == 0 && change.schedules.is_none())
+        );
+        assert!(matches!(
+            review(listing(), false).notebook_action(create(), now),
+            Err(Status::Denied)
+        ));
+
+        let note = review(opened(true), true);
+        assert!(matches!(
+            note.notebook_action(Command::CheckItem { index: 1, done: true }, now),
+            Ok((NotebookAction::Preview { change }, Some(item))) if item == "ticket"
+                && change.id == "trip" && change.expected == 17 && change.schedules.is_none()
+                && change.edit == (Edit::Check { index: 1, done: true })
+        ));
+        assert!(matches!(
+            note.notebook_action(
+                Command::CheckItem {
+                    index: 2,
+                    done: true
+                },
+                now
+            ),
+            Err(Status::RefreshRequired)
+        ));
+        assert!(matches!(
+            note.notebook_action(Command::DeleteNote, now),
+            Ok((NotebookAction::Preview { change }, None)) if change.id == "trip"
+                && change.expected == 17 && change.edit == (Edit::Delete {})
+        ));
+        assert!(matches!(
+            note.notebook_action(Command::DeleteNote, note.valid_until),
+            Err(Status::RefreshRequired)
+        ));
+        for (editable, writable) in [(false, true), (true, false)] {
+            let locked = review(opened(editable), writable);
+            for command in full_edits() {
+                assert!(matches!(
+                    locked.notebook_action(command, now),
+                    Err(Status::Denied)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn the_two_note_versions_never_accept_each_others_edits() {
+        let now = Instant::now();
+        for page in [
+            listing(),
+            opened(true),
+            Page::Choice(save(17, None)),
+            proposed(save(17, None)),
+        ] {
+            assert!(page.full());
+            let full = review(page, true);
+            for command in [
+                Command::Create {
+                    id: "c".into(),
+                    text: "new".into(),
+                },
+                Command::Save { text: "new".into() },
+                Command::Delete,
+            ] {
+                assert!(matches!(
+                    full.notebook_action(command, now),
+                    Err(Status::Denied)
+                ));
+            }
+        }
+        for page in [
+            Page::Notes {
+                query: String::new(),
+                archived: false,
+                ids: vec!["a".into()],
+                next: None,
+            },
+            Page::Note {
+                id: "a".into(),
+                revision: 1,
+                protected: false,
+            },
+            Page::Scheduled { next: None },
+        ] {
+            assert!(!page.full());
+            let first = review(page, true);
+            for command in full_edits() {
+                assert!(first.action(command, now).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_exact_reviewed_change_can_be_applied() {
+        let now = Instant::now();
+        let pending = save(17, Some(AssistantScheduleChoice::Detach));
+        let change = review(proposed(pending.clone()), true);
+        assert!(matches!(
+            change.notebook_action(Command::ApplyChange, now),
+            Ok((NotebookAction::Apply { change, review, review_until }, None))
+                if change == pending.change && review == "cd".repeat(32)
+                    && review_until == jiff::Timestamp::UNIX_EPOCH
+        ));
+        for page in [listing(), opened(true), Page::Choice(save(17, None))] {
+            assert!(matches!(
+                review(page, true).notebook_action(Command::ApplyChange, now),
+                Err(Status::Denied)
+            ));
+        }
+        assert!(matches!(
+            review(proposed(pending.clone()), false).notebook_action(Command::ApplyChange, now),
+            Err(Status::Denied)
+        ));
+
+        let choose = || Command::ChooseSchedules {
+            choice: MobilePersonalUiaNoteScheduleChoice::Detach,
+        };
+        let choice = review(Page::Choice(save(17, None)), true);
+        assert!(matches!(choice.notebook_action(choose(), now),
+            Ok((NotebookAction::Preview { change }, None)) if change == pending.change));
+        for page in [listing(), opened(true), proposed(pending.clone())] {
+            assert!(matches!(
+                review(page, true).notebook_action(choose(), now),
+                Err(Status::Denied)
+            ));
+        }
+    }
+
+    #[test]
+    fn editing_again_keeps_the_note_and_clears_the_schedule_choice() {
+        let now = Instant::now();
+        let again = || Command::EditNote {
+            content: content("new"),
+        };
+        let pending = save(17, Some(AssistantScheduleChoice::Cancel));
+        for page in [Page::Choice(pending.clone()), proposed(pending)] {
+            assert!(matches!(
+                review(page, true).notebook_action(again(), now),
+                Ok((NotebookAction::Preview { change }, None)) if change.id == "trip"
+                    && change.expected == 17 && change.schedules.is_none()
+                    && matches!(&change.edit, Edit::Save { content } if content.text == "new")
+            ));
+        }
+        let mut pin = save(17, None);
+        pin.change.edit = Edit::Pin { pinned: true };
+        for page in [Page::Choice(pin.clone()), proposed(pin)] {
+            assert!(matches!(
+                review(page, true).notebook_action(again(), now),
+                Err(Status::Denied)
+            ));
+        }
+    }
+
+    #[test]
+    fn only_a_refused_feature_is_an_older_server() {
+        assert!(older_server(Status::Denied));
+        assert!(older_server(Status::Unsupported));
+        for status in [
+            Status::Ready,
+            Status::Applied,
+            Status::Revoked,
+            Status::Busy,
+            Status::Unavailable,
+            Status::RefreshRequired,
+            Status::Unconfirmed,
+        ] {
+            assert!(!older_server(status));
+        }
+    }
+
+    #[test]
+    fn a_pending_change_shows_what_will_be_sent() {
+        use MobilePersonalUiaNoteChange as View;
+        assert!(
+            matches!(save(0, None).view(), Ok(View::Create { content }) if content.text == "old")
+        );
+        assert!(matches!(save(17, None).view(), Ok(View::Save { content })
+            if content.tags == ["a, b"] && content.checklist.len() == 1));
+        let mut check = save(17, None);
+        check.change.edit = Edit::Check {
+            index: 1,
+            done: true,
+        };
+        assert!(matches!(check.view(), Err(Status::Unavailable)));
+        check.item = Some("ticket".into());
+        assert!(
+            matches!(check.view(), Ok(View::Check { item, done: true }) if item == "ticket")
+        );
     }
 }

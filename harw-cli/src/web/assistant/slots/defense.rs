@@ -1,0 +1,1070 @@
+//! Protection state of the server: which security findings the selected
+//! assistant accompanies and with which duties. The browser only sees random
+//! handles. Assignment ids, the sharing revision and the review token stay in
+//! this bridge. A change is previewed against a fresh read and sent once.
+
+use std::{
+    num::NonZeroU64,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use harw_tui::hosted::HostedConnector as _;
+use harwness_sdk::{
+    AssistantDefenseAction as Call, AssistantDefenseAssignment as Assignment,
+    AssistantDefenseChange as Change, AssistantDefenseChoices as Choices,
+    AssistantDefenseDuty as Duty, AssistantDefensePolicy as Policy,
+    AssistantDefenseProcessor as Processor, AssistantDefenseReply as Reply,
+    AssistantDefenseResult as Outcome, AssistantDefenseScope as Scope, AssistantDefenseView,
+    RemoteCallErrorKind, RemoteConnectErrorKind, RemoteConnectStage, RolloverFailure, SdkError,
+};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use super::super::{
+    BrowserAccess, Capability, Failure, Result, Session, grant_deadline, pairing, token,
+};
+use super::{Handled, Slot};
+
+pub(super) const SLOT: Slot = Slot {
+    available,
+    needs_device,
+    run,
+};
+
+const LEASE: Duration = Duration::from_secs(90);
+
+/// Belongs to one selection and ends with it.
+#[derive(Default)]
+pub(in super::super) struct State {
+    refused: Refusal,
+    visit: Option<Visit>,
+    proposal: Option<Proposal>,
+}
+
+/// A refused function explains itself once and is hidden afterwards, until the
+/// assistant is selected again.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Refusal {
+    #[default]
+    No,
+    Explained,
+    Hidden,
+}
+
+impl State {
+    /// Another view was opened.
+    pub(in super::super) fn withdraw(&mut self) {
+        self.visit = None;
+        self.proposal = None;
+        if self.refused == Refusal::Explained {
+            self.refused = Refusal::Hidden;
+        }
+    }
+}
+
+/// The rows on display. They only serve as a comparison with a fresh read.
+struct Visit {
+    grant: NonZeroU64,
+    share: NonZeroU64,
+    writable: bool,
+    rows: Vec<(String, Assignment)>,
+    choices: Choices,
+}
+
+/// One host preview. It is sent at most once.
+struct Proposal {
+    handle: String,
+    digest: blake3::Hash,
+    change: Change,
+    review: String,
+    review_until: Timestamp,
+    until: Instant,
+    grant: NonZeroU64,
+    share: NonZeroU64,
+    device: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Operation {
+    Open {},
+    Preview { change: Wish },
+    Apply { review: String, change: Wish },
+}
+
+/// A change in the words of the browser. Without `lifetime_secs` it lasts until
+/// revoked, or as long as its assignment.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Wish {
+    Assign {
+        assignment: Option<String>,
+        scope: Scope,
+        policy: Policy,
+        /// Position in the shown processors.
+        processor: Option<u8>,
+        lifetime_secs: Option<u32>,
+    },
+    Grant {
+        assignment: String,
+        duties: Vec<Duty>,
+        lifetime_secs: Option<u32>,
+    },
+    Revoke {
+        assignment: String,
+    },
+    Unassign {
+        assignment: String,
+    },
+}
+
+impl Wish {
+    /// Only a change that can add something needs the enrolled device.
+    fn needs_device(&self) -> bool {
+        match self {
+            Self::Assign { .. } | Self::Grant { .. } => true,
+            Self::Revoke { .. } | Self::Unassign { .. } => false,
+        }
+    }
+}
+
+/// The host decides about the release, so this is only a candidate.
+fn available(session: &Session) -> bool {
+    session.defense.refused != Refusal::Hidden
+        && session.permissions.as_ref().is_some_and(|grant| {
+            [
+                Capability::Discover,
+                Capability::ReadConversation,
+                Capability::SendMessage,
+            ]
+            .iter()
+            .all(|right| grant.capabilities.contains(right))
+        })
+}
+
+fn needs_device(operation: &Value) -> bool {
+    matches!(
+        Operation::deserialize(operation),
+        Ok(Operation::Apply { change, .. }) if change.needs_device()
+    )
+}
+
+fn run<'a>(
+    session: &'a mut Session,
+    home: &'a Path,
+    access: &'a BrowserAccess,
+    operation: Value,
+) -> Handled<'a> {
+    Box::pin(handle(session, home, access, operation))
+}
+
+async fn handle(
+    session: &mut Session,
+    home: &Path,
+    access: &BrowserAccess,
+    operation: Value,
+) -> Result<Value> {
+    // Any further step ends an earlier preview, even an unreadable one.
+    let proposal = session.defense.proposal.take();
+    let operation: Operation = serde_json::from_value(operation).map_err(|_| Failure::Invalid)?;
+    if session.chat.pending() {
+        return Err(Failure::Unknown);
+    }
+    match operation {
+        Operation::Open {} => open(session, home).await,
+        Operation::Preview { change } => preview(session, home, &change).await,
+        Operation::Apply { review, change } => {
+            let proposal = proposal.ok_or(Failure::Review)?;
+            apply(session, home, access, proposal, &review, &change).await
+        }
+    }
+}
+
+enum Answer {
+    Reply(Box<Reply>, Instant),
+    /// A final display without any further step.
+    Status(Value),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Missing {
+    /// The function is not installed for this device.
+    Function,
+    /// The owner has not released it for this device.
+    Sharing,
+}
+
+/// `Failure::from` would end the login for both of these answers.
+fn missing(error: &SdkError) -> Option<Missing> {
+    match error {
+        SdkError::RemoteConnect(error) | SdkError::Rollover(RolloverFailure::Connect(error))
+            if error.stage() == RemoteConnectStage::SessionHello
+                && matches!(
+                    error.kind(),
+                    RemoteConnectErrorKind::AuthorityDenied
+                        | RemoteConnectErrorKind::UnsupportedRoute
+                        | RemoteConnectErrorKind::Protocol
+                ) =>
+        {
+            Some(Missing::Function)
+        }
+        SdkError::RemoteCall(
+            RemoteCallErrorKind::AuthorityRevoked | RemoteCallErrorKind::AuthorityDenied,
+        ) => Some(Missing::Sharing),
+        _ => None,
+    }
+}
+
+fn uncertain() -> Value {
+    json!({"status":"uncertain"})
+}
+
+fn changed() -> Value {
+    json!({"status":"changed"})
+}
+
+fn grant_revision(session: &Session) -> Result<NonZeroU64> {
+    session
+        .permissions
+        .as_ref()
+        .map(|grant| grant.grant_revision)
+        .ok_or(Failure::Unsupported)
+}
+
+/// One exchange. After a sent confirmation every failure is uncertain.
+async fn exchange(
+    session: &mut Session,
+    home: &Path,
+    share: Option<NonZeroU64>,
+    action: Call,
+    limit: Option<Instant>,
+) -> Result<Answer> {
+    let grant = grant_revision(session)?;
+    let start = Instant::now();
+    let lease = session
+        .expires
+        .min(session.grant_until.ok_or(Failure::Changed)?)
+        .min(start + LEASE);
+    let until = limit.map_or(lease, |limit| limit.min(lease));
+    let writing = action.writes();
+    let current = || {
+        session.source.verify().is_ok()
+            && session.binding.current(home)
+            && session
+                .grant_until
+                .is_some_and(|until| until > Instant::now())
+            && session.expires > Instant::now()
+            && until > Instant::now()
+    };
+    if !current() {
+        return Err(Failure::Expired);
+    }
+    let result = session
+        .client
+        .defense_if_current(&session.selection, grant, share, action, current)
+        .await;
+    let reply = match result {
+        Ok(reply) => reply,
+        Err(_) if writing => return Ok(Answer::Status(uncertain())),
+        Err(error) => return refused(session, error).await.map(Answer::Status),
+    };
+    if reply.grant_revision != grant || share.is_some_and(|share| share != reply.sharing_revision) {
+        return Ok(Answer::Status(if writing { uncertain() } else { changed() }));
+    }
+    Ok(Answer::Reply(Box::new(reply), start))
+}
+
+async fn refused(session: &mut Session, error: SdkError) -> Result<Value> {
+    let missing = missing(&error);
+    let failure = Failure::from(error);
+    // A withdrawn grant still ends the login here.
+    if matches!(failure, Failure::Denied | Failure::Unsupported) {
+        session.refresh_permissions().await?;
+    }
+    match missing {
+        Some(Missing::Function) => {
+            session.defense.refused = Refusal::Explained;
+            Ok(json!({"status":"not_offered"}))
+        }
+        Some(Missing::Sharing) => {
+            let view = session.selection.presentation().ok_or(Failure::Changed)?;
+            Ok(json!({
+                "status":"not_shared",
+                "instance":view.instance.key.instance_id.as_str(),
+            }))
+        }
+        None => match failure {
+            Failure::Denied | Failure::Unsupported | Failure::Invalid => {
+                Ok(json!({"status":"unavailable"}))
+            }
+            failure => Err(failure),
+        },
+    }
+}
+
+/// End of the answer on this device.
+fn deadline(
+    session: &Session,
+    reply: &Reply,
+    expires: Timestamp,
+    start: Instant,
+) -> Result<Instant> {
+    // A late answer closes this page only, never the login.
+    let until = grant_deadline(start, reply.checked_at, expires)
+        .map_err(|_| Failure::Page)?
+        .min(session.expires)
+        .min(session.grant_until.ok_or(Failure::Changed)?)
+        .min(start + LEASE);
+    if until <= Instant::now() {
+        return Err(Failure::Page);
+    }
+    Ok(until)
+}
+
+fn millis(until: Instant) -> u128 {
+    until
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+}
+
+async fn open(session: &mut Session, home: &Path) -> Result<Value> {
+    session.defense.visit = None;
+    let (reply, start) = match exchange(session, home, None, Call::Inspect {}, None).await? {
+        Answer::Reply(reply, start) => (*reply, start),
+        Answer::Status(status) => return Ok(status),
+    };
+    session.defense.refused = Refusal::No;
+    let until = deadline(session, &reply, reply.expires_at, start)?;
+    let Outcome::View { view } = reply.result else {
+        return Err(Failure::Changed);
+    };
+    let AssistantDefenseView {
+        assignments,
+        choices,
+        human_only,
+    } = *view;
+    let mut rows = Vec::with_capacity(assignments.len());
+    for assignment in assignments {
+        rows.push((token()?, assignment));
+    }
+    let shown: Vec<_> = rows
+        .iter()
+        .map(|(handle, row)| show_assignment(Some(handle), row))
+        .collect();
+    let processors: Vec<_> = choices.processors.iter().map(show_processor).collect();
+    let data = json!({
+        "status":"view", "writable":reply.writable, "valid_ms":millis(until),
+        "assignments":shown, "human_only":human_only,
+        "choices":{
+            "rules":choices.rules, "classes":choices.classes,
+            "sources":choices.sources, "processors":processors,
+        },
+    });
+    session.defense.visit = Some(Visit {
+        grant: reply.grant_revision,
+        share: reply.sharing_revision,
+        writable: reply.writable,
+        rows,
+        choices,
+    });
+    Ok(data)
+}
+
+async fn preview(session: &mut Session, home: &Path, wish: &Wish) -> Result<Value> {
+    // Kept only if the form can go on. Otherwise the view opens again.
+    let grant = grant_revision(session)?;
+    let Some(visit) = session
+        .defense
+        .visit
+        .take()
+        .filter(|visit| visit.grant == grant)
+    else {
+        return Ok(changed());
+    };
+    if !visit.writable {
+        return Err(Failure::Invalid);
+    }
+    let fresh = match exchange(session, home, None, Call::Inspect {}, None).await? {
+        Answer::Reply(reply, _) => *reply,
+        Answer::Status(status) => return Ok(status),
+    };
+    let Outcome::View { view } = fresh.result else {
+        return Err(Failure::Changed);
+    };
+    if fresh.sharing_revision != visit.share || !fresh.writable {
+        return Ok(changed());
+    }
+    let change = match visit.change(wish, &view, fresh.checked_at) {
+        Ok(change) => change,
+        Err(Refused::Changed) => return Ok(changed()),
+        Err(Refused::Invalid) => return Err(Failure::Invalid),
+    };
+    let action = Call::Preview {
+        change: change.clone(),
+    };
+    let (reply, start) = match exchange(session, home, Some(visit.share), action, None).await? {
+        Answer::Reply(reply, start) => (*reply, start),
+        Answer::Status(status) => return Ok(status),
+    };
+    let (review, review_until) = match &reply.result {
+        Outcome::Review {
+            review,
+            review_until,
+        } => (review.clone(), *review_until),
+        result => {
+            if matches!(result, Outcome::Overlap { .. } | Outcome::Protected {}) {
+                session.defense.visit = Some(visit);
+            }
+            return outcome(result);
+        }
+    };
+    let until = deadline(
+        session,
+        &reply,
+        reply.expires_at.min(review_until),
+        start,
+    )?;
+    let digest = proof(session, grant, visit.share, wish)?;
+    let handle = token()?;
+    let device = wish.needs_device();
+    if device {
+        let label = session.selection.presentation().ok_or(Failure::Changed)?;
+        session
+            .binding
+            .reviews(
+                home,
+                vec![pairing::Review {
+                    id: handle.clone(),
+                    summary: format!(
+                        "UIA {} · {} · Prüfsumme {}",
+                        label.instance.key.instance_id.as_str(),
+                        summary(&change),
+                        digest.to_hex()
+                    ),
+                }],
+            )
+            .map_err(|_| Failure::Review)?;
+    }
+    let data = json!({
+        "status":"review", "review":handle, "device":device,
+        "change":visit.show_change(wish, &change),
+        "fingerprint":digest.to_hex().to_string(), "valid_ms":millis(until),
+    });
+    session.defense.proposal = Some(Proposal {
+        handle,
+        digest,
+        change,
+        review,
+        review_until,
+        until,
+        grant,
+        share: visit.share,
+        device,
+    });
+    session.defense.visit = Some(visit);
+    Ok(data)
+}
+
+async fn apply(
+    session: &mut Session,
+    home: &Path,
+    access: &BrowserAccess,
+    proposal: Proposal,
+    review: &str,
+    wish: &Wish,
+) -> Result<Value> {
+    session.defense.visit = None;
+    let grant = grant_revision(session)?;
+    if proposal.handle != review
+        || proposal.grant != grant
+        || proposal.device != wish.needs_device()
+        || proposal.digest != proof(session, grant, proposal.share, wish)?
+    {
+        return Err(Failure::Review);
+    }
+    if proposal.until <= Instant::now() {
+        return Err(Failure::Page);
+    }
+    if proposal.device {
+        session
+            .binding
+            .authorize(
+                home,
+                review,
+                access.code.as_deref().ok_or(Failure::Review)?,
+            )
+            .map_err(|_| Failure::Review)?;
+    }
+    let action = Call::Apply {
+        change: proposal.change,
+        review: proposal.review,
+        review_until: proposal.review_until,
+    };
+    match exchange(
+        session,
+        home,
+        Some(proposal.share),
+        action,
+        Some(proposal.until),
+    )
+    .await?
+    {
+        Answer::Reply(reply, _) => outcome(&reply.result),
+        Answer::Status(status) => Ok(status),
+    }
+}
+
+/// Binds the confirmation to this login, selection, grant, release and change.
+fn proof(
+    session: &Session,
+    grant: NonZeroU64,
+    share: NonZeroU64,
+    wish: &Wish,
+) -> Result<blake3::Hash> {
+    let bytes = serde_json::to_vec(&(
+        "web/defense/v1",
+        &session.binding,
+        &session.selected,
+        grant,
+        share,
+        wish,
+    ))
+    .map_err(|_| Failure::Invalid)?;
+    Ok(blake3::hash(&Zeroizing::new(bytes)))
+}
+
+/// Shown on the enrolled device next to the checksum. Names stay in the page.
+fn summary(change: &Change) -> String {
+    let end = |end: Timestamp| {
+        if end == Timestamp::MAX {
+            "bis zum Widerruf".to_owned()
+        } else {
+            format!("bis {end}")
+        }
+    };
+    match change {
+        Change::Assign {
+            id,
+            scope,
+            expires_at,
+            ..
+        } => format!(
+            "Serverschutz, {}: Regeln {}, Befundarten {}, Quellen {} · {} · beendet bisherige Aufgaben",
+            if id.is_some() {
+                "Bedingungen ersetzen"
+            } else {
+                "neue Zuweisung"
+            },
+            scope.rules.len(),
+            scope.classes.len(),
+            if scope.sources.is_empty() {
+                "alle".to_owned()
+            } else {
+                scope.sources.len().to_string()
+            },
+            end(*expires_at)
+        ),
+        Change::Grant {
+            duties, expires_at, ..
+        } => format!(
+            "Serverschutz, Aufgaben ersetzen: {} · {}",
+            duties.len(),
+            end(*expires_at)
+        ),
+        Change::Revoke { .. } => "Serverschutz, alle Aufgaben entziehen".to_owned(),
+        Change::Unassign { .. } => "Serverschutz, Zuweisung beenden".to_owned(),
+    }
+}
+
+/// Final answers of the host. No assignment id reaches the browser.
+fn outcome(result: &Outcome) -> Result<Value> {
+    Ok(match result {
+        Outcome::Applied { assignment, replay } => json!({
+            "status":"applied", "replay":replay,
+            "assignment":assignment.as_deref().map(|row| show_assignment(None, row)),
+        }),
+        Outcome::Overlap { display_name, .. } => {
+            json!({"status":"overlap", "display_name":display_name})
+        }
+        Outcome::Conflict {} => json!({"status":"conflict"}),
+        Outcome::Protected {} => json!({"status":"protected"}),
+        Outcome::View { .. } | Outcome::Review { .. } => return Err(Failure::Changed),
+    })
+}
+
+/// `Timestamp::MAX` is reserved for an end by revocation and never shown as a
+/// date.
+fn show_end(mut value: Value, end: Timestamp) -> Value {
+    if end == Timestamp::MAX {
+        value["until_revoked"] = json!(true);
+    } else {
+        value["expires_at"] = json!(end.to_string());
+    }
+    value
+}
+
+fn show_scope(scope: &Scope) -> Value {
+    json!({"rules":scope.rules, "classes":scope.classes, "sources":scope.sources})
+}
+
+fn show_processor(processor: &Processor) -> Value {
+    json!({
+        "route":processor.route, "model":processor.model, "destination":processor.destination,
+    })
+}
+
+fn show_assignment(handle: Option<&String>, row: &Assignment) -> Value {
+    let grant = row
+        .grant
+        .as_ref()
+        .map(|grant| show_end(json!({"duties":grant.duties}), grant.expires_at));
+    show_end(
+        json!({
+            "assignment":handle, "revision":row.revision.to_string(),
+            "scope":show_scope(&row.scope), "policy":row.policy,
+            "processor":row.processor.as_ref().map(show_processor), "grant":grant,
+        }),
+        row.expires_at,
+    )
+}
+
+/// Why a wish has no host action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Refused {
+    Changed,
+    Invalid,
+}
+
+fn needs_limits(duty: Duty) -> bool {
+    match duty {
+        Duty::Notify | Duty::Correlate | Duty::Diagnose | Duty::ChatEvidence | Duty::Custody => {
+            true
+        }
+        Duty::Orient | Duty::Recommend | Duty::Analyze | Duty::Recover | Duty::Learn => false,
+    }
+}
+
+/// Whole seconds after the host's own check. The host refuses any other end.
+fn end(checked: Timestamp, lifetime: u32) -> std::result::Result<Timestamp, Refused> {
+    if lifetime == 0 {
+        return Err(Refused::Invalid);
+    }
+    checked
+        .as_second()
+        .checked_add(i64::from(lifetime))
+        .and_then(|second| Timestamp::from_second(second).ok())
+        .ok_or(Refused::Invalid)
+}
+
+impl Visit {
+    fn row(&self, handle: &str) -> Option<&Assignment> {
+        self.rows
+            .iter()
+            .find(|(token, _)| token == handle)
+            .map(|(_, row)| row)
+    }
+
+    /// The host action against a fresh read, never merged with it.
+    fn change(
+        &self,
+        wish: &Wish,
+        fresh: &AssistantDefenseView,
+        checked: Timestamp,
+    ) -> std::result::Result<Change, Refused> {
+        let current = |handle: &str| {
+            let shown = self.row(handle).ok_or(Refused::Invalid)?;
+            fresh
+                .assignments
+                .iter()
+                .find(|row| row.id == shown.id && row.revision == shown.revision)
+                .ok_or(Refused::Changed)
+        };
+        match wish {
+            Wish::Assign {
+                assignment,
+                scope,
+                policy,
+                processor,
+                lifetime_secs,
+            } => {
+                let row = assignment.as_deref().map(current).transpose()?;
+                if !scope.valid() || !policy.valid() || policy.retain_secs == Some(0) {
+                    return Err(Refused::Invalid);
+                }
+                let old = row.map(|row| &row.scope);
+                let known = |rows: &[String], offered: &[String], kept: Option<&[String]>| {
+                    rows.iter().all(|row| {
+                        offered.contains(row) || kept.is_some_and(|kept| kept.contains(row))
+                    })
+                };
+                let offered = |choices: &Choices| {
+                    known(
+                        &scope.rules,
+                        &choices.rules,
+                        old.map(|old| old.rules.as_slice()),
+                    ) && known(
+                        &scope.classes,
+                        &choices.classes,
+                        old.map(|old| old.classes.as_slice()),
+                    ) && known(
+                        &scope.sources,
+                        &choices.sources,
+                        old.map(|old| old.sources.as_slice()),
+                    )
+                };
+                if !offered(&self.choices) {
+                    return Err(Refused::Invalid);
+                }
+                if !offered(&fresh.choices) {
+                    return Err(Refused::Changed);
+                }
+                let processor = match processor {
+                    None => None,
+                    Some(_) if policy.max_tokens == 0 => return Err(Refused::Invalid),
+                    Some(index) => {
+                        let shown = self
+                            .choices
+                            .processors
+                            .get(usize::from(*index))
+                            .ok_or(Refused::Invalid)?;
+                        if !fresh.choices.processors.contains(shown) {
+                            return Err(Refused::Changed);
+                        }
+                        Some(shown.clone())
+                    }
+                };
+                Ok(Change::Assign {
+                    id: row.map(|row| row.id.clone()),
+                    expected: row.map_or(0, |row| row.revision.get()),
+                    scope: scope.clone(),
+                    policy: policy.clone(),
+                    processor,
+                    expires_at: lifetime_secs
+                        .map_or(Ok(Timestamp::MAX), |lifetime| end(checked, lifetime))?,
+                })
+            }
+            Wish::Grant {
+                assignment,
+                duties,
+                lifetime_secs,
+            } => {
+                let row = current(assignment)?;
+                let repeated = duties
+                    .iter()
+                    .enumerate()
+                    .any(|(at, duty)| duties.iter().take(at).any(|other| other == duty));
+                if repeated
+                    || row.policy.is_none() && duties.iter().any(|duty| needs_limits(*duty))
+                {
+                    return Err(Refused::Invalid);
+                }
+                // A right never outlives its assignment.
+                let expires_at = match lifetime_secs {
+                    Some(lifetime) => end(checked, *lifetime)?.min(row.expires_at),
+                    None => row.expires_at,
+                };
+                let retained = row
+                    .policy
+                    .as_ref()
+                    .filter(|_| duties.contains(&Duty::Learn))
+                    .and_then(|policy| policy.retain_secs);
+                if let Some(keep) = retained
+                    && expires_at > end(checked, keep)?
+                {
+                    return Err(Refused::Invalid);
+                }
+                Ok(Change::Grant {
+                    id: row.id.clone(),
+                    expected: row.revision.get(),
+                    duties: duties.clone(),
+                    expires_at,
+                })
+            }
+            Wish::Revoke { assignment } => {
+                let row = current(assignment)?;
+                if row.grant.is_none() {
+                    return Err(Refused::Invalid);
+                }
+                Ok(Change::Revoke {
+                    id: row.id.clone(),
+                    expected: row.revision.get(),
+                })
+            }
+            Wish::Unassign { assignment } => {
+                let row = current(assignment)?;
+                Ok(Change::Unassign {
+                    id: row.id.clone(),
+                    expected: row.revision.get(),
+                })
+            }
+        }
+    }
+
+    /// Exactly the previewed change, with the handle in place of the id.
+    fn show_change(&self, wish: &Wish, change: &Change) -> Value {
+        let handle = match wish {
+            Wish::Assign { assignment, .. } => assignment.as_ref(),
+            Wish::Grant { assignment, .. }
+            | Wish::Revoke { assignment }
+            | Wish::Unassign { assignment } => Some(assignment),
+        };
+        match change {
+            Change::Assign {
+                scope,
+                policy,
+                processor,
+                expires_at,
+                ..
+            } => show_end(
+                json!({
+                    "kind":"assign", "assignment":handle, "scope":show_scope(scope),
+                    "policy":policy, "processor":processor.as_ref().map(show_processor),
+                }),
+                *expires_at,
+            ),
+            Change::Grant {
+                duties, expires_at, ..
+            } => show_end(
+                json!({"kind":"grant", "assignment":handle, "duties":duties}),
+                *expires_at,
+            ),
+            Change::Revoke { .. } => json!({"kind":"revoke", "assignment":handle}),
+            Change::Unassign { .. } => json!({"kind":"unassign", "assignment":handle}),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harwness_sdk::{AssistantDefenseGrant, AssistantHumanAction};
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    const DAY: u32 = 86_400;
+
+    fn policy() -> Value {
+        json!({
+            "cadence_secs":3600, "max_runs":24, "max_tokens":0, "concurrency":1,
+            "contact":{"min_interval_secs":3600, "severity_floor":"medium"},
+        })
+    }
+
+    fn assign(assignment: Value, rules: &[&str], lifetime: Option<u32>) -> Value {
+        json!({
+            "kind":"assign", "assignment":assignment, "scope":{"rules":rules},
+            "policy":policy(), "lifetime_secs":lifetime,
+        })
+    }
+
+    fn grant(duties: &[&str], lifetime: Option<u32>) -> Value {
+        json!({
+            "kind":"grant", "assignment":"handle", "duties":duties, "lifetime_secs":lifetime,
+        })
+    }
+
+    fn row(
+        limits: Option<Policy>,
+        expires_at: Timestamp,
+        duties: Option<Vec<Duty>>,
+    ) -> Assignment {
+        Assignment {
+            id: "cd".repeat(32),
+            revision: NonZeroU64::MIN.saturating_add(8),
+            scope: Scope {
+                rules: vec!["kept.rule".into()],
+                classes: Vec::new(),
+                sources: Vec::new(),
+            },
+            policy: limits,
+            processor: None,
+            expires_at,
+            grant: duties.map(|duties| AssistantDefenseGrant {
+                revision: NonZeroU64::MIN,
+                duties,
+                expires_at,
+            }),
+        }
+    }
+
+    fn visit(row: Assignment) -> (Visit, AssistantDefenseView) {
+        let choices = Choices {
+            rules: vec!["offered.rule".into()],
+            classes: Vec::new(),
+            sources: Vec::new(),
+            processors: Vec::new(),
+        };
+        let fresh = AssistantDefenseView {
+            assignments: vec![row.clone()],
+            choices: choices.clone(),
+            human_only: AssistantHumanAction::ALL.to_vec(),
+        };
+        let visit = Visit {
+            grant: NonZeroU64::MIN,
+            share: NonZeroU64::MIN,
+            writable: true,
+            rows: vec![("handle".into(), row)],
+            choices,
+        };
+        (visit, fresh)
+    }
+
+    fn planned(
+        (visit, fresh): &(Visit, AssistantDefenseView),
+        wish: Value,
+    ) -> std::result::Result<std::result::Result<Change, Refused>, Box<dyn std::error::Error>> {
+        // The host clock is deliberately not on a whole second.
+        let checked = Timestamp::from_millisecond(7_000_900)?;
+        let wish: Wish = serde_json::from_value(wish)?;
+        Ok(visit.change(&wish, fresh, checked))
+    }
+
+    #[test]
+    fn only_confirming_an_additional_right_needs_the_device() {
+        let grant = grant(&["orient"], None);
+        let assign = assign(Value::Null, &["offered.rule"], None);
+        let revoke = json!({"kind":"revoke", "assignment":"handle"});
+        let unassign = json!({"kind":"unassign", "assignment":"handle"});
+        for (change, device) in [(grant, true), (assign, true), (revoke, false), (unassign, false)]
+        {
+            let apply = json!({"op":"apply", "review":"r", "change":change});
+            assert_eq!(needs_device(&apply), device, "{apply}");
+            assert!(!needs_device(&json!({"op":"preview", "change":change})));
+            let mut unknown = apply;
+            unknown["extra"] = json!(true);
+            assert!(!needs_device(&unknown));
+        }
+        for other in [json!({"op":"open"}), json!({"op":"apply"}), Value::Null] {
+            assert!(!needs_device(&other));
+        }
+    }
+
+    #[test]
+    fn unknown_fields_are_refused() {
+        for operation in [
+            json!({"op":"open", "sharing_revision":1}),
+            json!({"op":"preview", "change":{"kind":"revoke", "assignment":"h", "id":"x"}}),
+            json!({"op":"preview", "change":{"kind":"enforce", "assignment":"h"}}),
+            json!({"op":"preview", "change":{"kind":"grant", "assignment":"h", "duties":["sign"]}}),
+        ] {
+            assert!(serde_json::from_value::<Operation>(operation).is_err());
+        }
+        assert!(serde_json::from_value::<Operation>(json!({"op":"open"})).is_ok());
+    }
+
+    #[test]
+    fn terms_accept_known_names_and_last_until_revoked_by_default() -> TestResult {
+        let visit = visit(row(None, Timestamp::MAX, None));
+        assert!(matches!(
+            planned(&visit, assign(Value::Null, &["offered.rule"], None))?,
+            Ok(Change::Assign { id: None, expected: 0, expires_at, .. })
+                if expires_at == Timestamp::MAX
+        ));
+        assert!(matches!(
+            planned(&visit, assign(Value::Null, &["offered.rule"], Some(DAY)))?,
+            Ok(Change::Assign { expires_at, .. })
+                if expires_at == Timestamp::from_second(7_000 + i64::from(DAY))?
+        ));
+        assert!(matches!(
+            planned(&visit, assign(json!("handle"), &["kept.rule"], None))?,
+            Ok(Change::Assign { id: Some(_), expected: 9, .. })
+        ));
+        for refused in [
+            assign(Value::Null, &["kept.rule"], None),
+            assign(Value::Null, &[], None),
+            assign(Value::Null, &["offered.rule"], Some(0)),
+            assign(json!("other"), &["offered.rule"], None),
+        ] {
+            assert!(matches!(
+                planned(&visit, refused)?,
+                Err(Refused::Invalid)
+            ));
+        }
+        let mut processor = assign(Value::Null, &["offered.rule"], None);
+        processor["processor"] = json!(0);
+        assert!(matches!(
+            planned(&visit, processor)?,
+            Err(Refused::Invalid)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn duties_follow_the_limits_and_the_end_of_their_assignment() -> TestResult {
+        let last = Timestamp::from_second(7_000 + i64::from(DAY))?;
+        let older = visit(row(None, last, None));
+        for (duties, lifetime) in [(&["learn"][..], None), (&[][..], Some(9 * DAY))] {
+            assert!(matches!(
+                planned(&older, grant(duties, lifetime))?,
+                Ok(Change::Grant { expires_at, expected: 9, .. }) if expires_at == last
+            ));
+        }
+        for duties in [&["notify"][..], &["orient", "orient"]] {
+            assert!(matches!(
+                planned(&older, grant(duties, None))?,
+                Err(Refused::Invalid)
+            ));
+        }
+        let mut limits: Policy = serde_json::from_value(policy())?;
+        limits.retain_secs = Some(DAY);
+        let retained = visit(row(Some(limits), Timestamp::MAX, None));
+        assert!(planned(&retained, grant(&["learn"], None))?.is_err());
+        assert!(planned(&retained, grant(&["learn"], Some(DAY)))?.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn a_moved_row_is_never_changed_and_only_a_grant_can_be_withdrawn() -> TestResult {
+        let revoke = || json!({"kind":"revoke", "assignment":"handle"});
+        let unassign = || json!({"kind":"unassign", "assignment":"handle"});
+        let bare = visit(row(None, Timestamp::MAX, None));
+        assert!(planned(&bare, revoke())?.is_err());
+        assert!(planned(&bare, unassign())?.is_ok());
+        let mut granted = visit(row(None, Timestamp::MAX, Some(Vec::new())));
+        assert!(planned(&granted, revoke())?.is_ok());
+        if let Some(row) = granted.1.assignments.first_mut() {
+            row.revision = row.revision.saturating_add(1);
+        }
+        for wish in [revoke(), unassign(), grant(&["orient"], None)] {
+            assert!(matches!(
+                planned(&granted, wish)?,
+                Err(Refused::Changed)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unlimited_end_is_never_a_date_and_no_id_is_shown() {
+        let row = row(None, Timestamp::MAX, Some(vec![Duty::Orient]));
+        let shown = show_assignment(None, &row);
+        assert_eq!(shown["until_revoked"], json!(true));
+        assert_eq!(shown["grant"]["until_revoked"], json!(true));
+        let text = shown.to_string();
+        assert!(!text.contains("9999") && !text.contains(&row.id));
+    }
+
+    #[test]
+    fn a_missing_function_explains_itself_once() {
+        let mut state = State::default();
+        state.withdraw();
+        assert_eq!(state.refused, Refusal::No);
+        state.refused = Refusal::Explained;
+        state.withdraw();
+        assert_eq!(state.refused, Refusal::Hidden);
+        state.withdraw();
+        assert_eq!(state.refused, Refusal::Hidden);
+        for kind in [
+            RemoteCallErrorKind::AuthorityDenied,
+            RemoteCallErrorKind::AuthorityRevoked,
+        ] {
+            let error = SdkError::RemoteCall(kind);
+            assert_eq!(missing(&error), Some(Missing::Sharing));
+        }
+        let error = SdkError::RemoteCall(RemoteCallErrorKind::Transport);
+        assert_eq!(missing(&error), None);
+    }
+}

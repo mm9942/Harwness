@@ -29,7 +29,7 @@
     <string name="live_chat_choose_model">Choisir un modèle</string>
     <string name="live_chat_catalog_empty">Aucun modèle dans le catalogue.</string>
     <string name="live_chat_next_reply">S’applique à partir de la prochaine réponse.</string>
-    <string name="live_chat_profile_default">Utiliser le modèle par défaut du profil</string>
+    <string name="live_chat_profile_default">Utiliser le modèle par défaut</string>
     <string name="live_chat_no_providers">Aucun fournisseur configuré. Ajoutez-en un dans les réglages.</string>
     <string name="live_chat_error_label">Erreur</string>
     <string name="live_chat_notice_label">Message en arrière-plan</string>

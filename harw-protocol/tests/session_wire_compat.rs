@@ -2,6 +2,7 @@
 //! is a wire change: bump `SESSION_WIRE_MINOR` or keep the old shape.
 
 use harw_protocol::items::ToolPlacement;
+use harw_protocol::project_memory::{ProjectMemoryState, negotiated};
 use harw_protocol::session_port::PortError;
 use harw_protocol::session_wire::{
     ARCHIVE_CHECKPOINT_WIRE_MINOR, ArchiveCheckpointDescribeV1, ArchiveCheckpointInfoV1,
@@ -14,12 +15,12 @@ use harw_protocol::session_wire::{
     ConfigResetParams, ConfigSetParams, CreateInParams, GatewayStatus, HelloAck, HelloParams,
     HolderInfo, HolderKind, LastOrigin, MANAGE_WIRE_MINOR, MAX_CLIENT_MSG_ID_BYTES,
     MAX_COMMAND_LINE_BYTES, MAX_CONFIG_KEYS, MAX_SECRET_VALUE_BYTES, PROJECTS_WIRE_MINOR,
-    PageParams, PageResult, PlacementGeneration, ProjectsParams, ProjectsResult, ProviderAuthKind,
-    ReadOnlyReason, RenameParams, RespondResult, RowOrigin, SESSION_WIRE_MINOR, SESSION_WS_PATH,
-    SESSION_WS_SUBPROTOCOL, SecretPutParams, SecretPutResult, SessionRow, SessionSummary,
-    SetProjectParams, StepUpCancelParams, StepUpChallenge, StepUpConfirmParams, SubmitResult,
-    TOOL_GATEWAY_WIRE_MINOR, ToolCallParams, ToolCallResultFrame, ToolListResult, WireSecret,
-    error_codes,
+    PageParams, PageResult, PlacementGeneration, ProjectSummary, ProjectsParams, ProjectsResult,
+    ProviderAuthKind, ReadOnlyReason, RenameParams, RespondResult, RowOrigin, SESSION_WIRE_MINOR,
+    SESSION_WS_PATH, SESSION_WS_SUBPROTOCOL, SecretPutParams, SecretPutResult, SessionRow,
+    SessionSummary, SetProjectParams, StepUpCancelParams, StepUpChallenge, StepUpConfirmParams,
+    SubmitResult, TOOL_GATEWAY_WIRE_MINOR, ToolCallParams, ToolCallResultFrame, ToolListResult,
+    WireSecret, error_codes,
 };
 use harw_protocol::{AgentRole, ClientCaps, Cursor, FrameEnvelope, SessionFrame, ToolApproval};
 use serde::Serialize;
@@ -815,4 +816,122 @@ fn client_msg_id_limit_constant() {
     assert_eq!(MAX_COMMAND_LINE_BYTES, 512);
     assert_eq!(MAX_SECRET_VALUE_BYTES, 8194);
     assert_eq!(MAX_CONFIG_KEYS, 32);
+}
+
+// ---------------------------------------------------------------------------
+// Optional feature `project_memory_v1`. All ids are synthetic.
+// ---------------------------------------------------------------------------
+
+const OLD_ROW: &str = r#"{"session_id":"sess-a1","updated_at":"2026-01-01T00:00:00Z","state":{"state":"idle"},"attached":0,"origin":"hosted","continuable":true}"#;
+const OLD_PROJECT: &str = r#"{"project_key":"notes","label":"Notes","session_count":1,"last_activity":"2026-01-01T00:00:00Z","active_count":0}"#;
+
+fn memory_badge() -> Value {
+    serde_json::json!({
+        "state": "isolated", "project_id": "a1".repeat(16), "part_id": "b2".repeat(32),
+        "settings": {"read_general": false, "include_unknown_origin": false,
+                     "read_projects": true, "released": false},
+        "learned_in": {"project_key": "source", "label": "Source"}
+    })
+}
+
+/// `base` with a `memory` field.
+fn with_memory(base: &str, memory: Value) -> TestResult<Value> {
+    let mut value: Value = serde_json::from_str(base)?;
+    value["memory"] = memory;
+    Ok(value)
+}
+
+#[test]
+fn rows_without_project_memory_keep_their_exact_bytes() -> TestResult {
+    let row: SessionRow = serde_json::from_str(OLD_ROW)?;
+    assert_eq!(row.memory, None);
+    assert_eq!(serde_json::to_string(&row)?, OLD_ROW);
+    let project: ProjectSummary = serde_json::from_str(OLD_PROJECT)?;
+    assert_eq!(project.memory, None);
+    assert_eq!(serde_json::to_string(&project)?, OLD_PROJECT);
+    Ok(())
+}
+
+#[test]
+fn rows_with_project_memory_round_trip() -> TestResult {
+    let value = with_memory(OLD_ROW, memory_badge())?;
+    let row: SessionRow = serde_json::from_value(value.clone())?;
+    assert_eq!(serde_json::to_value(&row)?, value);
+    let value = with_memory(OLD_PROJECT, memory_badge())?;
+    let project: ProjectSummary = serde_json::from_value(value.clone())?;
+    assert_eq!(serde_json::to_value(&project)?, value);
+    let settings = project
+        .memory
+        .and_then(|memory| memory.settings)
+        .ok_or("settings are missing")?;
+    assert!(settings.read_projects && !settings.released);
+    Ok(())
+}
+
+#[test]
+fn a_newer_badge_decodes_but_a_malformed_id_does_not() -> TestResult {
+    let newer = with_memory(
+        OLD_ROW,
+        serde_json::json!({"state": "archived", "added_later": 1}),
+    )?;
+    let row: SessionRow = serde_json::from_value(newer)?;
+    let badge = row.memory.ok_or("badge is missing")?;
+    assert_eq!(badge.state, ProjectMemoryState::Unknown);
+    assert_eq!(badge.settings, None);
+    for bad in ["A1".repeat(16), "a1".repeat(15), "b2".repeat(32)] {
+        let mut badge = memory_badge();
+        badge["project_id"] = Value::String(bad);
+        let row = with_memory(OLD_ROW, badge.clone())?;
+        assert!(serde_json::from_value::<SessionRow>(row).is_err());
+        let project = with_memory(OLD_PROJECT, badge)?;
+        assert!(serde_json::from_value::<ProjectSummary>(project).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn existing_project_params_gain_no_memory_fields() -> TestResult {
+    for field in ["memory", "project_id"] {
+        let mut create = serde_json::json!({"project_key": "notes"});
+        assert!(serde_json::from_value::<CreateInParams>(create.clone()).is_ok());
+        create[field] = Value::Null;
+        assert!(serde_json::from_value::<CreateInParams>(create).is_err());
+        let mut set = serde_json::json!({"session_id": "sess-a1", "project_key": "notes"});
+        assert!(serde_json::from_value::<SetProjectParams>(set.clone()).is_ok());
+        set[field] = Value::Null;
+        assert!(serde_json::from_value::<SetProjectParams>(set).is_err());
+    }
+    // An old ack without the feature never enables it.
+    let ack: HelloAck = serde_json::from_str(
+        r#"{"wire_minor":5,"features":["projects"],"host_epoch":3,"granted":{"observe":true,"steer":true,"approve":true,"control":false}}"#,
+    )?;
+    assert!(!negotiated(&ack));
+    Ok(())
+}
+
+#[test]
+fn project_memory_names_are_frozen() {
+    assert_eq!(
+        harw_protocol::session_wire::features::PROJECT_MEMORY_V1,
+        "project_memory_v1"
+    );
+    assert_eq!(
+        harw_protocol::channel::ASSISTANT_PROJECT_FEATURE,
+        "assistant.project.v1"
+    );
+    assert_eq!(
+        harw_protocol::methods::METHOD_ASSISTANT_PROJECT,
+        "assistant.project.bind"
+    );
+    assert_eq!(
+        harw_protocol::methods::PROJECT_MEMORY_METHODS,
+        [
+            "project.create",
+            "project.memory.get",
+            "project.memory.update",
+            "project.memory.sources",
+            "project.memory.relink",
+            "project.memory.delete",
+        ]
+    );
 }

@@ -358,11 +358,12 @@ internal object LocalBackup {
     private fun mergeChatSelections(current: ByteArray, incoming: ByteArray, conflicts: Set<String>): ByteArray {
         val merged = JsonParser.parseString(current.decodeToString(throwOnInvalidSequence = true)).asJsonObject
         val saved = JsonParser.parseString(incoming.decodeToString(throwOnInvalidSequence = true)).asJsonObject
-        for (field in listOf("sessions", "models", "projects")) {
+        for (field in listOf("sessions", "models", "projects", "uia_models")) {
             val additions = saved.getAsJsonObject(field) ?: continue
             val target = merged.getAsJsonObject(field) ?: JsonObject().also { merged.add(field, it) }
             for ((key, value) in additions.entrySet()) {
-                if (!target.has(key) && (field == "projects" || key !in conflicts)) target.add(key, value)
+                // Projects and UIA models are not keyed by chat id.
+                if (!target.has(key) && (field == "projects" || field == "uia_models" || key !in conflicts)) target.add(key, value)
             }
         }
         saved.getAsJsonArray("caption_chats")?.let { additions ->

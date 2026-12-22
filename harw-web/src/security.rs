@@ -74,10 +74,22 @@
 //! [`PendingApprovalView`]). Welche Operation `call_id` in einen
 //! Anzeigeinhalt auflöst, ist noch offen.
 //!
+//! # DoD-Verlauf: nur lesend
+//! [`SecurityHistory`] reicht den Seiten der Sicherheitszentrale zwei schon
+//! geprüfte Verläufe durch: die Modell-Urteile aus dem [`VerdictStore`] und
+//! den redigierten Schutzverlauf ([`DefenseAudit`]). Dieser Teil liest nur
+//! und gewährt nichts; wer lesen darf, entscheidet allein die
+//! `Surface::Web`-Deklaration der Operation (`harw-ops/src/security.rs`). Die
+//! Leser der installierten Dienste liegen in `harw-runtime`, von dem diese
+//! Crate nicht abhängen darf, und werden deshalb bei der Komposition des
+//! Servers injiziert. Fehlt der Dienst im Kontext, heißt das „nicht
+//! verfügbar“ und nie „leer“.
+//!
 //! # Nebenläufigkeit
 //! Alle Funktionen sind zustandslos; [`ApprovalActorResolver`] ist
 //! `Send + Sync` und wird hinter `Arc` geteilt. Sperren hält ausschließlich
-//! [`ApprovalStore::resolve`] (Datei-Lock je Sitzung).
+//! [`ApprovalStore::resolve`] (Datei-Lock je Sitzung). [`SecurityHistory`]
+//! liest blockierend und ohne Sperre.
 //!
 //! # Fehlertypen
 //! [`SecurityError`] — lokale Ablehnungen (kein Actor, kein authentifizierter
@@ -117,8 +129,13 @@
 //! # Ok::<(), harw_web::security::SecurityError>(())
 //! ```
 
+use std::io;
+use std::sync::Arc;
+
 use harw_session_store::approval::{ApprovalRecord, ApprovalResolutionRecord, ApprovalStore};
+use harw_session_store::dod_verdict::{VerdictRecord, VerdictStore};
 use harw_session_store::error::SessionStoreError;
+use harw_types::dod_audit::DefenseAudit;
 use harw_types::{
     ApprovalActor, Clock, IngressSurface, ItemId, Principal, PrincipalKind, ReviewDecision,
     SessionId,
@@ -578,21 +595,149 @@ pub fn resolve_approval(
     }
 }
 
+/// Ergebnis eines Lesevorgangs in [`SecurityHistory`].
+///
+/// # Description
+/// Fehlend, unlesbar und leer bleiben unterscheidbar: ein leerer, aber
+/// vorhandener Verlauf ist [`HistoryRead::Readable`] ohne Einträge. Der
+/// Fehlertext des Lesers wird verworfen, weil er Pfade enthalten kann.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryRead<T> {
+    /// Gelesen und geprüft.
+    Readable(T),
+    /// Es gibt keine Aufzeichnung.
+    Missing,
+    /// Vorhanden, aber nicht lesbar oder ungültig.
+    Unreadable,
+}
+
+/// Injizierter Leser des Schutzverlaufs; Argument ist die Jetzt-Zeit in
+/// Unix-Sekunden.
+type DefenseAuditReader = Arc<dyn Fn(i64) -> io::Result<DefenseAudit> + Send + Sync>;
+
+/// Lesender Zugriff auf den aufgezeichneten DoD-Verlauf (siehe Moduldoku,
+/// Abschnitt „DoD-Verlauf: nur lesend“).
+///
+/// # Concurrency
+/// `Clone + Send + Sync`; beide Methoden lesen blockierend von der Platte und
+/// gehören in `spawn_blocking`.
+///
+/// # Examples
+/// ```rust
+/// use harw_session_store::dod_verdict::VerdictStore;
+/// use harw_web::security::{HistoryRead, SecurityHistory};
+///
+/// let history = SecurityHistory::new(
+///     VerdictStore::new(std::path::Path::new("/nonexistent/harw-state")),
+///     |_now| Err(std::io::ErrorKind::NotFound.into()),
+/// );
+/// assert_eq!(history.verdicts(10), HistoryRead::Missing);
+/// assert_eq!(history.defense_audit(0), HistoryRead::Missing);
+/// ```
+#[derive(Clone)]
+pub struct SecurityHistory {
+    verdicts: VerdictStore,
+    defense_audit: DefenseAuditReader,
+}
+
+impl std::fmt::Debug for SecurityHistory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Ohne Felder: der Store trüge seinen Pfad in die Ausgabe.
+        f.debug_struct("SecurityHistory").finish_non_exhaustive()
+    }
+}
+
+impl SecurityHistory {
+    /// Baut den Dienst aus dem Urteilsspeicher und dem Leser des
+    /// Schutzverlaufs.
+    ///
+    /// # Arguments
+    /// - `verdicts` (`VerdictStore`): Speicher des installierten DoD-Dienstes.
+    /// - `defense_audit`: liest den Schutzverlauf zur übergebenen Jetzt-Zeit
+    ///   (Unix-Sekunden) und prüft dessen Herkunft.
+    ///
+    /// # Returns
+    /// Einen neuen, zustandslosen Dienst; es wird noch nichts gelesen.
+    #[must_use]
+    pub fn new(
+        verdicts: VerdictStore,
+        defense_audit: impl Fn(i64) -> io::Result<DefenseAudit> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            verdicts,
+            defense_audit: Arc::new(defense_audit),
+        }
+    }
+
+    /// Liest die neuesten Modell-Urteile aus der vollständig geprüften Kette.
+    ///
+    /// # Arguments
+    /// - `limit` (`usize`): Höchstzahl der Urteile; der Speicher liefert nie
+    ///   mehr als 64.
+    ///
+    /// # Returns
+    /// Anzahl aller aufbewahrten Urteile und die neuesten davon, ältestes
+    /// zuerst.
+    #[must_use]
+    pub fn verdicts(&self, limit: usize) -> HistoryRead<(u64, Vec<VerdictRecord>)> {
+        let Ok((summary, rows)) = self.verdicts.recent_records(limit) else {
+            return HistoryRead::Unreadable;
+        };
+        if summary.records == 0 {
+            // Der Speicher meldet ein fehlendes Verzeichnis als leere Kette;
+            // „keine Aufzeichnung“ darf aber nicht wie „keine Urteile“ aussehen.
+            match std::fs::symlink_metadata(self.verdicts.root()) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return HistoryRead::Missing;
+                }
+                Err(_) => return HistoryRead::Unreadable,
+            }
+        }
+        HistoryRead::Readable((summary.records, rows))
+    }
+
+    /// Liest den redigierten Schutzverlauf (Einfrieren und Freigabe).
+    ///
+    /// # Arguments
+    /// - `now_unix` (`i64`): frische Jetzt-Zeit des Servers in Unix-Sekunden.
+    ///   Ein Bericht aus der Zukunft gilt als ungültig.
+    ///
+    /// # Returns
+    /// Den geprüften Bericht, neuester Eintrag zuerst.
+    #[must_use]
+    pub fn defense_audit(&self, now_unix: i64) -> HistoryRead<DefenseAudit> {
+        match (self.defense_audit)(now_unix) {
+            Ok(report) if report.validate_at(now_unix) => HistoryRead::Readable(report),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => HistoryRead::Missing,
+            Ok(_) | Err(_) => HistoryRead::Unreadable,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ApprovalActorResolver, ApprovalCaller, PendingApprovalView, SecurityError,
-        StaticUidApprovalActorMap, list_pending_approvals, pending_approval, resolve_approval,
+        ApprovalActorResolver, ApprovalCaller, HistoryRead, PendingApprovalView, SecurityError,
+        SecurityHistory, StaticUidApprovalActorMap, list_pending_approvals, pending_approval,
+        resolve_approval,
     };
     use crate::peer::PeerCredentials;
     use crate::test_support::{TestError, TestResult, ctx};
     use harw_session_store::approval::{ApprovalRecord, ApprovalStore};
+    use harw_session_store::dod_verdict::{
+        NewVerdict, StoredClassification, StoredSeverity, VerdictStore,
+    };
     use harw_session_store::error::SessionStoreError;
+    use harw_types::dod_audit::{DefenseAction, DefenseAudit, DefenseAuditRow, DefenseOutcome};
     use harw_types::{
-        ApprovalActor, Clock, IngressSurface, ItemId, PermissionTier, Principal, PrincipalKind,
-        ReviewDecision, SessionId, ToolCallId,
+        ApprovalActor, Clock, ContentDigest, FindingId, IngressSurface, ItemId, PermissionTier,
+        Principal, PrincipalKind, ReviewDecision, SessionId, ToolCallId,
     };
     use jiff::{SignedDuration, Timestamp};
+    use std::io;
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::path::Path;
 
     // Feste Serveruhr für deterministische Zeit- und TTL-Tests.
     struct FixedClock(Timestamp);
@@ -997,5 +1142,105 @@ mod tests {
         assert!(std::error::Error::source(&error).is_none());
         let mismatch = SecurityError::ApproverIdentityMismatch { uid: 7 };
         assert!(mismatch.to_string().contains("uid 7"));
+    }
+
+    fn no_audit(_now: i64) -> io::Result<DefenseAudit> {
+        Err(io::ErrorKind::NotFound.into())
+    }
+
+    fn one_freeze(now: i64) -> io::Result<DefenseAudit> {
+        Ok(DefenseAudit::capture(
+            now,
+            false,
+            vec![DefenseAuditRow {
+                record_digest: ContentDigest::of(b"record"),
+                issued_unix: 90,
+                action: DefenseAction::Freeze,
+                outcome: DefenseOutcome::ObservedFrozen,
+            }],
+        ))
+    }
+
+    fn history_at(state: &Path) -> SecurityHistory {
+        SecurityHistory::new(VerdictStore::new(state), no_audit)
+    }
+
+    #[test]
+    fn test_security_history_missing_store_is_not_an_empty_history() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        assert_eq!(history_at(temp.path()).verdicts(10), HistoryRead::Missing);
+        Ok(())
+    }
+
+    #[test]
+    fn test_security_history_existing_empty_store_is_readable_zero() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let store = VerdictStore::new(temp.path());
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(store.root())
+            .map_err(ctx("create empty verdict store"))?;
+        assert_eq!(
+            history_at(temp.path()).verdicts(10),
+            HistoryRead::Readable((0, Vec::new()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_security_history_reports_all_records_but_only_the_newest_rows() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let store = VerdictStore::new(temp.path());
+        for id in ["finding-1", "finding-2"] {
+            store
+                .append(&NewVerdict {
+                    finding_id: FindingId::from_str(id),
+                    record_digest: ContentDigest::of(id.as_bytes()),
+                    classification: StoredClassification::Benign,
+                    severity: StoredSeverity::Low,
+                    suggested_response: None,
+                    confidence: None,
+                    rationale: "bekannter Dienst".to_owned(),
+                    model: None,
+                    created_at: issued_at(),
+                })
+                .map_err(ctx("append verdict"))?;
+        }
+        let HistoryRead::Readable((total, rows)) = history_at(temp.path()).verdicts(1) else {
+            return Err(TestError::Unexpected("the chain is readable".into()));
+        };
+        assert_eq!(total, 2);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].finding_id().as_str(), "finding-2");
+        Ok(())
+    }
+
+    #[test]
+    fn test_security_history_defense_audit_keeps_every_read_state_apart() -> TestResult {
+        let read = |reader: fn(i64) -> io::Result<DefenseAudit>| {
+            SecurityHistory::new(VerdictStore::new(Path::new("/state")), reader).defense_audit(100)
+        };
+        assert_eq!(read(no_audit), HistoryRead::Missing);
+        assert_eq!(
+            read(|_| Err(io::ErrorKind::PermissionDenied.into())),
+            HistoryRead::Unreadable
+        );
+        let HistoryRead::Readable(report) = read(one_freeze) else {
+            return Err(TestError::Unexpected("a valid report is readable".into()));
+        };
+        assert_eq!(report.rows.len(), 1);
+        // Ein Bericht aus der Zukunft beweist nichts.
+        assert_eq!(
+            read(|now| Ok(DefenseAudit::capture(now + 1, false, Vec::new()))),
+            HistoryRead::Unreadable
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_security_history_debug_prints_no_path() {
+        let text = format!("{:?}", history_at(Path::new("/var/lib/secret-state")));
+        assert!(!text.contains("/var/lib"), "{text}");
     }
 }

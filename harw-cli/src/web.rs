@@ -801,6 +801,12 @@ fn web_context_for(
     if let Some(bridge) = bridge {
         services.insert(harw_web::assistant::AssistantHttp::new(bridge));
     }
+    // Only the packaged service's own history; never a store in the harw home.
+    #[cfg(target_os = "linux")]
+    services.insert(harw_web::security::SecurityHistory::new(
+        harw_runtime::dod_watch::DodWatch::system_verdict_store(),
+        harw_runtime::dod_watch::checked_defense_audit,
+    ));
     web_op_context(
         services,
         assembly.approval_store(),

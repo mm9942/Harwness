@@ -2227,9 +2227,9 @@ pub const SHELL_EXEC_DESCRIPTION: &str = "Execute a shell command inside the iso
     request_host {reason} to ask the user for Host-Mode.";
 
 // `shell.exec` ist das einzige Werkzeug. Spezifikation, Name und Executor
-// stammen aus den Konfigurationsfeldern des Providers; `tool_provider!` erzeugt
-// daraus `impl ToolProvider`, `TOOL_NAMES`/`TOOL_PERMISSIONS` und die
-// Compile-Zeit-Prüfung doppelter Namen.
+// stammen aus den Konfigurationsfeldern des Providers; `tool_provider_core!`
+// erzeugt daraus `TOOL_NAMES`/`TOOL_PERMISSIONS` und die Compile-Zeit-Prüfung
+// doppelter Namen, `impl ToolProvider` steht darunter.
 //
 // - Spezifikation: `strict = true`, damit das Modell keine Zusatzfelder
 //   einschleusen kann.
@@ -2237,7 +2237,7 @@ pub const SHELL_EXEC_DESCRIPTION: &str = "Execute a shell command inside the iso
 //   `request_host` verhält er sich wie bisher (plus Sandbox-Hinweis).
 // - `parallel_safe: none` — Shell-Seiteneffekte (Dateisystem, Umgebung,
 //   Prozesstabelle) gelten als nicht kommutativ; Aufrufer serialisieren.
-harw_tools::tool_provider! {
+harw_tools::tool_provider_core! {
     impl for ShellToolProvider as provider, parallel_safe: none {
         TOOL_NAME => {
             spec: ToolSpec::Function(FunctionToolSpec {
@@ -2252,6 +2252,38 @@ harw_tools::tool_provider! {
                 provider.timeout_policy(),
             ),
         }
+    }
+}
+
+// Hand-written because the generated impl cannot carry authored model help.
+impl harw_extension_api::contributors::ToolProvider for ShellToolProvider {
+    fn tools(&self) -> Vec<ToolSpec> {
+        self.tool_specs()
+    }
+
+    fn model_tool_spec(&self, name: &ToolName) -> Option<ToolSpec> {
+        // Authored help only; the callable contract stays that of the full spec.
+        let help = match name.as_str() {
+            TOOL_NAME => {
+                "Runs a command in the isolated Bubblewrap project sandbox via POSIX /bin/sh -c (dash, not bash: no source, arrays, [[ ]], brace expansion or <<<); returns stdout+stderr. Edit files with fs.edit/fs.write, not heredocs, sed -i or python3 -. harw is unavailable; use gateway.* tools. Prefer job.start for long work. Timeout 30 s, build/test 600 s; set timeout_secs for long commands (capped by [shell] max_timeout_secs, default 900). If the sandbox blocks it, request_host {reason} asks the user for Host-Mode. Requires ExecuteProcess."
+            }
+            _ => return None,
+        };
+        let mut spec = self
+            .tool_specs()
+            .into_iter()
+            .find(|spec| spec.name() == name.as_str())?;
+        let ToolSpec::Function(function) = &mut spec;
+        function.description = help.to_owned();
+        Some(spec)
+    }
+
+    fn executor(&self, name: &ToolName) -> Option<std::sync::Arc<dyn harw_tools::ToolExecutor>> {
+        self.tool_executor(name.as_str())
+    }
+
+    fn parallel_safe(&self, name: &ToolName) -> bool {
+        ShellToolProvider::tool_parallel_safe(name.as_str())
     }
 }
 
@@ -2362,6 +2394,33 @@ mod tests {
             assert!(text.contains(needle), "missing {needle:?} in {text}");
         }
         assert_eq!(text, SHELL_EXEC_DESCRIPTION);
+        Ok(())
+    }
+
+    #[test]
+    fn test_authored_help_is_concise_and_keeps_conditions() -> TestResult {
+        let provider = ShellToolProvider::new();
+        let full = provider
+            .tools()
+            .pop()
+            .ok_or(TestError::Missing("shell.exec spec"))?;
+        let projected = provider
+            .model_tool_spec(&ToolName::new(TOOL_NAME))
+            .ok_or(TestError::Missing("authored projection"))?;
+        harw_tools::model_schema::authored_model_spec(&full, projected.clone())
+            .map_err(ctx("same callable contract"))?;
+        let (ToolSpec::Function(full), ToolSpec::Function(concise)) = (full, projected);
+        assert!(concise.description.len() < full.description.len());
+        for needle in [
+            "POSIX /bin/sh",
+            "fs.edit",
+            "gateway.*",
+            "request_host",
+            "max_timeout_secs",
+            "Requires ExecuteProcess",
+        ] {
+            assert!(concise.description.contains(needle), "missing {needle:?}");
+        }
         Ok(())
     }
 

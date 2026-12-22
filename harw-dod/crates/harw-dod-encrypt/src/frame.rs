@@ -23,7 +23,8 @@
 //! transcript, so every header field is authenticated twice.
 //!
 //! # Parser strictness
-//! One encoding per header: unknown version, profile or purpose, a zero key
+//! One encoding per header: unknown version, profile or purpose (including a
+//! purpose that never sends frames, `HarwKeyPurpose::requires_review`), a zero key
 //! version, an invalid name, a profile that does not fit the purpose, an
 //! oversize payload length and any trailing byte are all rejections. The
 //! version is checked right after the magic: a future version may change
@@ -134,9 +135,13 @@ impl SecureFrameHeader {
     /// Check the cross-field rules.
     ///
     /// # Errors
-    /// [`EncryptError::ProfileMismatch`] or
+    /// [`EncryptError::FrameUnknownPurpose`] for a purpose that never sends
+    /// frames, [`EncryptError::ProfileMismatch`] or
     /// [`EncryptError::FramePayloadTooLarge`].
     pub fn validate(&self) -> Result<(), EncryptError> {
+        if self.purpose.requires_review() {
+            return Err(EncryptError::FrameUnknownPurpose(self.purpose.code()));
+        }
         if !self.profile.supports(self.purpose) {
             return Err(EncryptError::ProfileMismatch);
         }
@@ -250,6 +255,7 @@ impl SecureFrameHeader {
             .ok_or(EncryptError::FrameUnknownProfile(profile_id))?;
         let purpose_code = r.u8().ok_or(short)?;
         let purpose = HarwKeyPurpose::from_code(purpose_code)
+            .filter(|purpose| !purpose.requires_review())
             .ok_or(EncryptError::FrameUnknownPurpose(purpose_code))?;
         let key_version = HarwKeyVersion::new(r.u32().ok_or(short)?)?;
         let key_id_len = usize::from(r.u8().ok_or(short)?);

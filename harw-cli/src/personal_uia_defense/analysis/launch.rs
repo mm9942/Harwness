@@ -101,13 +101,14 @@ impl Release {
             if execution.grant != grant.revision
                 || !matches!(&execution.status, Status::Submitted { job, attempt }
                     if job == &ctx.job_id && attempt == &ctx.attempt_id)
+                || !assignment.covers_rule(&self.args.rule)
             {
                 return Err(HostError::Revoked);
             }
 
             // Re-read the exact occurrence from the original directory pin.
             // A rotation, gap or replacement must not silently switch inputs.
-            let policy = assignment.policy(DodReadDuty::Orient)?;
+            let policy = assignment.policy_for(DodReadDuty::Orient, &self.args.rule)?;
             let observation = policy
                 .read_incident(
                     exact_incident(occurrence)?,

@@ -24,6 +24,11 @@
 //! filtern die Werkzeuge nicht nach `VisibilityScope`. Sie liefern keine
 //! fremden Dateiinhalte, nur die Kartendaten selbst.
 //!
+//! # Projektgedächtnis (Plan 24)
+//! Mit [`ToolMemory`] ([`KanbanReadToolProvider::with_project_memory`]) sieht
+//! ein isoliertes Projekt nur die Boards seines Anteils, unabhängig von seinen
+//! Leseeinstellungen.
+//!
 //! # Rechteklasse
 //! Rein lesend, [`Permission::ReadWorkspace`]
 //! ([`KanbanReadToolProvider::TOOL_PERMISSIONS`]). Trotzdem bewusst **nicht**
@@ -56,6 +61,8 @@ use harw_tools::args::{parse_args, parse_args_or_default};
 use harw_tools::schema_helpers::{property, strict_object_schema};
 use harw_tools::{FunctionToolSpec, JsonSchemaType, Permission};
 use serde::Deserialize;
+
+use crate::memory_tools::{ToolMemory, guarded};
 
 /// Name des Überblick-Werkzeugs.
 pub const KANBAN_LIST: &str = "kanban.list";
@@ -95,6 +102,7 @@ const SHOW_LINE_BYTES: usize = 300;
 pub struct KanbanReadToolProvider {
     store: Arc<KnowledgeStore>,
     ledger: Option<Arc<dyn JobTransitions>>,
+    memory: Option<ToolMemory>,
 }
 
 impl std::fmt::Debug for KanbanReadToolProvider {
@@ -102,6 +110,7 @@ impl std::fmt::Debug for KanbanReadToolProvider {
         f.debug_struct("KanbanReadToolProvider")
             .field("root", &self.store.root())
             .field("ledger", &self.ledger.is_some())
+            .field("memory", &self.memory)
             .finish()
     }
 }
@@ -117,6 +126,7 @@ impl KanbanReadToolProvider {
         Self {
             store,
             ledger: None,
+            memory: None,
         }
     }
 
@@ -124,6 +134,14 @@ impl KanbanReadToolProvider {
     #[must_use]
     pub fn with_ledger(mut self, ledger: Option<Arc<dyn JobTransitions>>) -> Self {
         self.ledger = ledger;
+        self
+    }
+
+    /// Bindet das aufgelöste Projektgedächtnis der Sitzung; `None` ändert
+    /// nichts.
+    #[must_use]
+    pub fn with_project_memory(mut self, memory: Option<ToolMemory>) -> Self {
+        self.memory = memory;
         self
     }
 }
@@ -137,6 +155,7 @@ harw_tools::tool_provider! {
             executor: KanbanReadExecutor {
                 store: Arc::clone(&provider.store),
                 ledger: provider.ledger.clone(),
+                memory: provider.memory.clone(),
                 tool: KanbanTool::List,
             },
         },
@@ -146,6 +165,7 @@ harw_tools::tool_provider! {
             executor: KanbanReadExecutor {
                 store: Arc::clone(&provider.store),
                 ledger: provider.ledger.clone(),
+                memory: provider.memory.clone(),
                 tool: KanbanTool::Show,
             },
         },
@@ -218,6 +238,7 @@ enum KanbanTool {
 struct KanbanReadExecutor {
     store: Arc<KnowledgeStore>,
     ledger: Option<Arc<dyn JobTransitions>>,
+    memory: Option<ToolMemory>,
     tool: KanbanTool,
 }
 
@@ -228,13 +249,26 @@ impl ToolExecutor for KanbanReadExecutor {
         call: &'a ToolCall,
     ) -> ToolExecutorFuture<'a> {
         let arguments = call.arguments.clone();
-        Box::pin(async move {
-            let ledger = self.ledger.as_deref();
-            Ok(match self.tool {
+        Box::pin(async move { Ok(self.run(arguments)) })
+    }
+}
+
+impl KanbanReadExecutor {
+    fn run(&self, arguments: serde_json::Value) -> ToolOutput {
+        let ledger = self.ledger.as_deref();
+        let name = match self.tool {
+            KanbanTool::List => KANBAN_LIST,
+            KanbanTool::Show => KANBAN_SHOW,
+        };
+        guarded(
+            self.memory.as_ref(),
+            name,
+            |memory| memory.check_knowledge_read(&self.store),
+            || match self.tool {
                 KanbanTool::List => execute_list(&self.store, ledger, arguments),
                 KanbanTool::Show => execute_show(&self.store, ledger, arguments),
-            })
-        })
+            },
+        )
     }
 }
 
@@ -757,6 +791,38 @@ mod tests {
         ))?;
         assert!(shown.to_string().len() <= MAX_OUTPUT_BYTES);
         std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn an_isolated_project_sees_only_the_boards_of_its_part() -> TestResult {
+        use crate::memory_tools::fixture::{Reads, World, error_of};
+        let world = World::new()?;
+        let reads = Reads {
+            general: true,
+            unknown: true,
+            projects: true,
+        };
+        let record = world.isolate("garden", reads, false)?;
+        let own = Arc::new(KnowledgeStore::new(
+            &harw_home::PartLayout::at(world.part_dir(&record)?).knowledge,
+        ));
+        let shared = Arc::new(world.shared_knowledge());
+        for store in [&own, &shared] {
+            seed(store, &InMemoryJobTransitions::new())?;
+        }
+        let list = |store: &Arc<KnowledgeStore>| -> TestResult<ToolOutput> {
+            Ok(KanbanReadExecutor {
+                store: Arc::clone(store),
+                ledger: None,
+                memory: Some(world.memory("garden")?),
+                tool: KanbanTool::List,
+            }
+            .run(serde_json::json!({})))
+        };
+        assert!(!is_error(&list(&own)?));
+        let wrong = error_of(list(&shared)?)?;
+        assert!(wrong.contains("gehört nicht"), "{wrong}");
         Ok(())
     }
 }

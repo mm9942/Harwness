@@ -51,7 +51,11 @@ use crate::route_admission::{AttachKind, CallerGrant, OwnerFence, RouteRefusal};
 pub use crate::owner_report::OWNER_REPORT_PATH;
 
 #[cfg(feature = "hub-owner-onion")]
+mod genesis_status;
+#[cfg(feature = "hub-owner-onion")]
 mod managed_status;
+#[cfg(feature = "hub-owner-onion")]
+pub use genesis_status::GenesisStatusEvidence;
 #[cfg(feature = "hub-owner-onion")]
 pub use managed_status::{ManagedStatusEvidence, ManagedStatusSource};
 
@@ -61,12 +65,31 @@ enum PlacementBinding {
     Static,
     #[cfg(feature = "hub-owner-onion")]
     Managed(harw_protocol::onion_rollover::hub_observer::managed_status::ManagedStatusStamp),
+    #[cfg(feature = "hub-owner-onion")]
+    Genesis(harw_protocol::onion_rollover::hub_observer::genesis_status::GenesisStatusStamp),
+}
+
+/// A selector is redeemable only on the routes of its own lane.
+#[cfg(feature = "hub-owner-process-proof")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlacementLane {
+    Static,
+    #[cfg(feature = "hub-owner-onion")]
+    Managed,
+    #[cfg(feature = "hub-owner-onion")]
+    Genesis,
 }
 
 #[cfg(feature = "hub-owner-process-proof")]
 impl PlacementBinding {
-    fn is_managed(self) -> bool {
-        !matches!(self, Self::Static)
+    fn lane(self) -> PlacementLane {
+        match self {
+            Self::Static => PlacementLane::Static,
+            #[cfg(feature = "hub-owner-onion")]
+            Self::Managed(_) => PlacementLane::Managed,
+            #[cfg(feature = "hub-owner-onion")]
+            Self::Genesis(_) => PlacementLane::Genesis,
+        }
     }
 }
 
@@ -546,9 +569,13 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
                 let current_route = || {
                     #[cfg(feature = "hub-owner-onion")]
                     if let Some((source, trust, link)) = managed {
-                        return source.current().is_ok_and(|evidence| {
+                        let managed_route = source.current().is_ok_and(|evidence| {
                             evidence.matches_report(&reported, &trust, link.as_deref())
                         });
+                        return managed_route
+                            || source.current_genesis().is_ok_and(|evidence| {
+                                evidence.matches_report(&reported, &trust, link.as_deref())
+                            });
                     }
                     true
                 };
@@ -1473,8 +1500,12 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         B: BodyExt + Unpin + Send,
         B::Data: AsRef<[u8]> + Send,
     {
-        self.placement_presign_response(request, owner_proof_exchange::OWNER_PRESIGN_PATH, false)
-            .await
+        self.placement_presign_response(
+            request,
+            owner_proof_exchange::OWNER_PRESIGN_PATH,
+            PlacementLane::Static,
+        )
+        .await
     }
 
     #[cfg(feature = "hub-owner-placement-listener")]
@@ -1482,7 +1513,7 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         &self,
         mut request: Request<B>,
         path: &'static str,
-        managed: bool,
+        lane: PlacementLane,
     ) -> Response<harw_node_transport::NodeBody>
     where
         B: BodyExt + Unpin + Send,
@@ -1521,7 +1552,7 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
                     .ok_or(HubIngressError::Forbidden)?;
                 ensure_before(entry.expires_at)?;
                 if channel.peer().node_id.as_str() != entry.policy.node
-                    || entry.binding.is_managed() != managed
+                    || entry.binding.lane() != lane
                 {
                     return Err(HubIngressError::Forbidden);
                 }
@@ -1617,6 +1648,13 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
                     serde_json::to_vec(&owner_proof_exchange::ManagedPresignReply {
                         policy: entry.policy,
                         stamp,
+                    })
+                }
+                #[cfg(feature = "hub-owner-onion")]
+                PlacementBinding::Genesis(genesis_stamp) => {
+                    serde_json::to_vec(&owner_proof_exchange::GenesisPresignReply {
+                        policy: entry.policy,
+                        genesis_stamp,
                     })
                 }
             }
@@ -1783,7 +1821,11 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         B::Data: AsRef<[u8]> + Send,
     {
         let result = self
-            .dispatch_owner_placement(request, owner_placement::OWNER_PLACEMENT_PATH, false)
+            .dispatch_owner_placement(
+                request,
+                owner_placement::OWNER_PLACEMENT_PATH,
+                PlacementLane::Static,
+            )
             .await
             .and_then(|(result, _)| {
                 serde_json::to_vec(&result).map_err(|_| HubIngressError::Unavailable)
@@ -1818,7 +1860,7 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         &self,
         mut request: Request<B>,
         path: &'static str,
-        managed: bool,
+        lane: PlacementLane,
     ) -> Result<(OwnerPlacementLookup, PlacementBinding), HubIngressError>
     where
         B: BodyExt + Unpin + Send,
@@ -1847,8 +1889,8 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         let id = owner_placement::decode_request(&bytes)?;
         let key = id.as_bytes();
 
-        // Check owner identity before removing anything. Wrong-node requests
-        // never consume another authorized operation's selector.
+        // Check owner identity and lane before removing anything. Neither a
+        // wrong node nor another lane consumes this operation's selector.
         let (entry, next, phase) = {
             let mut entries = self
                 .placement_lookups
@@ -1860,7 +1902,7 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
                 _ => return Err(HubIngressError::Forbidden),
             };
             self.check_owner_fence_channel(&entry.plan, &channel)?;
-            if entry.binding.is_managed() != managed {
+            if entry.binding.lane() != lane {
                 return Err(HubIngressError::Forbidden);
             }
             match entries.remove(key) {

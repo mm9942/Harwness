@@ -1,0 +1,379 @@
+#!/usr/bin/env -S python3 -I
+"""Publish the CLI archives of `make release` to the harw update service.
+
+Works only on the local data directory (HARW_UPD_ROOT, default ~/harw-updates).
+It builds nothing and uses no network. The channel manifest is replaced last,
+so an error before that leaves the published release as it was.
+"""
+import argparse
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tarfile
+import tempfile
+import time
+from urllib.parse import urlsplit
+import zlib
+
+spec = importlib.util.spec_from_file_location(
+    "release_bundle", Path(__file__).resolve().with_name("release_bundle.py"))
+bundle = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bundle)
+
+MANIFESTS = {"stable": "cli-latest.json", "beta": "cli-latest-beta.json"}
+# Releases kept besides the live one. The service never serves these files.
+PREVIOUS = {"stable": "cli-previous.json", "beta": "cli-previous-beta.json"}
+KEPT_PREVIOUS = 2
+TARGETS = bundle.LINUX_TARGETS
+METADATA_LIMIT = 1 << 20
+# The client accepts no larger download and no larger unpacked archive.
+ARCHIVE_LIMIT = 512 << 20
+CHUNK = 1 << 20
+
+NUMERIC = r"(?:0|[1-9][0-9]{0,8})"
+IDENTIFIER = rf"(?:{NUMERIC}|[0-9]*[A-Za-z][0-9A-Za-z]*)"
+# No hyphen inside the prerelease: it separates the target in archive names.
+VERSION = rf"{NUMERIC}(?:\.{NUMERIC}){{2}}(?:-{IDENTIFIER}(?:\.{IDENTIFIER})*)?"
+VERSION_RE = re.compile(VERSION)
+ARCHIVE_RE = re.compile(rf"harw-v({VERSION})-({'|'.join(map(re.escape, TARGETS))})\.tar\.gz")
+SUM_RE = re.compile(r"([0-9a-f]{64}) {2}([^/\s]+)")
+
+
+class Unconfirmed(Exception):
+    """The manifest is live, but its durability could not be confirmed."""
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def open_regular(path, flags=os.O_RDONLY):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError(f"Not a regular file: {path}")
+    return os.fdopen(fd, "rb")
+
+
+def read(path):
+    with open_regular(path) as source:
+        data = source.read(METADATA_LIMIT + 1)
+    require(len(data) <= METADATA_LIMIT, f"Metadata too large: {path}")
+    return data
+
+
+def unique(fields):
+    result = dict(fields)
+    require(len(fields) == len(result), "Duplicate JSON field")
+    return result
+
+
+def durable(directory):
+    fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def discard(paths):
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            print(f"publish-cli-update: cannot remove {path}: {error}", file=sys.stderr)
+
+
+def check_version(version, channel):
+    require(type(version) is str and len(version) <= 64 and VERSION_RE.fullmatch(version),
+            "Expected a version X.Y.Z or X.Y.Z-pre.N")
+    require(channel == "beta" or "-" not in version, "The stable channel takes only X.Y.Z")
+
+
+def order(version):
+    """SemVer precedence as a comparable key."""
+    core, _, pre = version.partition("-")
+    parts = tuple((0, int(part), "") if part.isdigit() else (1, 0, part)
+                  for part in pre.split(".") if part)
+    return tuple(map(int, core.split("."))), not pre, parts
+
+
+def prepare(root, base, channel, tag):
+    """Validate the request, create the directories and return the version."""
+    url = urlsplit(base)
+    require(url.scheme == "https" and url.hostname and "@" not in url.netloc
+            and not url.query and not url.fragment and not base.endswith("/")
+            and base == url.geturl(), "Invalid update URL")
+    require(channel in MANIFESTS, f"Unknown update channel: {channel}")
+    require(tag.startswith("v"), "Expected a tag vX.Y.Z or vX.Y.Z-pre.N")
+    check_version(tag[1:], channel)
+    for directory in (root, root / "cli"):
+        require(not directory.is_symlink(), f"Update directory is a link: {directory}")
+        directory.mkdir(parents=True, exist_ok=True)
+    return tag[1:]
+
+
+def state(path, channel):
+    try:
+        data = json.loads(read(path), object_pairs_hook=unique)
+    except FileNotFoundError:
+        return None
+    require(type(data) is dict and type(data["schema"]) is int and data["schema"] == 1
+            and data["channel"] == channel, f"Invalid state file: {path}")
+    return data
+
+
+def live_release(root, channel):
+    data = state(root / MANIFESTS[channel], channel)
+    if data is None:
+        return None
+    version, artifacts = data["version"], data["artifacts"]
+    check_version(version, channel)
+    require(data["tag"] == f"v{version}" and type(artifacts) is list and artifacts,
+            f"Invalid {channel} manifest")
+    targets = [artifact["target"] for artifact in artifacts]
+    require(len(set(targets)) == len(targets) and set(targets) <= set(TARGETS),
+            f"Invalid targets in the {channel} manifest")
+    # Not taken from the URLs: the public base may have changed since.
+    return {"version": version, "files": [f"harw-v{version}-{target}.tar.gz" for target in targets]}
+
+
+def previous_releases(root, channel):
+    data = state(root / PREVIOUS[channel], channel)
+    if data is None:
+        return []
+    releases = data["releases"]
+    require(type(releases) is list and len(releases) <= KEPT_PREVIOUS,
+            f"Invalid list of previous {channel} releases")
+    for release in releases:
+        check_version(release["version"], channel)
+        require(type(release["files"]) is list and release["files"],
+                f"Invalid previous {channel} release")
+        for name in release["files"]:
+            match = ARCHIVE_RE.fullmatch(name)
+            require(match and match[1] == release["version"],
+                    f"Invalid file name in the previous {channel} releases")
+    return releases
+
+
+def select(version, dist):
+    """Return (target, name, checksum) of every archive of this version."""
+    sums = {}
+    for line in read(dist / "SHA256SUMS").decode().splitlines():
+        match = SUM_RE.fullmatch(line)
+        require(match and match[2] not in sums, "Malformed or duplicate SHA256SUMS entry")
+        sums[match[2]] = match[1]
+    present = {path.name for path in dist.glob("*.tar.gz")}
+    selected = []
+    for name in sorted(present | sums.keys()):
+        # SHA256SUMS covers every tarball in DIST, also older and other products.
+        if not name.startswith(f"harw-v{version}-"):
+            continue
+        match = ARCHIVE_RE.fullmatch(name)
+        require(match, f"Unsupported target: {name}")
+        if match[1] != version:
+            continue
+        require(name in sums, f"Not listed in SHA256SUMS: {name}")
+        require(name in present, f"Listed in SHA256SUMS but missing: {name}")
+        selected.append((match[2], name, sums[name]))
+    require(selected, f"No archive of v{version} in {dist}")
+    return selected
+
+
+def upload(source, directory, expected, staged):
+    """Copy one archive next to its final name; return the copy and its size."""
+    digest, size = hashlib.sha256(), 0
+    with open_regular(source) as src, tempfile.NamedTemporaryFile(
+            dir=directory, prefix=".upload.", suffix=".part", delete=False) as target:
+        copy = Path(target.name)
+        staged.append(copy)
+        while chunk := src.read(CHUNK):
+            size += len(chunk)
+            require(size <= ARCHIVE_LIMIT, f"Archive too large: {source.name}")
+            digest.update(chunk)
+            target.write(chunk)
+        target.flush()
+        os.fchmod(target.fileno(), 0o644)
+        os.fsync(target.fileno())
+    require(size > 0, f"Empty archive: {source.name}")
+    require(digest.hexdigest() == expected, f"Checksum mismatch: {source.name}")
+    return copy, size
+
+
+def contains(stream, text):
+    tail = b""
+    while chunk := stream.read(CHUNK):
+        window = tail + chunk
+        if text in window:
+            return True
+        tail = window[1 - len(text):]
+    return False
+
+
+def inspect(copy, name, version):
+    """Refuse what the updating harw would refuse, without running anything."""
+    root = name.removesuffix(".tar.gz")
+    with tarfile.open(copy, "r:gz") as archive:
+        end = 0
+        for member in archive:
+            require(member.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE),
+                    f"{name}: not a regular file or directory: {member.name}")
+            # tarfile consumes pax and GNU headers silently; the client rejects
+            # them. Without them the plain headers follow each other exactly.
+            require(member.offset == end and member.offset_data == end + tarfile.BLOCKSIZE
+                    and not member.pax_headers, f"{name}: extension header before {member.name}")
+            blocks = (member.size + tarfile.BLOCKSIZE - 1) // tarfile.BLOCKSIZE
+            end = member.offset_data + blocks * tarfile.BLOCKSIZE
+            require(end <= ARCHIVE_LIMIT, f"{name}: unpacked archive too large")
+        require(not archive.pax_headers, f"{name}: global extension header")
+        # tarfile also stops silently at a damaged header. Reading to the end
+        # verifies the gzip checksum as well.
+        archive.fileobj.seek(end)
+        while chunk := archive.fileobj.read(CHUNK):
+            require(not chunk.strip(b"\0"), f"{name}: data after the last member")
+            require(archive.fileobj.tell() <= ARCHIVE_LIMIT, f"{name}: unpacked archive too large")
+    bundle.validate_archive(copy, root, bundle.BINARIES | bundle.DOCUMENTS | {bundle.LAYOUT})
+    # harw reports the Cargo version. If the tag differs, every installation
+    # would be offered the same update again.
+    with tarfile.open(copy, "r:gz") as archive, archive.extractfile(f"{root}/harw") as binary:
+        require(contains(binary, version.encode()), f"{name}: its harw was not built as {version}")
+
+
+def encode(data):
+    encoded = json.dumps(data, ensure_ascii=False).encode()
+    require(len(encoded) <= METADATA_LIMIT, "Manifest too large")
+    return encoded
+
+
+def stage(root, data, staged):
+    with tempfile.NamedTemporaryFile(dir=root, prefix=".publish-cli-", delete=False) as target:
+        temp = Path(target.name)
+        staged.append(temp)
+        target.write(data)
+        target.flush()
+        os.fchmod(target.fileno(), 0o644)
+        os.fsync(target.fileno())
+    return temp
+
+
+def immutable(source, final):
+    # An interrupted run or the other channel may have installed these bytes.
+    try:
+        os.link(source, final, follow_symlinks=False)
+        return True
+    except FileExistsError:
+        with open_regular(source) as src, open_regular(final) as dst:
+            require(hashlib.file_digest(src, "sha256").digest() ==
+                    hashlib.file_digest(dst, "sha256").digest(),
+                    f"{final.name} already exists with different bytes; use a new version")
+        return False
+
+
+def regular_names(directory):
+    with os.scandir(directory) as entries:
+        return [entry.name for entry in entries if entry.is_file(follow_symlinks=False)]
+
+
+def publish(root, base, channel, tag, dist, notes):
+    """Run the whole transaction. The caller holds ROOT/.publish.lock."""
+    version = prepare(root, base, channel, tag)
+    cli = root / "cli"
+    for name in regular_names(cli):
+        if name.startswith(".upload.") and name.endswith(".part"):
+            (cli / name).unlink()
+    live = {key: live_release(root, key) for key in MANIFESTS}
+    previous = {key: previous_releases(root, key) for key in MANIFESTS}
+    old = live[channel]
+    require(old is None or order(version) > order(old["version"]),
+            f"{version} is not newer than the published {channel} version"
+            + (f" {old['version']}" if old else ""))
+
+    staged, created, copies, artifacts = [], [], [], []
+    committed = False
+    try:
+        for target, name, expected in select(version, dist):
+            copy, size = upload(dist / name, cli, expected, staged)
+            inspect(copy, name, version)
+            copies.append((copy, name))
+            artifacts.append({"target": target, "url": f"{base}/cli/{name}",
+                              "sha256": expected, "size": size})
+        manifest = {"schema": 1, "channel": channel, "version": version, "tag": tag,
+                    "publishedAt": int(time.time()), "notes": notes,
+                    "artifacts": sorted(artifacts, key=lambda artifact: artifact["target"])}
+        # Same result when a run was interrupted after replacing this file.
+        history = ([old] if old else []) + [
+            release for release in previous[channel]
+            if release["version"] not in (version, old and old["version"])]
+        history = history[:KEPT_PREVIOUS]
+        manifest_file = stage(root, encode(manifest), staged)
+        history_file = stage(
+            root, encode({"schema": 1, "channel": channel, "releases": history}), staged)
+        for copy, name in copies:
+            if immutable(copy, cli / name):
+                created.append(cli / name)
+        durable(cli)
+        durable(root)
+        os.replace(history_file, root / PREVIOUS[channel])
+        os.replace(manifest_file, root / MANIFESTS[channel])
+        committed = True
+    finally:
+        discard(staged + ([] if committed else created))
+
+    try:
+        durable(root)
+    except OSError as error:
+        raise Unconfirmed(f"{tag} is published on {channel}, but its durability "
+                          f"is unconfirmed: {error}") from error
+    live[channel] = {"version": version, "files": [name for _, name in copies]}
+    previous[channel] = history
+    keep = {name for key in MANIFESTS
+            for release in [live[key], *previous[key]] if release
+            for name in release["files"]}
+    try:
+        discard(cli / name for name in regular_names(cli)
+                if ARCHIVE_RE.fullmatch(name) and name not in keep)
+    except OSError as error:
+        print(f"publish-cli-update: old archives not removed: {error}", file=sys.stderr)
+    return manifest
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="publish-cli-update", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     allow_abbrev=False)
+    parser.add_argument("--channel", choices=tuple(MANIFESTS), default="beta")
+    text = parser.add_mutually_exclusive_group()
+    text.add_argument("--notes", default="")
+    text.add_argument("--notes-file", type=Path)
+    parser.add_argument("tag")
+    parser.add_argument("dist", type=Path)
+    args = parser.parse_args()
+    base = os.environ.get("HARW_UPD_BASE") or "https://upd.harw.dev"
+    try:
+        root = Path(os.environ.get("HARW_UPD_ROOT") or Path.home() / "harw-updates")
+        notes = args.notes_file.read_text(encoding="utf-8") if args.notes_file else args.notes
+        prepare(root, base, args.channel, args.tag)
+        # The lock of mobile/scripts/publish-update: one publication at a time.
+        lock = root / ".publish.lock"
+        with open_regular(lock, os.O_CREAT | os.O_RDWR) as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            require(os.path.samestat(os.fstat(guard.fileno()), lock.lstat()),
+                    "Publication lock changed")
+            manifest = publish(root, base, args.channel, args.tag, args.dist, notes)
+    except Unconfirmed as error:
+        sys.exit(f"publish-cli-update: {error}")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError,
+            EOFError, zlib.error, tarfile.TarError) as error:
+        sys.exit(f"publish-cli-update: nothing published: {error}")
+    print(json.dumps(manifest, indent=1))
+
+
+if __name__ == "__main__":
+    main()

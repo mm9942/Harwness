@@ -6,8 +6,12 @@
 //! `ArtifactKind` variant so the index can query across them. The frontmatter
 //! is the canonical structured data; the markdown body is prose. An `extra`
 //! escape hatch keeps the schema forward-compatible.
+//!
+//! [`KnowledgeOrigin`] says in which project a piece of knowledge was learned.
+//! Its label lives in `extra` under [`ORIGIN_LABEL_KEY`] and is written only by
+//! a [`crate::store::KnowledgeStore`] that trusted code bound to an origin.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +31,169 @@ pub const MAX_RECALL_ARTIFACTS: usize = 256;
 
 /// Hard cap on `RecallQuery::max_hops` for palace backlink traversal (§2.3).
 pub const MAX_RECALL_HOPS: u8 = 8;
+
+/// Reserved key in [`Frontmatter::extra`] that carries the origin label.
+///
+/// Not `origin`: that key already records the write path of a topic
+/// ([`crate::memory::topic::ORIGIN_KEY`]).
+pub const ORIGIN_LABEL_KEY: &str = "harw_origin";
+
+/// Common prefix of every origin label.
+const ORIGIN_LABEL_PREFIX: &str = "project:";
+
+/// Label suffix for knowledge learned outside any project.
+const ORIGIN_LABEL_GENERAL: &str = "none";
+
+/// Text form of [`KnowledgeOrigin::Unknown`] where a value is mandatory; it is
+/// never written as a label.
+const ORIGIN_UNKNOWN: &str = "unknown";
+
+/// Length of a project id in lower-case hex digits.
+const ORIGIN_PROJECT_ID_LEN: usize = 32;
+
+/// Id of the project a piece of knowledge belongs to: exactly 32 lower-case
+/// hex digits. `Debug` never prints the id.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OriginProjectId(String);
+
+impl OriginProjectId {
+    /// Parse an id; `None` for any other length, case or character.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let well_formed = value.len() == ORIGIN_PROJECT_ID_LEN
+            && value
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        well_formed.then(|| Self(value.to_owned()))
+    }
+
+    /// Borrow the hex digits.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for OriginProjectId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OriginProjectId(..)")
+    }
+}
+
+/// Where a piece of knowledge was learned.
+///
+/// The text form (`project:none`, `project:<id>`) is shared with
+/// `harw-memory`, which keeps its own type; neither crate depends on the
+/// other. A missing, malformed or mixed label is always [`Self::Unknown`],
+/// never [`Self::General`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum KnowledgeOrigin {
+    /// Learned outside any project.
+    General,
+    /// Learned in exactly this project.
+    Project(OriginProjectId),
+    /// No reliable label.
+    #[default]
+    Unknown,
+}
+
+impl KnowledgeOrigin {
+    /// Label text; `None` for [`Self::Unknown`], which is stored as absence.
+    #[must_use]
+    pub fn label(&self) -> Option<String> {
+        match self {
+            Self::General => Some(format!("{ORIGIN_LABEL_PREFIX}{ORIGIN_LABEL_GENERAL}")),
+            Self::Project(id) => Some(format!("{ORIGIN_LABEL_PREFIX}{}", id.as_str())),
+            Self::Unknown => None,
+        }
+    }
+
+    /// Inverse of [`Self::label`]; exact match without trimming, anything else
+    /// is [`Self::Unknown`].
+    #[must_use]
+    pub fn from_label(label: &str) -> Self {
+        match label.strip_prefix(ORIGIN_LABEL_PREFIX) {
+            Some(ORIGIN_LABEL_GENERAL) => Self::General,
+            Some(id) => OriginProjectId::parse(id).map_or(Self::Unknown, Self::Project),
+            None => Self::Unknown,
+        }
+    }
+
+    /// `true` when no reliable label exists.
+    #[must_use]
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+}
+
+impl From<String> for KnowledgeOrigin {
+    fn from(label: String) -> Self {
+        Self::from_label(&label)
+    }
+}
+
+impl From<KnowledgeOrigin> for String {
+    fn from(origin: KnowledgeOrigin) -> Self {
+        origin.label().unwrap_or_else(|| ORIGIN_UNKNOWN.to_owned())
+    }
+}
+
+/// The projects an [`OriginFilter`] lets through.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum OriginProjects {
+    /// No project.
+    #[default]
+    None,
+    /// Only the listed projects.
+    Only(BTreeSet<OriginProjectId>),
+    /// Every project.
+    Any,
+}
+
+/// Which origins a read may return. The default allows nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OriginFilter {
+    /// Allow [`KnowledgeOrigin::General`].
+    pub general: bool,
+    /// Allowed projects.
+    pub projects: OriginProjects,
+    /// Allow [`KnowledgeOrigin::Unknown`]; such an entry may come from any
+    /// project.
+    pub unknown: bool,
+}
+
+impl OriginFilter {
+    /// A filter that allows every origin.
+    #[must_use]
+    pub fn any() -> Self {
+        Self {
+            general: true,
+            projects: OriginProjects::Any,
+            unknown: true,
+        }
+    }
+
+    /// `true` when the filter equals [`Self::any`].
+    #[must_use]
+    pub fn is_unrestricted(&self) -> bool {
+        self.general && self.unknown && matches!(self.projects, OriginProjects::Any)
+    }
+
+    /// Whether knowledge of this origin may be returned.
+    #[must_use]
+    pub fn allows(&self, origin: &KnowledgeOrigin) -> bool {
+        match origin {
+            KnowledgeOrigin::General => self.general,
+            KnowledgeOrigin::Project(id) => match &self.projects {
+                OriginProjects::None => false,
+                OriginProjects::Only(ids) => ids.contains(id),
+                OriginProjects::Any => true,
+            },
+            KnowledgeOrigin::Unknown => self.unknown,
+        }
+    }
+}
 
 /// Discriminates what kind of durable material an artifact carries; every
 /// surface in the document is backed by one variant so the index can query
@@ -144,6 +311,38 @@ impl Frontmatter {
     /// Stamp `updated_at` to `now` (call on every edit).
     pub fn touch(&mut self, now: jiff::Timestamp) {
         self.updated_at = now;
+    }
+
+    /// Origin label of the artifact; a missing, malformed or non-string label
+    /// is [`KnowledgeOrigin::Unknown`].
+    ///
+    /// Diary files never carry a file label: their entries are labelled one by
+    /// one (see [`crate::diary`]).
+    #[must_use]
+    pub fn origin(&self) -> KnowledgeOrigin {
+        self.extra
+            .get(ORIGIN_LABEL_KEY)
+            .and_then(serde_json::Value::as_str)
+            .map(KnowledgeOrigin::from_label)
+            .unwrap_or_default()
+    }
+
+    /// Replace the origin label; [`KnowledgeOrigin::Unknown`] removes it.
+    ///
+    /// Crate-private on purpose: other crates bind an origin to the store
+    /// instead of setting labels.
+    pub(crate) fn set_origin(&mut self, origin: &KnowledgeOrigin) {
+        match origin.label() {
+            Some(label) => {
+                self.extra.insert(
+                    ORIGIN_LABEL_KEY.to_owned(),
+                    serde_json::Value::String(label),
+                );
+            }
+            None => {
+                self.extra.remove(ORIGIN_LABEL_KEY);
+            }
+        }
     }
 }
 
@@ -285,7 +484,10 @@ pub fn artifact_visible(
 
 #[cfg(test)]
 mod tests {
-    use super::ArtifactKind;
+    use super::{
+        ArtifactKind, KnowledgeOrigin, ORIGIN_LABEL_KEY, OriginFilter, OriginProjectId,
+        OriginProjects,
+    };
     use crate::test_support::{TestError, TestResult};
 
     /// Every existing variant's snake_case wire form, pinned so the AW4-05
@@ -429,6 +631,111 @@ mod tests {
             "exceeding max_hops must trip the ceiling counter"
         );
         Ok(())
+    }
+
+    /// Every class survives label and serde form; `Unknown` has no label.
+    #[test]
+    fn test_origin_labels_round_trip() -> TestResult {
+        let id = "0123456789abcdef0123456789abcdef";
+        let project = KnowledgeOrigin::Project(
+            OriginProjectId::parse(id).ok_or(TestError::Missing("project id"))?,
+        );
+        let cases = [
+            (KnowledgeOrigin::General, "project:none".to_owned()),
+            (project.clone(), format!("project:{id}")),
+        ];
+        for (origin, label) in cases {
+            assert_eq!(origin.label(), Some(label.clone()));
+            assert_eq!(KnowledgeOrigin::from_label(&label), origin);
+            let encoded = serde_json::to_string(&origin)?;
+            assert_eq!(encoded, format!("\"{label}\""));
+            assert_eq!(serde_json::from_str::<KnowledgeOrigin>(&encoded)?, origin);
+        }
+        assert_eq!(KnowledgeOrigin::Unknown.label(), None);
+        assert_eq!(
+            serde_json::to_string(&KnowledgeOrigin::Unknown)?,
+            "\"unknown\""
+        );
+        assert!(serde_json::from_str::<KnowledgeOrigin>("\"unknown\"")?.is_unknown());
+        assert!(!format!("{project:?}").contains(id));
+        Ok(())
+    }
+
+    /// Anything but the exact label text is unknown, never general.
+    #[test]
+    fn test_malformed_origin_labels_are_unknown() {
+        for label in [
+            format!("project:{}", "a".repeat(31)),
+            format!("project:{}", "a".repeat(33)),
+            format!("project:{}", "A".repeat(32)),
+            format!("project:{}", "g".repeat(32)),
+            "project:".to_owned(),
+            "project:None".to_owned(),
+            " project:none".to_owned(),
+            "project:none ".to_owned(),
+            "none".to_owned(),
+            String::new(),
+        ] {
+            assert!(
+                KnowledgeOrigin::from_label(&label).is_unknown(),
+                "{label:?} must be unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn test_origin_filter_defaults_to_nothing_and_matches_listed_projects() -> TestResult {
+        let listed =
+            OriginProjectId::parse(&"a".repeat(32)).ok_or(TestError::Missing("project id"))?;
+        let other =
+            OriginProjectId::parse(&"b".repeat(32)).ok_or(TestError::Missing("project id"))?;
+        let origins = [
+            KnowledgeOrigin::General,
+            KnowledgeOrigin::Project(listed.clone()),
+            KnowledgeOrigin::Project(other),
+            KnowledgeOrigin::Unknown,
+        ];
+        let allowed = |filter: &OriginFilter| {
+            origins
+                .iter()
+                .map(|origin| filter.allows(origin))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(allowed(&OriginFilter::default()), [false; 4]);
+        assert_eq!(allowed(&OriginFilter::any()), [true; 4]);
+        assert!(OriginFilter::any().is_unrestricted());
+        let only = OriginFilter {
+            projects: OriginProjects::Only([listed].into()),
+            ..OriginFilter::default()
+        };
+        assert_eq!(allowed(&only), [false, true, false, false]);
+        assert!(!only.is_unrestricted());
+        Ok(())
+    }
+
+    #[test]
+    fn test_frontmatter_origin_reads_only_valid_string_labels() {
+        use crate::visibility::{AgentId, VisibilityScope};
+
+        let mut frontmatter = super::Frontmatter::new(
+            AgentId::new("agent"),
+            VisibilityScope::SelfOnly,
+            jiff::Timestamp::UNIX_EPOCH,
+        );
+        assert!(frontmatter.origin().is_unknown());
+        frontmatter.set_origin(&KnowledgeOrigin::General);
+        assert_eq!(frontmatter.origin(), KnowledgeOrigin::General);
+        for value in [
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!(["project:none"]),
+            serde_json::json!("general"),
+        ] {
+            frontmatter.extra.insert(ORIGIN_LABEL_KEY.to_owned(), value);
+            assert!(frontmatter.origin().is_unknown());
+        }
+        frontmatter.set_origin(&KnowledgeOrigin::Unknown);
+        assert!(!frontmatter.extra.contains_key(ORIGIN_LABEL_KEY));
     }
 }
 

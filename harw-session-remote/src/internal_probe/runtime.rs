@@ -50,6 +50,13 @@ impl AttemptChannel {
     pub fn remaining_lifetime(&self) -> Duration {
         self.until.saturating_duration_since(Instant::now())
     }
+
+    /// Exchanges left on this stream. Zero once it is spent.
+    #[must_use]
+    pub const fn remaining_requests(&self) -> usize {
+        self.remaining
+    }
+
     /// Authentication and a positive same-connection negotiation are
     /// mandatory even if the caller already knows this server's version.
     pub async fn open(

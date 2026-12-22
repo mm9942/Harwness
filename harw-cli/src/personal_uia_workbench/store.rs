@@ -5,9 +5,11 @@
 //! decrypting notes or touching AuthHub.
 
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     fs::File,
     io::{self, Read},
+    num::NonZeroU64,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::Path,
 };
@@ -20,13 +22,24 @@ use harw_knowledge::workbench::assistant::{AssistantScope, Notebook};
 use harw_ops::workbench::agenda::{
     Action, Agenda, Binding, Entry, MAX_ACTIVE, MAX_SCHEDULES, Notification, Status,
 };
-use harw_session_host::HostError;
+use harw_session_host::{
+    HostError,
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
+    uia_grants::PersonalUiaGrantState,
+};
 use harw_types::{ContentDigest, DeviceId, WorkId};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::personal_uia_memory::custody;
+use crate::{
+    personal_uia_grant::Target,
+    personal_uia_lifecycle::retirement::{
+        Found, Holding, OpenWorkState, WorkItem, WorkKind, unfinished_jobs,
+    },
+    personal_uia_memory::custody,
+    personal_uia_provision::open_private,
+};
 
 use super::unavailable;
 
@@ -118,20 +131,26 @@ impl State {
     /// Keep room for results and tombstones on already admitted work. An
     /// unrelated note write cannot prevent a confirmed reminder publication.
     fn remaining_space(&self) -> usize {
-        let reserve =
-            self.agenda
-                .entries
-                .iter()
-                .filter(|row| row.status.active())
-                .map(|row| {
-                    let max = match &row.plan.action {
-                        Action::Reminder | Action::PersonaAnniversary { .. } => 1,
-                        Action::Research { max_runs, .. }
-                        | Action::SetupHealth { max_runs, .. } => usize::from(*max_runs),
-                    };
-                    max.saturating_sub(row.runs.len()).saturating_mul(4096)
-                })
-                .fold(0usize, usize::saturating_add);
+        let reserve = self
+            .agenda
+            .entries
+            .iter()
+            .filter(|row| row.status.active())
+            .map(|row| {
+                // A recurring reminder has many receipts, but none of
+                // them holds evidence.
+                let receipt = if row.plan.recurrence.is_some()
+                    && matches!(row.plan.action, Action::Reminder)
+                {
+                    1024
+                } else {
+                    4096
+                };
+                usize::from(row.plan.max_runs())
+                    .saturating_sub(row.runs.len())
+                    .saturating_mul(receipt)
+            })
+            .fold(0usize, usize::saturating_add);
         MAX_BODY.saturating_sub(reserve)
     }
 
@@ -484,6 +503,144 @@ impl<'a> Session<'a> {
             )),
         }
     }
+}
+
+impl Target {
+    /// What a retirement ends or keeps of the notebook, without a change. A
+    /// notebook that is being edited is reported as an error, never as empty.
+    pub(crate) fn notebook_holdings(&self, record: &PersonalUiaRecord) -> Result<Found, HostError> {
+        let dir = open_private(&self.instance_dir())?;
+        let session = Session::existing(&dir, super::notebook_scope(record)?)?;
+        let runtime = self.instance_dir().join("notebook-runtime");
+        let jobs = unfinished_jobs(&runtime)?.len();
+        let found = session
+            .as_ref()
+            .map_or_else(Found::default, |session| holdings(&session.state));
+        // A job without a reservation could not be stopped through the calendar.
+        if jobs > found.work.len() {
+            return Err(unavailable());
+        }
+        Ok(found)
+    }
+
+    /// End every schedule except the kept reservations, then withdraw planning,
+    /// scheduling and sharing. Notes and enrolled devices stay as they are.
+    ///
+    /// The instance is already paused, so this only reduces and asks for no
+    /// device grant. The caller holds the exact catalog record and the epoch.
+    pub(crate) fn retire_notebook(
+        &self,
+        catalog: &PersonalUiaCatalog,
+        record: &PersonalUiaRecord,
+        epoch: NonZeroU64,
+        keep: &BTreeSet<String>,
+    ) -> Result<(), HostError> {
+        let dir = open_private(&self.instance_dir())?;
+        let scope = super::notebook_scope(record)?;
+        let Some(mut session) = Session::existing(&dir, scope)? else {
+            return Ok(());
+        };
+        let member = self.member();
+        // The stop never reads this grant. It stays revoked, so that no other
+        // path could use it.
+        let grant = PersonalUiaGrantState {
+            node: member.node.clone(),
+            key_fingerprint: member.key_fingerprint,
+            membership_revision: member.issued_revision,
+            revision: NonZeroU64::MIN,
+            expires_at: Timestamp::MIN,
+            capabilities: Vec::new(),
+            revoked: true,
+        };
+        let owner = super::Owner {
+            home: self.home(),
+            dir: &dir,
+            catalog,
+            target: self,
+            record,
+            epoch,
+            grant: &grant,
+            scope,
+        };
+        let state = &mut session.state;
+        let mut changed =
+            !state.scheduling.is_empty() || !state.planning.is_empty() || !state.sharing.is_empty();
+        for row in &mut state.agenda.entries {
+            if row.status.active() {
+                if row.reservation.is_some() && keep.contains(row.plan.id.as_str()) {
+                    continue;
+                }
+                super::scheduler::invalidate(&owner, row, Status::Revoked)?;
+                changed = true;
+            } else if notice_pending(row) {
+                row.suppress_pending();
+                changed = true;
+            }
+        }
+        // A scheduling grant is only valid beside the matching sharing row.
+        state.scheduling.clear();
+        state.planning.clear();
+        state.sharing.clear();
+        if changed {
+            session.save(Timestamp::MAX)?;
+        }
+        Ok(())
+    }
+}
+
+fn notice_pending(row: &Entry) -> bool {
+    row.runs
+        .iter()
+        .any(|run| run.inbox == Notification::Pending)
+}
+
+fn holdings(state: &State) -> Found {
+    let mut found = Found::default();
+    for row in &state.agenda.entries {
+        let id = row.plan.id.as_str();
+        let active = row.status.active();
+        if !active && !notice_pending(row) {
+            continue;
+        }
+        let reserved = active && row.reservation.is_some();
+        let kind = if active {
+            "notebook_schedule"
+        } else {
+            "notebook_notice"
+        };
+        found.holdings.push(Holding {
+            revision: Some(row.revision),
+            work: reserved.then(|| id.to_owned()),
+            ..Holding::ends(kind, id)
+        });
+        // The occurrence was handed over. Whether it took effect is only
+        // settled by the stop of its trigger and job.
+        if reserved {
+            found.work.push(WorkItem {
+                work: id.to_owned(),
+                kind: WorkKind::Notebook,
+                state: OpenWorkState::Uncertain,
+                attempt: 0,
+                settleable: true,
+            });
+        }
+    }
+    let mut access = |kind, binding: &Binding, revision: NonZeroU64| {
+        found.access.push(Holding {
+            revision: Some(revision.get()),
+            ..Holding::ends(kind, binding.device.as_str())
+        });
+    };
+    for row in &state.sharing {
+        access("notebook_sharing", &row.binding, row.revision);
+    }
+    for row in &state.planning {
+        access("notebook_planning", &row.binding, row.revision);
+    }
+    for row in &state.scheduling {
+        access("notebook_scheduling", &row.binding, row.revision);
+    }
+    found
 }
 
 #[cfg(test)]

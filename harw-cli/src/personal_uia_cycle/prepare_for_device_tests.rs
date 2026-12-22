@@ -1,12 +1,14 @@
 //! Exercise the local Owner command with real receipt, grant and approval stores.
 
 use clap::Parser as _;
+use harw_plan_bridge::trigger_cycle::PersonalTriggerCycles;
+use harw_protocol::uia::AssistantCycleStartState;
 use harw_session_store::ApprovalRecord;
 use harw_types::{ReviewDecision, SystemClock};
 
 use super::super::{
     OwnerAdmission,
-    device::recheck_preparation,
+    device::{recheck_preparation, start_state},
     device_approval_id,
     launch::{LaunchOutcome, start_with_spawner},
     read_source, require_device_approval, run_json_with_launcher,
@@ -160,6 +162,51 @@ impl Fixture {
         let review = TriggerCycleReview::prepare(request, &workspace, &local_owner())?;
         assert_eq!(review.approval_payload(), payload);
         Ok(review)
+    }
+
+    /// Exercise the post-confirmation state with a genuine, admitted Ready
+    /// job and the exact device binding that preparation persisted.
+    fn admit(&self, review: &TriggerCycleReview, grant: NonZeroU64) -> TestResult {
+        let target = &self.target;
+        let work = review.schedule().occurrence_id().ok_or("work")?;
+        let jobs = JobStore::new(&self.owner.profile);
+        let approvals = ApprovalStore::new(&target.instance_dir());
+        let triggers = TriggerAdmissionStore::new(&target.instance_dir());
+        let cycles = PersonalTriggerCycles::new(&approvals, &triggers, &jobs);
+        let root = Path::new(
+            review.approval_payload()["canonical_root"]
+                .as_str()
+                .ok_or("missing workspace")?,
+        );
+        let workspace = resolve_workspace(&self.owner.home, &review.request().key.tenant, root)?;
+        let principal = local_owner();
+        target.with_current_catalog(|catalog, record| {
+            let epoch = read_source(&self.document)
+                .map_err(as_host_error)?
+                .instance
+                .coordinator
+                .epoch;
+            RecordStore::new(&self.owner.remote.join("host"))
+                .with_stable_epoch(epoch.get(), || {
+                    target.with_current_delegate_grant(epoch, grant, self.expiry, || {
+                        catalog.with_exact_records(&[record], || {
+                            require_device_approval(&approvals, review)?;
+                            let authority = OwnerAdmission {
+                                workspace: &workspace,
+                                principal: &principal,
+                                now: Timestamp::now(),
+                                review,
+                            };
+                            let admitted =
+                                cycles.submit(&authority, review).map_err(as_host_error)?;
+                            assert!(admitted.admitted() && admitted.work_id() == &work);
+                            Ok(())
+                        })
+                    })
+                })
+                .ok_or(HostError::Revoked)?
+        })?;
+        Ok(())
     }
 
     fn assert_not_admitted(&self, review: &TriggerCycleReview) -> TestResult {
@@ -469,8 +516,6 @@ fn prepared_device_work_rejects_an_earlier_submit_and_all_recovery_paths() -> Te
 
 #[test]
 fn delegated_execution_rechecks_approval_opt_in_with_an_unchanged_send_grant() -> TestResult {
-    use harw_plan_bridge::trigger_cycle::PersonalTriggerCycles;
-
     let root = tempfile::tempdir()?;
     let fixture = Fixture::open(root.path())?;
     let target = &fixture.target;
@@ -482,39 +527,8 @@ fn delegated_execution_rechecks_approval_opt_in_with_an_unchanged_send_grant() -
     let trigger = &review.schedule().key.trigger;
     let home = &fixture.owner.home;
     let jobs = JobStore::new(&fixture.owner.profile);
-    let approvals = ApprovalStore::new(&target.instance_dir());
-    let triggers = TriggerAdmissionStore::new(&target.instance_dir());
-    let cycles = PersonalTriggerCycles::new(&approvals, &triggers, &jobs);
     let cwd = root.path().join("workspace");
-    let workspace = resolve_workspace(home, &review.request().key.tenant, &cwd)?;
-    let principal = local_owner();
-    // Exercise the post-confirmation state with a genuine, admitted Ready
-    // job and the exact device binding that preparation persisted.
-    target.with_current_catalog(|catalog, record| {
-        let epoch = read_source(&fixture.document)
-            .map_err(as_host_error)?
-            .instance
-            .coordinator
-            .epoch;
-        RecordStore::new(&fixture.owner.remote.join("host"))
-            .with_stable_epoch(epoch.get(), || {
-                target.with_current_delegate_grant(epoch, revision, fixture.expiry, || {
-                    catalog.with_exact_records(&[record], || {
-                        require_device_approval(&approvals, &review)?;
-                        let authority = OwnerAdmission {
-                            workspace: &workspace,
-                            principal: &principal,
-                            now: Timestamp::now(),
-                            review: &review,
-                        };
-                        let admitted = cycles.submit(&authority, &review).map_err(as_host_error)?;
-                        assert!(admitted.admitted() && admitted.work_id() == &work);
-                        Ok(())
-                    })
-                })
-            })
-            .ok_or(HostError::Revoked)?
-    })?;
+    fixture.admit(&review, revision)?;
     let job = jobs.get(&work)?;
     assert!(harw_plan_bridge::cycle_job::needs_personal_launcher(&job));
     let prepared = execution::Prepared::read(&jobs, &work)?;
@@ -554,6 +568,35 @@ fn delegated_execution_rechecks_approval_opt_in_with_an_unchanged_send_grant() -
     );
     assert!(!executed);
     assert_eq!(jobs.get(&work)?, job);
+    Ok(())
+}
+
+#[test]
+fn paused_new_work_refuses_a_device_start_but_keeps_an_admitted_one() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let fixture = Fixture::open(root.path())?;
+    let target = &fixture.target;
+    let revision = target.apply_fixture_grant(fixture.expiry, DELEGATE)?;
+    let preview = fixture.run("prepare-for-device", None)?;
+    fixture.run("prepare-for-device", Some(token(&preview)?))?;
+    let review = fixture.review(&preview)?;
+    let work = review.schedule().occurrence_id().ok_or("work")?;
+    let jobs = JobStore::new(&fixture.owner.profile);
+    let start = || target.with_current_work_directory(|_, _| start_state(target, &jobs, &work));
+    assert!(matches!(start(), Ok(AssistantCycleStartState::Admitted)));
+
+    pause_work(target, true)?;
+    assert!(matches!(start(), Err(HostError::Denied(_))));
+    fixture.assert_not_admitted(&review)?;
+
+    pause_work(target, false)?;
+    assert!(matches!(start(), Ok(AssistantCycleStartState::Admitted)));
+    fixture.admit(&review, revision)?;
+    pause_work(target, true)?;
+    assert!(matches!(
+        start(),
+        Ok(AssistantCycleStartState::AlreadyAdmitted)
+    ));
     Ok(())
 }
 

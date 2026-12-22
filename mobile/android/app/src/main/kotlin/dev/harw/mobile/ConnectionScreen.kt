@@ -47,6 +47,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
@@ -57,6 +58,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import uniffi.harw_mobile_ffi.ConnectionPhase
 import uniffi.harw_mobile_ffi.ConnectionRoute
 import uniffi.harw_mobile_ffi.RoutePreference
@@ -96,6 +100,11 @@ internal fun ConnectionScreen(
     statusHubActions: @Composable () -> Unit = {},
     wakeControls: @Composable () -> Unit = {},
 ) {
+    val context = LocalContext.current
+    LaunchedEffect(state.canSetUp, state.hasSavedSetup) {
+        // Notices of a forgotten setup have no profile left that could resolve them.
+        if (state.canSetUp && !state.hasSavedSetup) clearOnionRotationNotices(context)
+    }
     var routeConsent by remember(state.profile) { mutableStateOf<RoutePreference?>(null) }
     val routeProfile = state.profile
     val requestedRoute = routeConsent
@@ -272,6 +281,7 @@ internal fun ConnectionScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
+                                    if (!state.workerProfile) OnionRotationStatus(state, saved)
                                 }
                             }
                             Text(
@@ -336,6 +346,7 @@ internal fun ConnectionScreen(
                                 OutlinedButton(enabled = state.canSetUp, onClick = onRolloverRecovery) {
                                     Text(stringResource(R.string.harw_onion_recovery_action))
                                 }
+                                OnionRecoveryActions(state, saved)
                             }
                             if (state.hasConnection || state.stopping) {
                                 Button(onClick = onDisconnect, enabled = !state.stopping) { Text(stringResource(R.string.connection_setup_disconnect)) }
@@ -650,7 +661,7 @@ internal fun ConnectionBadge(state: WorkspaceState) {
 internal fun ChatRouteBadge(state: WorkspaceState) {
     if (state.local || !state.online || state.stopping) return
     val label = when (state.activeRoute) {
-        ConnectionRoute.ONION -> "Onion"
+        ConnectionRoute.ONION -> stringResource(R.string.connection_setup_badge_route_onion)
         ConnectionRoute.DIRECT -> stringResource(R.string.directory_cloud)
         else -> return
     }
@@ -710,6 +721,54 @@ private fun StoredOnionAddress(label: Int, address: String, detail: String? = nu
         if (detail != null) {
             Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+    }
+}
+
+/** Local rotation state of the saved chat address. Reading it never dials. */
+@Composable
+private fun OnionRotationStatus(state: WorkspaceState, profile: ServerProfile) {
+    val app = LocalContext.current.applicationContext as? HarwApplication ?: return
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var rotation by remember(profile) { mutableStateOf<OnionRotation?>(null) }
+    var checked by remember(profile) { mutableStateOf(false) }
+    // The keys also cover the end of an import, a recovery and a connection attempt.
+    LaunchedEffect(lifecycle, profile, state.canSetUp, state.profileReady, state.phase, state.stopping) {
+        if (!state.canSetUp || !state.profileReady || state.stopping || state.phase == ConnectionPhase.CONNECTING) {
+            return@LaunchedEffect
+        }
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val found = readOnionRotation(app, profile)
+            rotation = found
+            checked = true
+            if (found != null) updateOnionRotationNotice(app, found)
+        }
+    }
+    val found = rotation
+    val problem = found?.phase == OnionRotationPhase.Expired || found?.phase == OnionRotationPhase.RecoveryNeeded
+    Column {
+        Text(stringResource(R.string.harw_onion_rotation_title), style = MaterialTheme.typography.labelLarge)
+        if (found != null && found.phase != OnionRotationPhase.NotManaged) {
+            val generation = found.generation
+            Text(
+                if (generation == null) stringResource(R.string.harw_onion_rotation_generation_unknown)
+                else stringResource(R.string.harw_onion_rotation_generation, generation.toString()),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Text(
+            stringResource(when (found?.phase) {
+                null -> if (checked) R.string.harw_onion_rotation_unknown else R.string.harw_onion_rotation_checking
+                OnionRotationPhase.NotManaged -> R.string.harw_onion_rotation_unmanaged
+                OnionRotationPhase.Current -> R.string.harw_onion_rotation_current
+                OnionRotationPhase.Pending -> R.string.harw_onion_rotation_pending
+                OnionRotationPhase.Expired -> R.string.harw_onion_rotation_expired
+                OnionRotationPhase.Committed -> R.string.harw_onion_rotation_committed
+                OnionRotationPhase.RecoveryNeeded -> R.string.harw_onion_rotation_recovery
+            }),
+            style = MaterialTheme.typography.bodySmall,
+            color = if (problem) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

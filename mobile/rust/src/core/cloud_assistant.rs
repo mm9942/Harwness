@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use harw_protocol::session_wire::{
-    ArchiveParams, CloudAssistantModelSubmitV1, CloudAssistantRecallSubmit,
+    ArchiveParams, CloudAssistantCancelV1, CloudAssistantModelSubmitV1, CloudAssistantRecallSubmit,
     CloudAssistantSharedCommandV1, CloudAssistantSharedSnapshotV1, CloudAssistantSharedStatusV1,
     CloudAssistantSnapshot, CloudAssistantStatus, CloudAssistantSubmit, CloudAssistantTurn,
     RenameParams, SetProjectParams, features, valid_cloud_assistant_model_route,
@@ -160,6 +160,55 @@ impl MobileCore {
                     .features()
                     .iter()
                     .any(|feature| feature == features::CLOUD_ASSISTANT_RECALL_V1)
+        })
+    }
+
+    /// Whether this exact owner connection can stop a running reply. Local check only.
+    pub fn cloud_assistant_cancel_supported(&self, access: Arc<CloudAssistantAccess>) -> bool {
+        access.link.upgrade().is_some_and(|link| {
+            enabled(&self.shared.state(), &link, &access.profile) && cancel_negotiated(&link)
+        })
+    }
+
+    /// Stops the running reply to one message of this device, or of the shared
+    /// room with `shared`. `true`: the host found and stopped it. A lost answer
+    /// is `Ambiguous` and keeps the connection, which still carries the submit.
+    pub fn cloud_assistant_cancel(
+        &self,
+        access: Arc<CloudAssistantAccess>,
+        client_message_id: String,
+        shared: bool,
+    ) -> Result<bool, MobileError> {
+        if !valid_id(&client_message_id) {
+            return Err(MobileError::Denied {
+                detail: "Invalid cloud assistant message".into(),
+            });
+        }
+        let link = access.link.upgrade().ok_or(MobileError::Disconnected)?;
+        {
+            let state = self.shared.state();
+            if !enabled(&state, &link, &access.profile) {
+                return Err(MobileError::Disconnected);
+            }
+            if !cancel_negotiated(&link)
+                || (shared && !shared_enabled(&state, &link, &access.profile))
+            {
+                return Ok(false);
+            }
+        }
+        self.run(async move {
+            link.request_with_policy(
+                REQUEST_TIMEOUT,
+                link.backend
+                    .port()
+                    .cloud_assistant_cancel(CloudAssistantCancelV1 {
+                        client_message_id,
+                        shared,
+                    }),
+                false,
+                Some(cancel_unconfirmed()),
+            )
+            .await
         })
     }
 
@@ -453,6 +502,19 @@ fn shared_enabled(state: &CoreState, link: &Arc<Link>, profile: &ServerProfile) 
             .features()
             .iter()
             .any(|f| f == features::CLOUD_ASSISTANT_SHARED_V1)
+}
+
+fn cancel_negotiated(link: &Link) -> bool {
+    link.backend
+        .features()
+        .iter()
+        .any(|feature| feature == features::CLOUD_ASSISTANT_CANCEL_V1)
+}
+
+fn cancel_unconfirmed() -> MobileError {
+    MobileError::Ambiguous {
+        detail: "The host did not confirm the stop".into(),
+    }
 }
 
 fn shared_ambiguous() -> MobileError {

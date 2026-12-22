@@ -56,7 +56,7 @@ use harw_types::{ContentDigest, ItemId, SessionId, ThreadRef, TokenUsage, ToolCa
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Errors returned by a [`StateStore`] operation.
@@ -556,6 +556,23 @@ pub trait StateStore: Send + Sync {
     ) -> ExtFuture<'a, StateStoreResult<Vec<AgentOrchestrationEvent>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+
+    /// Declares `sid` as a runtime-internal session before its first write,
+    /// so catalogs do not list its transcript as an ordinary conversation.
+    ///
+    /// # Description
+    /// Default: no-op, for stores without a session catalog. A declaration
+    /// lives only in this process and never relabels an existing transcript.
+    ///
+    /// # Errors
+    /// Backend-specific, see [`StateStoreError`].
+    fn declare_internal_session<'a>(
+        &'a self,
+        _sid: &'a SessionId,
+    ) -> ExtFuture<'a, StateStoreResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Persistiert ein einzelnes `TurnItem` für die gegebene Session.
     fn save_turn<'a>(
         &'a self,
@@ -834,6 +851,21 @@ struct SequenceSlot {
     // Zero is unknown; otherwise one plus the capped count of observed user
     // records. This count never shrinks when the active model context compacts.
     title_users_plus_one: AtomicU64,
+    // Set by `declare_internal_session`; read when the transcript is opened.
+    declared_internal: AtomicBool,
+}
+
+/// How a session's transcript is labelled when this process first writes it.
+#[derive(Debug, Clone, Copy)]
+enum OpeningPurpose {
+    /// Ordinary transcript without a purpose marker.
+    Unmarked,
+    /// The whole store was mounted for one purpose. Strict: an existing
+    /// transcript without the matching marker is an error.
+    Mounted(SessionPurpose),
+    /// This one session was declared internal. Only a transcript without any
+    /// record is marked; an existing one stays as it is and stays writable.
+    DeclaredInternal,
 }
 
 const TITLE_USER_OBSERVATION_CAP: u64 = 4;
@@ -863,12 +895,35 @@ fn recover_writer_sequence(
     store: &TranscriptStore,
     sid: &SessionId,
     thread: &ThreadRef,
-    purpose: Option<SessionPurpose>,
+    opening: OpeningPurpose,
 ) -> StateStoreResult<u64> {
-    if let Some(purpose) = purpose {
-        store.ensure_session_purpose(sid, thread, purpose)?;
-    }
+    ensure_opening_purpose(store, sid, thread, opening)?;
     recovered_next_sequence(store, sid)
+}
+
+fn ensure_opening_purpose(
+    store: &TranscriptStore,
+    sid: &SessionId,
+    thread: &ThreadRef,
+    opening: OpeningPurpose,
+) -> StateStoreResult<()> {
+    match opening {
+        OpeningPurpose::Unmarked => {}
+        OpeningPurpose::Mounted(purpose) => {
+            store.ensure_session_purpose(sid, thread, purpose)?;
+        }
+        OpeningPurpose::DeclaredInternal => {
+            let untouched = match store.reader(sid) {
+                Ok(mut reader) => reader.next().transpose()?.is_none(),
+                Err(SessionStoreError::NotFound { .. }) => true,
+                Err(error) => return Err(error.into()),
+            };
+            if untouched {
+                store.ensure_session_purpose(sid, thread, SessionPurpose::Internal)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn recovered_next_sequence(store: &TranscriptStore, sid: &SessionId) -> StateStoreResult<u64> {
@@ -1036,6 +1091,16 @@ impl TranscriptStateStore {
         ))
     }
 
+    // A per-session declaration wins over the purpose of the mounted store.
+    fn opening_purpose(&self, slot: &SequenceSlot) -> OpeningPurpose {
+        if slot.declared_internal.load(Ordering::Acquire) {
+            OpeningPurpose::DeclaredInternal
+        } else {
+            self.creation_purpose
+                .map_or(OpeningPurpose::Unmarked, OpeningPurpose::Mounted)
+        }
+    }
+
     async fn append_record(
         &self,
         sid: &SessionId,
@@ -1057,13 +1122,13 @@ impl TranscriptStateStore {
         let slot = self.session_slot(sid)?;
         let store = Arc::clone(&self.transcript_store);
         let thread = (self.thread_for_session)(sid);
-        let purpose = self.creation_purpose;
+        let opening = self.opening_purpose(&slot);
         let sid = sid.clone();
         run_blocking("transcript_save_turn", move || {
             let mut writer_next = lock_state(&slot.next, "transcript_save_turn")?;
             let sequence = match *writer_next {
                 Some(sequence) => sequence,
-                None => recover_writer_sequence(&store, &sid, &thread, purpose)?,
+                None => recover_writer_sequence(&store, &sid, &thread, opening)?,
             };
             let next =
                 sequence
@@ -1113,6 +1178,18 @@ impl TranscriptStateStore {
 }
 
 impl StateStore for TranscriptStateStore {
+    fn declare_internal_session<'a>(
+        &'a self,
+        sid: &'a SessionId,
+    ) -> ExtFuture<'a, StateStoreResult<()>> {
+        Box::pin(async move {
+            self.session_slot(sid)?
+                .declared_internal
+                .store(true, Ordering::Release);
+            Ok(())
+        })
+    }
+
     fn has_archived_child_info<'a>(
         &'a self,
         parent: &'a SessionId,
@@ -1455,7 +1532,7 @@ impl StateStore for TranscriptStateStore {
             let slot = self.session_slot(sid)?;
             let archive = Arc::clone(&self.transcript_store);
             let thread = (self.thread_for_session)(sid);
-            let purpose = self.creation_purpose;
+            let opening = self.opening_purpose(&slot);
             let (sid, child, id, digest) = (
                 sid.clone(),
                 child.clone(),
@@ -1464,10 +1541,8 @@ impl StateStore for TranscriptStateStore {
             );
             run_blocking("transcript_append_child_info_once", move || {
                 let mut writer_next = lock_state(&slot.next, "transcript_append_child_info_once")?;
-                if writer_next.is_none()
-                    && let Some(purpose) = purpose
-                {
-                    archive.ensure_session_purpose(&sid, &thread, purpose)?;
+                if writer_next.is_none() {
+                    ensure_opening_purpose(&archive, &sid, &thread, opening)?;
                 }
                 let mut snapshot = match archive.snapshot_reader(&sid, MAX_CHILD_INFO_ARCHIVE_BYTES)
                 {
@@ -1549,7 +1624,7 @@ impl StateStore for TranscriptStateStore {
             let slot = self.session_slot(sid)?;
             let store = Arc::clone(&self.transcript_store);
             let thread = (self.thread_for_session)(sid);
-            let purpose = self.creation_purpose;
+            let opening = self.opening_purpose(&slot);
             let sid = sid.clone();
             let item_count = history.items().len();
             let mut payloads = Vec::with_capacity(item_count.saturating_add(2));
@@ -1579,7 +1654,7 @@ impl StateStore for TranscriptStateStore {
                 let mut writer_next = lock_state(&slot.next, "transcript_save_history")?;
                 let mut sequence = match *writer_next {
                     Some(sequence) => sequence,
-                    None => recover_writer_sequence(&store, &sid, &thread, purpose)?,
+                    None => recover_writer_sequence(&store, &sid, &thread, opening)?,
                 };
                 let mut records = Vec::with_capacity(payloads.len());
                 for (kind, payload) in payloads {
@@ -2377,6 +2452,88 @@ mod tests {
             .map(|record| record.sequence)
             .collect::<Vec<_>>();
         assert_eq!(sequences, vec![0, 1, 2]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_declared_session_opens_with_the_internal_marker_and_reloads() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let disk = TranscriptStore::new(temp.path());
+        let store = TranscriptStateStore::new(TranscriptStore::new(temp.path()), transcript_thread);
+        let turn_first = SessionId::from_str("declared-turn");
+        let history_first = SessionId::from_str("declared-history");
+        let ordinary = SessionId::from_str("undeclared");
+        let item = error_item("child result");
+
+        store.declare_internal_session(&turn_first).await?;
+        store.declare_internal_session(&history_first).await?;
+        assert!(
+            !disk.transcript_path(&turn_first)?.exists(),
+            "declaring writes nothing"
+        );
+        store.save_turn(&turn_first, &item).await?;
+        store
+            .save_history(
+                &history_first,
+                &ConversationHistory::from_items(vec![item.clone()]),
+            )
+            .await?;
+        store.save_turn(&ordinary, &item).await?;
+
+        for sid in [&turn_first, &history_first] {
+            assert_eq!(disk.session_purpose(sid)?, Some(SessionPurpose::Internal));
+            assert_eq!(
+                disk.catalog_session_purpose(sid)?,
+                Some(SessionPurpose::Internal)
+            );
+            let sequences = disk
+                .reader(sid)?
+                .map(|record| record.map(|record| record.sequence))
+                .collect::<harw_session_store::SessionStoreResult<Vec<_>>>()?;
+            assert_eq!(
+                sequences,
+                (0..u64::try_from(sequences.len()).map_err(ctx("record count"))?)
+                    .collect::<Vec<_>>()
+            );
+            let reopened =
+                TranscriptStateStore::new(TranscriptStore::new(temp.path()), transcript_thread);
+            assert_eq!(
+                serde_json::to_value(reopened.load_history(sid).await?.items())?,
+                serde_json::json!([item])
+            );
+        }
+        assert_eq!(disk.catalog_session_purpose(&ordinary)?, None);
+        assert_eq!(disk.reader(&ordinary)?.count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_declaration_never_relabels_or_blocks_an_existing_transcript() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let sid = session();
+        TranscriptStateStore::new(TranscriptStore::new(temp.path()), transcript_thread)
+            .save_turn(&sid, &error_item("ordinary opening"))
+            .await?;
+
+        let store = TranscriptStateStore::new(TranscriptStore::new(temp.path()), transcript_thread);
+        store.declare_internal_session(&sid).await?;
+        store.save_turn(&sid, &error_item("later write")).await?;
+
+        let disk = TranscriptStore::new(temp.path());
+        assert_eq!(disk.catalog_session_purpose(&sid)?, None);
+        assert_eq!(store.load_history(&sid).await?.items().len(), 2);
+
+        // A mounted purpose keeps its strict check.
+        drop(store);
+        let mounted =
+            TranscriptStateStore::new(TranscriptStore::new(temp.path()), transcript_thread)
+                .with_creation_purpose(SessionPurpose::Dream);
+        assert!(
+            mounted
+                .save_turn(&sid, &error_item("must not append"))
+                .await
+                .is_err()
+        );
         Ok(())
     }
 

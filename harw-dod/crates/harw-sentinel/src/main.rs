@@ -362,8 +362,8 @@
 //! den File-Sink). Jede IPC-Nachricht einer zugelassenen Sonde, die nicht
 //! dekodierbar oder zu groß ist, zählt der Empfangsthread in der Inbox;
 //! [`report_ipc_parse_errors`] meldet den Block einmal je Zyklus als
-//! `sensor_parse_errors_total` und mit einer `warn`-Zeile, die nur die
-//! Anzahl trägt — nie Nutzlast, Peer oder Fehlertext.
+//! `sensor_parse_errors_total` und auf `warn` höchstens einmal je Stunde
+//! ([`log_gate`]), nur mit Anzahlen — nie Nutzlast, Peer oder Fehlertext.
 //!
 //! # Nicht-Linux-Builds
 //! Der IPC-Empfangspfad ([`ipc`]) und Landlock ([`sandbox`]) gibt es nur auf
@@ -427,6 +427,7 @@ mod findings;
 mod health_export;
 mod listener_baseline;
 mod listener_state;
+mod log_gate;
 mod peer_allow;
 mod rates;
 mod rule_config;
@@ -2139,13 +2140,23 @@ fn drain_external_events(
                 tracing::warn!(
                     "ipc inbox mutex poisoned by a panicked thread; recovering its contents"
                 );
+                // Je Panik einmal melden, nicht in jedem folgenden Zyklus.
+                inbox.clear_poison();
                 poisoned.into_inner()
             }
         };
         // Nur Verdrängungen seit dem vorigen Zyklus: `dropped()` wächst
-        // monoton, die Warnung unten soll je Verlust einmal kommen, nicht in
-        // jedem späteren Zyklus erneut.
+        // monoton, ein Verlust soll nicht in jedem späteren Zyklus erneut
+        // zählen. Die Zeile dazu begrenzt `overflow_log`.
         let dropped = guard.take_newly_dropped();
+        let overflow_step = if dropped > 0 {
+            guard.overflow_log.hit(std::time::Instant::now())
+        } else {
+            if let Some(unlogged) = guard.overflow_log.recovered() {
+                tracing::info!(unlogged, "ipc inbox holds every received event again");
+            }
+            log_gate::LogStep::Quiet
+        };
         // Der häufigste Fall: nichts angekommen. Dann gar nicht erst
         // entleeren -- `drain()` legt sonst je Zyklus einen leeren `Vec` an.
         if guard.is_empty() && dropped == 0 {
@@ -2157,9 +2168,16 @@ fn drain_external_events(
         let capacity = guard.capacity();
         let dropped_total = guard.dropped();
         let drained = guard.drain();
-        (drained, held, capacity, dropped, dropped_total)
+        (
+            drained,
+            held,
+            capacity,
+            dropped,
+            dropped_total,
+            overflow_step,
+        )
     };
-    let (received, held, capacity, dropped, dropped_total) = received;
+    let (received, held, capacity, dropped, dropped_total, overflow_step) = received;
 
     if !received.is_empty() {
         tracing::debug!(
@@ -2171,11 +2189,19 @@ fn drain_external_events(
     // Erwartet wird null. Jede Verdrängung heißt, dass eine privilegierte
     // Sonde etwas beobachtet hat, das nie im Ringpuffer ankam -- und ein
     // `freeze()` danach ist unvollständig, ohne dass irgendetwas rot wird.
-    if dropped > 0 {
+    if dropped > 0 && overflow_step == log_gate::LogStep::Quiet {
+        tracing::debug!(
+            dropped,
+            dropped_total,
+            capacity,
+            "ipc inbox still overflows; observations from a privileged probe were lost"
+        );
+    } else if dropped > 0 {
         tracing::warn!(
             dropped,
             dropped_total,
             capacity,
+            occurrences = overflow_step.occurrences(),
             "ipc inbox overflowed; observations from a privileged probe were lost"
         );
     }
@@ -2379,10 +2405,12 @@ fn bind_ipc_if_available(socket_path: &std::path::Path) -> Option<BoundIpc> {
 /// ([`ipc::IpcInbox::take_new_decode_errors`]: nicht dekodierbare oder zu
 /// große Nachrichten zugelassener Sonden). Ist es mindestens einer, geht der
 /// Block **einmal** an `metrics`
-/// ([`harw_observe::SensorMetrics::sensor_parse_errors`]) und auf `warn` —
-/// nur mit der Anzahl, nie mit Nutzlast, Peer oder Fehlertext (die stehen
-/// je Nachricht auf `debug` im Empfangsthread). Eine flutende Sonde erzeugt
-/// so höchstens eine Zeile und eine Zustellung je Zyklus.
+/// ([`harw_observe::SensorMetrics::sensor_parse_errors`]) und, wenn eine
+/// Zeile fällig ist ([`log_gate`]: die erste, dann höchstens stündlich, dann
+/// das Ende), auf `warn` — nur mit Anzahlen, nie mit Nutzlast, Peer oder
+/// Fehlertext (Kategorie und Stelle stehen je Nachricht auf `debug` im
+/// Empfangsthread). Eine flutende Sonde erzeugt so eine Zustellung je Zyklus
+/// und höchstens eine Zeile je Stunde.
 ///
 /// # Arguments
 /// - `inbox` (`Option<&IpcInboxHandle>`): siehe [`poll_once`]; `None`
@@ -2397,18 +2425,41 @@ fn report_ipc_parse_errors(inbox: Option<&IpcInboxHandle>, metrics: Option<&Sens
     let Some(inbox) = inbox else {
         return 0;
     };
-    let newly = match inbox.lock() {
-        Ok(mut guard) => guard.take_new_decode_errors(),
-        Err(poisoned) => poisoned.into_inner().take_new_decode_errors(),
-    };
-    if newly > 0 {
+    let mut guard = inbox
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let newly = guard.take_new_decode_errors();
+    let discarded_total = guard.decode_errors_total();
+    if newly == 0 {
+        let recovered = guard.decode_log.recovered();
+        drop(guard);
+        if let Some(unlogged) = recovered {
+            tracing::info!(
+                unlogged,
+                discarded_total,
+                "probes send only readable ipc messages again"
+            );
+        }
+        return 0;
+    }
+    let step = guard.decode_log.hit(std::time::Instant::now());
+    drop(guard);
+    if step == log_gate::LogStep::Quiet {
+        tracing::debug!(
+            discarded = newly,
+            discarded_total,
+            "probes still send ipc messages that are discarded and counted"
+        );
+    } else {
         tracing::warn!(
             discarded = newly,
+            discarded_total,
+            occurrences = step.occurrences(),
             "probes sent ipc messages that could not be decoded or were too large; discarded and counted"
         );
-        if let Some(metrics) = metrics {
-            metrics.sensor_parse_errors(newly);
-        }
+    }
+    if let Some(metrics) = metrics {
+        metrics.sensor_parse_errors(newly);
     }
     newly
 }
@@ -4877,6 +4928,91 @@ egress_allow_cidrs = []
                 assert!(!text.contains(leaked), "{leaked} reached warn: {text}");
             }
             Ok(())
+        }
+
+        /// Regression (volles Systemlog): tausende
+        /// gleichartige Ereignisse über viele Zyklen schreiben nur eine
+        /// Handvoll Zeilen, und jeder Befund steht trotzdem im Export.
+        #[test]
+        fn test_thousands_of_events_log_a_handful_of_lines_and_export_all() -> TestResult {
+            const CYCLES: usize = 40;
+            const PORTS: u16 = 100;
+
+            let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+            let path = dir.path().join("findings.jsonl");
+            let host = harw_types::HostId::try_from_str("host-a").map_err(ctx("host id"))?;
+            let mut exporter = export::FindingsExporter::new(path.clone(), host);
+            let id = "mock-events-0";
+            let scope =
+                ReadScope::from_roots([PathBuf::from("/nonexistent-harw-sentinel-mock-root")]);
+            let handle =
+                SensorHandle::new(SensorId::from_str(id), Capability::ReadProcStat).bind(scope);
+            let sensor: Arc<dyn Sensor> = Arc::new(EventEmittingSensor {
+                handle,
+                events: (1..=PORTS)
+                    .map(|port| SecurityEvent {
+                        sensor: SensorId::from_str(id),
+                        observed_at: Timestamp::UNIX_EPOCH,
+                        actor: None,
+                        kind: EventKind::EgressFlow {
+                            destination: "203.0.113.9".to_owned(),
+                            port,
+                        },
+                    })
+                    .collect(),
+            });
+            let mut sentinel = Sentinel::new(
+                vec![sensor],
+                Arc::new(harw_observe::NullSink),
+                SentinelConfig::default(),
+            );
+            let captured = Captured::default();
+            let writer = captured.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .finish();
+            // Ohne Throttle: jeder Befund wird gemeldet und exportiert.
+            let mut rules = rule_cycle();
+
+            tracing::subscriber::with_default(subscriber, || {
+                for _ in 0..CYCLES {
+                    poll_once(
+                        &mut sentinel,
+                        None,
+                        &harw_observe::NullSink,
+                        &mut rules,
+                        Some(&mut exporter),
+                        None,
+                        None,
+                    );
+                }
+            });
+
+            let exported = std::fs::read_to_string(&path).map_err(ctx("read export"))?;
+            assert_eq!(exported.lines().count(), CYCLES * usize::from(PORTS));
+            assert_eq!(exporter.failures(), 0);
+            let bytes = captured
+                .0
+                .lock()
+                .map_err(|_| TestError::Missing("capture lock"))?
+                .clone();
+            let text = String::from_utf8(bytes).map_err(ctx("utf-8 log output"))?;
+            assert_eq!(text.matches("security rule finding").count(), 1, "{text}");
+            assert!(text.lines().count() <= 5, "{text}");
+            assert!(!text.contains("203.0.113.9"), "{text}");
+            Ok(())
+        }
+
+        /// Die Unit begrenzt die Journalzeilen auch dann, wenn eine Stelle
+        /// im Code es einmal nicht tut.
+        #[test]
+        fn test_systemd_unit_limits_the_journal_rate() {
+            let unit = include_str!("../../../../deploy/systemd/harw-sentinel.service");
+            for required in ["LogRateLimitIntervalSec=600", "LogRateLimitBurst=300"] {
+                assert!(unit.lines().any(|line| line == required), "{required}");
+            }
         }
 
         fn sample_peer() -> ipc::PeerCredentials {

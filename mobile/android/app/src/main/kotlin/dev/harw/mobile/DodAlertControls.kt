@@ -118,6 +118,9 @@ internal fun DodAlertControls(connection: HarwConnection, scope: DodAlertScope, 
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text(stringResource(kind.channelName))
+                            if (kind == DodNotificationKind.Medium) Text(
+                                stringResource(R.string.dod_medium_note), style = MaterialTheme.typography.bodySmall,
+                            )
                             if (kind in disabled) Text(
                                 stringResource(R.string.dod_alert_muted_os),
                                 color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,

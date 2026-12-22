@@ -210,6 +210,19 @@ impl LiveConnections {
         self.table().remove(&connection);
     }
 
+    /// Tracked client connections by channel. It names no device.
+    pub(crate) fn open_by_channel(&self) -> HashMap<ClientChannel, u64> {
+        let mut open = HashMap::new();
+        for row in self.table().values() {
+            match row.lane {
+                LiveLane::Client(channel) => *open.entry(channel).or_insert(0) += 1,
+                #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+                LiveLane::ManagedOwnerStatus => {}
+            }
+        }
+        open
+    }
+
     /// Number of tracked connections.
     #[must_use]
     pub fn len(&self) -> usize {

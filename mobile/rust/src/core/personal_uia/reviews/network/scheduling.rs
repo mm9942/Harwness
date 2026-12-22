@@ -1,13 +1,32 @@
-use super::super::{MobileReviewedSchedule, MobileScheduleChange as Display};
-use super::{Action, Binding, Command, Projection, Status, View, valid_interval};
+use super::super::{
+    MobileAutomationChange, MobileAutomationEnd, MobileAutomationKind, MobileAutomationResearch,
+    MobileAutomationRow, MobileAutomationRule, MobileAutomationSource, MobileAutomationStatus,
+    MobileAutomationStep as Step, MobileAutomationTiming, MobileAutomationView,
+    MobileReviewedSchedule, MobileScheduleChange as Display, MobileWeekday,
+};
+use super::{
+    Action, Binding, Command, MobilePersonalUiaVisit, Projection, Status, View, valid_interval,
+};
 use harw_protocol::uia::{
-    AssistantScheduleChange as Change, AssistantScheduleKind as Kind, AssistantScheduleRow as Row,
-    AssistantScheduleStatus as State, AssistantSchedulingAction as Schedule,
-    AssistantSchedulingReply, AssistantSchedulingResult as Outcome, AssistantWorkbenchReply,
+    AssistantAutomationAccess, AssistantAutomationAction, AssistantAutomationChange,
+    AssistantAutomationEdit, AssistantAutomationKind, AssistantAutomationReply,
+    AssistantAutomationRequest, AssistantAutomationResult, AssistantAutomationRow,
+    AssistantAutomationSource, AssistantAutomationStatus, AssistantAutomationTiming,
+    AssistantRecurrence, AssistantRecurrenceEnd, AssistantRecurrenceRule, AssistantResearchEgress,
+    AssistantResearchMethod, AssistantScheduleChange as Change, AssistantScheduleKind as Kind,
+    AssistantScheduleRow as Row, AssistantScheduleStatus as State,
+    AssistantSchedulingAction as Schedule, AssistantSchedulingReply,
+    AssistantSchedulingResult as Outcome, AssistantWeekday, AssistantWorkbenchReply,
     AssistantWorkbenchResult,
 };
-use jiff::Timestamp;
-use std::{num::NonZeroU64, time::Duration};
+use jiff::{Timestamp, civil::Date};
+use std::{
+    num::NonZeroU64,
+    time::{Duration, Instant},
+};
+
+/// A page with less time left would expire before the owner could use it.
+const USABLE_PAGE: Duration = Duration::from_secs(1);
 
 pub(super) struct Notes {
     pub(super) notebook: Option<NonZeroU64>,
@@ -15,24 +34,50 @@ pub(super) struct Notes {
     pub(super) offset: u16,
     checked: Timestamp,
     expires: Timestamp,
+    /// None selects a note for a reminder of the first version.
+    editing: Option<Box<Editing>>,
+}
+
+/// Purpose of a note page of the schedule editor. Without a target it
+/// supplies the source of a new schedule.
+#[derive(Clone)]
+pub(super) struct Editing {
+    access: AssistantAutomationAccess,
+    target: Option<AssistantAutomationRow>,
+}
+
+pub(super) struct Listed {
+    rows: Vec<Row>,
+    busy: Vec<String>,
+    next: Option<u16>,
+    writable: bool,
+    checked: Timestamp,
+    expires: Timestamp,
 }
 
 pub(super) enum Bound {
-    Rows {
-        rows: Vec<Row>,
-        busy: Vec<String>,
-        next: Option<u16>,
-        checked: Timestamp,
-        expires: Timestamp,
-    },
+    Rows(Listed),
     Notes {
         choices: Vec<(String, u64)>,
         next: Option<Notes>,
         checked: Timestamp,
         expires: Timestamp,
+        editing: Option<Box<Editing>>,
     },
     Reviewed {
         change: Change,
+        review: String,
+        review_until: Timestamp,
+    },
+    Automation {
+        rows: Vec<AssistantAutomationRow>,
+        next: Option<u16>,
+        access: AssistantAutomationAccess,
+        checked: Timestamp,
+        expires: Timestamp,
+    },
+    AutomationReviewed {
+        change: Box<AssistantAutomationChange>,
         review: String,
         review_until: Timestamp,
     },
@@ -41,6 +86,31 @@ pub(super) enum Bound {
 pub(super) struct Preview {
     change: Change,
     before: Option<Row>,
+}
+
+pub(super) struct Draft {
+    change: AssistantAutomationChange,
+    before: Option<AssistantAutomationRow>,
+}
+
+pub(super) enum Automation {
+    /// The list stays usable if the server has no editor.
+    Open(Box<Listed>),
+    Page {
+        offset: u16,
+    },
+    Preview(Box<Draft>),
+    Apply {
+        change: Box<AssistantAutomationChange>,
+        review: String,
+        review_until: Timestamp,
+    },
+}
+
+impl Automation {
+    pub(super) fn writes(&self) -> bool {
+        matches!(self, Self::Apply { .. })
+    }
 }
 
 fn preview(change: Change, before: Option<Row>) -> Action {
@@ -68,19 +138,178 @@ fn parse(text: &str) -> Result<Timestamp, Status> {
     text.parse().map_err(|_| Status::Denied)
 }
 
+fn pick<T>(rows: Vec<T>, index: u32) -> Result<T, Status> {
+    rows.into_iter()
+        .nth(index as usize)
+        .ok_or(Status::RefreshRequired)
+}
+
+/// Kinds whose content comes from the owner and can change here.
+fn owned(kind: AssistantAutomationKind) -> bool {
+    matches!(
+        kind,
+        AssistantAutomationKind::Reminder | AssistantAutomationKind::Research
+    )
+}
+
+fn editable(row: AssistantAutomationRow) -> Result<AssistantAutomationRow, Status> {
+    if row.busy {
+        Err(Status::Busy)
+    } else if row.can_edit && owned(row.kind) {
+        Ok(row)
+    } else {
+        Err(Status::Denied)
+    }
+}
+
+fn draft(change: AssistantAutomationChange, before: Option<AssistantAutomationRow>) -> Automation {
+    Automation::Preview(Box::new(Draft { change, before }))
+}
+
+/// Check instants only. The host owns the zone data and the occurrences.
+fn upcoming(
+    timing: &AssistantAutomationTiming,
+    stored: Option<&AssistantAutomationTiming>,
+    checked: Timestamp,
+    expires: Timestamp,
+) -> bool {
+    use AssistantAutomationTiming as Timing;
+    let end = timing.expires_at();
+    end > checked
+        && end <= expires
+        && match timing {
+            Timing::Once { due_at, .. } => *due_at > checked,
+            Timing::Interval { first_due, .. } => {
+                *first_due > checked
+                    || matches!(
+                        stored,
+                        Some(Timing::Interval { first_due: old, .. }) if old == first_due
+                    )
+            }
+            Timing::Calendar { .. } => true,
+        }
+}
+
+/// A new timing for this kind. Reminders are exact, checks recur.
+fn schedule(
+    timing: MobileAutomationTiming,
+    kind: AssistantAutomationKind,
+    stored: Option<&AssistantAutomationTiming>,
+    checked: Timestamp,
+    expires: Timestamp,
+) -> Result<AssistantAutomationTiming, Status> {
+    use AssistantAutomationTiming as Timing;
+    let timing = Timing::try_from(timing)?;
+    let fits = match &timing {
+        Timing::Once { .. } => kind == AssistantAutomationKind::Reminder,
+        Timing::Interval { .. } => kind == AssistantAutomationKind::Research,
+        Timing::Calendar { recurrence, .. } => {
+            kind == AssistantAutomationKind::Research || recurrence.jitter_seconds == 0
+        }
+    };
+    if fits && upcoming(&timing, stored, checked, expires) {
+        Ok(timing)
+    } else {
+        Err(Status::Denied)
+    }
+}
+
+/// Keep only the parts that differ from the reviewed row.
+fn revise(
+    row: AssistantAutomationRow,
+    timing: Option<MobileAutomationTiming>,
+    url: Option<String>,
+    term: Option<String>,
+    notify_changes: Option<bool>,
+    checked: Timestamp,
+    expires: Timestamp,
+) -> Result<Automation, Status> {
+    let row = editable(row)?;
+    if row.kind != AssistantAutomationKind::Research
+        && (url.is_some() || term.is_some() || notify_changes.is_some())
+    {
+        return Err(Status::Denied);
+    }
+    let timing = match timing {
+        Some(timing) if MobileAutomationTiming::from(row.timing.clone()) == timing => None,
+        Some(timing) => {
+            let timing = schedule(timing, row.kind, Some(&row.timing), checked, expires)?;
+            (timing != row.timing).then_some(timing)
+        }
+        None => None,
+    };
+    let edit = AssistantAutomationEdit {
+        timing,
+        source: None,
+        url: url.filter(|url| row.url.as_ref() != Some(url)),
+        term: term.filter(|term| row.term.as_ref() != Some(term)),
+        notify_changes: notify_changes.filter(|notify| row.notify_changes != Some(*notify)),
+    };
+    if edit.timing.is_none()
+        && edit.url.is_none()
+        && edit.term.is_none()
+        && edit.notify_changes.is_none()
+    {
+        return Err(Status::Denied);
+    }
+    let change = AssistantAutomationChange::Edit {
+        id: row.id.clone(),
+        expected: row.revision,
+        edit,
+    };
+    Ok(draft(change, Some(row)))
+}
+
+fn resume(
+    row: AssistantAutomationRow,
+    expires_at: Option<&str>,
+    checked: Timestamp,
+    expires: Timestamp,
+) -> Result<Automation, Status> {
+    if row.busy {
+        return Err(Status::Busy);
+    }
+    let expires_at = expires_at.map(parse).transpose()?;
+    let ended =
+        row.status == AssistantAutomationStatus::Expired || row.timing.expires_at() <= checked;
+    let lasting = match expires_at {
+        Some(end) => end > checked && end <= expires,
+        None => !ended,
+    };
+    if !row.can_resume || !lasting {
+        return Err(Status::Denied);
+    }
+    let change = AssistantAutomationChange::Resume {
+        id: row.id.clone(),
+        expected: row.revision,
+        expires_at,
+    };
+    Ok(draft(change, Some(row)))
+}
+
 impl Bound {
     pub(super) fn action(self, command: Command) -> Result<Action, Status> {
+        let command = match command {
+            Command::Automation { step } => return self.step(step),
+            other => other,
+        };
         match (self, command) {
             (
-                Self::Rows {
+                Self::Rows(Listed {
                     next: Some(offset), ..
-                },
+                }),
                 Command::Next,
             ) => Ok(Action::Scheduling(Schedule::Inspect { offset }, None)),
             (
-                Self::Rows {
-                    checked, expires, ..
+                Self::Automation {
+                    next: Some(offset), ..
                 },
+                Command::Next,
+            ) => Ok(Action::Automation(Automation::Page { offset })),
+            (
+                Self::Rows(Listed {
+                    checked, expires, ..
+                }),
                 Command::ReminderNotes { query },
             ) => Ok(Action::ReminderNotes(Notes {
                 notebook: None,
@@ -88,6 +317,7 @@ impl Bound {
                 offset: 0,
                 checked,
                 expires,
+                editing: None,
             })),
             (
                 Self::Notes {
@@ -100,6 +330,7 @@ impl Bound {
                     choices,
                     checked,
                     expires,
+                    editing: None,
                     ..
                 },
                 Command::PreviewReminder {
@@ -132,12 +363,12 @@ impl Bound {
                 ))
             }
             (
-                Self::Rows {
+                Self::Rows(Listed {
                     rows,
                     busy,
                     checked,
                     ..
-                },
+                }),
                 command,
             ) => {
                 let index = match &command {
@@ -198,6 +429,156 @@ impl Bound {
             _ => Err(Status::RefreshRequired),
         }
     }
+
+    /// Steps of the schedule editor. The first version has none of them.
+    fn step(self, step: Step) -> Result<Action, Status> {
+        let operation = match (self, step) {
+            (Self::Rows(list), Step::Open) => Automation::Open(Box::new(list)),
+            (
+                Self::Automation {
+                    rows,
+                    access,
+                    checked,
+                    expires,
+                    ..
+                },
+                Step::Notes { query, row },
+            ) => {
+                let target = match row {
+                    Some(index) => Some(editable(pick(rows, index)?)?),
+                    None if access.reminders || access.research => None,
+                    None => return Err(Status::Denied),
+                };
+                return Ok(Action::ReminderNotes(Notes {
+                    notebook: None,
+                    query,
+                    offset: 0,
+                    checked,
+                    expires,
+                    editing: Some(Box::new(Editing { access, target })),
+                }));
+            }
+            (
+                Self::Notes {
+                    choices,
+                    checked,
+                    expires,
+                    editing: Some(editing),
+                    ..
+                },
+                step,
+            ) => {
+                let Editing { access, target } = *editing;
+                let source = |index| {
+                    pick(choices, index)
+                        .map(|(note, revision)| AssistantAutomationSource { note, revision })
+                };
+                match (target, step) {
+                    (None, Step::CreateReminder { index, id, timing }) => {
+                        let source = source(index)?;
+                        if !access.reminders {
+                            return Err(Status::Denied);
+                        }
+                        let kind = AssistantAutomationKind::Reminder;
+                        let timing = schedule(timing, kind, None, checked, expires)?;
+                        draft(
+                            AssistantAutomationChange::CreateReminder { id, source, timing },
+                            None,
+                        )
+                    }
+                    (
+                        None,
+                        Step::CreateResearch {
+                            index,
+                            id,
+                            url,
+                            term,
+                            timing,
+                            notify_changes,
+                        },
+                    ) => {
+                        let source = source(index)?;
+                        if !access.research {
+                            return Err(Status::Denied);
+                        }
+                        let kind = AssistantAutomationKind::Research;
+                        let timing = schedule(timing, kind, None, checked, expires)?;
+                        draft(
+                            AssistantAutomationChange::CreateResearch {
+                                id,
+                                source,
+                                url,
+                                term,
+                                timing,
+                                notify_changes,
+                            },
+                            None,
+                        )
+                    }
+                    (Some(row), Step::UseNote { index }) => {
+                        let source = source(index)?;
+                        if row.source.as_ref() == Some(&source) {
+                            return Err(Status::Denied);
+                        }
+                        let change = AssistantAutomationChange::Edit {
+                            id: row.id.clone(),
+                            expected: row.revision,
+                            edit: AssistantAutomationEdit {
+                                timing: None,
+                                source: Some(source),
+                                url: None,
+                                term: None,
+                                notify_changes: None,
+                            },
+                        };
+                        draft(change, Some(row))
+                    }
+                    _ => return Err(Status::RefreshRequired),
+                }
+            }
+            (
+                Self::Automation {
+                    rows,
+                    checked,
+                    expires,
+                    ..
+                },
+                Step::Edit {
+                    index,
+                    timing,
+                    url,
+                    term,
+                    notify_changes,
+                },
+            ) => {
+                let row = pick(rows, index)?;
+                revise(row, timing, url, term, notify_changes, checked, expires)?
+            }
+            (
+                Self::Automation {
+                    rows,
+                    checked,
+                    expires,
+                    ..
+                },
+                Step::Resume { index, expires_at },
+            ) => resume(pick(rows, index)?, expires_at.as_deref(), checked, expires)?,
+            (
+                Self::AutomationReviewed {
+                    change,
+                    review,
+                    review_until,
+                },
+                Step::Confirm,
+            ) => Automation::Apply {
+                change,
+                review,
+                review_until,
+            },
+            _ => return Err(Status::RefreshRequired),
+        };
+        Ok(Action::Automation(operation))
+    }
 }
 
 pub(super) fn notes(
@@ -222,12 +603,30 @@ pub(super) fn notes(
         .iter()
         .map(|note| (note.id.clone(), note.revision))
         .collect();
-    let result = View::ReminderNotes {
-        notes: notes.into_iter().map(Into::into).collect(),
-        more: next_offset.is_some(),
-        notebook_revision: reply.sharing_revision.get(),
-        checked_at: params.checked.to_string(),
-        expires_at: params.expires.to_string(),
+    let notes = notes.into_iter().map(Into::into).collect();
+    let more = next_offset.is_some();
+    let checked_at = params.checked.to_string();
+    let expires_at = params.expires.to_string();
+    let editing = params.editing.clone();
+    let result = match editing.as_deref() {
+        Some(editing) => View::Automation {
+            view: Box::new(MobileAutomationView::Notes {
+                notes,
+                more,
+                target: editing.target.clone().map(|row| Box::new(row.into())),
+                reminders: editing.access.reminders,
+                research: editing.access.research,
+                checked_at,
+                expires_at,
+            }),
+        },
+        None => View::ReminderNotes {
+            notes,
+            more,
+            notebook_revision: reply.sharing_revision.get(),
+            checked_at,
+            expires_at,
+        },
     };
     let checked = params.checked;
     let expires = params.expires;
@@ -241,6 +640,7 @@ pub(super) fn notes(
         next,
         checked,
         expires,
+        editing,
     };
     let remaining = u64::try_from(budget.as_millis()).unwrap_or_default();
     Ok(Projection {
@@ -287,6 +687,31 @@ fn display(
     })
 }
 
+fn listed(list: &Listed, editor: Option<Status>) -> View {
+    let rows = list
+        .rows
+        .iter()
+        .map(|row| {
+            let busy = list.busy.contains(&row.id);
+            MobileReviewedSchedule {
+                busy,
+                can_pause: !busy && can_pause(row, list.checked),
+                can_cancel: !busy && can_cancel(row, list.checked),
+                can_snooze: !busy && can_snooze(row, list.checked),
+                row: row.clone().into(),
+            }
+        })
+        .collect();
+    View::Schedules {
+        rows,
+        more: list.next.is_some(),
+        writable: list.writable,
+        checked_at: list.checked.to_string(),
+        expires_at: list.expires.to_string(),
+        editor,
+    }
+}
+
 pub(super) fn project(
     reply: AssistantSchedulingReply,
     preview: Option<Preview>,
@@ -299,35 +724,17 @@ pub(super) fn project(
             busy,
             next_offset,
         } => {
-            let visible = rows
-                .iter()
-                .map(|row| {
-                    let busy = busy.contains(&row.id);
-                    MobileReviewedSchedule {
-                        busy,
-                        can_pause: !busy && can_pause(row, checked),
-                        can_cancel: !busy && can_cancel(row, checked),
-                        can_snooze: !busy && can_snooze(row, checked),
-                        row: row.clone().into(),
-                    }
-                })
-                .collect();
-            let next = Bound::Rows {
+            let list = Listed {
                 rows,
                 busy,
                 next: next_offset,
+                writable: reply.writable,
                 checked,
                 expires,
             };
             (
-                View::Schedules {
-                    rows: visible,
-                    more: next_offset.is_some(),
-                    writable: reply.writable,
-                    checked_at: checked.to_string(),
-                    expires_at: expires.to_string(),
-                },
-                Some(Binding::Scheduling(next)),
+                listed(&list, None),
+                Some(Binding::Scheduling(Bound::Rows(list))),
             )
         }
         Outcome::Review {
@@ -365,6 +772,480 @@ pub(super) fn project(
     })
 }
 
+impl From<AssistantWeekday> for MobileWeekday {
+    fn from(day: AssistantWeekday) -> Self {
+        match day {
+            AssistantWeekday::Monday => Self::Monday,
+            AssistantWeekday::Tuesday => Self::Tuesday,
+            AssistantWeekday::Wednesday => Self::Wednesday,
+            AssistantWeekday::Thursday => Self::Thursday,
+            AssistantWeekday::Friday => Self::Friday,
+            AssistantWeekday::Saturday => Self::Saturday,
+            AssistantWeekday::Sunday => Self::Sunday,
+        }
+    }
+}
+
+impl From<MobileWeekday> for AssistantWeekday {
+    fn from(day: MobileWeekday) -> Self {
+        match day {
+            MobileWeekday::Monday => Self::Monday,
+            MobileWeekday::Tuesday => Self::Tuesday,
+            MobileWeekday::Wednesday => Self::Wednesday,
+            MobileWeekday::Thursday => Self::Thursday,
+            MobileWeekday::Friday => Self::Friday,
+            MobileWeekday::Saturday => Self::Saturday,
+            MobileWeekday::Sunday => Self::Sunday,
+        }
+    }
+}
+
+impl From<AssistantAutomationTiming> for MobileAutomationTiming {
+    fn from(timing: AssistantAutomationTiming) -> Self {
+        use AssistantAutomationTiming as Timing;
+        match timing {
+            Timing::Once {
+                due_at,
+                time_zone,
+                expires_at,
+            } => Self::Once {
+                due_at: due_at.to_string(),
+                time_zone,
+                expires_at: expires_at.to_string(),
+            },
+            Timing::Interval {
+                first_due,
+                time_zone,
+                seconds,
+                max_runs,
+                expires_at,
+            } => Self::Interval {
+                first_due: first_due.to_string(),
+                time_zone,
+                seconds,
+                max_runs,
+                expires_at: expires_at.to_string(),
+            },
+            Timing::Calendar {
+                recurrence,
+                starts_at,
+                expires_at,
+            } => Self::Calendar {
+                time_zone: recurrence.time_zone,
+                rule: match recurrence.rule {
+                    AssistantRecurrenceRule::Daily {} => MobileAutomationRule::Daily,
+                    AssistantRecurrenceRule::Weekdays { days } => MobileAutomationRule::Weekdays {
+                        days: days.into_iter().map(Into::into).collect(),
+                    },
+                    AssistantRecurrenceRule::MonthDay { day } => {
+                        MobileAutomationRule::MonthDay { day }
+                    }
+                },
+                wall_minute: recurrence.wall_minute,
+                end: match recurrence.end {
+                    AssistantRecurrenceEnd::Until { date } => MobileAutomationEnd::Until {
+                        date: date.to_string(),
+                    },
+                    AssistantRecurrenceEnd::Count { runs } => MobileAutomationEnd::Count { runs },
+                },
+                jitter_seconds: recurrence.jitter_seconds,
+                starts_at: starts_at.to_string(),
+                expires_at: expires_at.to_string(),
+            },
+        }
+    }
+}
+
+impl TryFrom<MobileAutomationTiming> for AssistantAutomationTiming {
+    type Error = Status;
+
+    fn try_from(timing: MobileAutomationTiming) -> Result<Self, Status> {
+        use MobileAutomationTiming as Timing;
+        Ok(match timing {
+            Timing::Once {
+                due_at,
+                time_zone,
+                expires_at,
+            } => Self::Once {
+                due_at: parse(&due_at)?,
+                time_zone,
+                expires_at: parse(&expires_at)?,
+            },
+            Timing::Interval {
+                first_due,
+                time_zone,
+                seconds,
+                max_runs,
+                expires_at,
+            } => Self::Interval {
+                first_due: parse(&first_due)?,
+                time_zone,
+                seconds,
+                max_runs,
+                expires_at: parse(&expires_at)?,
+            },
+            Timing::Calendar {
+                time_zone,
+                rule,
+                wall_minute,
+                end,
+                jitter_seconds,
+                starts_at,
+                expires_at,
+            } => Self::Calendar {
+                recurrence: AssistantRecurrence {
+                    time_zone,
+                    rule: match rule {
+                        MobileAutomationRule::Daily => AssistantRecurrenceRule::Daily {},
+                        MobileAutomationRule::Weekdays { days } => {
+                            let mut days: Vec<AssistantWeekday> =
+                                days.into_iter().map(Into::into).collect();
+                            days.sort_by_key(|day| *day as u8);
+                            days.dedup();
+                            AssistantRecurrenceRule::Weekdays { days }
+                        }
+                        MobileAutomationRule::MonthDay { day } => {
+                            AssistantRecurrenceRule::MonthDay { day }
+                        }
+                    },
+                    wall_minute,
+                    end: match end {
+                        MobileAutomationEnd::Until { date } => AssistantRecurrenceEnd::Until {
+                            date: date.parse::<Date>().map_err(|_| Status::Denied)?,
+                        },
+                        MobileAutomationEnd::Count { runs } => {
+                            AssistantRecurrenceEnd::Count { runs }
+                        }
+                    },
+                    jitter_seconds,
+                },
+                starts_at: parse(&starts_at)?,
+                expires_at: parse(&expires_at)?,
+            },
+        })
+    }
+}
+
+impl From<AssistantAutomationSource> for MobileAutomationSource {
+    fn from(source: AssistantAutomationSource) -> Self {
+        Self {
+            note: source.note,
+            revision: source.revision,
+        }
+    }
+}
+
+impl From<AssistantAutomationRow> for MobileAutomationRow {
+    fn from(row: AssistantAutomationRow) -> Self {
+        use AssistantAutomationKind as Kind;
+        use AssistantAutomationStatus as State;
+        use MobileAutomationKind as MobileKind;
+        use MobileAutomationStatus as MobileState;
+        Self {
+            can_edit: row.can_edit && owned(row.kind),
+            id: row.id,
+            revision: row.revision,
+            kind: match row.kind {
+                Kind::Reminder => MobileKind::Reminder,
+                Kind::Research => MobileKind::Research,
+                Kind::SetupHealth => MobileKind::SetupHealth,
+                Kind::PersonaAnniversary => MobileKind::PersonaAnniversary,
+                Kind::Briefing => MobileKind::Briefing,
+                Kind::Reflect => MobileKind::Reflect,
+                Kind::GoalRevisit => MobileKind::GoalRevisit,
+            },
+            status: match row.status {
+                State::Scheduled => MobileState::Scheduled,
+                State::Paused => MobileState::Paused,
+                State::Cancelled => MobileState::Cancelled,
+                State::Finished => MobileState::Finished,
+                State::Expired => MobileState::Expired,
+                State::SourceChanged => MobileState::SourceChanged,
+                State::SourceForgotten => MobileState::SourceForgotten,
+                State::Revoked => MobileState::Revoked,
+            },
+            timing: row.timing.into(),
+            next_due: row.next_due.map(|time| time.to_string()),
+            runs: row.runs,
+            last_run_at: row.last_run_at.map(|time| time.to_string()),
+            last_change: row.last_change,
+            skipped: row.skipped,
+            source: row.source.map(Into::into),
+            url: row.url,
+            term: row.term,
+            notify_changes: row.notify_changes,
+            busy: row.busy,
+            can_resume: row.can_resume,
+        }
+    }
+}
+
+impl From<AssistantResearchEgress> for MobileAutomationResearch {
+    fn from(egress: AssistantResearchEgress) -> Self {
+        // The clients describe exactly this one plain read. Another method
+        // must not compile without its own description.
+        let AssistantResearchMethod::Get = egress.method;
+        Self {
+            url: egress.url,
+            interval_seconds: egress.interval_seconds,
+            daily_requests: egress.daily_requests.get(),
+            daily_limit: egress.daily_limit.get(),
+            ends_at: egress.ends_at.to_string(),
+        }
+    }
+}
+
+/// An edit or resume does not name the kind, so the reply check alone cannot
+/// require the network use of a research schedule or the text of a reminder.
+fn disclosed(
+    draft: &Draft,
+    message: Option<&str>,
+    research: Option<&AssistantResearchEgress>,
+) -> bool {
+    use AssistantAutomationChange as C;
+    let (timing, url, source, end) = match &draft.change {
+        C::CreateReminder { .. } | C::CreateResearch { .. } => return true,
+        C::Edit { edit, .. } => (
+            edit.timing.as_ref(),
+            edit.url.as_ref(),
+            edit.source.is_some(),
+            None,
+        ),
+        C::Resume { expires_at, .. } => (None, None, false, *expires_at),
+    };
+    let Some(before) = &draft.before else {
+        return false;
+    };
+    if before.kind != AssistantAutomationKind::Research {
+        let reminder = before.kind == AssistantAutomationKind::Reminder;
+        return research.is_none() && (message.is_some() || !(reminder && source));
+    }
+    let timing = timing.unwrap_or(&before.timing);
+    let interval = match timing {
+        AssistantAutomationTiming::Interval { seconds, .. } => Some(*seconds),
+        AssistantAutomationTiming::Once { .. } | AssistantAutomationTiming::Calendar { .. } => None,
+    };
+    research.is_some_and(|egress| {
+        url.or(before.url.as_ref()) == Some(&egress.url)
+            && egress.interval_seconds == interval
+            && egress.ends_at <= end.unwrap_or_else(|| timing.expires_at())
+    })
+}
+
+fn describe(draft: &Draft) -> Result<MobileAutomationChange, Status> {
+    use AssistantAutomationChange as C;
+    let row = || {
+        draft
+            .before
+            .clone()
+            .map(|row| Box::new(row.into()))
+            .ok_or(Status::Unavailable)
+    };
+    Ok(match draft.change.clone() {
+        C::CreateReminder { id, source, timing } => MobileAutomationChange::CreateReminder {
+            id,
+            source: source.into(),
+            timing: timing.into(),
+        },
+        C::CreateResearch {
+            id,
+            source,
+            url,
+            term,
+            timing,
+            notify_changes,
+        } => MobileAutomationChange::CreateResearch {
+            id,
+            source: source.into(),
+            url,
+            term,
+            timing: timing.into(),
+            notify_changes,
+        },
+        C::Edit { edit, .. } => MobileAutomationChange::Edit {
+            row: row()?,
+            timing: edit.timing.map(Into::into),
+            source: edit.source.map(Into::into),
+            url: edit.url,
+            term: edit.term,
+            notify_changes: edit.notify_changes,
+        },
+        C::Resume { expires_at, .. } => MobileAutomationChange::Resume {
+            row: row()?,
+            expires_at: expires_at.map(|time| time.to_string()),
+        },
+    })
+}
+
+fn project_automation(
+    reply: AssistantAutomationReply,
+    draft: Option<Box<Draft>>,
+    writing: bool,
+) -> Result<Projection, Status> {
+    let AssistantAutomationReply {
+        grant_revision,
+        sharing_revision,
+        checked_at: checked,
+        expires_at: mut expires,
+        access,
+        result,
+        ..
+    } = reply;
+    let automation = |view| View::Automation {
+        view: Box::new(view),
+    };
+    let (result, next) = match result {
+        AssistantAutomationResult::Schedules { rows, next_offset } => (
+            automation(MobileAutomationView::Schedules {
+                rows: rows.iter().cloned().map(Into::into).collect(),
+                more: next_offset.is_some(),
+                reminders: access.reminders,
+                research: access.research,
+                checked_at: checked.to_string(),
+                expires_at: expires.to_string(),
+            }),
+            Some(Bound::Automation {
+                rows,
+                next: next_offset,
+                access,
+                checked,
+                expires,
+            }),
+        ),
+        AssistantAutomationResult::Review {
+            review,
+            review_until,
+            next,
+            message,
+            research,
+        } => {
+            let draft = draft.ok_or(Status::Unavailable)?;
+            if !disclosed(&draft, message.as_deref(), research.as_ref()) {
+                return Err(Status::Unavailable);
+            }
+            expires = expires.min(review_until);
+            (
+                automation(MobileAutomationView::Review {
+                    change: Box::new(describe(&draft)?),
+                    next: next.iter().map(Timestamp::to_string).collect(),
+                    message,
+                    research: research.map(Into::into),
+                }),
+                Some(Bound::AutomationReviewed {
+                    change: Box::new(draft.change),
+                    review,
+                    review_until,
+                }),
+            )
+        }
+        AssistantAutomationResult::Applied { row, replay } => (
+            automation(MobileAutomationView::Applied {
+                row: Box::new((*row).into()),
+                replay,
+            }),
+            None,
+        ),
+        AssistantAutomationResult::Conflict {
+            current_revision, ..
+        } => (View::Conflict { current_revision }, None),
+        AssistantAutomationResult::Protected { .. } => (View::Protected, None),
+        AssistantAutomationResult::Runs { .. } | AssistantAutomationResult::Saved { .. } => {
+            return Err(if writing {
+                Status::Unconfirmed
+            } else {
+                Status::Unavailable
+            });
+        }
+    };
+    Ok(Projection {
+        grant: grant_revision,
+        sharing: Some(sharing_revision),
+        lifetime: valid_interval(checked, expires),
+        result,
+        next: next.map(Binding::Scheduling),
+    })
+}
+
+impl MobilePersonalUiaVisit {
+    pub(super) async fn automate(
+        &self,
+        operation: Automation,
+        grant_revision: NonZeroU64,
+        sharing_revision: Option<NonZeroU64>,
+        until: Option<Instant>,
+    ) -> Result<Projection, Status> {
+        let begun = Instant::now();
+        let writing = operation.writes();
+        let (action, draft, list) = match operation {
+            Automation::Open(list) => (
+                AssistantAutomationAction::Page { offset: 0 },
+                None,
+                Some(list),
+            ),
+            Automation::Page { offset } => (AssistantAutomationAction::Page { offset }, None, None),
+            Automation::Preview(draft) => (
+                AssistantAutomationAction::Preview {
+                    change: draft.change.clone(),
+                },
+                Some(draft),
+                None,
+            ),
+            Automation::Apply {
+                change,
+                review,
+                review_until,
+            } => (
+                AssistantAutomationAction::Apply {
+                    change: *change,
+                    review,
+                    review_until,
+                },
+                None,
+                None,
+            ),
+        };
+        // The list belongs to another enrollment. Its sharing revision never
+        // enters this request and returns only together with the list.
+        let sharing = match &list {
+            Some(_) => None,
+            None => Some(sharing_revision.ok_or(Status::RefreshRequired)?),
+        };
+        let request = AssistantAutomationRequest {
+            instance: self.reader.expected.clone(),
+            definition: self.definition.clone(),
+            config_revision: self.config_revision,
+            grant_revision,
+            sharing_revision: sharing,
+            action,
+        };
+        request.validate().map_err(|_| Status::Denied)?;
+        match (
+            self.exchange_automation(request, (writing, until)).await,
+            list,
+        ) {
+            (Ok(reply), _) => project_automation(reply, draft, writing),
+            (
+                Err(status @ (Status::Unsupported | Status::Denied | Status::Unavailable)),
+                Some(list),
+            ) => {
+                let until = until
+                    .filter(|until| until.saturating_duration_since(Instant::now()) >= USABLE_PAGE)
+                    .ok_or(status)?;
+                // The page lifetime counts from the start of this visit.
+                let lifetime = until.saturating_duration_since(begun).as_millis();
+                Ok(Projection {
+                    grant: grant_revision,
+                    sharing: sharing_revision,
+                    lifetime: u64::try_from(lifetime).unwrap_or_default(),
+                    result: listed(&list, Some(status)),
+                    next: Some(Binding::Scheduling(Bound::Rows(*list))),
+                })
+            }
+            (Err(status), _) => Err(status),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,13 +1264,14 @@ mod tests {
             last_run_at: None,
             last_change: None,
         };
-        Bound::Rows {
+        Bound::Rows(Listed {
             rows: vec![row],
             busy: if busy { vec!["one".into()] } else { vec![] },
             next: None,
+            writable: true,
             checked,
             expires,
-        }
+        })
     }
 
     #[test]
@@ -425,5 +1307,438 @@ mod tests {
                 .action(Command::ConfirmSchedule)
                 .is_err()
         );
+    }
+
+    fn at(second: i64) -> Timestamp {
+        Timestamp::from_second(second).unwrap_or_default()
+    }
+
+    fn text(second: i64) -> String {
+        at(second).to_string()
+    }
+
+    fn interval() -> AssistantAutomationTiming {
+        AssistantAutomationTiming::Interval {
+            first_due: at(50),
+            time_zone: "UTC".into(),
+            seconds: 600,
+            max_runs: 8,
+            expires_at: at(9_000),
+        }
+    }
+
+    /// The first check already ran. The next one is planned.
+    fn watch() -> AssistantAutomationRow {
+        AssistantAutomationRow {
+            id: "watch".into(),
+            revision: 4,
+            kind: AssistantAutomationKind::Research,
+            status: AssistantAutomationStatus::Scheduled,
+            timing: interval(),
+            next_due: Some(at(650)),
+            runs: 1,
+            last_run_at: Some(at(60)),
+            last_change: None,
+            skipped: None,
+            source: Some(AssistantAutomationSource {
+                note: "reason".into(),
+                revision: 2,
+            }),
+            url: Some("https://example.org/news".into()),
+            term: Some("release".into()),
+            notify_changes: Some(true),
+            busy: false,
+            can_edit: true,
+            can_resume: false,
+        }
+    }
+
+    fn halted(status: AssistantAutomationStatus) -> AssistantAutomationRow {
+        AssistantAutomationRow {
+            status,
+            next_due: None,
+            can_edit: false,
+            can_resume: true,
+            ..watch()
+        }
+    }
+
+    fn access(reminders: bool, research: bool) -> AssistantAutomationAccess {
+        AssistantAutomationAccess {
+            reminders,
+            research,
+            save_results: false,
+        }
+    }
+
+    fn editor(row: AssistantAutomationRow) -> Bound {
+        Bound::Automation {
+            rows: vec![row],
+            next: None,
+            access: access(true, true),
+            checked: at(100),
+            expires: at(10_000),
+        }
+    }
+
+    fn note_page(
+        access: AssistantAutomationAccess,
+        target: Option<AssistantAutomationRow>,
+    ) -> Bound {
+        Bound::Notes {
+            choices: vec![("reason".into(), 2), ("other".into(), 5)],
+            next: None,
+            checked: at(100),
+            expires: at(10_000),
+            editing: Some(Box::new(Editing { access, target })),
+        }
+    }
+
+    fn take(bound: Bound, step: Step) -> Result<Action, Status> {
+        bound.action(Command::Automation { step })
+    }
+
+    fn reviewed(bound: Bound, step: Step) -> Option<Box<Draft>> {
+        match take(bound, step) {
+            Ok(Action::Automation(Automation::Preview(draft))) => Some(draft),
+            _ => None,
+        }
+    }
+
+    fn edit(
+        timing: Option<AssistantAutomationTiming>,
+        url: Option<&str>,
+        term: Option<&str>,
+        notify_changes: Option<bool>,
+    ) -> Step {
+        Step::Edit {
+            index: 0,
+            timing: timing.map(Into::into),
+            url: url.map(Into::into),
+            term: term.map(Into::into),
+            notify_changes,
+        }
+    }
+
+    fn egress(url: &str, interval_seconds: Option<u32>, ends_at: i64) -> AssistantResearchEgress {
+        AssistantResearchEgress {
+            url: url.into(),
+            method: AssistantResearchMethod::Get,
+            interval_seconds,
+            daily_requests: std::num::NonZeroU16::MIN,
+            daily_limit: std::num::NonZeroU16::MIN,
+            ends_at: at(ends_at),
+        }
+    }
+
+    #[test]
+    fn an_edit_sends_only_changed_parts_and_never_nothing() {
+        let same = Some("https://example.org/news");
+        let draft = reviewed(
+            editor(watch()),
+            edit(Some(interval()), same, Some("beta"), Some(true)),
+        );
+        assert!(draft.is_some_and(|draft| matches!(
+            &draft.change,
+            AssistantAutomationChange::Edit { expected: 4, edit, .. }
+                if edit.timing.is_none()
+                    && edit.source.is_none()
+                    && edit.url.is_none()
+                    && edit.term.as_deref() == Some("beta")
+                    && edit.notify_changes.is_none()
+        )));
+        assert!(matches!(
+            take(
+                editor(watch()),
+                edit(Some(interval()), same, Some("release"), Some(true))
+            ),
+            Err(Status::Denied)
+        ));
+        // An unknown setting is not an equal one.
+        let unknown = AssistantAutomationRow {
+            notify_changes: None,
+            ..watch()
+        };
+        assert!(reviewed(editor(unknown), edit(None, None, None, Some(false))).is_some());
+        let busy = AssistantAutomationRow {
+            busy: true,
+            ..watch()
+        };
+        assert!(matches!(
+            take(editor(busy), edit(None, None, Some("beta"), None)),
+            Err(Status::Busy)
+        ));
+        let setup = AssistantAutomationRow {
+            kind: AssistantAutomationKind::SetupHealth,
+            url: None,
+            term: None,
+            notify_changes: None,
+            ..watch()
+        };
+        assert!(take(editor(setup), edit(None, None, Some("beta"), None)).is_err());
+    }
+
+    #[test]
+    fn a_started_interval_keeps_its_first_check_but_cannot_move_it_into_the_past() {
+        let moved = |first_due, expires_at| AssistantAutomationTiming::Interval {
+            first_due: at(first_due),
+            time_zone: "UTC".into(),
+            seconds: 600,
+            max_runs: 9,
+            expires_at: at(expires_at),
+        };
+        let preview = |timing| reviewed(editor(watch()), edit(Some(timing), None, None, None));
+        assert!(preview(moved(50, 9_000)).is_some());
+        assert!(preview(moved(60, 9_000)).is_none());
+        assert!(preview(moved(700, 9_000)).is_some());
+        assert!(preview(moved(700, 10_001)).is_none());
+    }
+
+    #[test]
+    fn reminder_access_never_creates_research_and_kinds_keep_their_timing() {
+        let research = |timing: AssistantAutomationTiming| Step::CreateResearch {
+            index: 1,
+            id: "new".into(),
+            url: "https://example.org/".into(),
+            term: "release".into(),
+            timing: timing.into(),
+            notify_changes: true,
+        };
+        let reminder = |timing: AssistantAutomationTiming| Step::CreateReminder {
+            index: 1,
+            id: "new".into(),
+            timing: timing.into(),
+        };
+        let once = || AssistantAutomationTiming::Once {
+            due_at: at(500),
+            time_zone: "UTC".into(),
+            expires_at: at(600),
+        };
+        let later = || AssistantAutomationTiming::Interval {
+            first_due: at(500),
+            time_zone: "UTC".into(),
+            seconds: 600,
+            max_runs: 8,
+            expires_at: at(9_000),
+        };
+        assert!(matches!(
+            take(note_page(access(true, false), None), research(later())),
+            Err(Status::Denied)
+        ));
+        assert!(reviewed(note_page(access(false, true), None), research(later())).is_some());
+        assert!(reviewed(note_page(access(true, true), None), research(once())).is_none());
+        assert!(reviewed(note_page(access(true, true), None), reminder(once())).is_some());
+        assert!(reviewed(note_page(access(true, true), None), reminder(later())).is_none());
+        assert!(matches!(
+            take(note_page(access(false, true), None), reminder(once())),
+            Err(Status::Denied)
+        ));
+    }
+
+    #[test]
+    fn weekdays_are_sent_once_and_from_monday() {
+        let calendar = |date: &str| {
+            AssistantAutomationTiming::try_from(MobileAutomationTiming::Calendar {
+                time_zone: "UTC".into(),
+                rule: MobileAutomationRule::Weekdays {
+                    days: vec![
+                        MobileWeekday::Sunday,
+                        MobileWeekday::Monday,
+                        MobileWeekday::Sunday,
+                    ],
+                },
+                wall_minute: 420,
+                end: MobileAutomationEnd::Until { date: date.into() },
+                jitter_seconds: 0,
+                starts_at: text(0),
+                expires_at: text(9_000),
+            })
+        };
+        assert!(matches!(
+            calendar("1970-01-05"),
+            Ok(AssistantAutomationTiming::Calendar { recurrence, .. })
+                if matches!(&recurrence.rule, AssistantRecurrenceRule::Weekdays { days }
+                    if *days == [AssistantWeekday::Monday, AssistantWeekday::Sunday])
+        ));
+        assert!(calendar("1970-02-30").is_err());
+    }
+
+    #[test]
+    fn an_expired_schedule_resumes_only_with_a_new_end() {
+        use AssistantAutomationStatus as State;
+        let again = |expires_at: Option<i64>| Step::Resume {
+            index: 0,
+            expires_at: expires_at.map(text),
+        };
+        let paused = || editor(halted(State::Paused));
+        let expired = || editor(halted(State::Expired));
+        assert!(reviewed(paused(), again(None)).is_some());
+        assert!(matches!(take(expired(), again(None)), Err(Status::Denied)));
+        assert!(reviewed(expired(), again(Some(9_500))).is_some());
+        assert!(take(expired(), again(Some(100))).is_err());
+        assert!(take(expired(), again(Some(10_001))).is_err());
+        let ended = AssistantAutomationRow {
+            timing: AssistantAutomationTiming::Interval {
+                first_due: at(10),
+                time_zone: "UTC".into(),
+                seconds: 600,
+                max_runs: 8,
+                expires_at: at(100),
+            },
+            ..halted(State::Paused)
+        };
+        assert!(take(editor(ended), again(None)).is_err());
+        assert!(matches!(
+            take(editor(watch()), again(None)),
+            Err(Status::Denied)
+        ));
+        let busy = AssistantAutomationRow {
+            busy: true,
+            ..halted(State::Paused)
+        };
+        assert!(matches!(
+            take(editor(busy), again(None)),
+            Err(Status::Busy)
+        ));
+    }
+
+    #[test]
+    fn a_research_review_must_show_the_exact_network_use() {
+        let page = "https://example.org/news";
+        let resume = Draft {
+            change: AssistantAutomationChange::Resume {
+                id: "watch".into(),
+                expected: 4,
+                expires_at: None,
+            },
+            before: Some(halted(AssistantAutomationStatus::Paused)),
+        };
+        assert!(!disclosed(&resume, None, None));
+        assert!(!disclosed(&resume, Some("text"), None));
+        let shown = |url: &str, interval, end| {
+            let research = egress(url, interval, end);
+            disclosed(&resume, None, Some(&research))
+        };
+        assert!(shown(page, Some(600), 9_000));
+        assert!(!shown("https://example.org/other", Some(600), 9_000));
+        assert!(!shown(page, None, 9_000));
+        assert!(!shown(page, Some(600), 9_001));
+        let reminder = |source| Draft {
+            change: AssistantAutomationChange::Edit {
+                id: "watch".into(),
+                expected: 4,
+                edit: AssistantAutomationEdit {
+                    timing: None,
+                    source,
+                    url: None,
+                    term: None,
+                    notify_changes: None,
+                },
+            },
+            before: Some(AssistantAutomationRow {
+                kind: AssistantAutomationKind::Reminder,
+                ..watch()
+            }),
+        };
+        let source = || {
+            Some(AssistantAutomationSource {
+                note: "other".into(),
+                revision: 5,
+            })
+        };
+        assert!(!disclosed(&reminder(source()), None, None));
+        assert!(disclosed(&reminder(source()), Some("text"), None));
+        assert!(disclosed(&reminder(None), None, None));
+        assert!(!disclosed(
+            &reminder(None),
+            None,
+            Some(&egress(page, Some(600), 9_000))
+        ));
+    }
+
+    #[test]
+    fn opening_the_editor_keeps_the_list_for_an_older_server() {
+        assert!(matches!(
+            take(rows(false, Kind::Reminder), Step::Open),
+            Ok(Action::Automation(Automation::Open(list))) if list.rows.len() == 1
+        ));
+        assert!(take(rows(false, Kind::Reminder), Step::Confirm).is_err());
+        let Bound::Rows(list) = rows(false, Kind::Reminder) else {
+            return;
+        };
+        assert!(matches!(
+            listed(&list, Some(Status::Denied)),
+            View::Schedules {
+                rows,
+                writable: true,
+                editor: Some(Status::Denied),
+                ..
+            } if rows.len() == 1 && rows[0].can_pause
+        ));
+        assert!(matches!(
+            listed(&list, None),
+            View::Schedules { editor: None, .. }
+        ));
+    }
+
+    #[test]
+    fn a_chosen_note_changes_only_the_source_and_each_note_page_keeps_its_purpose() {
+        let draft = reviewed(
+            note_page(access(true, true), Some(watch())),
+            Step::UseNote { index: 1 },
+        );
+        assert!(draft.is_some_and(|draft| {
+            draft.before.is_some()
+                && matches!(
+                    &draft.change,
+                    AssistantAutomationChange::Edit { expected: 4, edit, .. }
+                        if edit.source.as_ref().is_some_and(|source| {
+                            source.note == "other" && source.revision == 5
+                        }) && edit.timing.is_none()
+                            && edit.url.is_none()
+                            && edit.term.is_none()
+                            && edit.notify_changes.is_none()
+                )
+        }));
+        assert!(matches!(
+            take(
+                note_page(access(true, true), Some(watch())),
+                Step::UseNote { index: 0 }
+            ),
+            Err(Status::Denied)
+        ));
+        assert!(matches!(
+            take(
+                note_page(access(true, true), None),
+                Step::UseNote { index: 0 }
+            ),
+            Err(Status::RefreshRequired)
+        ));
+        let reminder = || Command::PreviewReminder {
+            index: 0,
+            id: "new".into(),
+            due_at: text(500),
+            time_zone: "UTC".into(),
+            expires_at: text(600),
+        };
+        assert!(matches!(
+            note_page(access(true, true), None).action(reminder()),
+            Err(Status::RefreshRequired)
+        ));
+        let first = |editing| Bound::Notes {
+            choices: vec![("reason".into(), 2)],
+            next: None,
+            checked: at(100),
+            expires: at(10_000),
+            editing,
+        };
+        assert!(matches!(
+            first(None).action(reminder()),
+            Ok(Action::Scheduling(..))
+        ));
+        assert!(matches!(
+            take(first(None), Step::UseNote { index: 0 }),
+            Err(Status::RefreshRequired)
+        ));
     }
 }

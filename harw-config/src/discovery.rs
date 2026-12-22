@@ -868,7 +868,14 @@ fn discover_config_inner(
         } else {
             AgentSourceLayer::UserGlobal
         };
-        discover_layer_agent_sources(base, definition_layer, &mut resolved.agent_sources)?;
+        // Trust is separate from that label: without a repo layer the profile
+        // is labelled project, but it still belongs to the owner.
+        discover_layer_agent_sources(
+            base,
+            definition_layer,
+            is_dod_policy_layer(layers, base),
+            &mut resolved.agent_sources,
+        )?;
 
         // providers/*.toml
         discover_flat_dir::<ProviderToml>(base, "providers", &mut resolved.providers)?;
@@ -1127,6 +1134,10 @@ const DOD_HOME_ONLY_TABLES: [&str; 3] = ["triage", "approve", "dispatch"];
 
 /// Ob `base` die Home-Ebene oder das aktive Profil ist, also eine Ebene, aus
 /// der `[dod.triage]`/`[dod.approve]` gelten.
+///
+/// Dieselbe Antwort entscheidet über die Herkunft von Agentendefinitionen und
+/// Kontextprogrammen (`owner_base` in [`crate::agent_sources`]): nur diese
+/// beiden Ebenen gehören der Nutzerin.
 ///
 /// Die Home-Ebene ist `layers[0]` (`harw_home::LayerReport::layers`,
 /// [`default_config_layers`]). Die Position ist ein Vertrag mit dem
@@ -3496,6 +3507,74 @@ allowed_cgroup_prefixes = ["/sys/fs/cgroup/evil.slice/"]
             &home.join("profiles").join(".harw")
         ));
         assert!(!is_dod_policy_layer(&[], &home));
+        Ok(())
+    }
+
+    /// Das Etikett eines Layers hängt von seiner Position ab, `owner_base`
+    /// nicht: Home und Profil gehören der Nutzerin, Repo und die
+    /// Projekteinstellungen unter dem Profil nicht.
+    #[test]
+    fn agent_sources_carry_owner_base_independent_of_the_layer_label() -> TestResult {
+        let (home, profile) = home_and_profile("owner-base")?;
+        let repo = test_directory("owner-base-repo")?;
+        let settings = profile.join("projects").join("beispiel-0123456789ab");
+        for (base, name) in [
+            (&home, "home-worker"),
+            (&profile, "profile-worker"),
+            (&repo, "repo-worker"),
+            (&settings, "settings-worker"),
+        ] {
+            write_definition(
+                base,
+                name,
+                &worker_definition(
+                    &format!("user.agent.{name}@1"),
+                    name,
+                    "admitted = [\"fs.read\"]",
+                ),
+            )?;
+            let programs = base.join("agents").join("context-programs");
+            std::fs::create_dir_all(&programs).map_err(ctx("Programmordner"))?;
+            std::fs::write(programs.join("digest.toml"), "schema = \"x\"\n")
+                .map_err(ctx("digest.toml"))?;
+        }
+
+        let owned = |config: &ResolvedConfig| -> Vec<(AgentSourceLayer, bool)> {
+            config
+                .agent_sources
+                .definitions
+                .iter()
+                .map(|source| (source.layer, source.owner_base))
+                .collect()
+        };
+        let personal = discover_config(&[home.clone(), profile.clone()])
+            .map_err(ctx("Home und Profil entdecken"))?;
+        assert_eq!(
+            owned(&personal),
+            [
+                (AgentSourceLayer::UserGlobal, true),
+                (AgentSourceLayer::Project, true),
+            ]
+        );
+        let full = discover_config(&[
+            home.clone(),
+            profile.clone(),
+            repo.clone(),
+            settings.clone(),
+        ])
+        .map_err(ctx("Alle Ebenen entdecken"))?;
+        let flags: Vec<bool> = owned(&full).into_iter().map(|(_, owner)| owner).collect();
+        assert_eq!(flags, [true, true, false, false]);
+        let programs: Vec<bool> = full
+            .agent_sources
+            .context_programs
+            .iter()
+            .map(|source| source.owner_base)
+            .collect();
+        assert_eq!(programs, [true, true, false, false]);
+
+        std::fs::remove_dir_all(home).map_err(ctx("Home-Verzeichnis entfernen"))?;
+        std::fs::remove_dir_all(repo).map_err(ctx("Repo-Verzeichnis entfernen"))?;
         Ok(())
     }
 

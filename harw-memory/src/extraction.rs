@@ -526,7 +526,14 @@ fn build_fact_from_value(
     let mut sources: Vec<String> = obj
         .get("sources")
         .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|s| s.as_str()).map(redact).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| s.as_str())
+                .map(redact)
+                // Das Modell darf keine Herkunft behaupten.
+                .filter(|source| !crate::project_part::is_reserved_source(source))
+                .collect()
+        })
         .unwrap_or_default();
     if sources.is_empty() {
         sources.push(default_source.to_owned());

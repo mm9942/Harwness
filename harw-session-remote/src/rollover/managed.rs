@@ -4,7 +4,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use harw_protocol::channel::ClientChannel;
-use harw_protocol::onion_rollover::{HandoverProgress, HandoverState};
+use harw_protocol::onion_rollover::{HandoverProgress, HandoverState, ROTATION_FEATURE};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
@@ -81,6 +81,8 @@ impl Drop for RolloverMonitor {
 #[path = "external_route.rs"]
 mod external_route;
 pub use external_route::ExternalRolloverRoute;
+#[path = "recovery_fetch.rs"]
+mod recovery_fetch;
 
 struct Workflow {
     retained: PinCheckpoint,
@@ -171,6 +173,27 @@ impl MountedRollover {
             monitor: std::sync::Mutex::new(Weak::new()),
         })
     }
+}
+
+/// One opener per connection type, on the current managed publication.
+macro_rules! assistant_connect {
+    ($method:ident, $connection:ident) => {
+        #[doc = concat!("Open a unique dedicated visit as [`crate::", stringify!($connection), "`]")]
+        /// on the current publication of this signed Client enrollment.
+        pub async fn $method(
+            self: &Arc<Self>,
+            deadline: Instant,
+            cancellation: &ConnectCancellation,
+        ) -> Result<crate::$connection> {
+            self.connect_assistant(
+                crate::$connection::connect_options(),
+                deadline,
+                cancellation,
+            )
+            .await
+            .map(crate::$connection::new)
+        }
+    };
 }
 
 impl MountedRollover {
@@ -552,12 +575,13 @@ impl MountedRollover {
         &'a self,
         channel: ClientChannel,
         purpose: &'a [u8],
-        options: ConnectOptions,
+        mut options: ConnectOptions,
         deadline: Instant,
         cancellation: &'a ConnectCancellation,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Arc<RemoteConnection>>> + Send + 'a>,
     > {
+        announce(channel, &mut options);
         Box::pin(
             self.acquire_verified(
                 deadline,
@@ -575,11 +599,12 @@ impl MountedRollover {
         &self,
         channel: ClientChannel,
         purpose: &[u8],
-        options: ConnectOptions,
+        mut options: ConnectOptions,
         deadline: Instant,
         cancellation: &ConnectCancellation,
         lease: &mut Option<crate::channel_manager::UniqueChannelLease<RemoteConnection>>,
     ) -> Result<Arc<RemoteConnection>> {
+        announce(channel, &mut options);
         self.acquire_verified(
             deadline,
             cancellation,
@@ -597,7 +622,9 @@ impl MountedRollover {
 
     /// Retire the exact current cached connection for a closed application visit.
     pub fn retire_visit(&self, channel: ClientChannel, purpose: &[u8], options: &ConnectOptions) {
-        self.carrier.retire_visit(channel, purpose, options);
+        let mut options = options.clone();
+        announce(channel, &mut options);
+        self.carrier.retire_visit(channel, purpose, &options);
     }
 
     /// Connect a dedicated presentation lane on the currently committed Client
@@ -910,6 +937,60 @@ impl MountedRollover {
         .await
         .map(crate::AssistantSchedulingConnection::new)
     }
+
+    assistant_connect!(
+        connect_assistant_persona_editor,
+        AssistantPersonaEditorConnection
+    );
+    assistant_connect!(
+        connect_assistant_learning_control,
+        AssistantLearningControlConnection
+    );
+    assistant_connect!(
+        connect_assistant_chat_settings,
+        AssistantChatSettingsConnection
+    );
+    assistant_connect!(connect_assistant_threads, AssistantThreadsConnection);
+    assistant_connect!(connect_assistant_intents, AssistantIntentsConnection);
+    assistant_connect!(
+        connect_assistant_capabilities,
+        AssistantCapabilitiesConnection
+    );
+    assistant_connect!(
+        connect_assistant_provisioning,
+        AssistantProvisioningConnection
+    );
+    assistant_connect!(connect_assistant_notices, AssistantNoticesConnection);
+    assistant_connect!(connect_assistant_approvals, AssistantApprovalsConnection);
+    assistant_connect!(connect_assistant_work_list, AssistantWorkListConnection);
+    assistant_connect!(
+        connect_assistant_work_control,
+        AssistantWorkControlConnection
+    );
+    assistant_connect!(connect_assistant_watches, AssistantWatchesConnection);
+    assistant_connect!(connect_assistant_contact, AssistantContactConnection);
+    assistant_connect!(connect_assistant_policy, AssistantPolicyConnection);
+    assistant_connect!(connect_assistant_devices, AssistantDevicesConnection);
+    assistant_connect!(connect_assistant_notebook2, AssistantNotebook2Connection);
+    assistant_connect!(connect_assistant_automation, AssistantAutomationConnection);
+    assistant_connect!(connect_assistant_topics, AssistantTopicsConnection);
+    assistant_connect!(
+        connect_assistant_result_decision,
+        AssistantResultDecisionConnection
+    );
+    assistant_connect!(
+        connect_assistant_cooperation,
+        AssistantCooperationConnection
+    );
+    assistant_connect!(connect_assistant_defense, AssistantDefenseConnection);
+    assistant_connect!(
+        connect_assistant_session_control,
+        AssistantSessionControlConnection
+    );
+    assistant_connect!(
+        connect_assistant_conversation_v2,
+        AssistantConversationV2Connection
+    );
 
     /// Open a unique OBSERVE-only visit for one Persona revision read
     /// on the current publication of this signed Client enrollment.
@@ -1468,13 +1549,58 @@ fn status(
         reserved_high_water: snapshot.high_water(),
         progress,
         commit_confirmed: confirmed == Some(snapshot.active_record()),
-        drain_until_ms: None,
+        drain_until_ms: snapshot.committed_drain_until_ms,
+    }
+}
+
+/// Tell the host that this client follows signed rotations. It grants nothing
+/// and the host never acknowledges it. The cached channel key contains the
+/// features, so acquiring and retiring must transform them identically.
+fn announce(channel: ClientChannel, options: &mut ConnectOptions) {
+    if channel == ClientChannel::Session
+        && !crate::conn::wake::requested(options)
+        && !options.features.iter().any(|name| name == ROTATION_FEATURE)
+    {
+        options.features.push(ROTATION_FEATURE.to_owned());
     }
 }
 
 #[cfg(test)]
 mod deadline_tests {
     use super::*;
+
+    #[test]
+    fn only_an_ordinary_session_announces_the_rotation_feature_once() {
+        use harw_protocol::session_wire::features::DOD_WAKE_V1;
+
+        let announced = |channel, names: &[&str]| {
+            let mut options = ConnectOptions::new("test");
+            options.features = names.iter().map(|name| (*name).to_owned()).collect();
+            announce(channel, &mut options);
+            announce(channel, &mut options);
+            options.features
+        };
+        assert_eq!(
+            announced(ClientChannel::Session, &["other"]),
+            ["other", ROTATION_FEATURE]
+        );
+        assert_eq!(
+            announced(ClientChannel::Session, &[ROTATION_FEATURE]),
+            [ROTATION_FEATURE]
+        );
+        assert_eq!(
+            announced(ClientChannel::Session, &[DOD_WAKE_V1]),
+            [DOD_WAKE_V1]
+        );
+        for channel in [
+            ClientChannel::Files,
+            ClientChannel::Dod,
+            ClientChannel::Assistant,
+            ClientChannel::Endpoint,
+        ] {
+            assert_eq!(announced(channel, &["other"]), ["other"]);
+        }
+    }
 
     #[test]
     fn a_poll_covers_waiting_channels_only_for_its_retained_checkpoint() {

@@ -123,7 +123,7 @@ pub(crate) fn snapshot(
 }
 
 // Same lifecycle and disposition pairs as the SessionHost status projection.
-fn cycle_state(status: &TriggerJobStatus) -> Result<AssistantJobState, HostError> {
+pub(super) fn cycle_state(status: &TriggerJobStatus) -> Result<AssistantJobState, HostError> {
     use harw_job_runtime::JobDisposition as Disposition;
     use harw_protocol::uia::AssistantJobState as State;
     use harw_session_store::trigger::TriggerJobState as Job;

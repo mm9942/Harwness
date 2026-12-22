@@ -99,20 +99,24 @@ harw uia chat --host ALIAS --instance UIA apply --index 2 --review TOKEN
 harw uia chat --host ALIAS --instance UIA lifecycle
 harw uia chat --host ALIAS --instance UIA pause --review TOKEN
 harw uia chat --host ALIAS --instance UIA resume --review TOKEN
+harw uia chat --host ALIAS --instance UIA pause-work --review TOKEN
+harw uia chat --host ALIAS --instance UIA resume-work --review TOKEN
 ```
+
+`pause-work` und `resume-work` verwenden den Wert aus `data.work_review` von `lifecycle`. Sie sperren oder erlauben nur neue Arbeit. Gespräch, laufende Arbeit und Konfigurationsrevision bleiben unverändert. Solange `data.work_paused` den Wert `null` hat, meldet der Host den Zustand nicht und beide Befehle sind nicht verfügbar.
 
 Die Einrichtungsansicht ruft die zuletzt an dieses Gerät freigegebene Übergabe aus dem Notizbuch ab. Sie erfordert eine eigene Notizbuchfreigabe und das aktuelle Recht, den Verlauf zu lesen und Nachrichten zu senden. Eine fehlende Übergabe oder Prüfung bleibt ausdrücklich unbekannt. Die angezeigten lokalen Beobachtungen gelten für den angegebenen Zeitpunkt. Der Abruf prüft keine Verbindung zum Anbieter oder Gateway und speichert keine Kopie auf dem Client.
 
 Die Persona-Ansicht zeigt bei eigener Freigabe den Revisionszähler. Die [Freigabe beschreibender Felder für einen Prozessor](../design/personal-uia-persona-disclosure.md) bleibt eine gesonderte Entscheidung. Das Modellmenü enthält nur die vom Owner genehmigten Einträge. Jede Änderung erhöht die Konfigurationsrevision. Ältere Belege und Auftragsbezüge können damit ungültig werden. Bei unklarer Bestätigung zuerst den aktuellen Zustand lesen.
 
-Am Koordinator kann der Owner einem Gerät mit Freigabe- und Steuerungsrecht zeitlich begrenzt das Pausieren und Fortsetzen erlauben. Die Grant-Vorschau enthält alle neuen Rechte und ersetzt bei Bestätigung die bisherige Freigabe. Dieses Beispiel gewährt nur Auswahl und Betriebszustand.
+Am Koordinator kann der Owner einem Gerät mit Freigabe- und Steuerungsrecht das Pausieren und Fortsetzen erlauben. Die Grant-Vorschau enthält alle neuen Rechte und ersetzt bei Bestätigung die bisherige Freigabe. Dieses Beispiel gewährt nur Auswahl und Betriebszustand.
 
 ```sh
-harw uia grant-personal --device DEVICE --instance UIA --manage-lifecycle --expires-at RFC3339_TIME
-harw uia grant-personal --device DEVICE --instance UIA --manage-lifecycle --expires-at RFC3339_TIME --confirm TOKEN
+harw uia grant-personal --device DEVICE --instance UIA --manage-lifecycle
+harw uia grant-personal --device DEVICE --instance UIA --manage-lifecycle --confirm TOKEN
 ```
 
-Die Frist beträgt höchstens 24 Stunden. `--until-revoked` ist dafür ausgeschlossen. Bei einer aktiven Instanz weitere gewünschte Rechte ausdrücklich in beide Aufrufe aufnehmen. Während einer Pause bleiben bisherige Leserechte wirksam. Neue Nachrichten und Aufträge sind gesperrt. Die Wiederherstellung der Betriebsfreigabe für eine pausierte Instanz kann ohne weitere Zugriffe erfolgen. Übergabe, Übernahme und Stilllegung sind lokale Owner-Aktionen.
+Das Recht gilt bis zum Widerruf mit `harw uia revoke-personal`. Mit `--expires-at RFC3339_TIME` in beiden Aufrufen lässt es sich auf höchstens 24 Stunden begrenzen. Bei einer aktiven Instanz weitere gewünschte Rechte ausdrücklich in beide Aufrufe aufnehmen. Während einer Pause bleiben bisherige Leserechte wirksam. Neue Nachrichten und Aufträge sind gesperrt. Die Wiederherstellung der Betriebsfreigabe für eine pausierte Instanz kann ohne weitere Zugriffe erfolgen. Übergabe, Übernahme und Stilllegung sind lokale Owner-Aktionen.
 
 ## Hintergrundarbeit und lokale Daten
 
@@ -192,7 +196,7 @@ F4 öffnet die Zugriffsübersicht. Jede Aktion prüft die Freigabe für diese In
 | Ansicht | Lokale Freigabe am Koordinator | Erster Abruf nach `harw --json uia chat --host ALIAS --instance UIA` |
 |---|---|---|
 | Lernvorschläge | `uia persona … learning configure … --learning-mode propose --allow-remote-review` | `learning list` |
-| Erinnerungen | `uia memory … spaces clients share --spaces NAME --expires-at TIME` mit einzeln gewählten Rechten | `memory overview` |
+| Erinnerungen | `uia memory … spaces clients share --spaces NAME [--expires-at TIME]` mit einzeln gewählten Rechten | `memory overview` |
 | Ziele und Pläne | `uia notebook … planning --access read` oder `edit` mit `--goal` bzw. `--plan` | `planning inspect` |
 | Terminverwaltung | `uia notebook … scheduling --access on` und Lese- oder Schreibfreigabe des Notizbuchs | `scheduling inspect` |
 | Kontaktregeln | `uia outreach … share --access read` oder `restrict`, gegebenenfalls `--allow-watch` | `outreach inspect` |

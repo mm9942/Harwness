@@ -12,9 +12,11 @@
 //! Deutsche `String`-Fehler ohne Geheimnisse.
 
 mod account;
-mod audit;
+pub(crate) mod audit;
 #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
 pub(crate) mod child_info_journal;
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+pub(crate) mod endpoint_credentials;
 pub(crate) mod enroll;
 pub(crate) mod membership;
 mod totp;
@@ -52,6 +54,8 @@ pub(crate) fn run(g: &GlobalArgs, action: AdminAction) -> Result<(), String> {
         AdminAction::Membership { action } => membership::run(&home, action),
         #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
         AdminAction::ChildInfoJournal { options } => options.run(),
+        #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+        AdminAction::EndpointCredentials { options } => options.run(),
         AdminAction::OnionRotate { yes } => onion_rotate(&home, &config, yes),
         #[cfg(all(target_os = "linux", feature = "onion"))]
         AdminAction::OnionLocatorAuthorities { options } => options.run().map_err(str::to_owned),

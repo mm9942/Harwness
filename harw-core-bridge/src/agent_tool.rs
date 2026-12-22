@@ -2525,9 +2525,10 @@ fn paused_child_result(
 ///
 /// Muss mit `KNOWN_AUTHORITY_REDUCERS` in `harw-macros/src/operation.rs`
 /// übereinstimmen (das Makro weist unbekannte Kennungen zur Compile-Zeit ab).
-/// Die Kennungen `reduce_to_read_only`, `reduce_to_read_registry`,
-/// `reduce_to_read_network`, `reduce_to_read_explore` und
-/// `reduce_to_read_workspace_network` sind wortgleich mit
+/// Die Kennungen `reduce_to_read_only`, `reduce_to_read_execute`,
+/// `reduce_to_read_registry`, `reduce_to_read_network`,
+/// `reduce_to_read_explore` und `reduce_to_read_workspace_network` sind
+/// wortgleich mit
 /// `harw_registry_defaults::authority::REDUCE_TO_READ_*` (W5/RD), ebenso ihre
 /// Permission-Obergrenzen (siehe [`reducer_ceiling`]).
 const KNOWN_AUTHORITY_REDUCERS: &[&str] = &[
@@ -2552,7 +2553,7 @@ const KNOWN_AUTHORITY_REDUCERS: &[&str] = &[
 /// | Kennung | Obergrenze |
 /// |---|---|
 /// | `reduce_to_read_only` | `{ReadWorkspace}` |
-/// | `reduce_to_read_execute` | `{ReadWorkspace, ExecuteProcess}` (nur Bridge) |
+/// | `reduce_to_read_execute` | `{ReadWorkspace, ExecuteProcess}` |
 /// | `reduce_to_read_registry` | `{ReadWorkspace, ReadCargoRegistry}` |
 /// | `reduce_to_read_network` | `{NetworkAccess}` — **ohne** `ReadWorkspace` |
 /// | `reduce_to_read_explore` | `{ReadWorkspace, ReadCargoRegistry, NetworkAccess}` |
@@ -2753,9 +2754,15 @@ const QUESTION_ID_EXCERPT_CHARS: usize = 64;
 ///    nicht **alle** Fragen gleichzeitig in `max_parallel` bzw. die
 ///    Rollenkappung, in die freien Kind-Slots, die Tiefen- und die
 ///    Orchestrierungsgrenzen, wird **nichts** gestartet und ein detaillierter
-///    Fehler zurückgegeben. Danach läuft jeder Platz mit höchstens `max_parallel` Plätzen. Ein Platz
+///    Fehler zurückgegeben. Dasselbe gilt für das Budget: der Rest des
+///    Aufrufers wird auf **alle** Fragen aufgeteilt
+///    ([`ManagedAgentSpawner::split_remaining_budget`]); reicht ein Anteil
+///    nicht zum Start, startet nichts. Vor jedem weiteren Stapel wird der dann
+///    noch vorhandene Rest neu auf die offenen Fragen aufgeteilt.
+///    Danach läuft jeder Platz mit höchstens `max_parallel` Plätzen. Ein Platz
 ///    durchläuft vollständig: `spawn_child_guarded` (scheitert bei voller
-///    Kapazität sofort mit einem detaillierten Fehler, wartet nie) → Budget mit dem
+///    Kapazität sofort mit einem detaillierten Fehler, wartet nie) → Deckel des
+///    Kindes auf seinen Anteil verengen → Budget mit dem
 ///    IR-Budget verschneiden ([`tighten_budget`]) → Effort klammern (ohne
 ///    Override, fail-closed) → `run_child_with_budget` → Auswertung über
 ///    denselben Contract-Pfad wie [`AgentToolAdapter::invoke`]
@@ -2808,7 +2815,8 @@ const QUESTION_ID_EXCERPT_CHARS: usize = 64;
 /// - `questions` (`&[serde_json::Value]`): eine Frage je Kind, positionsgleich
 ///   zum Ergebnisvektor.
 /// - `authority_reducer` (`&str`): Kennung der Sandbox-Reduktion.
-/// - `budget` ([`AgentBudget`]): Deckel je Kind, vor der Verschneidung mit der IR.
+/// - `budget` ([`AgentBudget`]): Deckel je Kind, vor der Verschneidung mit
+///   seinem Anteil am Restbudget und der IR.
 /// - `max_parallel` (`usize`): gewünschte gleichzeitig admittierte und
 ///   laufende Kinder dieser Welle (`0` wird zu `1`). **Kann nicht** die
 ///   `uia-worker`-Rollenfamilie über eine Instanz hinaus parallelisieren:
@@ -2833,7 +2841,8 @@ const QUESTION_ID_EXCERPT_CHARS: usize = 64;
 /// # Errors
 /// - [`OpError::NotAvailable`]: kein `ManagedAgentSpawner` bzw. `StateStore` im
 ///   Kontext, oder die Welle ist nicht vollständig zulassungsfähig (Kapazität,
-///   Tiefe, Orchestrierungsgrenzen, Rollenkappung, `max_parallel`); dann wurde
+///   Tiefe, Orchestrierungsgrenzen, Rollenkappung, `max_parallel`, Restbudget
+///   mit `budget_exceeded: …`); dann wurde
 ///   nichts gestartet. Das Scheitern **einzelner** Kinder ist niemals ein `Err`.
 ///
 /// # Panics
@@ -2963,6 +2972,10 @@ pub(crate) async fn fanout_children_with(
     spawner
         .preflight_wave_admission(ctx.session_id(), &vec![role; total.min(slots)])
         .map_err(|error| OpError::NotAvailable(format!("Agent spawn failed: {error}")))?;
+    // The remaining budget is shared by all questions, not only by the first
+    // batch: a wave that cannot finish is refused before it starts.
+    let mut shares = split_fanout_budget(spawner.as_ref(), ctx.session_id(), role, total)
+        .map_err(|error| OpError::NotAvailable(format!("Agent spawn failed: {error}")))?;
     let winner = AtomicBool::new(false);
     // Je Position die Session-ID, sobald das Kind admittiert ist — nur damit
     // der Scheduler laufende Geschwister kooperativ abbrechen kann.
@@ -2975,7 +2988,6 @@ pub(crate) async fn fanout_children_with(
         store: store.as_ref(),
         role,
         child_sandbox: &child_sandbox,
-        budget,
         contract,
         validators: &validators,
         winner: &winner,
@@ -3000,24 +3012,33 @@ pub(crate) async fn fanout_children_with(
         if batch_index > 0 && !winner_decided {
             // Fail-fast per batch: if the next batch is not admissible now,
             // none of its children start and each position reports why.
-            if let Err(error) =
-                spawner.preflight_wave_admission(ctx.session_id(), &vec![role; batch.len()])
-            {
-                let message = format!("Agent spawn failed: {error}");
-                tracing::warn!(role, batch = batch_index, error = %error, "agent_fanout.batch_rejected");
-                for slot in &mut results[base..] {
-                    *slot = Some(Err(message.clone()));
+            // The remaining budget is split anew over all open questions, so
+            // what earlier children left unused is not lost.
+            let split = spawner
+                .preflight_wave_admission(ctx.session_id(), &vec![role; batch.len()])
+                .and_then(|()| {
+                    split_fanout_budget(spawner.as_ref(), ctx.session_id(), role, total - base)
+                });
+            match split {
+                Ok(split) => shares = split,
+                Err(error) => {
+                    let message = format!("Agent spawn failed: {error}");
+                    tracing::warn!(role, batch = batch_index, error = %error, "agent_fanout.batch_rejected");
+                    for slot in &mut results[base..] {
+                        *slot = Some(Err(message.clone()));
+                    }
+                    break;
                 }
-                break;
             }
         }
         let mut pending = batch
             .iter()
+            .zip(&shares)
             .enumerate()
-            .map(|(offset, q)| (base + offset, q));
+            .map(|(offset, (q, share))| (base + offset, q, *share));
         loop {
             while running.len() < slots {
-                let Some((position, question)) = pending.next() else {
+                let Some((position, question, share)) = pending.next() else {
                     break;
                 };
                 if winner_decided {
@@ -3030,6 +3051,7 @@ pub(crate) async fn fanout_children_with(
                         &shared,
                         position,
                         question,
+                        tighten_budget(budget, share),
                         &admitted[position],
                     )),
                 ));
@@ -3089,6 +3111,20 @@ pub(crate) async fn fanout_children_with(
     Ok(results)
 }
 
+/// Teilt das Restbudget von `parent` auf `count` Kinder der Rolle `role` auf
+/// und prüft, dass jeder Anteil zum Start reicht. Liefert `count` Anteile.
+fn split_fanout_budget(
+    spawner: &ManagedAgentSpawner,
+    parent: &SessionId,
+    role: &str,
+    count: usize,
+) -> Result<Vec<AgentBudget>, harw_extension_api::AgentSpawnError> {
+    let roles = vec![role; count];
+    let shares = spawner.split_remaining_budget(parent, &roles);
+    spawner.verify_budget_split(parent, &roles, &shares)?;
+    Ok(shares)
+}
+
 /// Für alle Plätze einer Fan-out-Welle identische, geliehene Eingaben.
 struct FanoutShared<'a> {
     ctx: &'a OpContext,
@@ -3096,7 +3132,6 @@ struct FanoutShared<'a> {
     store: &'a dyn StateStore,
     role: &'a str,
     child_sandbox: &'a SandboxSpec,
-    budget: AgentBudget,
     contract: ChildReturnContract,
     /// #22 Welle 1B: `[return] validators` der Zielrolle.
     validators: &'a [String],
@@ -3116,13 +3151,15 @@ impl FanoutShared<'_> {
 }
 
 /// Fährt genau einen Platz der Welle: Spawn, Budget, Effort, Lauf, Auswertung,
-/// Freigabe. Jeder Fehler wird zur `Err(String)` dieser Position; der
-/// Admission-Slot wird über [`ChildSlotGuard`] in jedem Ausgang freigegeben,
-/// außer bei einer zulässigen Pause.
+/// Freigabe. `budget` ist der Anteil dieses Platzes am Restbudget. Jeder
+/// Fehler wird zur `Err(String)` dieser Position; der Admission-Slot wird über
+/// [`ChildSlotGuard`] in jedem Ausgang freigegeben, außer bei einer zulässigen
+/// Pause.
 async fn run_fanout_slot(
     shared: &FanoutShared<'_>,
     position: usize,
     question: &Value,
+    budget: AgentBudget,
     admitted: &OnceLock<SessionId>,
 ) -> Result<Value, String> {
     if shared.sibling_won() {
@@ -3155,6 +3192,11 @@ async fn run_fanout_slot(
     // `ChildSlotGuard` über (identische Freigabe-Semantik wie vor W2d).
     let child = child_guard.keep();
     let slot = ChildSlotGuard::new(shared.spawner, child.clone());
+    // Vor dem ersten `await`: die Reservierung des Kindes schrumpft auf seinen
+    // Anteil, bevor das nächste Geschwister admittiert wird.
+    if !shared.spawner.narrow_child_budget(&child, budget) {
+        return Err(format!("Admission-Record von Child-Agent '{child}' fehlt"));
+    }
     if admitted.set(child.clone()).is_err() {
         // Unerreichbar (eine Position wird genau einmal gestartet); ohne ID
         // bleibt nur der kooperative Geschwister-Abbruch aus, nie die Freigabe.
@@ -3180,7 +3222,7 @@ async fn run_fanout_slot(
         .spawner
         .child_budget(&child)
         .ok_or_else(|| format!("Admission-Record von Child-Agent '{child}' fehlt"))?;
-    let effective = tighten_budget(shared.budget, ir_budget);
+    let effective = tighten_budget(budget, ir_budget);
     shared
         .spawner
         .clamp_child_reasoning_effort(&child, effective.reasoning_effort, None)
@@ -5753,6 +5795,13 @@ specialization = "bridge-contract-test"
             Some(set(&[Permission::ReadWorkspace]))
         );
         assert_eq!(
+            reducer_ceiling("reduce_to_read_execute"),
+            Some(set(&[
+                Permission::ReadWorkspace,
+                Permission::ExecuteProcess
+            ]))
+        );
+        assert_eq!(
             reducer_ceiling("reduce_to_read_registry"),
             Some(set(&[
                 Permission::ReadWorkspace,
@@ -6121,6 +6170,72 @@ specialization = "bridge-contract-test"
                 );
             }
         }
+        Ok(())
+    }
+
+    /// An order budget that cannot carry every question refuses the whole
+    /// wave, although the first batch alone would fit.
+    #[tokio::test]
+    async fn fanout_beyond_the_order_budget_is_refused_as_a_whole() -> TestResult {
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let spawner = Arc::new(
+            ManagedAgentSpawner::new(
+                Arc::new(Mutex::new(SessionManager::new(event_tx))),
+                ChildLimits::conservative(),
+            )
+            .with_role(
+                "worker",
+                harw_types::AgentRole::Agent {
+                    name: "worker".to_owned(),
+                },
+                harw_agent_dsl::roles::AgentRoleId::Worker,
+                Arc::new(IrRegistryFactory {
+                    ir: ir_with_contract("harwness.return.coding-task@1")?,
+                }),
+            ),
+        );
+        let mut services = ServiceMap::new();
+        <OpContext as OpContextCoreExt>::register_agent_tool_services(
+            &mut services,
+            Arc::clone(&spawner),
+            Arc::new(InMemoryStateStore::new()),
+        );
+        let (ctx, tmp) = make_test_ctx_with(services)?;
+        spawner.begin_root_order(
+            ctx.session_id(),
+            harw_core::child_controller::RootOrderLimits {
+                max_tokens: Some(10_000),
+                deadline: None,
+            },
+        );
+        let questions = vec![
+            serde_json::json!({ "question": { "id": "q1", "question": "a" } }),
+            serde_json::json!({ "question": { "id": "q2", "question": "b" } }),
+            serde_json::json!({ "question": { "id": "q3", "question": "c" } }),
+        ];
+        let result = super::fanout_children(
+            &ctx,
+            "worker",
+            &questions,
+            "reduce_to_read_explore",
+            harw_core::child_controller::AgentBudget::default(),
+            1,
+            harw_core::child_controller::JoinSemantics::AllTerminal,
+            ChildReturnContract::Text,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(tmp);
+        let Err(OpError::NotAvailable(message)) = result else {
+            return Err(TestError::Unexpected(format!(
+                "the wave must be refused as a whole: {result:?}"
+            )));
+        };
+        assert!(
+            message.contains("budget_exceeded: tokens (limit=10000, used=0, reserved=0)"),
+            "{message}"
+        );
+        assert!(message.contains("1 of them would fit"), "{message}");
+        assert_eq!(spawner.active_children_for(ctx.session_id()), 0);
         Ok(())
     }
 

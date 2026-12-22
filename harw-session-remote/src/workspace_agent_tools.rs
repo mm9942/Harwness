@@ -17,6 +17,7 @@ use harw_protocol::{
 };
 use harw_types::{NodeId, SessionId};
 
+use crate::agent_tools::CallWindow;
 use crate::conn::Effect;
 use crate::{RemoteConnection, RemoteError};
 
@@ -83,8 +84,15 @@ impl AgentToolTarget {
 
 /// One ToolPort with an exact session and peer. Pass it with that session to
 /// the existing RemoteToolProvider to expose the server's granted tools.
+///
+/// Its callers open one connection per operation, so it has no renewal owner.
+/// The age and traffic limits come from the wire connection. New calls are
+/// refused unsent shortly before the age limit; listing and cancelling
+/// continue. A call without an answer at a limit ends with a transport error,
+/// its outcome is unknown, and nothing is sent again.
 pub struct AgentToolConnection {
     wire: RemoteConnection,
+    calls: CallWindow,
     node: NodeId,
     session: SessionId,
 }
@@ -107,6 +115,7 @@ impl AgentToolConnection {
         }
         Ok(Self {
             wire,
+            calls: CallWindow::open(),
             node: target.node.clone(),
             session: target.session.clone(),
         })
@@ -198,6 +207,7 @@ impl ToolPort for AgentToolConnection {
                     detail: params.tool_name,
                 });
             }
+            self.calls.admit()?;
             let reply: ToolCallResultFrame = self
                 .bounded(self.wire.call(METHOD_TOOL_CALL, &params, Effect::None))
                 .await?;

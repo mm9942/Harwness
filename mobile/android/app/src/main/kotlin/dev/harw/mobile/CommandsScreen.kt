@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -34,6 +35,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import uniffi.harw_mobile_ffi.ManageCommand
@@ -43,22 +45,23 @@ internal const val NO_MANAGE_TEXT = "Dieser Server kennt die Verwaltung noch nic
 internal const val MAX_LINE_CHARS = 512
 
 /** Feste Reihenfolge und Beschriftung der Gruppen; unbekannte Domaene -> "Sonstiges". */
-internal val COMMAND_GROUPS: List<Pair<String, String>> = listOf(
-    "session" to "Unterhaltung",
-    "agents" to "Agenten",
-    "execution" to "Ausführung & Jobs",
-    "catalog_config" to "Modelle & Einstellungen",
-    "knowledge" to "Wissen & Notizen",
-    "identity" to "Identität",
-    "network" to "Netzwerk",
-    "security" to "Sicherheit",
-    "crypto" to "Kryptografie",
-    "misc" to "Sonstiges",
+internal val COMMAND_GROUPS: List<Pair<String, Int>> = listOf(
+    "session" to R.string.tools_screen_group_session,
+    "agents" to R.string.tools_screen_group_agents,
+    "execution" to R.string.tools_screen_group_execution,
+    "catalog_config" to R.string.tools_screen_group_models,
+    "knowledge" to R.string.tools_screen_group_knowledge,
+    "identity" to R.string.tools_screen_group_identity,
+    "network" to R.string.tools_screen_group_network,
+    "security" to R.string.tools_screen_group_security,
+    "crypto" to R.string.tools_screen_group_crypto,
+    "misc" to R.string.tools_screen_group_misc,
 )
 
 private const val MISC_DOMAIN = "misc"
 
-internal fun groupLabel(domain: String): String =
+@StringRes
+internal fun groupLabel(domain: String): Int =
     COMMAND_GROUPS.firstOrNull { it.first == domain }?.second
         ?: COMMAND_GROUPS.first { it.first == MISC_DOMAIN }.second
 
@@ -78,7 +81,7 @@ internal fun filterCommands(commands: List<ManageCommand>, query: String): List<
 }
 
 /** Gruppiert in COMMAND_GROUPS-Reihenfolge; in der Gruppe: verfuegbare zuerst, dann nach name. Leere Gruppen fehlen. */
-internal fun groupCommands(commands: List<ManageCommand>): List<Pair<String, List<ManageCommand>>> {
+internal fun groupCommands(commands: List<ManageCommand>): List<Pair<Int, List<ManageCommand>>> {
     val byGroup = commands.groupBy { groupKey(it.domain) }
     return COMMAND_GROUPS.mapNotNull { (key, label) ->
         val members = byGroup[key] ?: return@mapNotNull null
@@ -109,14 +112,15 @@ internal fun slashQuery(draft: String): String? {
     return draft.substring(1)
 }
 
-/** Deutsche Wirkung fuer die Karte. */
-internal fun effectLabel(effect: ManageEffect): String = when (effect) {
-    ManageEffect.APPLIED -> "Ausgeführt"
-    ManageEffect.STAGED -> "Gilt ab dem nächsten Turn"
-    ManageEffect.NEXT_SESSION -> "Gilt ab nächster Session"
-    ManageEffect.REFUSED -> "Abgelehnt"
-    ManageEffect.STEPUP_REQUIRED -> "Bestätigung nötig"
-    ManageEffect.UNKNOWN -> "Unbekannte Wirkung"
+/** String-Ressource der Wirkung fuer die Karte. */
+@StringRes
+internal fun effectLabel(effect: ManageEffect): Int = when (effect) {
+    ManageEffect.APPLIED -> R.string.tools_screen_effect_applied
+    ManageEffect.STAGED -> R.string.tools_screen_effect_staged
+    ManageEffect.NEXT_SESSION -> R.string.tools_screen_effect_next_session
+    ManageEffect.REFUSED -> R.string.tools_screen_effect_refused
+    ManageEffect.STEPUP_REQUIRED -> R.string.tools_screen_effect_stepup
+    ManageEffect.UNKNOWN -> R.string.tools_screen_effect_unknown
 }
 
 /** Expertenzeile: beginnt mit `/`, hoechstens MAX_LINE_CHARS, keine Steuerzeichen. Sonst `null`. */
@@ -152,10 +156,10 @@ internal fun CommandsScreen(
     val running = manage.running != null
 
     Column(Modifier.fillMaxSize()) {
-        HarwHeader(title = "Befehle", onBack = onBack) {}
+        HarwHeader(title = stringResource(R.string.live_chat_commands), onBack = onBack) {}
         val support = manage.support
         if (support != null && !support.manage) {
-            StatusMessage(NO_MANAGE_TEXT, Modifier.padding(12.dp))
+            StatusMessage(stringResource(R.string.tools_screen_no_manage), Modifier.padding(12.dp))
             return@Column
         }
         manage.card?.let { card ->
@@ -185,7 +189,7 @@ internal fun CommandsScreen(
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text("Expertenmodus", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            Text(stringResource(R.string.tools_screen_expert_mode), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
             Switch(checked = expert, onCheckedChange = { expert = it })
         }
         if (expert) {
@@ -194,21 +198,21 @@ internal fun CommandsScreen(
                 OutlinedTextField(
                     value = expertText,
                     onValueChange = { expertText = it.replace("\n", "").replace("\r", "") },
-                    label = { Text("/zeile") },
+                    label = { Text(stringResource(R.string.tools_screen_expert_line_label)) },
                     singleLine = true,
                     isError = expertText.length > 1 && line == null,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(enabled = line != null && !running, onClick = { line?.let { connection.runCommand(sessionId, it) } }) {
-                        Text("Ausführen")
+                        Text(stringResource(R.string.tools_screen_run))
                     }
                     if (onInsert != null) {
-                        OutlinedButton(enabled = line != null, onClick = { line?.let(onInsert) }) { Text("Einfügen") }
+                        OutlinedButton(enabled = line != null, onClick = { line?.let(onInsert) }) { Text(stringResource(R.string.tools_screen_insert)) }
                     }
                 }
                 Text(
-                    "Der Server entscheidet, ob die Zeile erlaubt ist.",
+                    stringResource(R.string.tools_screen_server_decides),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -219,18 +223,22 @@ internal fun CommandsScreen(
         OutlinedTextField(
             value = query,
             onValueChange = { query = it.replace("\n", "") },
-            placeholder = { Text("Befehl suchen") },
+            placeholder = { Text(stringResource(R.string.tools_screen_search_command)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
         )
         if (!manage.commandsLoaded && manage.commandsError == null) {
-            StatusMessage("Befehle werden geladen …", Modifier.padding(12.dp))
+            StatusMessage(stringResource(R.string.tools_screen_commands_loading), Modifier.padding(12.dp))
             return@Column
         }
         val groups = remember(manage.commands, query) { groupCommands(filterCommands(manage.commands, query)) }
         if (groups.isEmpty()) {
             StatusMessage(
-                if (manage.commands.isEmpty()) "Keine Befehle vom Server." else "Kein Befehl passt zur Suche.",
+                if (manage.commands.isEmpty()) {
+                    stringResource(R.string.tools_screen_commands_none)
+                } else {
+                    stringResource(R.string.tools_screen_commands_no_match)
+                },
                 Modifier.padding(12.dp),
             )
             return@Column
@@ -242,7 +250,7 @@ internal fun CommandsScreen(
             groups.forEach { (label, members) ->
                 stickyHeader(key = "group-$label") {
                     Text(
-                        label,
+                        stringResource(label),
                         Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).padding(vertical = 6.dp),
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.primary,
@@ -268,7 +276,7 @@ private fun CommandRow(command: ManageCommand, onClick: () -> Unit) {
             if (command.summary.isNotBlank()) Text(command.summary, style = MaterialTheme.typography.bodyMedium)
             if (!command.available) {
                 Text(
-                    command.reason ?: "nicht verfügbar",
+                    command.reason ?: stringResource(R.string.tools_screen_unavailable),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -300,7 +308,7 @@ private fun CommandForm(
             Text(command.usage, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
         }
         if (command.subcommands.isNotEmpty()) {
-            Text("Unterbefehl", style = MaterialTheme.typography.labelMedium)
+            Text(stringResource(R.string.tools_screen_subcommand), style = MaterialTheme.typography.labelMedium)
             androidx.compose.foundation.layout.FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -320,22 +328,22 @@ private fun CommandForm(
         OutlinedTextField(
             value = args,
             onValueChange = { args = it.replace("\n", " ") },
-            label = { Text("Argumente") },
+            label = { Text(stringResource(R.string.tools_screen_arguments)) },
             supportingText = hint?.args?.takeIf { it.isNotBlank() }?.let { { Text(it) } },
             modifier = Modifier.fillMaxWidth(),
         )
         Text(
-            line ?: "Zeile ungültig oder zu lang.",
+            line ?: stringResource(R.string.tools_screen_line_invalid),
             style = MaterialTheme.typography.bodySmall,
             fontFamily = FontFamily.Monospace,
             color = if (line == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(enabled = line != null && !running, onClick = { line?.let(onRun) }) { Text("Ausführen") }
+            Button(enabled = line != null && !running, onClick = { line?.let(onRun) }) { Text(stringResource(R.string.tools_screen_run)) }
             if (onInsert != null) {
-                OutlinedButton(enabled = line != null, onClick = { line?.let(onInsert) }) { Text("Einfügen") }
+                OutlinedButton(enabled = line != null, onClick = { line?.let(onInsert) }) { Text(stringResource(R.string.tools_screen_insert)) }
             }
-            TextButton(onClick = onClose) { Text("Zurück") }
+            TextButton(onClick = onClose) { Text(stringResource(R.string.common_back)) }
         }
     }
 }
@@ -360,12 +368,14 @@ internal fun CommandResultCard(
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        if (card.savedUiaModel) "UIA-Modell gespeichert" else effectLabel(result.effect),
+                        stringResource(
+                            if (card.savedUiaModel) R.string.tools_screen_uia_model_saved else effectLabel(result.effect),
+                        ),
                         style = MaterialTheme.typography.titleSmall,
                     )
                     Text(card.line, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
                 }
-                TextButton(onClick = onClose) { Text("Schließen") }
+                TextButton(onClick = onClose) { Text(stringResource(R.string.review_close)) }
             }
             if (result.text.isNotBlank()) {
                 SelectionContainer {
@@ -382,11 +392,11 @@ internal fun CommandResultCard(
                 }
             }
             if (isModelsShow && onOpenModels != null) {
-                OutlinedButton(onClick = onOpenModels) { Text("Als Rollen-Tabelle öffnen") }
+                OutlinedButton(onClick = onOpenModels) { Text(stringResource(R.string.tools_screen_open_role_table)) }
             }
             val json = result.dataJson
             if (json != null) {
-                TextButton(onClick = { details = !details }) { Text("Technische Details") }
+                TextButton(onClick = { details = !details }) { Text(stringResource(R.string.tools_screen_technical_details)) }
                 if (details) {
                     SelectionContainer {
                         Text(json, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
@@ -394,7 +404,7 @@ internal fun CommandResultCard(
                 }
             }
             if (result.dataTruncated) {
-                Text("Details zu groß, gekürzt", style = MaterialTheme.typography.labelSmall)
+                Text(stringResource(R.string.tools_screen_details_truncated), style = MaterialTheme.typography.labelSmall)
             }
         }
     }

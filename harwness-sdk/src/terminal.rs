@@ -130,19 +130,11 @@ impl TerminalClient {
     }
 
     fn connection(&self, connection: remote::TerminalConnection) -> TerminalConnection {
-        let profiles = connection
-            .profiles()
-            .iter()
-            .map(|profile| TerminalProfile {
-                id: profile.id.clone(),
-                account: profile.account.clone(),
-            })
-            .collect();
         TerminalConnection {
+            profiles: profiles_from_remote(&connection),
             connection,
             _rollover: self.managed.clone(),
             scope: Arc::clone(&self.scope),
-            profiles,
         }
     }
 
@@ -487,6 +479,8 @@ pub enum TerminalDisconnect {
     Denied,
     /// The service could not confirm the result.
     Unavailable,
+    /// The connection reached its planned age or traffic limit.
+    Renewal,
 }
 
 impl TerminalDisconnect {
@@ -496,6 +490,7 @@ impl TerminalDisconnect {
             remote::Disconnect::Timeout => Self::Timeout,
             remote::Disconnect::Denied => Self::Denied,
             remote::Disconnect::Unavailable => Self::Unavailable,
+            remote::Disconnect::Renewal => Self::Renewal,
             _ => Self::Protocol,
         }
     }
@@ -562,6 +557,28 @@ impl TerminalError {
             }
             _ => Self::Disconnected(TerminalDisconnect::Protocol),
         }
+    }
+}
+
+/// Prepares the successor of one attached terminal connection, see
+/// [`TerminalConnection::renew_with`]. It stays valid across handovers.
+pub struct TerminalRenewal {
+    renewal: remote::TerminalRenewal,
+}
+
+impl TerminalRenewal {
+    /// Resolves once a checked successor is ready for
+    /// [`TerminalConnection::hand_over`], and stays pending while one waits.
+    /// Run it in `select!` next to `next_event`. It is cancel-safe. A failed
+    /// attempt backs off while the old connection stays in service.
+    pub async fn prepare(&mut self) {
+        self.renewal.prepare().await;
+    }
+
+    /// Whether a checked successor waits for its handover.
+    #[must_use]
+    pub fn is_prepared(&self) -> bool {
+        self.renewal.is_prepared()
     }
 }
 
@@ -724,6 +741,88 @@ impl TerminalConnection {
             .map_err(TerminalError::from_remote)
     }
 
+    /// Whether this socket currently owns a terminal attachment. It can be
+    /// false while the final events still wait in `next_event`.
+    #[must_use]
+    pub fn is_attached(&self) -> bool {
+        self.connection.output_offset().is_some()
+    }
+
+    /// Makes the caller the owner of this attachment's planned renewal. From
+    /// now on the connection also ends at its hard age or traffic limit with
+    /// [`TerminalDisconnect::Renewal`], so drive the returned value next to
+    /// `next_event`. After an attach to another terminal, call this again.
+    ///
+    /// `dial` opens a fresh connection with the ordinary pin, enrollment and
+    /// grant checks, usually by cloning the original [`TerminalClient`] into
+    /// the closure and calling its `connect`. A connection from a different
+    /// client counts as a failed attempt.
+    ///
+    /// ```ignore
+    /// let dialer = client.clone();
+    /// let mut renewal = connection.renew_with(move || {
+    ///     let client = dialer.clone();
+    ///     async move { client.connect().await }
+    /// })?;
+    /// ```
+    ///
+    /// # Errors
+    /// Nothing is attached, or the attached profile was not offered here.
+    pub fn renew_with<F, Fut, E>(&mut self, mut dial: F) -> Result<TerminalRenewal, TerminalError>
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<TerminalConnection, E>> + Send + 'static,
+        E: 'static,
+    {
+        let scope = Arc::clone(&self.scope);
+        let renewal = self
+            .connection
+            .renew_with(move || {
+                let connecting = dial();
+                let scope = Arc::clone(&scope);
+                async move {
+                    match connecting.await {
+                        // An equal scope also means the same managed route owner.
+                        Ok(next) if Arc::ptr_eq(&next.scope, &scope) => Ok(next.connection),
+                        _ => Err(()),
+                    }
+                }
+            })
+            .map_err(TerminalError::from_remote)?;
+        Ok(TerminalRenewal { renewal })
+    }
+
+    /// Moves the attachment to the prepared successor. `Some` carries the new
+    /// attachment generation, and this value then drives the new socket.
+    /// References from the same client stay valid. `None` means that nothing
+    /// moved: keep driving as before, but read events first if `is_attached`
+    /// is false, because the terminal ended and `next_event` reports it. Drop
+    /// this connection after a final `State` event.
+    ///
+    /// Await it to its end, outside `select!`, and hold new input until it
+    /// returns. Input, resize, open and close are never repeated. Output that
+    /// arrived during the handover comes once from `next_event`.
+    ///
+    /// # Errors
+    /// This connection has ended. The terminal normally stays detached on its
+    /// host for its grace period, but the client has not confirmed that. A
+    /// Status operation on a fresh connection finds the current generation.
+    pub async fn hand_over(
+        &mut self,
+        renewal: &mut TerminalRenewal,
+    ) -> Result<Option<TerminalSnapshot>, TerminalError> {
+        let moved = self
+            .connection
+            .hand_over(&mut renewal.renewal)
+            .await
+            .map_err(TerminalError::from_remote)?;
+        let Some(snapshot) = moved else {
+            return Ok(None);
+        };
+        self.profiles = profiles_from_remote(&self.connection);
+        Ok(Some(snapshot_from_remote(snapshot, &self.scope)))
+    }
+
     /// Reads the next reply or terminal event. A pending read can be cancelled.
     pub async fn next_event(&mut self) -> Result<TerminalEvent, TerminalError> {
         let event = self
@@ -770,6 +869,17 @@ impl TerminalConnection {
         }
         Ok(())
     }
+}
+
+fn profiles_from_remote(connection: &remote::TerminalConnection) -> Vec<TerminalProfile> {
+    connection
+        .profiles()
+        .iter()
+        .map(|profile| TerminalProfile {
+            id: profile.id.clone(),
+            account: profile.account.clone(),
+        })
+        .collect()
 }
 
 fn snapshot_from_remote(snapshot: remote::TerminalSnapshot, scope: &Arc<()>) -> TerminalSnapshot {
@@ -896,6 +1006,29 @@ mod tests {
         assert_eq!(reference(&client), reference(&client.clone()));
         assert_ne!(reference(&client), reference(&new_client));
         Ok(())
+    }
+
+    #[test]
+    fn a_planned_limit_is_not_reported_as_an_invalid_frame() {
+        let map = TerminalError::from_remote;
+        assert_eq!(
+            map(remote::TerminalError::Disconnected(
+                remote::Disconnect::Renewal
+            )),
+            TerminalError::Disconnected(TerminalDisconnect::Renewal)
+        );
+        assert_eq!(
+            map(remote::TerminalError::OutcomeUnknown(
+                remote::Disconnect::Renewal
+            )),
+            TerminalError::OutcomeUnknown(TerminalDisconnect::Renewal)
+        );
+        assert_eq!(
+            map(remote::TerminalError::Disconnected(
+                remote::Disconnect::Protocol
+            )),
+            TerminalError::Disconnected(TerminalDisconnect::Protocol)
+        );
     }
 
     #[test]

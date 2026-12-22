@@ -68,13 +68,15 @@ use harw_core::{
     resume_after_approval, run_turn,
 };
 use harw_extension_api::{ApprovalMode, ContextProvider};
+use harw_home::{ProjectMemoryState, ResolvedHomeContext};
 use harw_memory::facts::FactStore;
 use harw_protocol::{SessionEvent, TurnEvent};
 use harw_registry_defaults::ConfigAgents;
+use harw_runtime::memory_wiring::{SessionFactStores, open_session_fact_stores};
 use harw_runtime::{
     AssemblyContributor, AssemblyInputs, AssemblyParts, EntryKind, ModelSource, PlanServices,
     RootSession, RuntimeAssembly, RuntimeAssemblyBuilder, RuntimeError, RuntimeResult, RuntimeSpec,
-    RuntimeStores,
+    RuntimeStores, job_store_root, open_tier_store,
 };
 use harw_session_store::{
     HolderKind, JobStore, LastOrigin, SessionLease, SessionStoreError, TranscriptHead,
@@ -86,11 +88,12 @@ use tokio::{runtime::Builder, sync::mpsc::UnboundedSender};
 
 use crate::home::resolve_home;
 use crate::resume::{
-    discover_sessions, prompt_for_session, resolve_session_selector, session_matches_project,
+    metadata_unreadable_label, prompt_for_session, resolve_visible_session,
+    session_matches_project, visible_sessions,
 };
 use crate::runtime_entry::{
-    configured_secret_resolver, local_principal, profile_sessions_root, runtime_spec,
-    transcript_state_store,
+    LocalMemory, configured_secret_resolver, local_principal, profile_memory_context,
+    profile_sessions_root, runtime_spec, transcript_state_store,
 };
 
 const ONE_SHOT_APPROVAL_DENIAL: &str = "one-shot mode is non-interactive; approval-gated write or shell calls are denied. \
@@ -98,6 +101,8 @@ const ONE_SHOT_APPROVAL_DENIAL: &str = "one-shot mode is non-interactive; approv
 const PROMPT_RESUME_CONFLICT: &str = "cannot combine an initial prompt with --resume; use --resume without a prompt for interactive session recovery, or omit --resume for one-shot mode.";
 const RESUME_SELECTION_CANCELLED: &str =
     "session resume cancelled; no session was selected, so a new session was not started.";
+const PERSONAL_WORK_ISOLATED: &str = "Persönliche Assistenten-Arbeit ist in einem Projekt mit eigenem Gedächtnis noch nicht verfügbar";
+const JOB_LEDGER_UNRESOLVED: &str = "Der Job-Speicher des Projekts lässt sich nicht bestimmen.";
 
 // Die fail-closed Auflösung einer defensiv abgefangenen One-shot-Rückfrage.
 fn one_shot_approval_rejection() -> ApprovalResolution {
@@ -284,6 +289,8 @@ pub fn run_chat(
             // their intentional defaults.
             let inputs = ChatRuntimeInputs::new(spec, &config, &agents, startup, verbose)?;
 
+            let local_memory = inputs.local_memory.clone();
+
             let sessions_root = profile_sessions_root(&home)?;
             let project_key = current_project_key(&cwd);
             // `-r` ohne Selektor am Terminal: die Auflösung liefert bewusst
@@ -296,6 +303,7 @@ pub fn run_chat(
                 resume_selection,
                 project_key.as_deref(),
                 all_projects,
+                Some(&local_memory),
             )?;
             let open_picker_at_start = bare_resume && existing_session_id.is_none();
             let factory = ChatTuiFactory::new(inputs, configured_model_source, add_dirs);
@@ -310,11 +318,14 @@ pub fn run_chat(
                 .map(|dir| dir.join(&config.harness.tui.keybindings_file)),
                 verbose_tools: factory.verbose_tools(),
                 resume: Some(TuiResume {
-                    selector: Box::new(ProfileResumeSelector::new(
-                        sessions_root.clone(),
-                        cwd.clone(),
-                        all_projects,
-                    )),
+                    selector: Box::new(
+                        ProfileResumeSelector::new(
+                            sessions_root.clone(),
+                            cwd.clone(),
+                            all_projects,
+                        )
+                        .with_memory(local_memory.clone()),
+                    ),
                     // Wurzel der Transcript-/Meta-Sidecars für den Picker
                     // (Nachbar-Slice, `harw-tui/src/runtime_root.rs`); dieselbe
                     // Wurzel, die `ProfileResumeSelector`/`discover_sessions`
@@ -349,12 +360,19 @@ pub fn run_chat(
             let sources = sources.with_operator_commands(Arc::new(
                 crate::operator_command_cmd::WorkspaceSources::new(home.clone()),
             ));
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            let sources = sources.with_assistant(Arc::new(
+                crate::attach_cmd::hosted::personal::AssistantSources::new(home.clone()),
+            ));
             let sources = if config.harness.tools.plan.enabled
                 && config.harness.tools.plan.persist
                 && assembly
                     .sandbox()
                     .permissions()
                     .contains(harw_authority::Permission::ExecuteProcess)
+                // Der abgetrennte Work-Driver arbeitet nur auf dem Ledger des
+                // Profils.
+                && !local_memory.is_isolated()
             {
                 let launcher = crate::chat_work_driver::launcher(
                     &home,
@@ -392,6 +410,7 @@ pub(crate) fn assemble_personal_uia_work(
         &agents,
         startup,
         false,
+        MemoryUse::Resolve,
         |home, config| {
             crate::secret_store::open_personal_uia_secret_resolver(home, config, &route.provider)
                 .map(|resolver| {
@@ -440,6 +459,18 @@ fn validate_chat_mode(
     Ok(())
 }
 
+/// Was ein Lauf mit dem aufgelösten Projekt-Gedächtnis tut.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemoryUse {
+    /// Chat und One-shot: registrieren, Projekt-Home anlegen, Speicher öffnen.
+    Open,
+    /// Persönliche UIA-Arbeit: nur auflösen. Sie bleibt auf dem Ledger des
+    /// Profils, öffnet keine Fakten und ist in einem isolierten Projekt nicht
+    /// verfügbar.
+    #[cfg_attr(not(all(target_os = "linux", feature = "onion")), allow(dead_code))]
+    Resolve,
+}
+
 /// Alle Zutaten einer Chat-Montage, die über mehrere Montagen geteilt werden.
 ///
 /// # Description
@@ -453,6 +484,9 @@ fn validate_chat_mode(
 struct ChatRuntimeInputs {
     // Eingangsbeschreibung inkl. aufgelöstem Modus und aktivem Agenten.
     spec: RuntimeSpec,
+    // Das aufgelöste Projekt-Gedächtnis; alle Projektspeicher unten stammen
+    // daraus. Jede Montage prüft ihre Sitzung dagegen.
+    local_memory: LocalMemory,
     // Planungsdienste und Ziel-Kontext aus der Composition-Root.
     startup: ChatStartup,
     // Durabler Transkript-Speicher des aktiven Profils.
@@ -460,22 +494,23 @@ struct ChatRuntimeInputs {
     // Derselbe Speicher als Turn-Wächter (Lease je Turn, Kopfprüfung); die
     // Montage meldet ihm ihre Wurzelsitzung an (`adopt_root`).
     turn_guard: Arc<TurnGuardStateStore>,
-    // Job-Speicher des aktiven Profils.
+    // Job-Speicher des aktiven Profils bzw. des isolierten Projekts.
     job_store: Arc<JobStore>,
-    // Gedächtnis des aktiven Profils, falls es geöffnet werden konnte.
+    // Gedächtnis des aktiven Profils bzw. des isolierten Projekts, falls es
+    // geöffnet werden konnte.
     memory: Option<Arc<dyn harw_memory::Memory>>,
     // `secrets:`-Resolver, falls die Konfiguration einen verlangt.
     secret_resolver: Option<Arc<dyn harw_provider_http::SecretResolver + Send + Sync>>,
     // Projekt-Fakten-Wurzel (Memory v3, `docs/design/memory-v3-ltm.md` §2/§4),
-    // `<projekt>/.harw/memories`, sofern Projekterkennung und `ensure()`
-    // gelingen. Über `chat_builder` → `RuntimeAssemblyBuilder::fact_stores`
-    // an die Montage gebunden (Addendum B, Agent MEM-RUNTIME); die Montage
-    // öffnet ohne diesen Wert selbst eine Projekt-Vorgabe unter
-    // `home_project.memories_dir()`, dieser bereits geöffnete Store spart ihr
-    // das doppelte Öffnen.
+    // `<projekt>/.harw/memories` bzw. die des isolierten Projekts. Über
+    // `chat_builder` → `RuntimeAssemblyBuilder::fact_stores` an die Montage
+    // gebunden (Addendum B, Agent MEM-RUNTIME); die Montage öffnet ohne diesen
+    // Wert selbst eine Projekt-Vorgabe unter `home_project.memories_dir()`,
+    // dieser bereits geöffnete Store spart ihr das doppelte Öffnen.
     project_facts: Option<Arc<FactStore>>,
     // Globale Fakten-Wurzel (`<home>/profiles/<profil>/memories`), analog zu
-    // `project_facts`; Projekt geht laut Design §4 im Lesepfad vor.
+    // `project_facts`; Projekt geht laut Design §4 im Lesepfad vor. Bei einem
+    // isolierten Projekt immer `None`.
     global_facts: Option<Arc<FactStore>>,
     // `--verbose` (Contract §5 Zeile B5, Plan Schritt 2 Ctrl+O-Äquivalent):
     // wird über `ChatTuiFactory::verbose_tools` als
@@ -503,6 +538,7 @@ impl ChatRuntimeInputs {
             agents,
             startup,
             verbose,
+            MemoryUse::Open,
             configured_secret_resolver,
         )
     }
@@ -511,8 +547,9 @@ impl ChatRuntimeInputs {
         mut spec: RuntimeSpec,
         config: &ResolvedConfig,
         agents: &ConfigAgents,
-        startup: ChatStartup,
+        mut startup: ChatStartup,
         verbose: bool,
+        memory_use: MemoryUse,
         resolve: impl FnOnce(
             &Path,
             &ResolvedConfig,
@@ -538,18 +575,44 @@ impl ChatRuntimeInputs {
 
         let home = spec.home.clone();
         let sessions_root = profile_sessions_root(&home)?;
+        // Vor jedem Projektspeicher: welches Projekt ist es, und darf dieser
+        // Lauf hier arbeiten? Die Identität hängt am eben gesetzten Agenten.
+        let local_memory = match memory_use {
+            MemoryUse::Open => LocalMemory::open(&spec, config, agents, &sessions_root)?,
+            MemoryUse::Resolve => {
+                let memory = LocalMemory::resolve(&spec, config, agents, &sessions_root)?;
+                if memory.is_isolated() {
+                    return Err(PERSONAL_WORK_ISOLATED.to_owned());
+                }
+                memory
+            }
+        };
+        let context = local_memory.context();
+        if local_memory.is_isolated() && startup.plan.is_some() {
+            (startup.plan, startup.goal_context) = isolated_planning(context, config)?;
+        }
         let turn_guard = Arc::new(TurnGuardStateStore::new(
             transcript_state_store(&sessions_root, cli_thread_for_session),
             sessions_root,
         ));
         let state_store: Arc<dyn StateStore> = turn_guard.clone();
-        let job_store = Arc::new(JobStore::new(&active_profile_job_store_root(&home)?));
-        let memory = build_memory(&home, config, agents);
+        let job_store = Arc::new(JobStore::new(
+            &job_store_root(context).ok_or(JOB_LEDGER_UNRESOLVED)?,
+        ));
+        let memory = build_memory(context, config, agents);
         let secret_resolver = resolve(&home, config)?;
-        let (project_facts, global_facts) = open_fact_stores(&home, &spec.cwd);
+        let SessionFactStores {
+            project: project_facts,
+            global: global_facts,
+            ..
+        } = match memory_use {
+            MemoryUse::Open => open_session_fact_stores(context),
+            MemoryUse::Resolve => SessionFactStores::default(),
+        };
 
         Ok(Self {
             spec,
+            local_memory,
             startup,
             state_store,
             turn_guard,
@@ -562,6 +625,30 @@ impl ChatRuntimeInputs {
             default_provider: config.harness.default_provider.clone(),
         })
     }
+}
+
+/// Baut Plan-Dienste und Ziel-Kontext im Teil des isolierten Projekts. Die der
+/// Composition-Root liegen im Projektordner und dürfen hier nicht dienen.
+fn isolated_planning(
+    context: &ResolvedHomeContext,
+    config: &ResolvedConfig,
+) -> Result<(Option<PlanServices>, Option<Arc<dyn ContextProvider>>), String> {
+    let plan = crate::build_plan_services(
+        &context.project_home,
+        &crate::plan_tool_config_from_section(&config.harness.tools.plan)?,
+        crate::DEFAULT_PLAN_SPACE,
+        crate::DEFAULT_GOAL_SPACE,
+    )
+    // Der Fehler nennt den Pfad des Teils.
+    .map_err(|_| "Die Planung des isolierten Projekts konnte nicht geöffnet werden.")?
+    .to_runtime();
+    let goal_context = plan.as_ref().map(|plan| {
+        Arc::new(harw_plan_bridge::GoalContextProvider::new(
+            Arc::clone(&plan.goal),
+            Arc::clone(&plan.plan),
+        )) as Arc<dyn ContextProvider>
+    });
+    Ok((plan, goal_context))
 }
 
 // Setzt den Builder einer Chat-Montage zusammen: Modell, Resolver, Speicher,
@@ -711,6 +798,9 @@ impl ChatTuiFactory {
         root_session_id: Option<SessionId>,
         configure: impl FnOnce(RuntimeAssemblyBuilder) -> RuntimeAssemblyBuilder,
     ) -> Result<(Arc<RuntimeAssembly>, TuiSessionWiring), String> {
+        self.inputs
+            .local_memory
+            .check_session(root_session_id.as_ref())?;
         let wiring = TuiSessionWiring::new();
         #[cfg(all(unix, feature = "onion-agent-tools-client"))]
         let wiring = wiring.with_remote_workspace(crate::tool_cmd::remote::tui_runner(
@@ -772,6 +862,9 @@ struct ProfileResumeSelector {
     cwd: PathBuf,
     // `--all` (Contract §5 Zeile B5): hebt den Projektfilter auf.
     all: bool,
+    // Das Projekt-Gedächtnis des Chats. Ein isoliertes Projekt zeigt nur seine
+    // eigenen Sitzungen; `None` (nur Tests) prüft nichts.
+    memory: Option<LocalMemory>,
 }
 
 impl ProfileResumeSelector {
@@ -780,21 +873,31 @@ impl ProfileResumeSelector {
             sessions_root,
             cwd,
             all,
+            memory: None,
         }
     }
 
+    fn with_memory(mut self, memory: LocalMemory) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
     fn discover(&self) -> Result<Vec<crate::resume::DiscoveredSession>, String> {
-        discover_sessions(&self.sessions_root).map_err(|error| error.to_string())
+        visible_sessions(&self.sessions_root, self.memory.as_ref())
     }
 }
 
 impl harw_tui::app::ResumeSessionSelector for ProfileResumeSelector {
     fn available_sessions(&self) -> Result<Vec<SessionId>, String> {
         let project_key = current_project_key(&self.cwd);
+        // Die Sitzungen eines isolierten Projekts sind schon genau seine.
+        let unfiltered = self.all || self.memory.as_ref().is_some_and(LocalMemory::is_isolated);
         Ok(self
             .discover()?
             .into_iter()
-            .filter(|session| self.all || session_matches_project(session, project_key.as_deref()))
+            .filter(|session| {
+                unfiltered || session_matches_project(session, project_key.as_deref())
+            })
             // Runde 5, Teil H: Sitzungen ohne jeden Turn (z. B. Platzhalter
             // früherer Starts) blendet der Picker aus; `--all` und eine
             // explizite ID (`resolve_session`) erreichen sie weiterhin.
@@ -804,8 +907,15 @@ impl harw_tui::app::ResumeSessionSelector for ProfileResumeSelector {
     }
 
     fn resolve_session(&self, selector: &str) -> Result<SessionId, String> {
+        // Die Prüfung gehört hierher: die TUI schreibt `last_opened_at`, bevor
+        // sie die Sitzung montiert.
         let sessions = self.discover()?;
-        resolve_session_selector(&sessions, selector).map_err(|error| error.to_string())
+        resolve_visible_session(
+            &self.sessions_root,
+            &sessions,
+            selector,
+            self.memory.as_ref(),
+        )
     }
 }
 
@@ -830,11 +940,22 @@ fn current_project_key(cwd: &Path) -> Option<String> {
 // der `-r`-Projektfilter sie wiederfindet. Eine bereits zugeordnete Session
 // behält ihr Projekt (ein `--all`-Resume aus einem anderen Projekt hängt sie
 // nicht um). Best-effort: Fehler werden geloggt und blockieren den Start nie.
+// Bei einem isolierten Projekt zählt dessen eingetragener Ordner.
 fn tag_session_project(home: &Path, cwd: &Path, session_id: &SessionId) {
     let project = match harw_home::project::discover_project(cwd, &[]) {
         Ok(project) => project,
         Err(error) => {
             tracing::warn!(%error, "resume: Projekt für Session-Zuordnung nicht erkannt");
+            return;
+        }
+    };
+    let project_root = match profile_memory_context(home, cwd) {
+        Ok(context) if context.memory.state() == ProjectMemoryState::Isolated => {
+            context.memory.project_root().to_path_buf()
+        }
+        Ok(_) => project.root,
+        Err(error) => {
+            tracing::warn!(%error, "resume: Projekt für Session-Zuordnung nicht prüfbar");
             return;
         }
     };
@@ -848,12 +969,12 @@ fn tag_session_project(home: &Path, cwd: &Path, session_id: &SessionId) {
     match harw_session_store::meta::load_or_derive(&sessions_root, session_id) {
         Ok(meta) if meta.project_key.is_some() => {}
         Ok(_) => {
-            let key = harw_home::project::project_key(&project.root);
+            let key = harw_home::project::project_key(&project_root);
             if let Err(error) = harw_session_store::meta::set_project(
                 &sessions_root,
                 session_id,
                 Some(cwd),
-                Some(&project.root),
+                Some(&project_root),
                 Some(&key),
             ) {
                 tracing::warn!(session = %session_id, %error, "resume: Projekt-Zuordnung nicht gespeichert");
@@ -902,21 +1023,26 @@ fn apply_extra_dirs(assembly: &RuntimeAssembly, add_dirs: &[PathBuf]) {
 /// [`ProfileResumeSelector`]). Ohne Terminal (Pipes, nicht-interaktive Tests)
 /// bleibt [`prompt_for_session`] der einzig mögliche Weg und respektiert
 /// denselben Projektfilter wie der Picker.
+///
+/// Mit `memory` sind in einem isolierten Projekt nur dessen eigene Sitzungen
+/// wählbar, auch mit `--all`, und jede gewählte Sitzung wird geprüft
+/// ([`LocalMemory::check_session`]).
 fn resolve_startup_resume_selection(
     sessions_root: &Path,
     resume_selection: Option<Option<String>>,
     current_project_key: Option<&str>,
     all_projects: bool,
+    memory: Option<&LocalMemory>,
 ) -> Result<Option<SessionId>, String> {
     let Some(selector) = resume_selection else {
         return Ok(None);
     };
 
-    let sessions = discover_sessions(sessions_root).map_err(|error| error.to_string())?;
+    let sessions = visible_sessions(sessions_root, memory)?;
     match selector {
-        Some(selector) => resolve_session_selector(&sessions, &selector)
-            .map(Some)
-            .map_err(|error| error.to_string()),
+        Some(selector) => {
+            resolve_visible_session(sessions_root, &sessions, &selector, memory).map(Some)
+        }
         None if std::io::stdin().is_terminal() => {
             // Ein Terminal bekommt den Vollbild-Picker der TUI statt eines
             // blockierenden stdin-Prompts vor dem eigentlichen Start (siehe
@@ -924,18 +1050,30 @@ fn resolve_startup_resume_selection(
             Ok(None)
         }
         None => {
+            let unfiltered = all_projects || memory.is_some_and(LocalMemory::is_isolated);
             let filtered: Vec<crate::resume::DiscoveredSession> = sessions
                 .into_iter()
                 .filter(|session| {
-                    all_projects || session_matches_project(session, current_project_key)
+                    unfiltered || session_matches_project(session, current_project_key)
                 })
                 .collect();
+            let unreadable = memory.map_or("metadata unreadable", |memory| {
+                metadata_unreadable_label(&memory.context().home)
+            });
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
-            prompt_for_session(&filtered, &mut stdin.lock(), &mut stdout.lock())
-                .map_err(|error| error.to_string())?
-                .map(Some)
-                .ok_or_else(|| RESUME_SELECTION_CANCELLED.to_owned())
+            let id = prompt_for_session(
+                &filtered,
+                unreadable,
+                &mut stdin.lock(),
+                &mut stdout.lock(),
+            )
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| RESUME_SELECTION_CANCELLED.to_owned())?;
+            if let Some(memory) = memory {
+                memory.check_session(Some(&id))?;
+            }
+            Ok(Some(id))
         }
     }
 }
@@ -950,37 +1088,24 @@ fn resolve_startup_resume_selection(
 /// **eigenen** Gedächtnis dieser UIA (Structure Plan §3: "jede UIA-Identität
 /// hat ihr eigenes Gedächtnis"). Sonst (kein aktiver Agent, Agent nicht
 /// auflösbar, oder eine andere Rolle) fällt sie auf die bisherige globale
-/// Wurzel `<home>/profiles/<active-profile>/memories/` zurück
-/// ([`active_profile_memories_root`]) — unverändertes Verhalten für
-/// Root-Orchestrator-/Worker-Einstiege.
+/// Wurzel `<home>/profiles/<active-profile>/memories/` zurück — unverändertes
+/// Verhalten für Root-Orchestrator-/Worker-Einstiege.
 ///
-/// Gibt in beiden Fällen einen `Arc<dyn harw_memory::Memory>` zurück.
-/// Schlägt die Verzeichnisauflösung oder das Öffnen fehl (Rechte, ungültiger
-/// Pfad), fällt die Funktion auf `None` zurück — die `/memory`-Op meldet dann
-/// `NotAvailable`, der restliche Chat läuft weiter.
+/// Ein isoliertes Projekt hat unabhängig davon seinen eigenen Speicher
+/// ([`open_tier_store`]); beide Wurzeln oben bleiben dann unberührt.
+///
+/// Gibt in jedem Fall einen `Arc<dyn harw_memory::Memory>` zurück. Schlägt das
+/// Öffnen fehl oder ist die Projekt-Registry beschädigt, fällt die Funktion auf
+/// `None` zurück — die `/memory`-Op meldet dann `NotAvailable`, der restliche
+/// Chat läuft weiter.
 fn build_memory(
-    home: &Path,
+    context: &ResolvedHomeContext,
     config: &ResolvedConfig,
     agents: &ConfigAgents,
 ) -> Option<Arc<dyn harw_memory::Memory>> {
-    let root = match uia_agent_memory_root(config, agents) {
-        Some(root) => root,
-        None => match active_profile_memories_root(home) {
-            Ok(root) => root,
-            Err(error) => {
-                tracing::warn!(%error, "harw-memory: konnte Profilverzeichnis nicht auflösen");
-                return None;
-            }
-        },
-    };
-
-    match harw_memory::FileMemoryStore::open(&root) {
-        Ok(store) => Some(Arc::new(store)),
-        Err(error) => {
-            tracing::warn!(path = %root.display(), %error, "harw-memory: konnte Backend nicht öffnen");
-            None
-        }
-    }
+    let ordinary_root = uia_agent_memory_root(config, agents)
+        .unwrap_or_else(|| context.profile_dir.join("memories"));
+    open_tier_store(context, &ordinary_root).map(|store| store as Arc<dyn harw_memory::Memory>)
 }
 
 /// Liefert `<agent_dir>/memory/`, wenn eine aktive UIA konfiguriert ist,
@@ -1008,36 +1133,6 @@ fn uia_agent_memory_root(config: &ResolvedConfig, agents: &ConfigAgents) -> Opti
     Some(agent_dir.join("memory"))
 }
 
-/// Öffnet die projekt- und profilweiten Fakten-Wurzeln (Memory v3,
-/// `docs/design/memory-v3-ltm.md` §2/§4: "Projekt-Treffer zuerst").
-///
-/// # Beschreibung
-/// Projekt zuerst: `<projekt>/.harw/memories` über
-/// [`harw_home::project::ProjectHome::memories_dir`] (Root wird best-effort
-/// über `ProjectHome::ensure` angelegt); danach global unter
-/// `<home>/profiles/<profil>/memories`. Jeder Fehlschlag (Projekterkennung,
-/// `ensure`, `FactStore::open`) liefert für diese Rolle `None` und wird nur
-/// mit `tracing::warn!` gemeldet — wie [`build_memory`] darf ein
-/// Gedächtnisproblem den Chatstart nie verhindern.
-///
-/// # Bindung an die Montage (Addendum B, Agent MEM-RUNTIME)
-/// Beide Stores werden über [`ChatRuntimeInputs::project_facts`]/
-/// [`ChatRuntimeInputs::global_facts`] gehalten und von `chat_builder` per
-/// [`harw_runtime::RuntimeAssemblyBuilder::fact_stores`] an die Montage
-/// gebunden — der Gedächtnis-Recall (§4) sieht sie damit für jeden Turn der
-/// Wurzelsitzung. [`harw_memory::context_provider::MemoryContextProvider`]
-/// selbst kennt weiterhin nur eine HOT/STM/WARM-Wurzel über
-/// `M: harw_memory::Memory`; `FactStore` implementiert dieses Trait nicht —
-/// der Fakten-Anteil hängt deshalb zusätzlich an [`ChatRuntimeInputs::memory`]
-/// (siehe `RuntimeAssembly::build`, Schritt 12c: ohne v2-`Memory`-Store
-/// bleibt der Recall aus, unabhängig davon, ob hier Fakten-Stores geöffnet
-/// werden konnten).
-fn open_fact_stores(home: &Path, cwd: &Path) -> (Option<Arc<FactStore>>, Option<Arc<FactStore>>) {
-    // Geteilter Helfer: dieselbe Öffnungslogik nutzt die Montage als Vorgabe
-    // für jeden anderen Einstieg (siehe `harw_runtime::memory_wiring`).
-    harw_runtime::memory_wiring::open_fact_stores(home, cwd)
-}
-
 /// Ordnet jede lokale CLI-Session stabil ihrem Transcript-Thread zu.
 ///
 /// Der Präfix trennt die lokale CLI-Provenienz von anderen Ingressen;
@@ -1045,29 +1140,6 @@ fn open_fact_stores(home: &Path, cwd: &Path) -> (Option<Arc<FactStore>>, Option<
 /// Neustart reproduzierbar.
 fn cli_thread_for_session(session_id: &SessionId) -> ThreadRef {
     ThreadRef::from_str(format!("cli-session:{}", session_id.as_str()))
-}
-
-/// Resolves the canonical memory directory owned by the active CLI profile.
-///
-/// Keeping this alongside profile-scoped transcripts prevents a profile switch
-/// from exposing one profile's durable memories to another.
-fn active_profile_memories_root(home: &Path) -> Result<PathBuf, String> {
-    let profile_name = harw_home::active_profile_name(home);
-    let profile = harw_home::profile_dir(home, &profile_name).map_err(|error| {
-        format!("could not resolve active profile storage for chat memory: {error}")
-    })?;
-    Ok(profile.join("memories"))
-}
-
-/// Resolves the parent directory for the active profile's durable jobs.
-///
-/// [`harw_session_store::JobStore`] appends its own `jobs` component, so this
-/// helper intentionally returns `<home>/profiles/<active-profile>` rather than
-/// a path ending in `jobs`.
-fn active_profile_job_store_root(home: &Path) -> Result<PathBuf, String> {
-    let profile_name = harw_home::active_profile_name(home);
-    harw_home::profile_dir(home, &profile_name)
-        .map_err(|error| format!("could not resolve active profile storage for chat jobs: {error}"))
 }
 
 // Montiert den One-shot-Lauf. `events` geht an den Builder (der Kind-Spawner
@@ -1448,6 +1520,7 @@ fn run_one_shot(
     add_dirs: &[PathBuf],
     remote_workspace: Option<&Path>,
 ) -> Result<(), String> {
+    inputs.local_memory.check_session(None)?;
     let mut builder = if remote_workspace.is_some() {
         let mut builder = Builder::new_multi_thread();
         builder.worker_threads(2);
@@ -1572,6 +1645,7 @@ fn run_one_shot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_entry::memory_fixture::{World, part_name, tree};
     use crate::test_support::{TestError, TestResult, ctx};
     use harw_core::{
         ModelError, ModelFuture, ModelProvider, ModelRequest, ModelResponse, ToolCallResult,
@@ -1779,40 +1853,224 @@ mod tests {
         assert!(ONE_SHOT_APPROVAL_DENIAL.contains("harw chat"));
     }
 
+    /// Ledger und Tier-Speicher eines gewöhnlichen Projekts liegen im aktiven
+    /// Profil, nicht im Standardprofil.
     #[test]
-    fn active_profile_memories_root_uses_the_active_profile_memories_directory() -> TestResult {
-        let home = tempfile::tempdir().map_err(ctx("create home directory"))?;
-        harw_home::ensure_home(home.path()).map_err(ctx("scaffold home"))?;
-        std::fs::write(harw_home::active_profile_path(home.path()), "analysis\n")
+    fn ordinary_stores_belong_to_the_active_profile() -> TestResult {
+        let world = World::new()?;
+        let folder = world.folder("shop")?;
+        std::fs::write(harw_home::active_profile_path(&world.home), "analysis\n")
             .map_err(ctx("select analysis profile"))?;
+        let analysis = world.home.join("profiles/analysis");
 
-        let memories_root =
-            active_profile_memories_root(home.path()).map_err(ctx("resolve memories root"))?;
-        let expected = home
-            .path()
-            .join("profiles")
-            .join("analysis")
-            .join("memories");
+        let context =
+            profile_memory_context(&world.home, &folder).map_err(TestError::Unexpected)?;
+        let ledger = job_store_root(&context).ok_or(TestError::Missing("ledger"))?;
+        assert_eq!(JobStore::new(&ledger).root(), analysis.join("jobs"));
 
-        assert_eq!(memories_root, expected);
+        let memory = build_memory(
+            &context,
+            &ResolvedConfig::default(),
+            &ConfigAgents::default(),
+        );
+        assert!(memory.is_some());
+        assert!(analysis.join("memories/warm").is_dir());
+        Ok(())
+    }
+
+    fn world_inputs(
+        world: &World,
+        folder: &Path,
+        startup: ChatStartup,
+    ) -> TestResult<ChatRuntimeInputs> {
+        let spec = runtime_spec(
+            EntryKind::Tui,
+            &world.home,
+            folder,
+            local_principal(IngressSurface::Tui),
+        );
+        let (config, agents) = load_chat_config(&spec).map_err(ctx("load world config"))?;
+        ChatRuntimeInputs::new(spec, &config, &agents, startup, false)
+            .map_err(ctx("build chat inputs"))
+    }
+
+    /// Alles im Profil außer den Projektteilen und den Sitzungen.
+    fn shared_profile(world: &World) -> TestResult<Vec<PathBuf>> {
+        let profile = world.profile_dir();
+        let mut paths = tree(&profile)?;
+        paths.retain(|path| {
+            !path.starts_with(profile.join("project-parts"))
+                && !path.starts_with(profile.join("sessions"))
+        });
+        Ok(paths)
+    }
+
+    #[test]
+    fn isolated_inputs_open_every_store_in_the_part() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        // Die Composition-Root öffnet ihre Plan-Dienste noch ohne Auflösung.
+        let elsewhere = world.folder("elsewhere")?;
+        let project =
+            harw_home::project::discover_project(&elsewhere, &[]).map_err(ctx("discover"))?;
+        let plan_config =
+            crate::plan_tool_config_from_section(&harw_config::PlanSection::default())
+                .map_err(TestError::Unexpected)?;
+        let given = crate::build_plan_services(
+            &harw_home::project::ProjectHome::at(&project),
+            &plan_config,
+            crate::DEFAULT_PLAN_SPACE,
+            crate::DEFAULT_GOAL_SPACE,
+        )
+        .map_err(TestError::Unexpected)?
+        .to_runtime()
+        .ok_or(TestError::Missing("plan services"))?;
+        let given_plan = Arc::clone(&given.plan);
+        world.sessions()?;
+        let (repository, profile) = (tree(&garden)?, shared_profile(&world)?);
+
+        let inputs = world_inputs(
+            &world,
+            &garden,
+            ChatStartup {
+                plan: Some(given),
+                ..startup(InteractionMode::Chat)
+            },
+        )?;
+
+        assert!(inputs.local_memory.is_isolated());
+        let layout = inputs.local_memory.context().memory.part_layout();
+        let layout = layout.ok_or(TestError::Missing("part layout"))?;
+        assert_eq!(inputs.job_store.root().parent(), Some(layout.root.as_path()));
+        assert!(inputs.memory.is_some() && layout.tier.join("warm").is_dir());
+        assert!(inputs.project_facts.is_some() && inputs.global_facts.is_none());
+        let plan = inputs
+            .startup
+            .plan
+            .as_ref()
+            .ok_or(TestError::Missing("plan services of the part"))?;
+        assert!(!Arc::ptr_eq(&plan.plan, &given_plan));
+        assert!(inputs.startup.goal_context.is_some());
+        let plans = inputs.local_memory.context().project_home.plans_dir();
+        assert!(plans.starts_with(&layout.root) && plans.is_dir());
+
+        assert_eq!(tree(&garden)?, repository);
+        assert_eq!(shared_profile(&world)?, profile);
         Ok(())
     }
 
     #[test]
-    fn chat_job_store_uses_the_active_profile_jobs_directory() -> TestResult {
-        let home = tempfile::tempdir().map_err(ctx("create home directory"))?;
-        harw_home::ensure_home(home.path()).map_err(ctx("scaffold home"))?;
-        std::fs::write(harw_home::active_profile_path(home.path()), "analysis\n")
-            .map_err(ctx("select analysis profile"))?;
+    fn ordinary_inputs_keep_their_paths_and_plan_services() -> TestResult {
+        let world = World::new()?;
+        let shop = world.folder("shop")?;
+        let goal_context: Arc<dyn ContextProvider> = Arc::new(TestGoalContext);
+        let given = ChatStartup {
+            goal_context: Some(Arc::clone(&goal_context)),
+            ..startup(InteractionMode::Chat)
+        };
+        let inputs = world_inputs(&world, &shop, given)?;
 
-        let store_root =
-            active_profile_job_store_root(home.path()).map_err(ctx("resolve job root"))?;
-        let store = JobStore::new(&store_root);
+        let profile = world.profile_dir();
+        assert!(!inputs.local_memory.is_isolated());
+        assert_eq!(inputs.job_store.root(), profile.join("jobs"));
+        assert!(inputs.memory.is_some());
+        assert!(profile.join("agents/memory-uia/memory/warm").is_dir());
+        assert!(inputs.project_facts.is_some() && inputs.global_facts.is_some());
+        assert!(shop.join(".harw/memories").is_dir());
+        assert!(!profile.join("project-parts").exists());
+        let kept = inputs
+            .startup
+            .goal_context
+            .as_ref()
+            .ok_or(TestError::Missing("goal context"))?;
+        assert!(Arc::ptr_eq(kept, &goal_context));
+        Ok(())
+    }
 
-        assert_eq!(
-            store.root(),
-            home.path().join("profiles").join("analysis").join("jobs")
-        );
+    #[test]
+    fn a_damaged_registry_keeps_the_chat_without_project_memory() -> TestResult {
+        let world = World::new()?;
+        let shop = world.folder("shop")?;
+        world.damage_registry()?;
+        let inputs = world_inputs(&world, &shop, startup(InteractionMode::Chat))?;
+        assert_eq!(inputs.job_store.root(), world.profile_dir().join("jobs"));
+        assert!(inputs.memory.is_none());
+        assert!(inputs.project_facts.is_none() && inputs.global_facts.is_none());
+        assert!(tree(&shop)?.is_empty());
+        Ok(())
+    }
+
+    /// Eine Sitzung läuft nur in ihrem Projekt weiter. Die Ablehnung nennt
+    /// dessen Ordner, nie den Teil, und ändert die Sitzung nicht.
+    #[test]
+    fn a_session_of_another_project_is_refused_on_every_way_in() -> TestResult {
+        use harw_tui::app::ResumeSessionSelector;
+
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let shop = world.folder("shop")?;
+        let own = world.session(&garden, "garden-1")?;
+        let ordinary = world.session(&shop, "shop-1")?;
+        let sessions = world.sessions()?;
+        let part = part_name(&world.memory(&garden)?)?;
+
+        for (folder, visible, hidden) in [(&garden, &own, &ordinary), (&shop, &ordinary, &own)] {
+            let inputs = world_inputs(&world, folder, startup(InteractionMode::Chat))?;
+            let memory = inputs.local_memory.clone();
+            let opened = || {
+                harw_session_store::meta::peek(&sessions, hidden)
+                    .map(|meta| meta.last_opened_at)
+                    .map_err(ctx("peek"))
+            };
+            let before = opened()?;
+            let key = current_project_key(folder);
+            for all in [false, true] {
+                let selector =
+                    ProfileResumeSelector::new(sessions.clone(), folder.to_path_buf(), all)
+                        .with_memory(memory.clone());
+                assert_eq!(
+                    selector
+                        .available_sessions()
+                        .map_err(TestError::Unexpected)?,
+                    vec![visible.clone()]
+                );
+                assert_eq!(
+                    selector
+                        .resolve_session(visible.as_str())
+                        .map_err(TestError::Unexpected)?,
+                    *visible
+                );
+                let start = |wanted: &str| {
+                    resolve_startup_resume_selection(
+                        &sessions,
+                        Some(Some(wanted.to_owned())),
+                        key.as_deref(),
+                        all,
+                        Some(&memory),
+                    )
+                };
+                assert_eq!(
+                    start(visible.as_str()).map_err(TestError::Unexpected)?,
+                    Some(visible.clone())
+                );
+                for error in [
+                    selector.resolve_session(hidden.as_str()).err(),
+                    start(hidden.as_str()).err(),
+                ] {
+                    let error = error.ok_or(TestError::Missing("refusal"))?;
+                    assert!(error.contains(&garden.display().to_string()), "{error}");
+                    assert!(!error.contains(&part), "{error}");
+                }
+            }
+            let factory = ChatTuiFactory::new(inputs, echo_model_source, Vec::new());
+            let error = factory
+                .assemble(Some(hidden.clone()))
+                .err()
+                .ok_or(TestError::Missing("assembly refusal"))?;
+            assert!(error.contains(&garden.display().to_string()), "{error}");
+            assert!(!error.contains(&part), "{error}");
+            assert_eq!(opened()?, before);
+        }
         Ok(())
     }
 
@@ -1846,6 +2104,7 @@ mod tests {
             Some(Some("session-42".to_owned())),
             None,
             false,
+            None,
         )
         .map_err(ctx("resolve explicit session"))?;
 
@@ -1863,6 +2122,7 @@ mod tests {
             Some(Some("missing".to_owned())),
             None,
             false,
+            None,
         );
         let Err(error) = result else {
             return Err(TestError::Unexpected(
@@ -1879,7 +2139,7 @@ mod tests {
         let sessions = tempfile::tempdir().map_err(ctx("create sessions directory"))?;
 
         assert_eq!(
-            resolve_startup_resume_selection(sessions.path(), None, None, false)
+            resolve_startup_resume_selection(sessions.path(), None, None, false, None)
                 .map_err(ctx("no resume request is valid"))?,
             None
         );
@@ -1925,6 +2185,7 @@ mod tests {
             Some(None),
             Some("current-project-key"),
             false,
+            None,
         );
         let Err(error) = result else {
             return Err(TestError::Unexpected(
@@ -2035,6 +2296,31 @@ mod tests {
         assert_eq!(meta.project_key.as_deref(), Some(expected_key.as_str()));
         assert_eq!(meta.cwd.as_deref(), Some(fixture.cwd.as_path()));
         assert!(meta.project_root.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn tag_session_project_names_the_folder_of_an_isolated_project() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let below = garden.join("beds");
+        std::fs::create_dir(&below).map_err(ctx("subfolder"))?;
+        let sessions = world.sessions()?;
+        let session_id = SessionId::from_str("garden-1");
+        let memory = world.memory(&below)?;
+        harw_runtime::bind_new_session(memory.context(), &sessions, &session_id)
+            .map_err(ctx("bind session"))?;
+
+        tag_session_project(&world.home, &below, &session_id);
+
+        let meta = harw_session_store::meta::peek(&sessions, &session_id)
+            .map_err(ctx("load meta after tagging"))?;
+        assert_eq!(meta.project_root.as_deref(), Some(garden.as_path()));
+        assert_eq!(
+            meta.project_key,
+            Some(harw_home::project::project_key(&garden))
+        );
+        assert_eq!(meta.cwd.as_deref(), Some(below.as_path()));
         Ok(())
     }
 

@@ -353,9 +353,10 @@ impl Session {
     /// Die Bilder werden geprüft, von Metadaten befreit und im Medienspeicher
     /// unter dem Home abgelegt (siehe [`crate::Image`]); das Modell erhält sie
     /// vor dem Text. Versteht das gewählte Modell keine Bilder
-    /// (`image_input = false` in seiner Modelldatei), ersetzt der Provider sie
-    /// durch einen Hinweis mit den Maßen. Der Text darf leer sein, wenn
-    /// mindestens ein Bild da ist.
+    /// (`image_input = false` in seiner Modelldatei), lehnt der Provider die
+    /// Nachricht ab, bevor etwas gesendet wird. Nur Bilder älterer Nachrichten
+    /// ersetzt er durch einen Hinweis mit den Maßen. Der Text darf leer sein,
+    /// wenn mindestens ein Bild da ist.
     ///
     /// # Fehler
     /// - [`SdkError::InvalidInput`] bei leerem Text ohne Bild, mehr als

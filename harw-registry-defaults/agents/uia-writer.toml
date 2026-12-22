@@ -93,6 +93,14 @@ forbidden = [
   "lens.ask",
 ]
 
+[selection]
+task_kinds = ["small-change"]
+keywords = [
+  "ändern", "change", "anpassen", "edit", "schreiben", "write", "korrigieren",
+  "fix", "ergänzen", "add", "datei", "file", "funktion", "function",
+]
+requires = ["fs.write"]
+
 [spawn]
 max_depth = 0
 

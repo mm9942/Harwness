@@ -60,6 +60,27 @@ mod tests {
     use std::collections::HashSet;
     use std::fs;
 
+    #[test]
+    fn every_tool_has_concise_model_help_with_the_same_contract() {
+        let provider = DepsToolProvider::new();
+        for full in provider.tools() {
+            let name = harw_tools::ToolName::new(full.name());
+            let concise = provider.model_tool_spec(&name);
+            assert!(
+                concise.is_some_and(|concise| {
+                    let harw_tools::ToolSpec::Function(original) = &full;
+                    let harw_tools::ToolSpec::Function(projected) = &concise;
+                    projected.description.len() < original.description.len()
+                        && projected.description.contains("Read-only")
+                        && harw_tools::model_schema::authored_model_spec(&full, concise.clone())
+                            .is_ok()
+                }),
+                "{}",
+                full.name()
+            );
+        }
+    }
+
     /// Alle fünf Tools werden beworben.
     #[test]
     fn test_provider_lists_all_five_tools() {

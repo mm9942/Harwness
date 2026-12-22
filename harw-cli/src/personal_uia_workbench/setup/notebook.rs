@@ -1,22 +1,41 @@
 //! Explicit remote sharing is independent of the minimal setup projection.
-//! A notebook grant cannot modify schedules, grant access, or edit a source
-//! while an active or pending job depends on its current revision.
+//! A notebook grant cannot create, resume or widen a schedule and grants no
+//! access.
+//!
+//! The first notebook version edits plain owner notes only, and never while a
+//! schedule depends on the current revision. The second one edits complete
+//! owner notes. It stops or keeps linked schedules of the same enrollment in
+//! the same encrypted commit, but only after an explicit choice, and it never
+//! touches a job, trigger or publication.
 
-use harw_knowledge::workbench::assistant::{Author, Note, NoteChange, NoteContent};
-use harw_ops::workbench::agenda::{Action, Delta, Entry, Status};
+use std::{collections::HashMap, fs::File, path::Path, sync::Arc};
+
+use harw_knowledge::workbench::assistant::{Author, ChecklistItem, Note, NoteChange, NoteContent};
+use harw_ops::workbench::agenda::{
+    Action, Binding, Delta, Entry, LinkChoice, Notification, Status,
+};
 use harw_protocol::uia::{
-    ASSISTANT_WORKBENCH_PAGE as PAGE, AssistantNoteAuthor, AssistantNoteRow,
-    AssistantScheduleKind as Kind, AssistantScheduleRow, AssistantScheduleStatus as StateLabel,
-    AssistantWorkbenchAction as Request, AssistantWorkbenchRequest,
-    AssistantWorkbenchResult as Reply,
+    ASSISTANT_DOMAIN_REVIEW_SECS, ASSISTANT_NOTE_SCHEDULES, ASSISTANT_NOTEBOOK2_PAGE,
+    ASSISTANT_WORKBENCH_PAGE as PAGE, AssistantAutomationKind, AssistantAutomationStatus,
+    AssistantChecklistItem, AssistantInstanceRef, AssistantLinkedSchedule, AssistantNoteAuthor,
+    AssistantNoteContent, AssistantNoteRow, AssistantNotebook2Action as FullAction,
+    AssistantNotebook2Change, AssistantNotebook2Edit as Edit, AssistantNotebook2Reply,
+    AssistantNotebook2Request, AssistantNotebook2Result as FullReply, AssistantNotebook2Row,
+    AssistantScheduleChoice, AssistantScheduleKind as Kind, AssistantScheduleRow,
+    AssistantScheduleStatus as StateLabel, AssistantWorkbenchAction as Request,
+    AssistantWorkbenchRequest, AssistantWorkbenchResult as Reply, DefinitionRef,
 };
 use harw_session_host::{
-    AssistantAdmission, AssistantWorkbenchProjection, AssistantWorkbenchProvider, HostError,
+    AssistantAdmission, AssistantNotebook2Provider, AssistantNotebookWitness,
+    AssistantWorkbenchProjection, AssistantWorkbenchProvider, HostError, SessionHost,
     uia_catalog::PersonalUiaRecord,
 };
-use harw_types::WorkId;
-use jiff::Timestamp;
+use harw_types::{ContentDigest, WorkId};
+use jiff::{SignedDuration, Timestamp};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
+use super::super::commands::{AppliedNote, StageError, StagedNote, stage_note};
 use super::{Fleet, Opened, Snapshot, Source, State, Witness, standing_approval};
 
 impl AssistantWorkbenchProvider for Fleet {
@@ -192,10 +211,7 @@ pub(super) fn protected(state: &State, note: &Note) -> bool {
         || note.current.content.as_ref().is_none_or(|body| {
             body.title.is_some() || !body.tags.is_empty() || !body.checklist.is_empty()
         })
-        || state.agenda.entries.iter().any(|row| {
-            row.plan.source.id == note.id
-                && (row.status.active() || row.wake().is_some() || row.reservation.is_some())
-        })
+        || state.agenda.linked(&note.id).next().is_some()
 }
 
 fn row(state: &State, note: &Note) -> Result<AssistantNoteRow, HostError> {
@@ -293,6 +309,576 @@ pub(super) fn schedule(entry: &Entry) -> Result<AssistantScheduleRow, HostError>
     })
 }
 
+type Projection = (AssistantNotebook2Reply, Box<dyn AssistantNotebookWitness>);
+
+/// The complete notebook. Its key exists only in this process, so a restart
+/// ends every open review.
+struct Notebook2 {
+    key: Zeroizing<[u8; 32]>,
+    sources: HashMap<AssistantInstanceRef, Source>,
+}
+
+impl AssistantNotebook2Provider for Notebook2 {
+    fn execute(
+        &self,
+        admission: &AssistantAdmission,
+        record: &PersonalUiaRecord,
+        request: &AssistantNotebook2Request,
+        attached: &dyn Fn() -> bool,
+    ) -> Result<Projection, HostError> {
+        let source = self
+            .sources
+            .get(admission.instance())
+            .ok_or(HostError::Revoked)?;
+        let opened = source.open(
+            record,
+            admission.member(),
+            admission.grant_revision(),
+            admission.expires_at(),
+        )?;
+        source.notebook2(
+            opened,
+            record,
+            request,
+            &self.key,
+            admission.expires_at(),
+            attached,
+        )
+    }
+}
+
+impl Source {
+    pub(crate) fn install_notebook2(
+        host: &SessionHost,
+        home: &Path,
+        remote: &Path,
+        pinned: &File,
+        profile: &str,
+        instances: impl Iterator<Item = (AssistantInstanceRef, Arc<File>)>,
+    ) -> Result<(), HostError> {
+        let mut sources = HashMap::new();
+        let identity = super::identity(pinned)?;
+        for (instance, directory) in instances {
+            let source = Source {
+                home: home.to_owned(),
+                remote: remote.to_owned(),
+                profile: profile.to_owned(),
+                identity,
+                instance: instance.clone(),
+                directory,
+            };
+            if sources.insert(instance, source).is_some() {
+                return Err(HostError::Revoked);
+            }
+        }
+        let mut key = Zeroizing::new([0_u8; 32]);
+        getrandom::fill(&mut key[..]).map_err(|_| super::super::unavailable())?;
+        host.install_persistent_uia_notebook2(Arc::new(Notebook2 { key, sources }))
+    }
+
+    fn notebook2(
+        &self,
+        opened: Opened<'_>,
+        record: &PersonalUiaRecord,
+        request: &AssistantNotebook2Request,
+        key: &[u8; 32],
+        expires_at: Timestamp,
+        attached: &dyn Fn() -> bool,
+    ) -> Result<Projection, HostError> {
+        request.validate().map_err(|_| HostError::Revoked)?;
+        let Opened {
+            mut session,
+            mut snapshot,
+            binding,
+            scope,
+        } = opened;
+        let share = session
+            .state
+            .sharing
+            .iter()
+            .find(|share| share.binding == binding)
+            .ok_or(HostError::Revoked)?;
+        let sharing_revision = share.revision;
+        let writable = share.writable;
+        let checked_at = Timestamp::now();
+        if request.instance != self.instance
+            || request.definition != record.definition
+            || request.config_revision != record.config_revision
+            || request.grant_revision != binding.grant_revision
+            || !record.is_active()
+            || checked_at >= expires_at
+            || request
+                .sharing_revision
+                .is_some_and(|revision| revision != sharing_revision)
+            || (matches!(
+                request.action,
+                FullAction::Preview { .. } | FullAction::Apply { .. }
+            ) && !writable)
+            || !attached()
+        {
+            return Err(HostError::Revoked);
+        }
+        let seal = Seal {
+            key,
+            scope,
+            binding: &binding,
+            instance: &request.instance,
+            definition: &request.definition,
+            config_revision: request.config_revision,
+            sharing_revision,
+        };
+        let (result, until) = match &request.action {
+            FullAction::List { .. } | FullAction::Get { .. } => (
+                read(&session.state, scope, &binding, writable, &request.action)?,
+                expires_at,
+            ),
+            FullAction::Preview { change } => decide(
+                &mut session.state,
+                &seal,
+                change,
+                None,
+                checked_at,
+                expires_at,
+            )?,
+            FullAction::Apply {
+                change,
+                review,
+                review_until,
+            } => decide(
+                &mut session.state,
+                &seal,
+                change,
+                Some((review.as_str(), *review_until)),
+                checked_at,
+                expires_at,
+            )?,
+        };
+        let reply = AssistantNotebook2Reply {
+            instance: self.instance.clone(),
+            definition: record.definition.clone(),
+            config_revision: record.config_revision,
+            grant_revision: binding.grant_revision,
+            sharing_revision,
+            checked_at,
+            expires_at,
+            writable,
+            result,
+        };
+        // An answer the peer would refuse must not follow a commit.
+        reply
+            .validate_for(request)
+            .map_err(|_| HostError::Revoked)?;
+        if let (FullReply::Applied { replay: false, .. }, FullAction::Apply { review_until, .. }) =
+            (&reply.result, &request.action)
+        {
+            session.save_guarded(*review_until, None, || {
+                self.current().is_ok() && snapshot.confirm(&self.directory).is_ok() && attached()
+            })?;
+            snapshot = Snapshot::capture(&self.directory)?;
+        }
+        self.current()?;
+        snapshot.confirm(&self.directory)?;
+        if !attached() || Timestamp::now() >= until {
+            return Err(HostError::Revoked);
+        }
+        Ok((
+            reply,
+            Box::new(Witness {
+                source: self.clone(),
+                snapshot,
+                until,
+            }),
+        ))
+    }
+}
+
+/// Everything a review stays bound to besides the exact change.
+struct Seal<'a> {
+    key: &'a [u8; 32],
+    scope: ContentDigest,
+    binding: &'a Binding,
+    instance: &'a AssistantInstanceRef,
+    definition: &'a DefinitionRef,
+    config_revision: std::num::NonZeroU64,
+    sharing_revision: std::num::NonZeroU64,
+}
+
+impl Seal<'_> {
+    fn review(
+        &self,
+        change: &AssistantNotebook2Change,
+        linked: &[AssistantLinkedSchedule],
+        until: Timestamp,
+    ) -> Result<String, HostError> {
+        let reviewed = Zeroizing::new(
+            serde_json::to_vec(&(
+                "harw.personal-uia.notebook2.review/v1",
+                self.scope,
+                self.binding,
+                self.instance,
+                self.definition,
+                self.config_revision,
+                self.sharing_revision,
+                change,
+                linked,
+                until,
+            ))
+            .map_err(|_| HostError::Revoked)?,
+        );
+        Ok(blake3::keyed_hash(self.key, &reviewed).to_hex().to_string())
+    }
+}
+
+/// The schedules of this enrollment that a change of the note would affect.
+struct Linked {
+    own: Vec<AssistantLinkedSchedule>,
+    /// A schedule of another enrollment or more rows than one reply can
+    /// carry. The peer only learns that it cannot edit the note.
+    locked: bool,
+}
+
+fn busy(entry: &Entry) -> bool {
+    entry.reservation.is_some()
+        || entry
+            .runs
+            .iter()
+            .any(|run| run.inbox == Notification::Pending)
+}
+
+fn linked(
+    state: &State,
+    scope: ContentDigest,
+    binding: &Binding,
+    note: &WorkId,
+) -> Result<Linked, HostError> {
+    let mut own = Vec::new();
+    let mut locked = false;
+    for entry in state.agenda.linked(note) {
+        if &entry.binding != binding {
+            locked = true;
+            continue;
+        }
+        if entry.approval != standing_approval(scope, binding, &entry.plan)? {
+            return Err(HostError::Revoked);
+        }
+        if own.len() == ASSISTANT_NOTE_SCHEDULES {
+            locked = true;
+            break;
+        }
+        own.push(AssistantLinkedSchedule {
+            id: entry.plan.id.as_str().to_owned(),
+            revision: entry.revision,
+            kind: match &entry.plan.action {
+                Action::Reminder => AssistantAutomationKind::Reminder,
+                Action::SetupHealth { .. } => AssistantAutomationKind::SetupHealth,
+                Action::Research { .. } => AssistantAutomationKind::Research,
+                Action::PersonaAnniversary { .. } => AssistantAutomationKind::PersonaAnniversary,
+            },
+            status: match entry.status {
+                Status::Scheduled => AssistantAutomationStatus::Scheduled,
+                Status::Paused => AssistantAutomationStatus::Paused,
+                Status::Cancelled => AssistantAutomationStatus::Cancelled,
+                Status::Finished => AssistantAutomationStatus::Finished,
+                Status::Expired => AssistantAutomationStatus::Expired,
+                Status::SourceChanged => AssistantAutomationStatus::SourceChanged,
+                Status::Revoked => AssistantAutomationStatus::Revoked,
+            },
+            next_due: entry.next_due,
+            busy: busy(entry),
+        });
+    }
+    Ok(Linked { own, locked })
+}
+
+fn full_row(
+    note: &Note,
+    linked: &Linked,
+    writable: bool,
+) -> Result<AssistantNotebook2Row, HostError> {
+    let current = &note.current;
+    let author = match &current.author {
+        Author::Owner => AssistantNoteAuthor::Owner,
+        Author::Assistant { .. } => AssistantNoteAuthor::Assistant,
+        Author::Setup { .. } => return Err(HostError::NotFound),
+    };
+    let body = current.content.as_ref().ok_or(HostError::NotFound)?;
+    let count = |rows: usize| u16::try_from(rows).map_err(|_| HostError::Revoked);
+    Ok(AssistantNotebook2Row {
+        id: note.id.as_str().to_owned(),
+        revision: current.revision,
+        title: body.title.clone(),
+        excerpt: body.text.chars().take(80).collect(),
+        tags: body.tags.clone(),
+        checklist_total: count(body.checklist.len())?,
+        checklist_done: count(body.checklist.iter().filter(|item| item.done).count())?,
+        author,
+        updated_at: current.at,
+        archived: current.archived,
+        pinned: current.pinned,
+        editable: writable && matches!(current.author, Author::Owner) && !linked.locked,
+        schedules: count(linked.own.len())?,
+        link_state: None,
+    })
+}
+
+fn read(
+    state: &State,
+    scope: ContentDigest,
+    binding: &Binding,
+    writable: bool,
+    action: &FullAction,
+) -> Result<FullReply, HostError> {
+    match action {
+        FullAction::List {
+            query,
+            archived,
+            offset,
+        } => {
+            let mut visible = state
+                .notes
+                .search(query, *archived)
+                .into_iter()
+                .filter(|note| !setup_note(note))
+                .skip(usize::from(*offset));
+            let rows = visible
+                .by_ref()
+                .take(ASSISTANT_NOTEBOOK2_PAGE)
+                .map(|note| full_row(note, &linked(state, scope, binding, &note.id)?, writable))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(FullReply::Notes {
+                next_offset: visible
+                    .next()
+                    .is_some()
+                    .then_some(*offset + ASSISTANT_NOTEBOOK2_PAGE as u16),
+                rows,
+            })
+        }
+        FullAction::Get { id } => {
+            let key = WorkId::try_from_str(id).map_err(|_| HostError::NotFound)?;
+            let note = state
+                .notes
+                .get(&key)
+                .filter(|note| !setup_note(note))
+                .ok_or(HostError::NotFound)?;
+            let body = note.current.content.as_ref().ok_or(HostError::NotFound)?;
+            let linked = linked(state, scope, binding, &key)?;
+            Ok(FullReply::Note {
+                note: Box::new(full_row(note, &linked, writable)?),
+                content: AssistantNoteContent {
+                    title: body.title.clone(),
+                    text: body.text.clone(),
+                    tags: body.tags.clone(),
+                    checklist: body
+                        .checklist
+                        .iter()
+                        .map(|item| AssistantChecklistItem {
+                            text: item.text.clone(),
+                            done: item.done,
+                        })
+                        .collect(),
+                },
+                schedules: linked.own,
+                links: Vec::new(),
+            })
+        }
+        FullAction::Preview { .. } | FullAction::Apply { .. } => Err(HostError::Revoked),
+    }
+}
+
+fn note_change(change: &AssistantNotebook2Change) -> NoteChange {
+    match &change.edit {
+        Edit::Save { content } => {
+            let content = NoteContent {
+                title: content.title.clone(),
+                text: content.text.clone(),
+                tags: content.tags.clone(),
+                checklist: content
+                    .checklist
+                    .iter()
+                    .map(|item| ChecklistItem {
+                        text: item.text.clone(),
+                        done: item.done,
+                    })
+                    .collect(),
+            };
+            if change.expected == 0 {
+                NoteChange::Create {
+                    author: Author::Owner,
+                    content,
+                }
+            } else {
+                NoteChange::Replace { content }
+            }
+        }
+        Edit::Check { index, done } => NoteChange::Check {
+            index: usize::from(*index),
+            done: *done,
+        },
+        Edit::Archive { archived } => NoteChange::Archive {
+            archived: *archived,
+        },
+        Edit::Pin { pinned } => NoteChange::Pin { pinned: *pinned },
+        Edit::Delete {} => NoteChange::Delete,
+    }
+}
+
+enum Staged {
+    /// The change is final without a review.
+    Answer(FullReply),
+    Ready {
+        applied: AppliedNote,
+        /// The rows before the change.
+        linked: Vec<AssistantLinkedSchedule>,
+        current: Option<u64>,
+    },
+}
+
+fn stage_full(
+    state: &mut State,
+    scope: ContentDigest,
+    binding: &Binding,
+    change: &AssistantNotebook2Change,
+    now: Timestamp,
+) -> Result<Staged, HostError> {
+    let key = WorkId::try_from_str(&change.id).map_err(|_| HostError::NotFound)?;
+    let previous = state.notes.get(&key);
+    if change.id.starts_with("setup-") || previous.is_some_and(setup_note) {
+        return Err(HostError::NotFound);
+    }
+    let current = previous.map(|note| note.current.revision);
+    let deleted = previous.is_some_and(|note| note.current.content.is_none());
+    let linked = linked(state, scope, binding, &key)?;
+    let conflict = || {
+        Staged::Answer(FullReply::Conflict {
+            id: change.id.clone(),
+            current_revision: current,
+        })
+    };
+    let protected = || {
+        Staged::Answer(FullReply::Protected {
+            id: change.id.clone(),
+        })
+    };
+    if previous.is_some_and(|note| {
+        note.current.content.is_some()
+            && note.current.revision == change.expected
+            && (linked.locked || !matches!(note.current.author, Author::Owner))
+    }) {
+        return Ok(protected());
+    }
+    let choice = change.schedules.map(|choice| match choice {
+        AssistantScheduleChoice::Cancel => LinkChoice::Cancel,
+        AssistantScheduleChoice::Detach => LinkChoice::Detach,
+    });
+    // This path cannot stop a started job, trigger or publication. Only the
+    // local operator holds those fences, so such a schedule may only be kept.
+    let staged = stage_note(
+        state,
+        &key,
+        change.expected,
+        note_change(change),
+        choice,
+        now,
+        &mut |row| {
+            if busy(row) || &row.binding != binding {
+                Err(HostError::Revoked)
+            } else {
+                Ok(())
+            }
+        },
+    );
+    Ok(match staged {
+        Ok(StagedNote::Applied(applied)) => Staged::Ready {
+            applied,
+            linked: linked.own,
+            current,
+        },
+        Ok(StagedNote::ChoiceRequired) => Staged::Answer(FullReply::ChoiceRequired {
+            id: change.id.clone(),
+            schedules: linked.own,
+        }),
+        Ok(StagedNote::Conflict) => conflict(),
+        Err(StageError::Host(_)) => protected(),
+        Err(StageError::Note(_)) if current.unwrap_or_default() != change.expected || deleted => {
+            conflict()
+        }
+        Err(StageError::Note(_)) => {
+            return Err(HostError::Denied("Notebook edit unavailable".into()));
+        }
+    })
+}
+
+/// Stage one change and either review it or accept its confirmation. The
+/// second value ends the reply. Only a fresh `Applied` may be saved, after
+/// everything else the staged state is dropped.
+fn decide(
+    state: &mut State,
+    seal: &Seal<'_>,
+    change: &AssistantNotebook2Change,
+    confirmed: Option<(&str, Timestamp)>,
+    now: Timestamp,
+    expires_at: Timestamp,
+) -> Result<(FullReply, Timestamp), HostError> {
+    let (applied, linked, current) =
+        match stage_full(state, seal.scope, seal.binding, change, now)? {
+            Staged::Answer(reply) => return Ok((reply, expires_at)),
+            Staged::Ready {
+                applied,
+                linked,
+                current,
+            } => (applied, linked, current),
+        };
+    let latest = now
+        .checked_add(SignedDuration::from_secs(ASSISTANT_DOMAIN_REVIEW_SECS))
+        .map_err(|_| HostError::Revoked)?
+        .min(expires_at);
+    let refused = match confirmed {
+        // A recorded change has nothing left to review.
+        None => applied.note.replay,
+        // A lost answer is repeated without its expired review.
+        Some(_) if applied.note.replay => false,
+        Some((review, until)) => {
+            until <= now
+                || until > latest
+                || !bool::from(
+                    review
+                        .as_bytes()
+                        .ct_eq(seal.review(change, &linked, until)?.as_bytes()),
+                )
+        }
+    };
+    if refused {
+        return Ok((
+            FullReply::Conflict {
+                id: change.id.clone(),
+                current_revision: current,
+            },
+            expires_at,
+        ));
+    }
+    if confirmed.is_none() {
+        return Ok((
+            FullReply::Review {
+                review: seal.review(change, &linked, latest)?,
+                review_until: latest,
+                schedules: linked,
+            },
+            latest,
+        ));
+    }
+    Ok((
+        FullReply::Applied {
+            id: change.id.clone(),
+            revision: applied.note.note.revision,
+            current_revision: applied.note.current_revision,
+            receipt: applied.receipt,
+            replay: applied.note.replay,
+            deleted: applied.note.deleted,
+        },
+        expires_at,
+    ))
+}
+
 #[cfg(test)]
 pub(crate) fn workbench_fixture(
     home: &std::path::Path,
@@ -302,8 +888,7 @@ pub(crate) fn workbench_fixture(
     attached: &dyn Fn() -> bool,
 ) -> Result<AssistantWorkbenchProjection, HostError> {
     use crate::personal_uia_workbench::authorized_owner;
-    use harw_protocol::uia::{AssistantInstanceRef, CoordinatorRef};
-    use std::sync::Arc;
+    use harw_protocol::uia::CoordinatorRef;
     authorized_owner(home, target, None, |owner| {
         let source = Source {
             home: home.to_owned(),
@@ -343,4 +928,425 @@ pub(crate) fn workbench_fixture(
             attached,
         )
     })
+}
+
+#[cfg(test)]
+mod full_tests {
+    use super::*;
+    use harw_knowledge::workbench::assistant::{AssistantScope, Notebook};
+    use harw_ops::workbench::agenda::{Agenda, Plan};
+    use harw_types::DeviceId;
+    use serde_json::json;
+    use std::num::NonZeroU64;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    struct Fixture {
+        state: State,
+        scope: ContentDigest,
+        binding: Binding,
+        instance: AssistantInstanceRef,
+        definition: DefinitionRef,
+        now: Timestamp,
+        expires_at: Timestamp,
+    }
+
+    fn content() -> AssistantNoteContent {
+        AssistantNoteContent {
+            title: Some("Trip".into()),
+            text: "Buy the ticket".into(),
+            tags: vec!["travel".into()],
+            checklist: vec![AssistantChecklistItem {
+                text: "passport".into(),
+                done: false,
+            }],
+        }
+    }
+
+    fn change(
+        expected: u64,
+        edit: Edit,
+        schedules: Option<AssistantScheduleChoice>,
+    ) -> AssistantNotebook2Change {
+        AssistantNotebook2Change {
+            id: "trip".into(),
+            expected,
+            edit,
+            schedules,
+        }
+    }
+
+    impl Fixture {
+        fn new() -> TestResult<Self> {
+            let scope = ContentDigest::of(b"instance");
+            let now = Timestamp::now();
+            Ok(Self {
+                state: State {
+                    notes: Notebook::new(AssistantScope::from_catalog_digest(scope)),
+                    setup_proposal: None,
+                    agenda: Agenda::default(),
+                    enrolled: Vec::new(),
+                    sharing: Vec::new(),
+                    planning: Vec::new(),
+                    scheduling: Vec::new(),
+                    diagnosis: Default::default(),
+                },
+                scope,
+                binding: Binding {
+                    device: DeviceId::try_from_str("owner")?,
+                    enrollment: 1,
+                    grant_revision: NonZeroU64::MIN,
+                    digest: ContentDigest::of(b"grant"),
+                },
+                instance: serde_json::from_value(json!({
+                    "key":{"scope":{"issuer":"issuer","issuer_key_fingerprint":vec![1_u8; 32],
+                        "tenant":"tenant","user_id":"user"},"instance_id":"assistant"},
+                    "coordinator":{"node":"issuer","key_fingerprint":vec![1_u8; 32],"epoch":1}
+                }))?,
+                definition: serde_json::from_value(
+                    json!({"id":"definition","revision":1,"digest":"ab".repeat(32)}),
+                )?,
+                now,
+                expires_at: now.checked_add(SignedDuration::from_secs(3600))?,
+            })
+        }
+
+        /// Answer on a copy and keep it only like the provider would save it.
+        fn call(&mut self, action: FullAction) -> TestResult<FullReply> {
+            let mut state: State = serde_json::from_value(serde_json::to_value(&self.state)?)?;
+            let seal = Seal {
+                key: &[7; 32],
+                scope: self.scope,
+                binding: &self.binding,
+                instance: &self.instance,
+                definition: &self.definition,
+                config_revision: NonZeroU64::MIN,
+                sharing_revision: NonZeroU64::MIN,
+            };
+            let result = match &action {
+                FullAction::Preview { change } => {
+                    decide(&mut state, &seal, change, None, self.now, self.expires_at)?.0
+                }
+                FullAction::Apply {
+                    change,
+                    review,
+                    review_until,
+                } => {
+                    let confirmed = Some((review.as_str(), *review_until));
+                    decide(
+                        &mut state,
+                        &seal,
+                        change,
+                        confirmed,
+                        self.now,
+                        self.expires_at,
+                    )?
+                    .0
+                }
+                read_only => read(&state, self.scope, &self.binding, true, read_only)?,
+            };
+            let request = AssistantNotebook2Request {
+                instance: self.instance.clone(),
+                definition: self.definition.clone(),
+                config_revision: NonZeroU64::MIN,
+                grant_revision: NonZeroU64::MIN,
+                sharing_revision: Some(NonZeroU64::MIN),
+                action,
+            };
+            let reply = AssistantNotebook2Reply {
+                instance: self.instance.clone(),
+                definition: self.definition.clone(),
+                config_revision: NonZeroU64::MIN,
+                grant_revision: NonZeroU64::MIN,
+                sharing_revision: NonZeroU64::MIN,
+                checked_at: self.now,
+                expires_at: self.expires_at,
+                writable: true,
+                result,
+            };
+            reply.validate_for(&request).map_err(|_| "wire contract")?;
+            if matches!(reply.result, FullReply::Applied { replay: false, .. }) {
+                self.state = state;
+            }
+            Ok(reply.result)
+        }
+
+        fn preview(
+            &mut self,
+            change: &AssistantNotebook2Change,
+        ) -> TestResult<(String, Timestamp)> {
+            match self.call(FullAction::Preview {
+                change: change.clone(),
+            })? {
+                FullReply::Review {
+                    review,
+                    review_until,
+                    ..
+                } => Ok((review, review_until)),
+                _ => Err("no review".into()),
+            }
+        }
+
+        fn apply(&mut self, change: &AssistantNotebook2Change) -> TestResult<FullReply> {
+            let (review, review_until) = self.preview(change)?;
+            self.call(FullAction::Apply {
+                change: change.clone(),
+                review,
+                review_until,
+            })
+        }
+
+        fn created() -> TestResult<Self> {
+            let mut fixture = Self::new()?;
+            let create = change(0, Edit::Save { content: content() }, None);
+            assert!(matches!(
+                fixture.apply(&create)?,
+                FullReply::Applied { revision: 1, .. }
+            ));
+            Ok(fixture)
+        }
+
+        fn remind(&mut self, id: &str, binding: Binding) -> TestResult {
+            let source = self
+                .state
+                .notes
+                .get(&WorkId::try_from_str("trip")?)
+                .and_then(Note::source)
+                .ok_or("source")?;
+            let plan = Plan {
+                id: WorkId::try_from_str(id)?,
+                source,
+                action: Action::Reminder,
+                due_at: self.now.checked_add(SignedDuration::from_secs(600))?,
+                timezone: "UTC".into(),
+                expires_at: self.expires_at,
+                recurrence: None,
+                quiet_hours: None,
+            };
+            let approval = standing_approval(self.scope, &binding, &plan)?;
+            self.state.agenda.register(
+                plan,
+                &self.state.notes,
+                binding,
+                approval,
+                self.now,
+                self.expires_at,
+            )?;
+            Ok(())
+        }
+
+        fn status(&self, id: &str) -> TestResult<Status> {
+            let id = WorkId::try_from_str(id)?;
+            Ok(self.state.agenda.find(&id).ok_or("schedule")?.status)
+        }
+    }
+
+    fn get() -> FullAction {
+        FullAction::Get { id: "trip".into() }
+    }
+
+    #[test]
+    fn structured_notes_round_trip_and_stay_editable_after_archiving() -> TestResult {
+        let mut fixture = Fixture::created()?;
+        let steps = [
+            Edit::Check {
+                index: 0,
+                done: true,
+            },
+            Edit::Pin { pinned: true },
+            Edit::Archive { archived: true },
+        ];
+        for (edit, expected) in steps.into_iter().zip(1..) {
+            assert!(matches!(
+                fixture.apply(&change(expected, edit, None))?,
+                FullReply::Applied { replay: false, .. }
+            ));
+        }
+        let FullReply::Note { note, content, .. } = fixture.call(get())? else {
+            return Err("no note".into());
+        };
+        assert!(note.editable && note.archived && note.pinned);
+        assert_eq!((note.checklist_done, note.checklist_total), (1, 1));
+        assert_eq!(content.title.as_deref(), Some("Trip"));
+        let list = |archived| FullAction::List {
+            query: String::new(),
+            archived,
+            offset: 0,
+        };
+        assert!(
+            matches!(fixture.call(list(false))?, FullReply::Notes { rows, .. } if rows.is_empty())
+        );
+        assert!(
+            matches!(fixture.call(list(true))?, FullReply::Notes { rows, .. } if rows.len() == 1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_linked_schedule_needs_a_choice_that_yields_one_repeatable_receipt() -> TestResult {
+        use AssistantScheduleChoice::{Cancel, Detach};
+        for (choice, other, status) in [
+            (Cancel, Detach, Status::SourceChanged),
+            (Detach, Cancel, Status::Scheduled),
+        ] {
+            let mut fixture = Fixture::created()?;
+            let binding = fixture.binding.clone();
+            fixture.remind("one", binding)?;
+            let open = change(1, Edit::Delete {}, None);
+            assert!(matches!(
+                fixture.call(FullAction::Preview { change: open })?,
+                FullReply::ChoiceRequired { schedules, .. }
+                    if schedules.len() == 1 && schedules[0].id == "one"
+            ));
+            assert_eq!(fixture.status("one")?, Status::Scheduled);
+            let chosen = change(1, Edit::Delete {}, Some(choice));
+            let (review, review_until) = fixture.preview(&chosen)?;
+            // A preview never changes the notebook.
+            assert!(matches!(fixture.call(get())?, FullReply::Note { .. }));
+            let apply = |change: AssistantNotebook2Change| FullAction::Apply {
+                change,
+                review: review.clone(),
+                review_until,
+            };
+            let FullReply::Applied {
+                receipt,
+                replay: false,
+                deleted: true,
+                ..
+            } = fixture.call(apply(chosen.clone()))?
+            else {
+                return Err("not applied".into());
+            };
+            assert_eq!(fixture.status("one")?, status);
+            assert!(matches!(
+                fixture.call(apply(chosen))?,
+                FullReply::Applied { receipt: stored, replay: true, .. } if stored == receipt
+            ));
+            assert!(matches!(
+                fixture.call(apply(change(1, Edit::Delete {}, Some(other))))?,
+                FullReply::Conflict {
+                    current_revision: Some(2),
+                    ..
+                }
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_review_covers_the_exact_change_schedules_and_time() -> TestResult {
+        let mut fixture = Fixture::created()?;
+        let pin = change(1, Edit::Pin { pinned: true }, None);
+        let (review, review_until) = fixture.preview(&pin)?;
+        let archive = change(1, Edit::Archive { archived: true }, None);
+        let conflict = |reply: FullReply| matches!(reply, FullReply::Conflict { .. });
+        assert!(conflict(fixture.call(FullAction::Apply {
+            change: archive,
+            review: review.clone(),
+            review_until,
+        })?));
+        // The chosen window is part of the review.
+        assert!(conflict(fixture.call(FullAction::Apply {
+            change: pin.clone(),
+            review: review.clone(),
+            review_until: review_until.checked_sub(SignedDuration::from_secs(1))?,
+        })?));
+        let kept = change(
+            1,
+            Edit::Pin { pinned: true },
+            Some(AssistantScheduleChoice::Detach),
+        );
+        let (review, review_until) = fixture.preview(&kept)?;
+        let binding = fixture.binding.clone();
+        fixture.remind("later", binding)?;
+        assert!(conflict(fixture.call(FullAction::Apply {
+            change: kept,
+            review,
+            review_until,
+        })?));
+        assert_eq!(fixture.status("later")?, Status::Scheduled);
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_schedules_lock_the_note_without_being_disclosed() -> TestResult {
+        let mut fixture = Fixture::created()?;
+        let foreign = Binding {
+            enrollment: 2,
+            ..fixture.binding.clone()
+        };
+        fixture.remind("private", foreign)?;
+        assert!(matches!(
+            fixture.call(get())?,
+            FullReply::Note { note, schedules, .. }
+                if !note.editable && note.schedules == 0 && schedules.is_empty()
+        ));
+        for choice in [
+            None,
+            Some(AssistantScheduleChoice::Cancel),
+            Some(AssistantScheduleChoice::Detach),
+        ] {
+            assert!(matches!(
+                fixture.call(FullAction::Preview {
+                    change: change(1, Edit::Pin { pinned: true }, choice)
+                })?,
+                FullReply::Protected { .. }
+            ));
+        }
+        assert_eq!(fixture.status("private")?, Status::Scheduled);
+        Ok(())
+    }
+
+    #[test]
+    fn a_started_schedule_can_only_be_kept_from_here() -> TestResult {
+        let mut fixture = Fixture::created()?;
+        let binding = fixture.binding.clone();
+        fixture.remind("one", binding.clone())?;
+        let id = WorkId::try_from_str("one")?;
+        let due = fixture.now.checked_add(SignedDuration::from_secs(600))?;
+        fixture
+            .state
+            .agenda
+            .reserve(&id, &binding, &fixture.state.notes, due)?
+            .ok_or("reservation")?;
+        let edit = || Edit::Pin { pinned: true };
+        assert!(matches!(
+            fixture.call(FullAction::Preview {
+                change: change(1, edit(), Some(AssistantScheduleChoice::Cancel))
+            })?,
+            FullReply::Protected { .. }
+        ));
+        assert!(matches!(
+            fixture.apply(&change(1, edit(), Some(AssistantScheduleChoice::Detach)))?,
+            FullReply::Applied { .. }
+        ));
+        let row = fixture.state.agenda.find(&id).ok_or("schedule")?;
+        assert!(row.reservation.is_some() && row.detached.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn setup_notes_do_not_exist_here() -> TestResult {
+        let mut fixture = Fixture::new()?;
+        let receipt = ContentDigest::of(b"bootstrap");
+        let id = format!("setup-{receipt}");
+        fixture.state.notes.apply(
+            &WorkId::try_from_str(&id)?,
+            0,
+            NoteChange::Create {
+                author: Author::Setup { receipt },
+                content: super::super::setup_content(receipt),
+            },
+            fixture.now,
+        )?;
+        assert!(fixture.call(FullAction::Get { id: id.clone() }).is_err());
+        let mut edit = change(1, Edit::Pin { pinned: true }, None);
+        edit.id = id;
+        assert!(
+            fixture
+                .call(FullAction::Preview { change: edit })
+                .is_err()
+        );
+        Ok(())
+    }
 }

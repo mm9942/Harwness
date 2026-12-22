@@ -15,8 +15,16 @@ impl AssistantPresentationClient {
     /// value together with the reviewed record revision on an edit. Losing
     /// the reply does not authorize an automatic retry or a different fact name.
     ///
+    /// `Shared` actions manage memory that several assistants use. They need
+    /// the `assistant.memory.spaces.v2` extension in addition. Start with
+    /// `Spaces` to get the sharing revision, and send `Preview` before `Grant`,
+    /// which must present its proof. Only the exact same request can reconcile
+    /// a lost reply. It returns the receipt and never repeats the effect.
+    ///
     /// # Errors
     /// Refuses older peers, stale epochs, changed grants and foreign selections.
+    /// Without the server's acknowledgement of the extension, `Shared` is
+    /// refused locally and never sent.
     pub async fn memory(
         &self,
         selection: &PersonalUiaSelection,
@@ -26,11 +34,17 @@ impl AssistantPresentationClient {
     ) -> crate::Result<AssistantMemoryReply> {
         self.memory_if_current(selection, grant_revision, sharing_revision, action, || true)
             .await
+            .map(|(reply, _)| reply)
     }
 
     /// Recheck the caller's review deadline, session and selection after
     /// negotiation, immediately before dispatching the hosted memory request.
     /// The coordinator still enforces the current independent sharing grant.
+    /// `Shared` actions follow the rules of [`Self::memory`].
+    ///
+    /// The returned flag says whether exactly this connection acknowledged
+    /// `assistant.memory.spaces.v2`. It is no right of this device and says
+    /// nothing about a later visit.
     ///
     /// # Errors
     /// A rejected local preflight closes this visit without sending the
@@ -42,7 +56,7 @@ impl AssistantPresentationClient {
         sharing_revision: Option<NonZeroU64>,
         action: AssistantMemoryAction,
         current: impl FnOnce() -> bool,
-    ) -> crate::Result<AssistantMemoryReply> {
+    ) -> crate::Result<(AssistantMemoryReply, bool)> {
         let view = selection
             .presentation()
             .ok_or_else(|| SdkError::invalid("assistant", "no selected Assistant"))?;
@@ -85,9 +99,12 @@ impl AssistantPresentationClient {
                 "hosted memory review expired",
             ));
         }
-        channel
+        // The single request consumes the connection and its acknowledgement.
+        let shared = channel.shared_spaces();
+        let reply = channel
             .memory(request, &cancellation)
             .await
-            .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+            .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))?;
+        Ok((reply, shared))
     }
 }

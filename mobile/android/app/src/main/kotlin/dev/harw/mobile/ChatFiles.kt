@@ -59,6 +59,9 @@ internal fun List<DraftChatFile>.readyFor(generation: Long?): Boolean = all {
     it.generation == generation && it.phase == ChatFilePhase.Ready && it.localCopy != null
 }
 
+internal class ChatFileNoData : IllegalStateException()
+internal class ChatFileTooLarge : IllegalArgumentException()
+
 internal fun copyChatFile(
     input: InputStream, output: OutputStream, limit: Long, checkActive: () -> Unit,
 ): Long {
@@ -68,16 +71,16 @@ internal fun copyChatFile(
         checkActive()
         val count = input.read(buffer)
         if (count < 0) return total
-        check(count > 0) { "Der Dokumentanbieter hat keine Daten geliefert." }
+        if (count == 0) throw ChatFileNoData()
         total += count
-        require(total <= limit) { "Die Datei überschreitet die Größenbegrenzung." }
+        if (total > limit) throw ChatFileTooLarge()
         output.write(buffer, 0, count)
     }
 }
 
-internal fun safeChatFileName(name: String?): String =
+internal fun safeChatFileName(name: String?, fallback: String = "Datei"): String =
     name.orEmpty().substringAfterLast('/').substringAfterLast('\\')
-        .filterNot { it.isISOControl() }.trim().takeUnless { it.isEmpty() || it == "." || it == ".." } ?: "Datei"
+        .filterNot { it.isISOControl() }.trim().takeUnless { it.isEmpty() || it == "." || it == ".." } ?: fallback
 
 /** Cleanup is independent of completed transfers and may be retried before allocating new private files. */
 internal class TransferFileCleanup(
@@ -125,8 +128,10 @@ internal object ChatFileCache {
             it.listFiles()?.forEach(cleanup::discard)
             directory = it
         }
-        check(cleanup.retry()) { "Der private Dateispeicher konnte nicht bereinigt werden." }
-        check(dir.isDirectory || dir.mkdirs()) { "Der private Dateispeicher ist nicht verfügbar." }
+        check(cleanup.retry()) { context.harwDisplayContext().getString(R.string.small_screen_file_cleanup_failed) }
+        check(dir.isDirectory || dir.mkdirs()) {
+            context.harwDisplayContext().getString(R.string.small_screen_file_storage_unavailable)
+        }
         return File.createTempFile("chat-", ".part", dir)
     }
 }
@@ -141,8 +146,9 @@ internal class ChatFileDrafts(private val scope: CoroutineScope) {
 
     fun add(context: Context, slot: ChatFileSlot, generation: Long, uris: List<Uri>) {
         require(uris.size <= MaxChatFiles - get(slot).size)
+        val fallback = context.harwDisplayContext().getString(R.string.small_screen_file_fallback_name)
         val files = uris.map { uri ->
-            DraftChatFile(UUID.randomUUID().toString(), uri.toString(), "Datei", "application/octet-stream", null, generation)
+            DraftChatFile(UUID.randomUUID().toString(), uri.toString(), fallback, "application/octet-stream", null, generation)
         }
         rows[slot] = get(slot) + files
         files.forEach { read(context.applicationContext, slot, it) }
@@ -156,6 +162,7 @@ internal class ChatFileDrafts(private val scope: CoroutineScope) {
     private fun read(context: Context, slot: ChatFileSlot, file: DraftChatFile) {
         val job = scope.launch {
             var temp: File? = null
+            val localized = context.harwDisplayContext()
             try {
                 val resolver = context.contentResolver
                 val uri = Uri.parse(file.source)
@@ -177,24 +184,26 @@ internal class ChatFileDrafts(private val scope: CoroutineScope) {
                     } catch (_: UnsupportedOperationException) {
                         null
                     }
-                    Triple(safeChatFileName(details?.first), details?.second,
+                    Triple(safeChatFileName(details?.first, localized.getString(R.string.small_screen_file_fallback_name)), details?.second,
                         resolver.getType(uri)?.substringBefore(';')?.trim()?.takeIf { type ->
                             type.length in 1..255 && type.all { it.code in 33..126 }
                         } ?: "application/octet-stream")
                 }
                 update(slot, file.id) { it.copy(name = name, size = declaredSize, mime = mime) }
-                require(name.encodeToByteArray().size <= 255) { "Bitte den Dateinamen auf höchstens 255 UTF-8-Bytes kürzen." }
-                require(declaredSize == null || declaredSize <= MaxChatFileBytes) { "Maximal 256 MiB pro Datei." }
+                require(name.encodeToByteArray().size <= 255) { localized.getString(R.string.small_screen_file_name_too_long, 255) }
+                require(declaredSize == null || declaredSize <= MaxChatFileBytes) {
+                    localized.getString(R.string.small_screen_file_max_size, MaxChatFileBytes / (1024 * 1024))
+                }
                 val size = withContext(reader) {
                     val dest = ChatFileCache.temporary(context)
                     temp = dest
                     val task = currentCoroutineContext()
-                    val input = resolver.openInputStream(uri) ?: error("Datei nicht lesbar.")
+                    val input = resolver.openInputStream(uri) ?: error(localized.getString(R.string.small_screen_file_unreadable))
                     input.use { source -> dest.outputStream().use { out ->
                         copyChatFile(source, out, MaxChatFileBytes) { task.ensureActive() }
                     } }
                 }
-                require(declaredSize == null || declaredSize == size) { "Die Dateigröße hat sich geändert." }
+                require(declaredSize == null || declaredSize == size) { localized.getString(R.string.small_screen_file_size_changed) }
                 if (get(slot).any { it.id == file.id }) {
                     update(slot, file.id) { it.copy(size = size, localCopy = temp, phase = ChatFilePhase.Ready) }
                     temp = null
@@ -202,7 +211,12 @@ internal class ChatFileDrafts(private val scope: CoroutineScope) {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                update(slot, file.id) { it.copy(phase = ChatFilePhase.Failed, error = error.localizedMessage) }
+                val message = when (error) {
+                    is ChatFileTooLarge -> localized.getString(R.string.small_screen_file_over_limit)
+                    is ChatFileNoData -> localized.getString(R.string.small_screen_file_no_data)
+                    else -> error.localizedMessage
+                }
+                update(slot, file.id) { it.copy(phase = ChatFilePhase.Failed, error = message) }
             } finally {
                 temp?.let(ChatFileCache::discard)
                 reads.remove(file.id)

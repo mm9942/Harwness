@@ -95,6 +95,8 @@ pub enum AgentRoleId {
     RootOrchestrator,
     ChildOrchestrator,
     Worker,
+    UiaWorker,
+    AgentSteward,
 }
 ```
 
@@ -102,13 +104,20 @@ The role hierarchy is not user-extensible through TOML.
 
 The runtime enforces:
 
-| Caller | Root | Child | Worker | AgentTool |
-|---|---:|---:|---:|---:|
-| UserInterfaceAgent | yes | no | no | policy |
-| RootOrchestrator | no | yes | yes | yes |
-| ChildOrchestrator | no | yes, within depth | yes | yes |
-| Worker | no | no | no | yes |
-| AgentTool | no | no | no | nested tools by policy |
+| Caller | Root | Child | Worker | UiaWorker | AgentSteward | AgentTool |
+|---|---:|---:|---:|---:|---:|---:|
+| UserInterfaceAgent | yes | with a grant | no | yes | yes | policy |
+| RootOrchestrator | no | with a grant | yes | no | yes | yes |
+| ChildOrchestrator | no | with a grant, within depth | yes | no | no | yes |
+| Worker | no | no | no | no | no | yes |
+| UiaWorker | no | no | no | no | no | policy |
+| AgentSteward | no | no | no | no | no | policy |
+| AgentTool | no | no | no | no | no | nested tools by policy |
+
+"With a grant" means that the caller's own definition names the child
+orchestrator in `[spawn] child_orchestrators`, or lists `"*"` there where its
+role allows that (§8.4). The table is an upper bound: which workers a caller
+may start also depends on its `[delegation] targets` (§8.4).
 
 No user definition, family, clan, mixin, plugin metadata, or organization template may override this table.
 
@@ -236,6 +245,9 @@ version = "1.0.0"
 roles = ["worker"]
 ```
 
+`[selection]` and `[delegation] pass_on_tools` are not inherited through
+`extends` and cannot come from a mixin (§8.4).
+
 ---
 
 ## 7. Explicit Merge Semantics
@@ -300,6 +312,28 @@ A path that does not name an inherited field, an operator applied to a
 value of the wrong type, and a non-reducing operator on an
 authority-bearing set are all errors with a `HARW-PATCH-*` or `HARW-AUTH-*`
 diagnostic (§20). Earlier versions ignored nested patch paths silently.
+
+`[patch.persona.<section>.<field>]` changes one inherited Persona field. Lists
+accept `set` (or `replace`), `prepend`, `append`, `remove` and `intersect`;
+other fields accept only `set` (or `replace`). Using `set` and `replace`
+together is an error. `unset = true` stands alone and drops an inherited
+descriptive value; it does not apply to learning or evolution settings.
+Learning and evolution settings can be patched, but only a definition in the
+user-global layer can widen them. Every other layer can only narrow them, and a
+wider request is an error. Narrowing evolution also lowers inherited reflection
+bindings. Errors are reported as `HARW-SCHEMA-008`.
+
+`[persona.reflection.<field-id>]` limits how one field may learn. It requires
+`sources`, `purpose` and `mode`. `seed`, `bounds.max_chars` and
+`bounds.max_entries` are optional. A binding only narrows the learning and
+evolution settings and cannot be patched. An invalid binding is reported as
+`HARW-PARSE-002`. `harw uia persona ... show` lists each binding and why an
+unsupported one is disabled.
+
+Four values are never merged element by element: `[selection]`,
+`[delegation] targets`, `[delegation] pass_on_tools` and
+`[spawn] child_orchestrators`. A definition that states one of them replaces
+the inherited value as a whole (§8.4).
 
 ---
 
@@ -498,6 +532,95 @@ its range `HARW-DRIVER-002`, a missing or malformed role reference
 Without the table, `work_driver` does not appear in the IR JSON at all, so
 the canonical form and the v7 snapshot hash (§18) of every existing
 definition are unchanged.
+
+### 8.4 Selection, pass-on tools and child-orchestrator grants
+
+These keys state what an agent is for, whom it may start and which tools it
+may hand to its children.
+
+```toml
+[selection]
+task_kinds = ["coding", "refactoring"]
+keywords = ["rust", "cargo", "compile"]
+requires = ["fs.read"]
+
+[delegation]
+targets = ["explorer", "executor"]
+pass_on_tools = ["shell.exec"]
+
+[spawn]
+child_orchestrators = ["research-orchestrator"]
+```
+
+**`[selection]`** is the data the runtime chooses an agent by. It grants
+nothing. An agent without the table is found by its name only.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `task_kinds` | array of strings | at most 4 lowercase labels without whitespace; may be empty |
+| `keywords` | array of strings | at most 24 words that suggest this agent |
+| `generic` | boolean | marks the general agent of its role group. Only one definition of the owner can replace the built-in one; the claim of a bundled or project definition is ignored with a warning |
+| `requires` | array of strings | tools the agent cannot work without: a subset of its resolved `tools.admitted`. If its parent cannot pass one of them on, the agent does not start |
+
+The table of the same name in a context policy (§12) is a different one: it
+orders context fragments and has nothing to do with choosing an agent.
+
+**`[delegation] targets`** declares the workers an orchestrator may start.
+Every start path checks it: the handoff tools, `agents.delegate`, waves and
+starts by the runtime itself. A role other than `user-interface` that does not
+state the key may start no worker, and `[]` also means none. A list without any
+custom agent still lets custom workers through; a list that names one admits
+only the workers it names.
+
+**`[delegation] pass_on_tools`** names tools the agent may hand to its
+children. The agent itself can never call them because of this list. A tool may
+therefore be in both `[tools] forbidden` and `pass_on_tools`: `forbidden`
+covers the agent's own calls. The runtime cuts the list with what the agent's
+own parent may pass on. A user interface passes on only the tools it holds
+itself.
+
+**`[spawn] child_orchestrators`** names the child orchestrators the agent may
+start:
+
+| Value | Meaning |
+|---|---|
+| exact names | only these |
+| `["*"]` | every child orchestrator of the roster; only for the roles `root-orchestrator` and `user-interface` |
+| `[]` | none |
+| key missing | `user-interface`: the same as `["*"]`; every other role: none |
+
+A child's grants are always cut with those of its parent, so `*` below a
+narrower parent opens nothing.
+
+**Denying a target.** `forbidden = ["transfer_to_<name>"]` under `[tools]` in
+the definition of the user interface denies that target for the whole tree, not
+only for the user interface. In any other definition the entry only hides the
+target from the model of that agent. The runtime can still start a declared
+target, as the matrix game master does with its seats.
+
+**Inheritance.** `[selection]` and `pass_on_tools` never come from an
+`extends` base; every definition states them itself. An own `targets` or
+`child_orchestrators` replaces the inherited list, also when it is `[]`. A
+higher layer of the same definition (§4) replaces each of the four values it
+states and leaves the others alone. A mixin or a patch may set neither
+`[selection]` nor `pass_on_tools`.
+
+Diagnostics (§20):
+
+| Code | Cause |
+|---|---|
+| `HARW-SCHEMA-009` | a task kind is not a lowercase label without whitespace |
+| `HARW-SCHEMA-010` | more than 4 task kinds or 24 keywords |
+| `HARW-RESOLVE-008` | a mixin or a patch sets `[selection]` or `pass_on_tools` |
+| `HARW-TOOL-004` | `requires` names a tool the definition does not admit |
+| `HARW-ROLE-002` | the role may not list child orchestrators at all |
+| `HARW-ROLE-003` | `*` in a role other than `root-orchestrator` and `user-interface` |
+
+Fields that are not set do not appear in the IR JSON, so the v7 snapshot hash
+(§18) of definitions without them is unchanged. An artifact that carries
+`[selection]`, `pass_on_tools` or an explicit `child_orchestrators` of a user
+interface needs a runner that announces the capability
+`agent-ir-selection-v1`.
 
 ---
 
@@ -1151,6 +1274,14 @@ Every stage reports diagnostics with stable codes (§20) and stops at the
 first stage that produced an error. Both backends embed the same artifact
 ([`agent-artifact-v1.md`](agent-artifact-v1.md)), so the artifact hash
 does not depend on the backend.
+
+Child depth in `ChildClosure` mirrors the runtime, which caps a child at the
+smaller of the inherited remaining depth and its own `max_depth`: a child
+stating a larger `max_depth` is no conflict. `HARW-BUILD-013` reports depth
+only when the embedded family below a child is deeper than the parent's
+`max_depth` (under `max_depth = 0` that is any child). Among generic writing
+workers, only the definition `harwness.agent.test-engineer@1` may hold
+`cargo.test_one`, and it may not pass it on.
 
 The Rust types below are the original design sketch. The implemented IR
 is `AgentIr` ([`agent-ir-v1.md`](agent-ir-v1.md) §6); the typed

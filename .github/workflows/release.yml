@@ -148,6 +148,67 @@ jobs:
             dist/harw-*.tar.gz.sha256
           if-no-files-found: error
 
+  # The ordinary harw with the Internal Onion probe and the sealed ChildInfo
+  # broker. A separate workflow artifact: its name must not match harw-*,
+  # which the bundle job collects.
+  agent-channels:
+    name: Build and smoke agent channels (${{ matrix.target }})
+    needs: preflight
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap libdbus-1-dev pkg-config
+      - name: Install pinned Rust
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+          rustc --version
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          key: release-agent-channels-${{ matrix.target }}
+      - name: Build and package Linux agent channels
+        env:
+          TARGET: ${{ matrix.target }}
+        run: make release RELEASE_TAG="$TAG" RELEASE_TARGET="$TARGET" RELEASE_FEATURES=linux-agent-channels
+      - name: Record artifact checksum
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cd dist && sha256sum "harw-linux-agent-channels-$TAG-$TARGET.tar.gz" > "harw-linux-agent-channels-$TAG-$TARGET.tar.gz.sha256"
+      - name: Execute packaged binaries on native architecture
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="harw-linux-agent-channels-$TAG-$TARGET"
+          work="$(mktemp -d)"
+          tar -xzf "dist/$name.tar.gz" -C "$work"
+          test "$(cat "$work/$name/release-layout")" = '1 linux-agent-channels'
+          bash scripts/smoke-linux-product.sh "$work/$name"
+          "$work/$name/harw" admin child-info-journal --help >/dev/null
+      - name: Upload smoke-tested agent channels artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: agent-channels-${{ matrix.target }}
+          path: |
+            dist/harw-linux-agent-channels-*.tar.gz
+            dist/harw-linux-agent-channels-*.tar.gz.sha256
+          if-no-files-found: error
+
   bundle:
     name: Finalize and verify release bundle
     needs: [preflight, build]

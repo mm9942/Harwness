@@ -2,7 +2,7 @@
 //! original fictional calendar, never an inferred birthday or creation time.
 
 use harw_agent_dsl::persona::{PersonaAge, PersonaDate};
-use harw_ops::workbench::agenda::{Action, Plan};
+use harw_ops::workbench::agenda::{Action, Plan, QuietHours};
 use harw_session_host::HostError;
 use jiff::Timestamp;
 
@@ -43,6 +43,18 @@ fn anniversary(
     Some(date)
 }
 
+/// Two local times. The engine checks full minutes and a non-empty window.
+pub(super) fn quiet_hours(from: &str, until: &str) -> Result<QuietHours, HostError> {
+    Ok(QuietHours {
+        from: from
+            .parse()
+            .map_err(|_| denied("Ruhebeginn als HH:MM angeben."))?,
+        until: until
+            .parse()
+            .map_err(|_| denied("Ruheende als HH:MM angeben."))?,
+    })
+}
+
 pub(super) fn approval(
     owner: &Owner<'_>,
     timezone: &str,
@@ -56,6 +68,7 @@ pub(super) fn approval(
     let date = anniversary(&age, timezone, due, expiry).ok_or_else(|| {
         denied("Zeitzone und beide Zeitpunkte müssen zum selben Persona-Jahrestag gehören.")
     })?;
+    let quiet = quiet_hours(quiet_from, quiet_until)?;
     let action = Action::PersonaAnniversary {
         calendar_year: date.date().year(),
         anchor: digest(&(
@@ -64,12 +77,8 @@ pub(super) fn approval(
             &age,
         ))?,
         persona_revision: snapshot.revision,
-        quiet_from: quiet_from
-            .parse()
-            .map_err(|_| denied("Ruhebeginn als HH:MM angeben."))?,
-        quiet_until: quiet_until
-            .parse()
-            .map_err(|_| denied("Ruheende als HH:MM angeben."))?,
+        quiet_from: quiet.from,
+        quiet_until: quiet.until,
     };
     Ok((snapshot, action))
 }

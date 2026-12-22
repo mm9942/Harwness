@@ -729,6 +729,18 @@ impl ModelResponse {
     }
 }
 
+/// Grenzen des Modells, das ein Provider für eine Session tatsächlich
+/// anspricht (siehe [`ModelProvider::active_model_limits`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveModelLimits {
+    /// Kontextfenster in Tokens. `0` gilt als „unbekannt" und wird ignoriert.
+    pub window_tokens: u64,
+    /// Größte Ausgabe des Modells in Tokens; `None`, wenn unbekannt.
+    pub max_output_tokens: Option<u64>,
+    /// `true`, wenn das Modell mit Reasoning/Thinking läuft.
+    pub thinking: bool,
+}
+
 /// Provider-neutrale Modell-Abstraktion.
 ///
 /// Implementierungen leben **außerhalb** des Core (Anthropic-Client etc.).
@@ -778,6 +790,23 @@ pub trait ModelProvider: Send + Sync {
     /// # Returns
     /// Die empfohlene Wartezeit oder `None`, wenn nicht gewartet werden muss.
     fn pacing_wait(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Grenzen des Modells, das dieser Provider für `session` gerade
+    /// anspricht.
+    ///
+    /// # Description
+    /// Der Turn-Loop fragt vor jeder Modellrunde und vor jeder Verdichtung.
+    /// Die Abfrage muss billig sein und darf nie warten (kein Netz, kein
+    /// Laden eines Modells, keine blockierende Sperre). Wrapper-Provider
+    /// sollen den Wert ihres inneren Providers weiterreichen.
+    ///
+    /// # Returns
+    /// Die bekannten Grenzen; `None` heißt unbekannt (nicht null) und lässt
+    /// die Fensterwerte der Session unverändert.
+    fn active_model_limits(&self, session: &harw_types::SessionId) -> Option<ActiveModelLimits> {
+        let _ = session;
         None
     }
 }
@@ -1701,6 +1730,19 @@ pub fn current_session_id() -> Option<harw_types::SessionId> {
 }
 
 tokio::task_local! {
+    /// Gesetzt, solange eine Verdichtung ihre Zusammenfassung anfordert.
+    static COMPACTION_CALL: ();
+}
+
+/// `true` genau dann, wenn der laufende Modellaufruf die Zusammenfassung
+/// einer Verdichtung anfordert. So kann ein Modell-Wrapper z. B. die Persona
+/// weglassen, die nur in normale Antworten gehört.
+#[must_use]
+pub fn is_compaction_call() -> bool {
+    COMPACTION_CALL.try_with(|()| ()).is_ok()
+}
+
+tokio::task_local! {
     static MODEL_CONTEXT_ATTEMPT: Option<std::sync::Arc<crate::turn_loop::retrieval::ContextAttempt>>;
 }
 
@@ -1762,4 +1804,48 @@ pub(crate) async fn with_current_session<F: std::future::Future>(
     CURRENT_SESSION
         .scope(session, retry_progress::scope(retry_progress, future))
         .await
+}
+
+/// Führt `future` als Zusammenfassungs-Aufruf der Verdichtung von `session`
+/// aus: [`current_session_id`] liefert die Session, [`is_compaction_call`]
+/// ist `true`. `respond` muss innerhalb von `future` aufgerufen werden, weil
+/// ein Wrapper beides schon vor seinem ersten `await` lesen darf.
+pub(crate) async fn with_compaction_call<F: std::future::Future>(
+    session: harw_types::SessionId,
+    future: F,
+) -> F::Output {
+    with_current_session(session, None, COMPACTION_CALL.scope((), future)).await
+}
+
+#[cfg(test)]
+mod compaction_call_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_marker_and_the_session_are_set_only_inside_a_compaction_call() {
+        let session = harw_types::SessionId::new();
+        assert!(!is_compaction_call());
+        assert_eq!(current_session_id(), None);
+
+        let inside = with_compaction_call(session.clone(), async {
+            (is_compaction_call(), current_session_id())
+        })
+        .await;
+        assert_eq!(inside, (true, Some(session.clone())));
+
+        let normal = with_current_session(session.clone(), None, async {
+            (is_compaction_call(), current_session_id())
+        })
+        .await;
+        assert_eq!(normal, (false, Some(session)));
+        assert!(!is_compaction_call());
+    }
+
+    #[test]
+    fn a_provider_without_limits_reports_unknown() {
+        assert_eq!(
+            EchoModelProvider::default().active_model_limits(&harw_types::SessionId::new()),
+            None
+        );
+    }
 }

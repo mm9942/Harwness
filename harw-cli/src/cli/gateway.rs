@@ -23,7 +23,8 @@ pub struct TelemetryArgs {
     #[arg(long, value_name = "PORT")]
     pub metrics_prometheus_port: Option<u16>,
     /// Exportiert nicht-geschützte Metriken als OTLP/JSON-Stapel per HTTP an
-    /// diesen Collector, z. B. `http://127.0.0.1:4318/v1/metrics`. Ohne
+    /// diesen Collector, z. B. `http://127.0.0.1:4318/v1/metrics`. Nur
+    /// `http://` zu `localhost` oder einer Loopback-IP-Adresse ist erlaubt. Ohne
     /// dieses Flag wird kein Stapel gesendet. `security.*`/`warden.*`
     /// erreichen dieses Ziel nie, unabhängig von diesem Flag (siehe
     /// `crate::observe`-Moduldoku).

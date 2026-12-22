@@ -70,7 +70,9 @@ impl DodSystemSource {
     }
 
     /// Check the source identity and read a bounded export tail. A verified absent
-    /// export is returned as `None`. A foreign record invalidates the batch.
+    /// export is returned as `None`. A damaged line is reported in the capture
+    /// and costs only itself. A readable record of a foreign host still refuses
+    /// the whole batch: the export then does not belong to this source.
     pub fn tail(&self, now: OffsetDateTime) -> io::Result<Option<VerifiedExportTail>> {
         match self.export.read_checked(MAX_TAIL_BYTES, now) {
             Ok(tail)

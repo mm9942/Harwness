@@ -34,6 +34,10 @@ pub(crate) const REQUEST_LIMIT: usize = 256;
 pub const MANAGED_OWNER_PLACEMENT_PATH: &str = "/v1/hub/managed-owner-placement";
 #[cfg(feature = "hub-owner-onion")]
 pub(crate) const MANAGED_LOOKUP_LIMIT: usize = 4096;
+#[cfg(feature = "hub-owner-onion")]
+pub const GENESIS_OWNER_PLACEMENT_PATH: &str = "/v1/hub/genesis-owner-placement";
+#[cfg(feature = "hub-owner-onion")]
+pub(crate) const GENESIS_LOOKUP_LIMIT: usize = 4096;
 pub(crate) const RESPONSE_LIMIT: usize = 2 * 1024;
 const REQUEST_SCHEMA: &str = "harw.owner-placement-lookup";
 const RESPONSE_SCHEMA: &str = "harw.owner-placement-current";
@@ -89,6 +93,16 @@ pub struct OwnerPlacementLookup {
 pub struct ManagedOwnerPlacementLookup {
     pub lookup: OwnerPlacementLookup,
     pub stamp: harw_protocol::onion_rollover::hub_observer::managed_status::ManagedStatusStamp,
+}
+
+/// Own field name, so neither lane decodes the reply of the other.
+#[cfg(feature = "hub-owner-onion")]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenesisOwnerPlacementLookup {
+    pub lookup: OwnerPlacementLookup,
+    pub genesis_stamp:
+        harw_protocol::onion_rollover::hub_observer::genesis_status::GenesisStatusStamp,
 }
 
 impl OwnerPlacementLookup {
@@ -419,6 +433,33 @@ impl OwnerPlacementLookupClient {
         Ok(ManagedPresignReply { policy, stamp })
     }
 
+    #[cfg(all(feature = "hub-owner-onion", feature = "hub-owner-process-custody"))]
+    pub(crate) async fn fetch_genesis_presign_once(
+        &self,
+        selector: [u8; 32],
+    ) -> Result<crate::owner_proof_exchange::GenesisPresignReply, HubIngressError> {
+        use crate::owner_proof_exchange::{GENESIS_OWNER_PRESIGN_PATH, GenesisPresignReply};
+        if !matches!(self.transport, HubPlacementTransport::Onion { .. }) {
+            return Err(HubIngressError::Forbidden);
+        }
+        let (policy, genesis_stamp) = self
+            .fetch_presign_at(selector, GENESIS_OWNER_PRESIGN_PATH, |bytes| {
+                let GenesisPresignReply {
+                    policy,
+                    genesis_stamp,
+                } = serde_json::from_slice(bytes).map_err(|_| HubIngressError::InvalidReport)?;
+                genesis_stamp
+                    .canonical_bytes()
+                    .map_err(|_| HubIngressError::InvalidReport)?;
+                Ok((policy, genesis_stamp))
+            })
+            .await?;
+        Ok(GenesisPresignReply {
+            policy,
+            genesis_stamp,
+        })
+    }
+
     #[cfg(all(
         feature = "hub-owner-placement-listener",
         feature = "hub-owner-process-custody"
@@ -604,6 +645,38 @@ impl OwnerPlacementLookupClient {
         Ok(ManagedOwnerPlacementLookup { lookup, stamp })
     }
 
+    #[cfg(feature = "hub-owner-onion")]
+    pub async fn lookup_genesis_once(
+        &self,
+        ticket: &OwnerPlacementLookupId,
+    ) -> Result<GenesisOwnerPlacementLookup, OwnerPlacementLookupError> {
+        if !matches!(self.transport, HubPlacementTransport::Onion { .. }) {
+            return Err(OwnerPlacementLookupError::Configuration);
+        }
+        let (lookup, genesis_stamp) = self
+            .lookup_at(
+                ticket,
+                GENESIS_OWNER_PLACEMENT_PATH,
+                GENESIS_LOOKUP_LIMIT,
+                |bytes| {
+                    let GenesisOwnerPlacementLookup {
+                        lookup,
+                        genesis_stamp,
+                    } = serde_json::from_slice(bytes)
+                        .map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
+                    genesis_stamp
+                        .canonical_bytes()
+                        .map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
+                    Ok((lookup, genesis_stamp))
+                },
+            )
+            .await?;
+        Ok(GenesisOwnerPlacementLookup {
+            lookup,
+            genesis_stamp,
+        })
+    }
+
     async fn lookup_at<T>(
         &self,
         ticket: &OwnerPlacementLookupId,
@@ -703,6 +776,31 @@ impl harw_session_host::DirectOwnerPlacementAuthority for OwnerPlacementLookupCl
                 .await
                 .map_err(|_| unavailable_placement())?;
             Ok((host_placement(managed.lookup)?, managed.stamp))
+        })
+    }
+
+    #[cfg(feature = "hub-owner-onion")]
+    fn supports_genesis_status(&self) -> bool {
+        matches!(self.transport, HubPlacementTransport::Onion { .. })
+    }
+
+    #[cfg(feature = "hub-owner-onion")]
+    fn lookup_genesis(
+        &self,
+        id: OwnerPlacementLookupId,
+    ) -> harw_protocol::PortFuture<
+        '_,
+        (
+            harw_session_host::CurrentOwnerPlacement,
+            harw_protocol::onion_rollover::hub_observer::genesis_status::GenesisStatusStamp,
+        ),
+    > {
+        Box::pin(async move {
+            let genesis = self
+                .lookup_genesis_once(&id)
+                .await
+                .map_err(|_| unavailable_placement())?;
+            Ok((host_placement(genesis.lookup)?, genesis.genesis_stamp))
         })
     }
 }

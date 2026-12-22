@@ -1,6 +1,11 @@
 //! Private content and search terms use bounded UTF-8 standard input.
 
 use clap::{Args, Subcommand, ValueEnum};
+use harw_protocol::uia::{
+    AssistantInstanceId, AssistantSharedMemoryAction as Shared, AssistantSharedMemoryPurpose,
+    AssistantSharedMemoryRight,
+};
+use harw_types::ContentDigest;
 use harwness_sdk::{ASSISTANT_MEMORY_BYTES, ASSISTANT_PLANNING_TEXT_BYTES};
 
 use super::super::notebook::arguments::read;
@@ -86,6 +91,189 @@ enum MemoryAction {
         #[command(flatten)]
         record: Record,
     },
+    /// Speicher prüfen, die mehrere eigene Assistenten gemeinsam nutzen.
+    Shared(SharedMemory),
+}
+
+#[derive(Debug, Args)]
+struct SharedMemory {
+    /// Freigabewert aus der aktuellen Übersicht. Nur „spaces“ kommt ohne ihn aus.
+    #[arg(long, global = true)]
+    review: Option<String>,
+    /// Bestätigt genau die zuvor geprüfte Änderung.
+    #[arg(long, global = true)]
+    confirm: Option<String>,
+    #[command(subcommand)]
+    action: SharedAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum SharedAction {
+    /// Gemeinsame Speicher und mögliche Empfänger ohne Inhalte.
+    Spaces,
+    /// Einträge und Freigaben eines gemeinsamen Speichers ohne Inhalte.
+    Space {
+        #[arg(long)]
+        space: String,
+    },
+    /// Genau einen gemeinsamen Eintrag mit seinem Verfasser lesen.
+    Get {
+        #[arg(long)]
+        space: String,
+        #[arg(long)]
+        fact: String,
+    },
+    /// Einen leeren gemeinsamen Speicher anlegen. Noch kein Assistent hat Zugriff.
+    Create {
+        #[arg(long)]
+        space: String,
+    },
+    /// Empfänger, Modell und Einträge einer Freigabe prüfen, ohne sie zu erteilen.
+    Preview {
+        #[command(flatten)]
+        access: SharedAccess,
+        /// Absoluter RFC-3339-Ablauf. Ohne Angabe gilt die Freigabe bis zum Widerruf.
+        #[arg(long)]
+        expires_at: Option<Timestamp>,
+    },
+    /// Genau die geprüfte Freigabe erteilen.
+    Grant {
+        #[command(flatten)]
+        access: SharedAccess,
+        /// Derselbe Ablauf wie in der Vorschau.
+        #[arg(long)]
+        expires_at: Option<Timestamp>,
+        /// Prüfwert aus „preview“ mit denselben Angaben.
+        #[arg(long)]
+        proof: ContentDigest,
+    },
+    /// Ein Recht eines Assistenten sofort zurückziehen.
+    Revoke {
+        #[command(flatten)]
+        access: SharedAccess,
+        /// Aktuelle Revision dieser Freigabe.
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Text von stdin im Namen dieser UIA ablegen. Revision 0 legt neu an.
+    Save {
+        #[arg(long)]
+        space: String,
+        #[arg(long)]
+        fact: String,
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Genau den ausgewählten gemeinsamen Eintrag vergessen.
+    Forget {
+        #[arg(long)]
+        space: String,
+        #[arg(long)]
+        fact: String,
+        #[arg(long)]
+        revision: u64,
+    },
+}
+
+// Flattened into three commands, so it has no help text of its own.
+#[derive(Debug, Args)]
+struct SharedAccess {
+    #[arg(long)]
+    space: String,
+    /// Instanz-ID des Empfängers.
+    #[arg(long, value_name = "INSTANCE", value_parser = AssistantInstanceId::parse)]
+    assistant: AssistantInstanceId,
+    #[arg(long, value_enum)]
+    right: SharedRight,
+    /// Lehren sind ein eigenes Schreibrecht.
+    #[arg(long, value_enum, default_value = "conversation")]
+    purpose: SharedPurpose,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SharedRight {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SharedPurpose {
+    Conversation,
+    Lessons,
+}
+
+impl From<SharedRight> for AssistantSharedMemoryRight {
+    fn from(right: SharedRight) -> Self {
+        match right {
+            SharedRight::Read => Self::Read,
+            SharedRight::Write => Self::Write,
+        }
+    }
+}
+
+impl From<SharedPurpose> for AssistantSharedMemoryPurpose {
+    fn from(purpose: SharedPurpose) -> Self {
+        match purpose {
+            SharedPurpose::Conversation => Self::Conversation,
+            SharedPurpose::Lessons => Self::Lessons,
+        }
+    }
+}
+
+impl SharedAction {
+    fn command(self) -> Result<Shared, String> {
+        Ok(match self {
+            Self::Spaces => Shared::Spaces,
+            Self::Space { space } => Shared::Space { space },
+            Self::Get { space, fact } => Shared::Get { space, fact },
+            Self::Create { space } => Shared::Create { space },
+            Self::Preview { access, expires_at } => Shared::Preview {
+                space: access.space,
+                instance: access.assistant,
+                right: access.right.into(),
+                purpose: access.purpose.into(),
+                expires_at,
+            },
+            Self::Grant {
+                access,
+                expires_at,
+                proof,
+            } => Shared::Grant {
+                space: access.space,
+                instance: access.assistant,
+                right: access.right.into(),
+                purpose: access.purpose.into(),
+                expires_at,
+                proof,
+            },
+            Self::Revoke { access, revision } => Shared::Revoke {
+                space: access.space,
+                instance: access.assistant,
+                right: access.right.into(),
+                purpose: access.purpose.into(),
+                expected: revision,
+            },
+            Self::Save {
+                space,
+                fact,
+                revision,
+            } => Shared::Save {
+                space,
+                fact,
+                expected: revision,
+                text: read(ASSISTANT_MEMORY_BYTES)?.as_str().to_owned(),
+            },
+            Self::Forget {
+                space,
+                fact,
+                revision,
+            } => Shared::Forget {
+                space,
+                fact,
+                expected: revision,
+            },
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -138,6 +326,14 @@ impl Memory {
                 fact,
                 review,
             } => return Ok((Fact::Get { space, fact }, Some(review), None)),
+            MemoryAction::Shared(SharedMemory {
+                review,
+                confirm,
+                action,
+            }) => {
+                let action = action.command()?;
+                return Ok((Fact::Shared { action }, review, confirm));
+            }
             MemoryAction::Save(Record { space, fact, guard }) => (
                 Fact::Save {
                     space,
@@ -274,5 +470,117 @@ impl Planning {
             _ => return Err(CHANGED.into()),
         };
         Ok((action, Some(edit.review)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    type Parsed = (Fact, Option<String>, Option<String>);
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        memory: Memory,
+    }
+
+    /// Never parses Save, which reads stdin.
+    fn parse(arguments: &str) -> Result<Parsed, String> {
+        Cli::try_parse_from(std::iter::once("memory").chain(arguments.split_whitespace()))
+            .map_err(|error| error.to_string())?
+            .memory
+            .command()
+    }
+
+    const READER: &str = "--space team --assistant second --right read";
+
+    #[test]
+    fn shared_review_is_accepted_on_both_sides_and_only_the_list_needs_none() -> Result<(), String>
+    {
+        for arguments in [
+            "shared --review token --confirm sum create --space team",
+            "shared create --space team --review token --confirm sum",
+        ] {
+            let (action, review, confirm) = parse(arguments)?;
+            assert!(
+                action
+                    == Fact::Shared {
+                        action: Shared::Create {
+                            space: "team".into()
+                        }
+                    }
+            );
+            assert_eq!(review.as_deref(), Some("token"));
+            assert_eq!(confirm.as_deref(), Some("sum"));
+        }
+        let (action, review, confirm) = parse("shared spaces")?;
+        assert!(
+            action
+                == Fact::Shared {
+                    action: Shared::Spaces
+                }
+        );
+        assert!(review.is_none() && confirm.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_grant_needs_a_proof_and_a_known_right() -> Result<(), String> {
+        assert!(parse(&format!("shared grant {READER}")).is_err());
+        assert!(parse(&format!("shared grant {READER} --proof short")).is_err());
+        assert!(parse("shared preview --space team --assistant second --right all").is_err());
+        assert!(parse("shared preview --space team --assistant second").is_err());
+        let proof = ContentDigest::of(b"preview");
+        let (action, _, _) = parse(&format!(
+            "shared grant {READER} --expires-at 2030-01-01T00:00:00Z --proof {proof}"
+        ))?;
+        assert!(matches!(
+            action,
+            Fact::Shared {
+                action: Shared::Grant {
+                    right: AssistantSharedMemoryRight::Read,
+                    expires_at: Some(_),
+                    proof: given,
+                    ..
+                }
+            } if given == proof
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_access_defaults_to_conversation_until_revoked() -> Result<(), String> {
+        let (action, _, _) = parse(&format!("shared preview {READER} --review token"))?;
+        assert!(matches!(
+            action,
+            Fact::Shared {
+                action: Shared::Preview {
+                    space,
+                    instance,
+                    right: AssistantSharedMemoryRight::Read,
+                    purpose: AssistantSharedMemoryPurpose::Conversation,
+                    expires_at: None,
+                }
+            } if space == "team" && instance.as_str() == "second"
+        ));
+        let (action, _, _) = parse(
+            "shared revoke --space team --assistant second --right write --purpose lessons \
+             --revision 7 --review token",
+        )?;
+        assert!(matches!(
+            action,
+            Fact::Shared {
+                action: Shared::Revoke {
+                    right: AssistantSharedMemoryRight::Write,
+                    purpose: AssistantSharedMemoryPurpose::Lessons,
+                    expected: 7,
+                    ..
+                }
+            }
+        ));
+        Ok(())
     }
 }

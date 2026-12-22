@@ -25,7 +25,7 @@ Each instance has one authority and one canonical writer per thread; distinct in
 
 ## T3 — Independent work and collaboration
 
-At `2829e87c`, `harw uia team` covers part of T-C. The local owner selects two existing instances on one coordinator and authorizes a bounded check of a shared artifact. The [operating sequence in plan 19](19-collaborative-work-and-coordination.md#local-team-walkthrough) shows how to verify the bytes, cancel before reservation or recover a receipt. A read grant conveys no authority to assign work. T-D still requires a request from one UIA, independent admission by the receiving coordinator, execution and return of the recipient's result.
+At `2829e87c`, `harw uia team` covers part of T-C. The local owner selects two existing instances on one coordinator and authorizes a bounded check of a shared artifact. The [operating sequence in plan 19](19-collaborative-work-and-coordination.md#local-team-walkthrough) shows how to verify the bytes, cancel or recover a receipt. Such a contribution now runs as a durable background job with a `WorkId` and can be cancelled after admission. A read grant conveys no authority to assign work. T-D still requires a request from one UIA, independent admission by the receiving coordinator, execution and return of the recipient's result.
 
 ### Proposed modes
 

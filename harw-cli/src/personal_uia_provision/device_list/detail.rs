@@ -72,7 +72,7 @@ impl GrantDetails {
         let mut permissions = match status {
             // A re-enrolled device must not inherit details from its previous binding.
             Grant::Stale => return None,
-            Grant::Revoked | Grant::Expired => Vec::new(),
+            Grant::Revoked | Grant::Expired | Grant::OwnerRequired => Vec::new(),
             // The inventory reports missing selection access without Discover.
             // A current row can still grant history or activity independently.
             Grant::Missing | Grant::Selection | Grant::History | Grant::Messages => {
@@ -108,6 +108,14 @@ impl GrantDetails {
                 .contains(&AssistantCapability::ReadPersonaRevision)
         {
             permissions.push(AssistantCapability::ReadPersonaRevision);
+        }
+        if delegate_owner
+            && matches!(status, Grant::Messages)
+            && row
+                .capabilities
+                .contains(&AssistantCapability::ManageDevices)
+        {
+            permissions.push(AssistantCapability::ManageDevices);
         }
         Some(Self {
             revision: row.revision,

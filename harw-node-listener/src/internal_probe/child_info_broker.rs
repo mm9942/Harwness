@@ -12,7 +12,7 @@ use std::os::{
     unix::fs::{FileExt, MetadataExt},
 };
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -52,6 +52,7 @@ use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep_until};
 
 use super::grant_deadline::GrantDeadline;
+use super::intake_limits::IntakeLimits;
 use super::{InternalProbeIntake, PIN_RECHECK, PeerPolicy, Probe};
 use crate::ListenerError;
 
@@ -66,6 +67,7 @@ const MAX_ROWS: usize = 64;
 pub const MAX_CHILD_INFO_BROKER_ROUTES: usize = 16;
 const RETENTION_INTERVAL: Duration = Duration::from_secs(10);
 const RECEIPT_GRACE_MS: u64 = 10 * 60 * 1000;
+const INSPECT_RETRIES: usize = 3;
 const MAX_SNAPSHOT_BYTES: usize = 4
     * (MAX_PENDING * MAX_SEALED_CONTROL_FRAME_BYTES + MAX_ROWS * SEALED_CHILD_INFO_RECEIPT_BYTES)
     + 64 * 1024;
@@ -122,6 +124,9 @@ pub struct ChildInfoBrokerRoute {
     pub queue: ChildInfoBrokerQueue,
     pub sender: ChildInfoBrokerPeer,
     pub recipient: ChildInfoBrokerPeer,
+    /// Opaque owner-chosen commitment that selects the shared intake budget.
+    /// Routes without one share a single budget.
+    pub tenant: Option<ContentDigest>,
     pub current: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
@@ -142,6 +147,35 @@ pub(super) struct Routes {
 impl Routes {
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Whether this authenticated peer sends on at least one route and no such
+    /// route has budget left. Only those routes count the refusal.
+    fn intake_exhausted(
+        &self,
+        limits: &IntakeLimits,
+        node: &NodeId,
+        key: [u8; 32],
+        now: std::time::Instant,
+    ) -> bool {
+        let sends_on: Vec<_> = self
+            .entries
+            .values()
+            .filter(|binding| {
+                binding.grant.sender.node == *node && binding.grant.sender.key_fingerprint == key
+            })
+            .collect();
+        if sends_on.is_empty()
+            || sends_on
+                .iter()
+                .any(|binding| limits.ready(key, binding.grant.tenant, now))
+        {
+            return false;
+        }
+        for binding in sends_on {
+            binding.grant.queue.note_refusal();
+        }
+        true
     }
 
     pub(super) fn start_retention(self: &Arc<Self>) {
@@ -293,6 +327,19 @@ impl Connection {
         {
             let _ = self.readiness.set(peer.channel);
         }
+    }
+
+    /// Whether a probe must hold this peer's next deposit back. A peer that
+    /// only receives is never held back.
+    pub(super) fn intake_exhausted(&self, service: &Probe, request: &Request<Incoming>) -> bool {
+        BrokerAdmission::authenticate(service, request).is_some_and(|peer| {
+            self.routes.intake_exhausted(
+                &service.intake_limits,
+                peer.node_id(),
+                peer.key_fingerprint(),
+                std::time::Instant::now(),
+            )
+        })
     }
 }
 
@@ -489,18 +536,39 @@ impl Operation {
         if !self.admits(&binding, &admission) {
             return child_info_reply(StatusCode::FORBIDDEN);
         }
+        // Only the route's own sender reaches this point. Charge it before the
+        // worker verifies any signature. Header fields select no budget.
+        if matches!(self, Self::Deposit)
+            && let Err(limit) = service.intake_limits.admit(
+                admission.key_fingerprint(),
+                binding.grant.tenant,
+                argument.len(),
+                std::time::Instant::now(),
+            )
+        {
+            binding.grant.queue.note_refusal();
+            tracing::debug!(limit = limit.label(), "sealed broker intake limited");
+            return child_info_reply(StatusCode::TOO_MANY_REQUESTS);
+        }
         let peer = admission.clone();
         let worker_binding = Arc::clone(&binding);
         // The disk operation can outlive a dropped HTTP request. Its permit
         // lasts only until that request finishes, independent of the socket.
         let (_request, request_live) = watch::channel(());
         let apply = tokio::task::spawn_blocking(move || {
-            self.apply(
+            let result = self.apply(
                 &worker_binding,
                 &peer,
                 &body[INTERNAL_CHILD_INFO_BROKER_ROUTE_BYTES..],
                 &request_live,
-            )
+            );
+            if matches!(
+                result,
+                Err(Error::Refused | Error::Conflict | Error::Capacity)
+            ) {
+                worker_binding.grant.queue.note_refusal();
+            }
+            result
         });
         tokio::select! {
             biased;
@@ -612,6 +680,42 @@ struct Slot {
     receipt: Option<Vec<u8>>,
 }
 
+/// Totals since `since_ms`. Snapshots written before these totals existed
+/// have none, which stays distinct from zero.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Activity {
+    since_ms: u64,
+    retries: u64,
+    refusals: u64,
+    /// Frames dropped without ever being offered to the recipient.
+    undelivered: u64,
+    /// Offered frames that were dropped without a terminal receipt.
+    unresolved: u64,
+}
+
+/// Rows given up without a receipt, by what the broker knows about them.
+#[derive(Default)]
+struct Lost {
+    undelivered: u64,
+    unresolved: u64,
+}
+
+impl Lost {
+    /// Count a row just before it or its ciphertext is dropped. A row whose
+    /// undelivered ciphertext went at expiry is not counted again later.
+    fn count(&mut self, row: &Slot) {
+        if row.receipt.is_some() {
+            return;
+        }
+        if row.offered {
+            self.unresolved += 1;
+        } else if row.ciphertext.is_some() {
+            self.undelivered += 1;
+        }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
@@ -619,14 +723,76 @@ struct Snapshot {
     slots: Vec<Slot>,
     #[serde(default)]
     retired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activity: Option<Activity>,
 }
 
 impl Snapshot {
+    /// The totals, started now if there are none. Without any clock reading
+    /// there is no start to record, so nothing is counted.
+    fn activity_at(&mut self, now_ms: u64) -> Option<&mut Activity> {
+        let since_ms = now_ms.max(self.observed_at_ms);
+        if self.activity.is_none() && since_ms != 0 {
+            self.activity = Some(Activity {
+                since_ms,
+                retries: 0,
+                refusals: 0,
+                undelivered: 0,
+                unresolved: 0,
+            });
+        }
+        self.activity.as_mut()
+    }
+
+    fn record_lost(&mut self, lost: &Lost, now_ms: u64) {
+        if lost.undelivered == 0 && lost.unresolved == 0 {
+            return;
+        }
+        if let Some(activity) = self.activity_at(now_ms) {
+            activity.undelivered = activity.undelivered.saturating_add(lost.undelivered);
+            activity.unresolved = activity.unresolved.saturating_add(lost.unresolved);
+        }
+    }
+
+    fn status(&self, retired: bool, now_ms: u64) -> ChildInfoBrokerStatus {
+        let queued = || self.slots.iter().filter(|row| row.ciphertext.is_some());
+        let open = || self.slots.iter().filter(|row| row.receipt.is_none());
+        let lag = |issued_at: Option<u64>| issued_at.map(|time| now_ms.saturating_sub(time));
+        let activity = self.activity.as_ref();
+        ChildInfoBrokerStatus {
+            retired,
+            queued_messages: count(queued()),
+            queued_bytes: queued()
+                .filter_map(|row| row.ciphertext.as_ref())
+                .fold(0_u64, |sum, wire| {
+                    sum.saturating_add(u64::try_from(wire.len()).unwrap_or(u64::MAX))
+                }),
+            oldest_expires_at_ms: queued().map(|row| row.expires_at_ms).min(),
+            delivery_lag_ms: lag(queued()
+                .filter(|row| !row.offered && now_ms < row.expires_at_ms)
+                .map(|row| row.issued_at_ms)
+                .min()),
+            receipt_lag_ms: lag(open()
+                .filter(|row| row.offered)
+                .map(|row| row.issued_at_ms)
+                .min()),
+            uncertain: count(open().filter(|row| row.offered)),
+            expired: count(open().filter(|row| now_ms >= row.expires_at_ms)),
+            counted_since_ms: activity.map(|activity| activity.since_ms),
+            retries: activity.map(|activity| activity.retries),
+            refusals: activity.map(|activity| activity.refusals),
+            undelivered_total: activity.map(|activity| activity.undelivered),
+            unresolved_total: activity.map(|activity| activity.unresolved),
+        }
+    }
+
     fn prune(&mut self, now_ms: u64) -> bool {
         let prior = self.observed_at_ms;
         let mut changed = false;
+        let mut lost = Lost::default();
         self.slots.retain_mut(|row| {
             if now_ms >= row.expires_at_ms.saturating_add(RECEIPT_GRACE_MS) {
+                lost.count(row);
                 changed = true;
                 return false;
             }
@@ -634,13 +800,45 @@ impl Snapshot {
                 if row.offered {
                     changed |= row.ciphertext.is_some() && prior < row.expires_at_ms;
                 } else {
+                    lost.count(row);
                     changed |= row.ciphertext.take().is_some();
                 }
             }
             true
         });
+        self.record_lost(&lost, now_ms);
         changed
     }
+}
+
+fn count<T>(rows: impl Iterator<Item = T>) -> u64 {
+    u64::try_from(rows.count()).unwrap_or(u64::MAX)
+}
+
+/// Operator view of one mailbox. It carries counts and times only, never a
+/// route, endpoint, key, digest or frame. `None` means not recorded or not
+/// applicable, which is distinct from zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ChildInfoBrokerStatus {
+    pub retired: bool,
+    /// Rows that still hold ciphertext, including offered rows that wait for
+    /// their receipt.
+    pub queued_messages: u64,
+    pub queued_bytes: u64,
+    pub oldest_expires_at_ms: Option<u64>,
+    /// Age of the oldest deliverable frame that was never offered.
+    pub delivery_lag_ms: Option<u64>,
+    /// Age of the oldest offered frame without a terminal receipt.
+    pub receipt_lag_ms: Option<u64>,
+    pub uncertain: u64,
+    pub expired: u64,
+    /// Start of the four totals below. A running gateway adds retries and
+    /// refusals with its next write, so the last seconds can be missing.
+    pub counted_since_ms: Option<u64>,
+    pub retries: Option<u64>,
+    pub refusals: Option<u64>,
+    pub undelivered_total: Option<u64>,
+    pub unresolved_total: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -648,6 +846,8 @@ enum OpenMailbox {
     Existing,
     New,
     Configured,
+    /// Read beside a running owner. Takes no lock and changes no file.
+    Inspect,
 }
 
 /// Holds exclusive ownership of an already private directory. All durable
@@ -662,6 +862,10 @@ pub struct ChildInfoBrokerQueue {
     dir: File,
     writer: Mutex<File>,
     retired: AtomicBool,
+    /// Held in memory until the next snapshot write. A refusal alone must
+    /// never cause disk work for the peer that provoked it.
+    retries: AtomicU64,
+    refusals: AtomicU64,
 }
 
 impl ChildInfoBrokerQueue {
@@ -688,6 +892,38 @@ impl ChildInfoBrokerQueue {
         key: &[u8; 32],
     ) -> Result<Self, Error> {
         Self::mount(root, scope, key, OpenMailbox::Configured)
+    }
+
+    /// Read the retained numbers without the exclusive mailbox lock, which a
+    /// running gateway holds for its lifetime. Nothing is created, pruned or
+    /// written, and an uninitialized or incomplete mailbox is refused.
+    pub fn inspect(
+        root: &Path,
+        scope: ChildInfoBrokerScope,
+        key: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<ChildInfoBrokerStatus, Error> {
+        let queue = Self::mount(root, scope, key, OpenMailbox::Inspect)?;
+        // The owner replaces the snapshot by rename. Losing that race looks
+        // like a storage error, so read the new file instead.
+        let mut state = queue.load();
+        for _ in 0..INSPECT_RETRIES {
+            if !matches!(state, Err(Error::Storage)) {
+                break;
+            }
+            state = queue.load();
+        }
+        let state = state?;
+        let marker = queue
+            .lock_writer()?
+            .metadata()
+            .map_err(|_| Error::Storage)?
+            .len();
+        if marker == 0 {
+            return Err(Error::Storage);
+        }
+        let retired = state.retired || marker > INITIALIZED_MARKER.len() as u64;
+        Ok(state.status(retired, now_ms))
     }
 
     fn mount(
@@ -738,11 +974,15 @@ impl ChildInfoBrokerQueue {
                 create: true,
                 ..OpenMode::read_write()
             },
+            OpenMailbox::Inspect => OpenMode::read_only(),
         };
         let lock =
             open_beneath(dir.as_fd(), Path::new(LOCK), open_mode).map_err(|_| Error::Storage)?;
         Self::private_file(&lock)?;
-        lock.try_lock().map_err(|_| Error::Conflict)?;
+        let inspecting = matches!(mode, OpenMailbox::Inspect);
+        if !inspecting {
+            lock.try_lock().map_err(|_| Error::Conflict)?;
+        }
         let queue = Self {
             scope,
             sender,
@@ -752,8 +992,12 @@ impl ChildInfoBrokerQueue {
             dir,
             writer: Mutex::new(lock),
             retired: AtomicBool::new(false),
+            retries: AtomicU64::new(0),
+            refusals: AtomicU64::new(0),
         };
-        queue.initialize(mode)?;
+        if !inspecting {
+            queue.initialize(mode)?;
+        }
         Ok(queue)
     }
 
@@ -828,13 +1072,23 @@ impl ChildInfoBrokerQueue {
                 return self.dir.sync_all().map_err(|_| Error::Uncertain);
             }
             state.retired = true;
+            let mut lost = Lost::default();
+            for row in &state.slots {
+                lost.count(row);
+            }
+            state.record_lost(&lost, now_ms);
             state.slots.clear();
             state.observed_at_ms = state.observed_at_ms.max(now_ms);
-            return self.store(&state);
+            return self.persist(&mut state, now_ms);
         }
         if now_ms >= state.observed_at_ms && state.prune(now_ms) {
             state.observed_at_ms = now_ms;
-            self.store(&state)?;
+            self.persist(&mut state, now_ms)?;
+        } else if self.retries.load(Ordering::Acquire) != 0
+            || self.refusals.load(Ordering::Acquire) != 0
+        {
+            // At most one extra write per mailbox and retention pass.
+            self.persist(&mut state, now_ms)?;
         } else {
             self.dir.sync_all().map_err(|_| Error::Uncertain)?;
         }
@@ -884,6 +1138,30 @@ impl ChildInfoBrokerQueue {
             return Err(Error::Storage);
         }
         Ok(state)
+    }
+
+    pub(super) fn note_refusal(&self) {
+        self.refusals.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Store the snapshot together with the counts still held in memory. The
+    /// caller holds the writer lock, so no other write folds them in twice.
+    fn persist(&self, state: &mut Snapshot, now_ms: u64) -> Result<(), Error> {
+        let mut retries = 0;
+        let mut refusals = 0;
+        if let Some(activity) = state.activity_at(now_ms) {
+            retries = self.retries.load(Ordering::Acquire);
+            refusals = self.refusals.load(Ordering::Acquire);
+            activity.retries = activity.retries.saturating_add(retries);
+            activity.refusals = activity.refusals.saturating_add(refusals);
+        }
+        let result = self.store(state);
+        // An uncertain write already replaced the snapshot.
+        if matches!(result, Ok(()) | Err(Error::Uncertain)) {
+            self.retries.fetch_sub(retries, Ordering::AcqRel);
+            self.refusals.fetch_sub(refusals, Ordering::AcqRel);
+        }
+        result
     }
 
     fn store(&self, state: &Snapshot) -> Result<(), Error> {
@@ -943,7 +1221,7 @@ impl ChildInfoBrokerQueue {
         let pruned = state.prune(now_ms);
         if pruned {
             state.observed_at_ms = now_ms;
-            self.store(&state)?;
+            self.persist(&mut state, now_ms)?;
         }
         let (output, changed) = change(&mut state)?;
         if !admits() {
@@ -951,7 +1229,7 @@ impl ChildInfoBrokerQueue {
         }
         if changed {
             state.observed_at_ms = now_ms;
-            self.store(&state)?;
+            self.persist(&mut state, now_ms)?;
         } else if !pruned {
             // An exact retry may observe a rename whose directory sync failed.
             self.dir.sync_all().map_err(|_| Error::Uncertain)?;
@@ -987,44 +1265,47 @@ impl ChildInfoBrokerQueue {
         {
             return Err(Error::Refused);
         }
-        self.transaction(now_ms, admits_sender, |state| {
-            self.sender
-                .verify_sig(&frame.signature_transcript(), frame.signature())
-                .map_err(|_| Error::Refused)?;
-            let digest = *ContentDigest::of(wire).as_bytes();
-            if let Some(existing) = state
-                .slots
-                .iter()
-                .find(|row| row.message_id == header.message_id || row.sequence == header.sequence)
-            {
-                return if existing.digest == digest {
-                    Ok((BrokerDeposit::AlreadyRecorded, false))
-                } else {
-                    Err(Error::Conflict)
-                };
-            }
-            if state.slots.len() == MAX_ROWS
-                || state
-                    .slots
-                    .iter()
-                    .filter(|row| row.ciphertext.is_some())
-                    .count()
-                    == MAX_PENDING
-            {
-                return Err(Error::Capacity);
-            }
-            state.slots.push(Slot {
-                digest,
-                message_id: header.message_id,
-                sequence: header.sequence,
-                issued_at_ms: header.issued_at_ms,
-                expires_at_ms: header.expires_at_ms,
-                offered: false,
-                ciphertext: Some(wire.to_vec()),
-                receipt: None,
-            });
-            Ok((BrokerDeposit::Queued, true))
-        })
+        let deposit =
+            self.transaction(now_ms, admits_sender, |state| {
+                self.sender
+                    .verify_sig(&frame.signature_transcript(), frame.signature())
+                    .map_err(|_| Error::Refused)?;
+                let digest = *ContentDigest::of(wire).as_bytes();
+                if let Some(existing) = state.slots.iter().find(|row| {
+                    row.message_id == header.message_id || row.sequence == header.sequence
+                }) {
+                    return if existing.digest == digest {
+                        Ok((BrokerDeposit::AlreadyRecorded, false))
+                    } else {
+                        Err(Error::Conflict)
+                    };
+                }
+                if state.slots.len() == MAX_ROWS
+                    || state
+                        .slots
+                        .iter()
+                        .filter(|row| row.ciphertext.is_some())
+                        .count()
+                        == MAX_PENDING
+                {
+                    return Err(Error::Capacity);
+                }
+                state.slots.push(Slot {
+                    digest,
+                    message_id: header.message_id,
+                    sequence: header.sequence,
+                    issued_at_ms: header.issued_at_ms,
+                    expires_at_ms: header.expires_at_ms,
+                    offered: false,
+                    ciphertext: Some(wire.to_vec()),
+                    receipt: None,
+                });
+                Ok((BrokerDeposit::Queued, true))
+            })?;
+        if deposit == BrokerDeposit::AlreadyRecorded {
+            self.retries.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(deposit)
     }
 
     /// Fetching is repeatable and retains the original byte sequence.
@@ -1033,28 +1314,32 @@ impl ChildInfoBrokerQueue {
         now_ms: u64,
         admits_recipient: impl Fn() -> bool,
     ) -> Result<Option<BrokerFetch>, Error> {
-        self.transaction(now_ms, admits_recipient, |state| {
+        let (fetched, repeated) = self.transaction(now_ms, admits_recipient, |state| {
             let Some(next) = state
                 .slots
                 .iter_mut()
                 .filter(|row| row.ciphertext.is_some())
                 .min_by_key(|row| (now_ms >= row.expires_at_ms, row.sequence))
             else {
-                return Ok((None, false));
+                return Ok(((None, false), false));
             };
             let wire = next.ciphertext.clone().ok_or(Error::Storage)?;
             if now_ms >= next.expires_at_ms {
                 // A previously offered frame can still identify a terminal
                 // proof. Persist the observed expiry before exposing it.
                 return Ok((
-                    Some(BrokerFetch::ReceiptOnly(wire)),
+                    (Some(BrokerFetch::ReceiptOnly(wire)), next.offered),
                     state.observed_at_ms < next.expires_at_ms,
                 ));
             }
-            let newly_offered = !next.offered;
+            let repeated = next.offered;
             next.offered = true;
-            Ok((Some(BrokerFetch::Delivery(wire)), newly_offered))
-        })
+            Ok(((Some(BrokerFetch::Delivery(wire)), repeated), !repeated))
+        })?;
+        if repeated {
+            self.retries.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(fetched)
     }
 
     /// Only a matching terminal receipt signed by the pinned recipient
@@ -1410,6 +1695,268 @@ mod tests {
             ChildInfoBrokerQueue::open_or_provision(dir.path(), scope()?, &key).err(),
             Some(Error::Storage)
         );
+        Ok(())
+    }
+
+    fn numbered_header(
+        sequence: u64,
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> SealedControlHeader {
+        let mut message_id = [8; 16];
+        message_id[..8].copy_from_slice(&(sequence + 1).to_be_bytes());
+        SealedControlHeader {
+            plane: SealedControlPlane::AgentInternal,
+            context_commitment: [4; 32],
+            sender_credential: [5; 32],
+            recipient_credential: [6; 32],
+            message_id,
+            sequence,
+            issued_at_ms,
+            expires_at_ms,
+            envelope_len: 6,
+        }
+    }
+
+    #[test]
+    fn inspection_reads_beside_the_running_owner_and_changes_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sender = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[1; 32])?;
+        let recipient = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[2; 32])?;
+        let scope = || broker_scope(&sender, &recipient, 10_000_000);
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let key = [7; 32];
+        let inspect = |now_ms| -> Result<ChildInfoBrokerStatus, Box<dyn std::error::Error>> {
+            Ok(ChildInfoBrokerQueue::inspect(
+                dir.path(),
+                scope()?,
+                &key,
+                now_ms,
+            )?)
+        };
+        assert!(inspect(20).is_err());
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+
+        let mailbox = ChildInfoBrokerQueue::provision(dir.path(), scope()?, &key)?;
+        let fresh = inspect(20)?;
+        assert_eq!((fresh.queued_messages, fresh.queued_bytes), (0, 0));
+        assert_eq!((fresh.uncertain, fresh.expired), (0, 0));
+        // A snapshot without totals is unknown, never zero.
+        assert_eq!(fresh.counted_since_ms, None);
+        assert_eq!((fresh.retries, fresh.refusals), (None, None));
+        assert_eq!(
+            (fresh.undelivered_total, fresh.unresolved_total),
+            (None, None)
+        );
+        assert!(!fresh.retired);
+
+        let frame = signed_frame(&sender, &numbered_header(0, 10, 100), b"opaque")?;
+        mailbox.deposit(&frame, 20, || true)?;
+        let state = std::fs::read(dir.path().join(STATE))?;
+        let lock = std::fs::read(dir.path().join(LOCK))?;
+        let queued = inspect(30)?;
+        assert_eq!(queued.queued_messages, 1);
+        assert_eq!(queued.queued_bytes, u64::try_from(frame.len())?);
+        assert_eq!(queued.oldest_expires_at_ms, Some(100));
+        assert_eq!(
+            (queued.delivery_lag_ms, queued.receipt_lag_ms),
+            (Some(20), None)
+        );
+        assert_eq!((queued.uncertain, queued.expired), (0, 0));
+        assert_eq!(queued.counted_since_ms, Some(20));
+        assert_eq!((queued.retries, queued.refusals), (Some(0), Some(0)));
+        // An expired frame is reported, but only the owner may prune it.
+        let expired = inspect(100)?;
+        assert_eq!((expired.queued_messages, expired.expired), (1, 1));
+        assert_eq!(expired.delivery_lag_ms, None);
+        assert_eq!(inspect(5)?.delivery_lag_ms, Some(0));
+        assert_eq!(std::fs::read(dir.path().join(STATE))?, state);
+        assert_eq!(std::fs::read(dir.path().join(LOCK))?, lock);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+
+        mailbox.sweep(0, true)?;
+        let retired = inspect(30)?;
+        assert!(retired.retired);
+        assert_eq!(
+            (retired.queued_messages, retired.undelivered_total),
+            (0, Some(1))
+        );
+        drop(mailbox);
+        std::fs::remove_file(dir.path().join(STATE))?;
+        assert!(inspect(30).is_err());
+        assert!(!dir.path().join(STATE).exists());
+        // An interrupted first activation has a lock without its marker.
+        std::fs::write(dir.path().join(STATE), &state)?;
+        std::fs::set_permissions(
+            dir.path().join(STATE),
+            std::fs::Permissions::from_mode(0o600),
+        )?;
+        std::fs::write(dir.path().join(LOCK), b"")?;
+        assert!(inspect(30).is_err());
+        assert!(std::fs::read(dir.path().join(LOCK))?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn totals_follow_retries_refusals_expiry_and_settlement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sender = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[1; 32])?;
+        let recipient = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[2; 32])?;
+        let scope = || broker_scope(&sender, &recipient, 10_000_000);
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let key = [7; 32];
+        let mailbox = ChildInfoBrokerQueue::provision(dir.path(), scope()?, &key)?;
+        let inspect = |now_ms| -> Result<ChildInfoBrokerStatus, Box<dyn std::error::Error>> {
+            Ok(ChildInfoBrokerQueue::inspect(
+                dir.path(),
+                scope()?,
+                &key,
+                now_ms,
+            )?)
+        };
+
+        let first = signed_frame(&sender, &numbered_header(0, 10, 100), b"opaque")?;
+        mailbox.deposit(&first, 20, || true)?;
+        mailbox.deposit(&first, 21, || true)?;
+        mailbox.note_refusal();
+        let state = std::fs::read(dir.path().join(STATE))?;
+        assert_eq!(inspect(21)?.refusals, Some(0));
+        mailbox.sweep(22, false)?;
+        assert_ne!(std::fs::read(dir.path().join(STATE))?, state);
+        let counted = inspect(22)?;
+        assert_eq!((counted.retries, counted.refusals), (Some(1), Some(1)));
+        assert_eq!(counted.counted_since_ms, Some(20));
+        // Nothing is pending any more, so a further pass writes nothing.
+        let state = std::fs::read(dir.path().join(STATE))?;
+        mailbox.sweep(23, false)?;
+        assert_eq!(std::fs::read(dir.path().join(STATE))?, state);
+        // Folding in a count does not move the retained clock.
+        assert_eq!(mailbox.load()?.observed_at_ms, 20);
+
+        mailbox.fetch(30, || true)?;
+        mailbox.fetch(31, || true)?;
+        let offered = inspect(40)?;
+        assert_eq!((offered.uncertain, offered.queued_messages), (1, 1));
+        assert_eq!(
+            (offered.delivery_lag_ms, offered.receipt_lag_ms),
+            (None, Some(30))
+        );
+
+        let receipt = ChildInfoReceipt::from_frame(&first, SealedChildInfoOutcome::Consumed, 35)
+            .map_err(|_| Error::Refused)?;
+        let mut signature = [0; SEALED_CONTROL_SIGNATURE_BYTES];
+        recipient.sign(
+            &receipt.signature_transcript().map_err(|_| Error::Refused)?,
+            &mut signature,
+        )?;
+        let receipt =
+            SignedChildInfoReceipt::encode(receipt, &signature).map_err(|_| Error::Refused)?;
+        mailbox.settle(&receipt, 40, || true)?;
+        let settled = inspect(150)?;
+        assert_eq!((settled.queued_messages, settled.queued_bytes), (0, 0));
+        assert_eq!((settled.uncertain, settled.expired), (0, 0));
+        assert_eq!((settled.receipt_lag_ms, settled.retries), (None, Some(2)));
+
+        // One frame is never offered, the other never gets its receipt.
+        let offered = signed_frame(&sender, &numbered_header(1, 50, 200), b"opaque")?;
+        let unseen = signed_frame(&sender, &numbered_header(2, 50, 200), b"opaque")?;
+        mailbox.deposit(&offered, 60, || true)?;
+        assert_eq!(
+            mailbox.fetch(61, || true)?,
+            Some(BrokerFetch::Delivery(offered))
+        );
+        mailbox.deposit(&unseen, 62, || true)?;
+        mailbox.sweep(200, false)?;
+        let expired = inspect(200)?;
+        assert_eq!(
+            (expired.undelivered_total, expired.unresolved_total),
+            (Some(1), Some(0))
+        );
+        assert_eq!((expired.uncertain, expired.expired), (1, 2));
+        mailbox.sweep(200 + RECEIPT_GRACE_MS, false)?;
+        let pruned = inspect(200 + RECEIPT_GRACE_MS)?;
+        assert_eq!(
+            (pruned.undelivered_total, pruned.unresolved_total),
+            (Some(1), Some(1))
+        );
+        assert_eq!((pruned.uncertain, pruned.expired), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_probe_holds_back_only_the_exhausted_sender() -> Result<(), Box<dyn std::error::Error>> {
+        let sender = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[1; 32])?;
+        let recipient = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[2; 32])?;
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let scope = broker_scope(&sender, &recipient, 10_000_000)?;
+        let queue = ChildInfoBrokerQueue::provision(dir.path(), scope, &[7; 32])?;
+        let source = NodeId::try_from_str("source")?;
+        let target = NodeId::try_from_str("target")?;
+        let (source_key, target_key) = ([1; 32], [2; 32]);
+        let tenant = Some(ContentDigest::of(b"tenant"));
+        let grant = ChildInfoBrokerRoute {
+            queue,
+            sender: ChildInfoBrokerPeer {
+                node: source.clone(),
+                key_fingerprint: source_key,
+            },
+            recipient: ChildInfoBrokerPeer {
+                node: target.clone(),
+                key_fingerprint: target_key,
+            },
+            tenant,
+            current: Arc::new(|| true),
+        };
+        let mounted = Arc::new(MountedRoute {
+            deadline: grant.observe_deadline(),
+            grant,
+            peers: Arc::new(PeerPolicy {
+                pinned: HashMap::new(),
+                current: Arc::new(|_: &NodeId, _: [u8; 32]| true),
+            }),
+            withdrawn: AtomicBool::new(false),
+            changed: Arc::default(),
+        });
+        let routes = Routes {
+            entries: HashMap::from([([3; 32], mounted.clone())]),
+            ..Routes::default()
+        };
+        let refusals = || mounted.grant.queue.refusals.load(Ordering::Acquire);
+        let limits = IntakeLimits::default();
+        let now = std::time::Instant::now();
+        assert!(!routes.intake_exhausted(&limits, &source, source_key, now));
+
+        // Both peers are out of budget, but only one of them sends.
+        for key in [source_key, target_key] {
+            while limits.admit(key, tenant, 1, now).is_ok() {}
+        }
+        assert!(!routes.intake_exhausted(&limits, &target, target_key, now));
+        assert!(!routes.intake_exhausted(&limits, &source, target_key, now));
+        assert_eq!(refusals(), 0);
+        assert!(routes.intake_exhausted(&limits, &source, source_key, now));
+        assert_eq!(refusals(), 1);
+        let later = now + Duration::from_secs(1);
+        assert!(!routes.intake_exhausted(&limits, &source, source_key, later));
+        assert_eq!(refusals(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_without_totals_still_opens() -> Result<(), Box<dyn std::error::Error>> {
+        let earlier = br#"{"observed_at_ms":7,"slots":[],"retired":false}"#;
+        let mut state: Snapshot = serde_json::from_slice(earlier)?;
+        assert!(state.activity.is_none());
+        assert_eq!(serde_json::to_vec(&state)?, earlier);
+        assert_eq!(state.status(false, 9).refusals, None);
+        // A withdrawal without a clock reading starts at the retained time.
+        assert_eq!(
+            state.activity_at(0).map(|activity| activity.since_ms),
+            Some(7)
+        );
+        assert!(Snapshot::default().activity_at(0).is_none());
         Ok(())
     }
 }

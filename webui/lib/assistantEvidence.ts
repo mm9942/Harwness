@@ -9,10 +9,19 @@ export const checks = {
   configured_uia_installed: "UIA installiert",
 };
 
+export const effects = {
+  replaces_selection: "Bisherige Auswahl ersetzen",
+  personal_context_on_next_start: "Persönlichen Kontext beim nächsten Start laden",
+};
+
 type Health = Record<keyof typeof checks, boolean> & { observed_at: string };
+// A comparison for the local operator. The browser can neither approve nor apply it.
+export type Proposal = Record<keyof typeof effects, boolean> & {
+  definition: string; review_key: string; expires_at: string; valid_ms: number;
+};
 export type Setup = { status: "unavailable" } | {
   status: "ready";
-  handoff: { handed_off_at: string; health: Health | null } | null;
+  handoff: { handed_off_at: string; health: Health | null; proposal?: Proposal | null } | null;
 };
 
 export const advice = {
@@ -40,6 +49,16 @@ function timestamp(value: unknown): number {
   return Date.parse(value);
 }
 
+function validProposal(value: Proposal, start: number) {
+  const until = timestamp(value.expires_at);
+  // The key carries the same expiry as the proposal.
+  return label(value.definition)
+    && Number.isInteger(value.valid_ms) && value.valid_ms >= 0 && value.valid_ms <= 30_000
+    && typeof value.review_key === "string" && /^[1-9]\d{0,11}\.[a-f0-9]{64}$/.test(value.review_key)
+    && until > start && Number.parseInt(value.review_key, 10) * 1_000 === until
+    && (Object.keys(effects) as (keyof typeof effects)[]).every(key => typeof value[key] === "boolean");
+}
+
 export function readSetup(data: unknown): Setup {
   const view = data as Setup;
   if (view.status === "unavailable") return { status: "unavailable" };
@@ -49,6 +68,9 @@ export function readSetup(data: unknown): Setup {
     const health = view.handoff.health;
     if (health !== null && (timestamp(health.observed_at) < start
       || (Object.keys(checks) as (keyof typeof checks)[]).some(key => typeof health[key] !== "boolean"))) throw Error();
+    // An older gateway omits the field.
+    const proposal = view.handoff.proposal;
+    if (proposal != null && !validProposal(proposal, start)) throw Error();
   }
   return view;
 }

@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_edit_failed">The action failed.</string>
+    <string name="uia_edit_intro">The UI agent is your starting point: it takes your requests and works in this device’s workspace folder. Create, edit and delete definitions here. Choose the UIA for this device in Settings &gt; Personal UIA &gt; Local. A new choice applies from the next reply.</string>
+    <string name="uia_edit_existing">Existing UI agents</string>
+    <string name="uia_edit_empty">No UI agents yet.</string>
+    <string name="uia_edit_active">Active</string>
+    <string name="uia_edit_available">Available</string>
+    <string name="uia_edit_edit">Edit</string>
+    <string name="uia_edit_delete">Delete</string>
+    <string name="uia_edit_new_title">Create a new UI agent</string>
+    <string name="uia_edit_name">UI agent name (required)</string>
+    <string name="uia_edit_identity">Self-description (optional)</string>
+    <string name="uia_edit_identity_hint">If left empty, the UIA states its name and describes its local role.</string>
+    <string name="uia_edit_personality">Personality</string>
+    <string name="uia_edit_personality_hint">The default personality is neutral.</string>
+    <string name="uia_edit_user_name">How should the agent address you? (optional)</string>
+    <string name="uia_edit_context">Context for the agent (optional)</string>
+    <string name="uia_edit_secrets">Do not enter passwords, API keys or other secrets.</string>
+    <string name="uia_edit_preview">Show preview</string>
+    <string name="uia_edit_preview_title">Preview</string>
+    <string name="uia_edit_preview_create">The agent will be created. The UIA chosen for this device stays; change it in Settings &gt; Personal UIA &gt; Local. Do not put secrets in the context.</string>
+    <string name="uia_edit_preview_save">This replaces the saved setup. Chats and the active selection stay. Do not put secrets in the context.</string>
+    <string name="uia_edit_confirm_create">Confirm preview and create UI agent</string>
+    <string name="uia_edit_confirm_save">Confirm preview and save changes</string>
+    <string name="uia_edit_preview_close">Close preview</string>
+    <string name="uia_edit_created">“%1$s” was created. Choose it in Settings &gt; Personal UIA &gt; Local.</string>
+    <string name="uia_edit_saved">“%1$s” was saved.</string>
+    <string name="uia_edit_deleted">“%1$s” was deleted.</string>
+    <string name="uia_edit_title">Edit UI agent</string>
+    <string name="uia_edit_hint">Changes apply from the next reply. Chats and the active selection stay.</string>
+    <string name="uia_edit_reload">Load current version</string>
+    <string name="uia_edit_reload_hint">Loading replaces the entries in this form.</string>
+    <string name="uia_edit_delete_title">Delete UI agent?</string>
+    <string name="uia_edit_delete_text">“%1$s” will be removed from this device.</string>
+    <string name="uia_edit_cancel">Cancel</string>
+    <string name="uia_edit_error_missing">This UI agent no longer exists or is not unique.</string>
+    <string name="uia_edit_error_not_editable">This UI agent cannot be edited here because its text was not created with this form.</string>
+    <string name="uia_edit_error_changed">This UI agent changed in the meantime. Nothing was saved.</string>
+    <string name="uia_edit_error_invalid">An entry is too long or contains invalid characters. The name may have up to 60 characters.</string>
+    <string name="uia_edit_error_storage">The UI agent could not be read or saved.</string>
+</resources>

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="l10n_models_name_in_use">The model name is already in use.</string>
+    <string name="l10n_models_partial_not_file">The partial model download is not a file.</string>
+    <string name="l10n_models_partial_remove_failed">The oversized partial model download cannot be removed.</string>
+    <string name="l10n_models_address_not_allowed">The download address is not allowed.</string>
+    <string name="l10n_models_download_incomplete">The download is incomplete.</string>
+    <string name="l10n_models_network_error">Network error.</string>
+    <string name="l10n_models_storage_denied">Access to model storage was denied.</string>
+    <string name="l10n_models_verification_failed">The model could not be verified.</string>
+    <string name="l10n_models_server_file_mismatch">The file on the server does not match the catalog.</string>
+    <string name="l10n_models_redirect_not_allowed">The server redirect is not allowed.</string>
+    <string name="l10n_models_too_many_redirects">The server redirected too many times.</string>
+    <string name="l10n_models_server_http">The server answered with HTTP %1$d.</string>
+    <string name="l10n_models_server_size_mismatch">The file size on the server does not match the catalog.</string>
+</resources>

@@ -1099,7 +1099,7 @@ fn test_session_list_show_and_resume_parse() -> TestResult {
     assert!(matches!(
         list.command,
         Some(Command::Session {
-            action: SessionAction::List { all: true }
+            action: SessionAction::List { all: true, .. }
         })
     ));
 
@@ -1108,7 +1108,7 @@ fn test_session_list_show_and_resume_parse() -> TestResult {
     assert!(matches!(
         list.command,
         Some(Command::Session {
-            action: SessionAction::List { all: false }
+            action: SessionAction::List { all: false, .. }
         })
     ));
 

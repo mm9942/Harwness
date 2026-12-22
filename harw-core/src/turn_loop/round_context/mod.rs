@@ -26,9 +26,9 @@ use harw_instructions::WorkflowInstructionsProvider;
 /// Ergebnis der letzten Verdichtung (`last_compaction_tokens_after`) zustimmt
 /// — sonst verdichtete jede Runde einen Verlauf, der sich nicht weiter
 /// verkleinern lässt. Die Verdichtung selbst läuft über
-/// [`run_budget_compaction`] (Ziel: 30 % des Fensters, wie bisher
-/// [`crate::compaction::CompactionPlan::for_context_window`]); ein No-op wird
-/// weder persistiert noch gemeldet.
+/// [`run_budget_compaction`] (Ziel:
+/// [`crate::auto_compact::AutoCompactPolicy::regular_target_tokens`]); ein
+/// No-op wird weder persistiert noch gemeldet.
 ///
 /// # Arguments
 /// - `session` (`&mut AgentSession`): deren Historie ggf. ersetzt wird.
@@ -50,7 +50,9 @@ use harw_instructions::WorkflowInstructionsProvider;
 /// # Concurrency
 /// `async`; führt höchstens einen Modellaufruf aus (Zusammenfassung) und
 /// einen Store-Aufruf. Fehler beider Seiten werden nur geloggt — ein
-/// Compact-Fehlschlag darf den Turn nie abbrechen.
+/// Compact-Fehlschlag darf den Turn nie abbrechen. Ein Abbruch des Turns
+/// beendet die Verdichtung sofort und lässt die Historie unverändert (siehe
+/// [`run_budget_compaction`]).
 pub(super) async fn maybe_compact(
     session: &mut AgentSession,
     model: &dyn ModelProvider,
@@ -87,18 +89,11 @@ pub(super) async fn maybe_compact(
         return;
     }
 
-    let target = policy
-        .context_window_tokens()
-        .saturating_mul(REGULAR_COMPACTION_TARGET_PERCENT)
-        / 100;
+    let target = policy.regular_target_tokens();
     if let Some(outcome) = run_budget_compaction(session, model, store, target, 0, decision).await {
         *last_compaction_tokens_after = Some(outcome.tokens_after);
     }
 }
-
-/// Ziel der regulären Auto-Verdichtung in Prozent des Fensters (wie
-/// [`crate::compaction::CompactionPlan::for_context_window`]).
-pub(super) const REGULAR_COMPACTION_TARGET_PERCENT: u64 = 30;
 
 /// Ziel der Notfall-Verdichtung vor dem Senden, in Prozent von
 /// `Fenster − Output-Reserve`.
@@ -221,6 +216,11 @@ pub(super) struct RoundContext {
 }
 
 impl RoundContext {
+    /// Final revision check and ledger record right before the model call.
+    ///
+    /// A stale attempt fails before any ledger entry is written. The caller
+    /// decides whether to assemble the round again (see
+    /// [`is_stale_context_rejection`]).
     pub(super) fn before_dispatch(
         self,
         session: &AgentSession,
@@ -258,6 +258,13 @@ impl RoundContext {
         }
         Ok(attempt)
     }
+}
+
+/// Whether `error` is the stale-context rejection of
+/// [`RoundContext::before_dispatch`]. Nothing was sent or recorded then, so
+/// the caller may assemble the round again.
+pub(super) fn is_stale_context_rejection(error: &CoreError) -> bool {
+    matches!(error, CoreError::TurnRejected(reason) if reason == retrieval::STALE_CONTEXT)
 }
 
 /// Baut den Model-Request einer Runde: Context, Instructions, Tools,
@@ -318,6 +325,19 @@ pub(super) async fn assemble_round_request(
                 ));
             }
             fragments.push(persona.clone());
+        }
+        for data in control.personal_data() {
+            // The shared section can be disabled as a whole or by one label.
+            if !session
+                .activation()
+                .is_context_enabled(TurnControl::PERSONAL_DATA_SECTION)
+                || !session.activation().is_context_enabled(data.label.as_str())
+            {
+                return Err(CoreError::TurnRejected(
+                    "personal data context is disabled".to_owned(),
+                ));
+            }
+            fragments.push(data.clone());
         }
         retrieval::Gathered {
             fragments,
@@ -524,6 +544,17 @@ pub(super) async fn assemble_round_request(
                 "personal persona did not fit the admitted data context".to_owned(),
             ));
         }
+        let data = control.personal_data();
+        if !data.is_empty()
+            && (assembled.request.data_block.is_none()
+                || data
+                    .iter()
+                    .any(|row| !labels.iter().any(|label| label == row.label.as_str())))
+        {
+            return Err(CoreError::TurnRejected(
+                "personal data did not fit the admitted data context".to_owned(),
+            ));
+        }
     }
     let request = assembled
         .request
@@ -681,8 +712,26 @@ pub(super) fn reset_skill_injection_after_compaction(session: &AgentSession) {
     }
 }
 
+/// Übernimmt vor einer Modellrunde die Grenzen des Modells, das der Provider
+/// für diese Session anspricht ([`ModelProvider::active_model_limits`]).
+/// Unbekannte Grenzen lassen die Session unverändert.
+pub(super) fn apply_active_model_limits(session: &mut AgentSession, model: &dyn ModelProvider) {
+    if let Some(limits) = model.active_model_limits(session.id()) {
+        session.apply_model_limits(limits);
+    }
+}
+
+/// Abbruch-Token des laufenden Turns; ohne Steuerblock einer, der nie feuert.
+fn active_cancel_token(session: &AgentSession) -> CancelToken {
+    session
+        .active_turn_control()
+        .map(|control| control.cancel_token().clone())
+        .unwrap_or_default()
+}
+
 /// Verdichtet die Historie auf ein Token-Ziel
-/// ([`crate::compaction::compact_for_budget`]) und persistiert das Ergebnis.
+/// ([`crate::compaction::compact_for_budget_cancellable`]) und persistiert das
+/// Ergebnis.
 ///
 /// # Description
 /// Gemeinsamer Weg für die reguläre Auto-Verdichtung ([`maybe_compact`]),
@@ -692,11 +741,15 @@ pub(super) fn reset_skill_injection_after_compaction(session: &AgentSession) {
 /// ([`AgentSession::set_pending_compaction`]`(false)`). Ein No-op
 /// (`outcome.no_op`) wird nicht persistiert.
 ///
+/// Die Verdichtung läuft gegen den Abbruch-Token des aktiven Turns: Ein
+/// Abbruch lässt Historie und Vormerkung unverändert, der Aufrufer endet über
+/// seinen nächsten Abbruch-Prüfpunkt. Das Speichern wird nie abgebrochen.
+///
 /// # Returns
 /// `Some(outcome)` nach einem erfolgreichen Lauf (auch No-op), `None`, wenn
-/// die Verdichtung scheiterte (nur geloggt — ein Compact-Fehlschlag bricht
-/// den Turn nie ab; der Aufrufer entscheidet, ob er ohne Verdichtung
-/// weitermacht).
+/// die Verdichtung abgebrochen wurde oder scheiterte (nur geloggt — ein
+/// Compact-Fehlschlag bricht den Turn nie ab; der Aufrufer entscheidet, ob er
+/// ohne Verdichtung weitermacht).
 ///
 /// `overhead_tokens` ist der Nicht-Historien-Anteil des zuletzt gebauten
 /// Requests (System-Prompt, Fragmente, Werkzeugschemata; Teil C): das Ziel
@@ -710,12 +763,14 @@ pub(super) async fn run_budget_compaction(
     overhead_tokens: u64,
     reason: crate::auto_compact::CompactDecision,
 ) -> Option<crate::compaction::CompactionOutcome> {
-    match crate::compaction::compact_for_budget(
+    let cancel = active_cancel_token(session);
+    match crate::compaction::compact_for_budget_cancellable(
         session,
         model,
         target_tokens,
         overhead_tokens,
         Some(reason),
+        &cancel,
     )
     .await
     {
@@ -745,11 +800,132 @@ pub(super) async fn run_budget_compaction(
             }
             Some(outcome)
         }
+        Err(CoreError::Model(crate::model::ModelError::Cancelled)) => {
+            tracing::debug!(reason = ?reason, "turn_loop.compaction_cancelled");
+            None
+        }
         Err(error) => {
             tracing::warn!(%error, reason = ?reason, "turn_loop.compaction_failed");
             None
         }
     }
+}
+
+/// Verdichtet die Historie einer ruhenden Session sofort (manuelle
+/// Verdichtung) und speichert das Ergebnis.
+///
+/// # Description
+/// Startet keinen Turn und erzeugt oder wiederholt nie eine Nutzernachricht.
+/// Eine leere Historie wird zuerst aus `store` geladen, dann gelten die vom
+/// Provider gemeldeten Modellgrenzen. Das Ziel ist
+/// `min(regular_target_tokens, Tokens vorher / 2)`; ohne Policy treten 30 %
+/// von [`crate::compaction::DEFAULT_SUMMARY_WINDOW_TOKENS`] an die Stelle des
+/// regulären Ziels. Ist die Historie nicht größer als eine Zusammenfassung
+/// werden dürfte, bleibt es bei einem No-op ohne Modellaufruf.
+///
+/// `CompactionApplied` und der [`crate::compaction::CompactionObserver`]
+/// (der eine Übergabedatei schreiben darf) folgen erst nach dem Speichern.
+///
+/// # Arguments
+/// - `session` (`&mut AgentSession`): `Idle` oder `Failed` (wird wie bei
+///   einer neuen Nachricht zurückgeholt).
+/// - `model` (`&dyn ModelProvider`): für den optionalen
+///   Zusammenfassungs-Aufruf.
+/// - `store` (`&dyn StateStore`): Quelle und Ziel der Historie.
+/// - `cancel` (`CancelToken`): bricht nur die Verdichtung ab, nie das
+///   Speichern.
+///
+/// # Returns
+/// Das [`crate::compaction::CompactionOutcome`]; bei `no_op` wurde weder
+/// gespeichert noch ein Event gesendet.
+///
+/// # Errors
+/// - [`CoreError::TurnRejected`]: ein Turn läuft, eine Freigabe ist offen
+///   oder ein Kind wird erwartet.
+/// - [`crate::model::ModelError::Cancelled`] (als [`CoreError::Model`]):
+///   abgebrochen, die Historie ist unverändert.
+/// - Store-Fehler beim Laden oder Speichern. Scheitert das Speichern, trägt
+///   die Session wieder die alte Historie.
+pub async fn compact_session_now(
+    session: &mut AgentSession,
+    model: &dyn ModelProvider,
+    store: &dyn StateStore,
+    cancel: CancelToken,
+) -> CoreResult<crate::compaction::CompactionOutcome> {
+    use crate::compaction::{
+        CompactionBudget, DEFAULT_SUMMARY_WINDOW_TOKENS, announce_compaction,
+        compact_for_budget_unannounced, estimate_history_tokens, or_cancelled,
+        summary_output_tokens,
+    };
+    use crate::session::SessionState;
+
+    match session.state() {
+        SessionState::Idle => {}
+        SessionState::Failed(_) => {
+            session.recover()?;
+        }
+        SessionState::Running
+        | SessionState::WaitingForApproval
+        | SessionState::WaitingForChild => {
+            return Err(CoreError::TurnRejected(
+                "compaction requires an idle session".to_owned(),
+            ));
+        }
+    }
+    if session.history().is_empty() {
+        let history = store
+            .load_history(session.id())
+            .await
+            .map_err(|error| state_store_error(error, "history load"))?;
+        session.hydrate_history(history);
+        session.restore_skill_injector_from_store(store).await;
+    }
+    let limits = model.active_model_limits(session.id());
+    if let Some(limits) = limits {
+        session.apply_model_limits(limits);
+    }
+
+    let tokens_before = estimate_history_tokens(session.history(), session.token_calibration());
+    let (regular_target, summary_window) = match session.auto_compact() {
+        Some(policy) if policy.context_window_tokens() > 0 => (
+            policy.regular_target_tokens(),
+            policy.context_window_tokens(),
+        ),
+        _ => (
+            DEFAULT_SUMMARY_WINDOW_TOKENS * 30 / 100,
+            limits
+                .map(|limits| limits.window_tokens)
+                .filter(|window| *window > 0)
+                .unwrap_or(DEFAULT_SUMMARY_WINDOW_TOKENS),
+        ),
+    };
+    // Eine winzige Historie könnte durch ihre Zusammenfassung wachsen: das
+    // Ziel ist dann schon erreicht, der No-op-Pfad antwortet ohne Modell.
+    let target = if tokens_before <= u64::from(summary_output_tokens(summary_window)) {
+        tokens_before
+    } else {
+        regular_target.min(tokens_before / 2)
+    };
+    let budget = CompactionBudget::new(target).with_summary_window_tokens(Some(summary_window));
+
+    let previous = session.history().clone();
+    let items_before = previous.len();
+    let outcome = or_cancelled(
+        &cancel,
+        compact_for_budget_unannounced(session, model, &budget, None),
+    )
+    .await?;
+    if outcome.no_op {
+        return Ok(outcome);
+    }
+    if let Err(error) = store.save_history(session.id(), session.history()).await {
+        *session.history_mut() = previous;
+        return Err(state_store_error(error, "compaction save"));
+    }
+    reset_skill_injection_after_compaction(session);
+    session.set_pending_compaction(false);
+    announce_compaction(session, &outcome, items_before);
+    Ok(outcome)
 }
 
 /// Schätzt die Tokens der seit `mark` angehängten Verlaufs-Items, die in der
@@ -840,6 +1016,8 @@ pub(super) fn context_exhausted_error(
 /// # Concurrency
 /// `async`; höchstens ein Modellaufruf und ein Store-Aufruf. Fehler beider
 /// Seiten werden nur geloggt — ein Fehlschlag darf den Turn nie abbrechen.
+/// Ein Abbruch des Turns beendet die Verdichtung ohne Änderung und ohne
+/// Speichern; der Turn endet danach an seinem ersten Prüfpunkt.
 pub(super) async fn maybe_hard_compact_at_turn_start(
     session: &mut AgentSession,
     model: &dyn ModelProvider,
@@ -860,11 +1038,16 @@ pub(super) async fn maybe_hard_compact_at_turn_start(
     let (summary_provider, summary_model) = session.compaction_summary_model();
     plan.summary_provider = summary_provider.cloned();
     plan.summary_model = summary_model.cloned();
-    match crate::compaction::compact_session(
-        session,
-        model,
-        &plan,
-        Some(crate::auto_compact::CompactDecision::TurnStart),
+    plan.summary_window_tokens = Some(policy.context_window_tokens()).filter(|window| *window > 0);
+    let cancel = active_cancel_token(session);
+    match crate::compaction::or_cancelled(
+        &cancel,
+        crate::compaction::compact_session(
+            session,
+            model,
+            &plan,
+            Some(crate::auto_compact::CompactDecision::TurnStart),
+        ),
     )
     .await
     {
@@ -882,6 +1065,9 @@ pub(super) async fn maybe_hard_compact_at_turn_start(
             if let Err(error) = store.save_history(session.id(), session.history()).await {
                 tracing::warn!(%error, "turn_loop.turn_start_hard_compact_save_history_failed");
             }
+        }
+        Err(CoreError::Model(crate::model::ModelError::Cancelled)) => {
+            tracing::debug!("turn_loop.turn_start_hard_compact_cancelled");
         }
         Err(error) => {
             tracing::warn!(%error, "turn_loop.turn_start_hard_compact_failed");

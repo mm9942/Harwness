@@ -7,10 +7,25 @@ use std::sync::Arc;
 use harw_protocol::{
     ClientCaps, PortError,
     uia::{
-        AssistantCapability as Cap, AssistantLearningReply, AssistantLearningRequest,
-        AssistantMemoryReply, AssistantMemoryRequest, AssistantOutreachReply,
-        AssistantOutreachRequest, AssistantPlanningReply, AssistantPlanningRequest,
-        AssistantSchedulingReply, AssistantSchedulingRequest,
+        AssistantApprovalsReply, AssistantApprovalsRequest, AssistantAutomationReply,
+        AssistantAutomationRequest, AssistantCapabilitiesReply, AssistantCapabilitiesRequest,
+        AssistantCapability as Cap, AssistantChatSettingsReply, AssistantChatSettingsRequest,
+        AssistantContactReply, AssistantContactRequest, AssistantCooperationReply,
+        AssistantCooperationRequest, AssistantDefenseReply, AssistantDefenseRequest,
+        AssistantDevicesReply, AssistantDevicesRequest, AssistantIntentsReply,
+        AssistantIntentsRequest, AssistantLearningControlReply, AssistantLearningControlRequest,
+        AssistantLearningReply, AssistantLearningRequest, AssistantMemoryReply,
+        AssistantMemoryRequest, AssistantNotebook2Reply, AssistantNotebook2Request,
+        AssistantNoticesReply, AssistantNoticesRequest, AssistantOutreachReply,
+        AssistantOutreachRequest, AssistantPersonaEditorReply, AssistantPersonaEditorRequest,
+        AssistantPlanningReply, AssistantPlanningRequest, AssistantPolicyReply,
+        AssistantPolicyRequest, AssistantProvisioningReply, AssistantProvisioningRequest,
+        AssistantResultDecisionReply, AssistantResultDecisionRequest, AssistantSchedulingReply,
+        AssistantSchedulingRequest, AssistantSessionReply, AssistantSessionRequest,
+        AssistantThreadsReply, AssistantThreadsRequest, AssistantTopicsReply,
+        AssistantTopicsRequest, AssistantWatchesReply, AssistantWatchesRequest,
+        AssistantWorkControlReply, AssistantWorkControlRequest, AssistantWorkListReply,
+        AssistantWorkListRequest,
     },
 };
 use harw_types::PermissionTier;
@@ -206,3 +221,236 @@ review_path!(
     AssistantSchedulingRequest,
     AssistantSchedulingReply
 );
+review_path!(
+    persona_editor,
+    AssistantPersonaEditorProvider,
+    install_persistent_uia_persona_editor,
+    persistent_uia_persona_editor_available,
+    persistent_uia_persona_editor,
+    AssistantPersonaEditorRequest,
+    AssistantPersonaEditorReply
+);
+review_path!(
+    learning_control,
+    AssistantLearningControlProvider,
+    install_persistent_uia_learning_control,
+    persistent_uia_learning_control_available,
+    persistent_uia_learning_control,
+    AssistantLearningControlRequest,
+    AssistantLearningControlReply
+);
+review_path!(
+    chat_settings,
+    AssistantChatSettingsProvider,
+    install_persistent_uia_chat_settings,
+    persistent_uia_chat_settings_available,
+    persistent_uia_chat_settings,
+    AssistantChatSettingsRequest,
+    AssistantChatSettingsReply
+);
+review_path!(
+    threads,
+    AssistantThreadsProvider,
+    install_persistent_uia_threads,
+    persistent_uia_threads_available,
+    persistent_uia_threads,
+    AssistantThreadsRequest,
+    AssistantThreadsReply
+);
+review_path!(
+    intents,
+    AssistantIntentsProvider,
+    install_persistent_uia_intents,
+    persistent_uia_intents_available,
+    persistent_uia_intents,
+    AssistantIntentsRequest,
+    AssistantIntentsReply
+);
+review_path!(
+    capabilities,
+    AssistantCapabilitiesProvider,
+    install_persistent_uia_capabilities,
+    persistent_uia_capabilities_available,
+    persistent_uia_capabilities,
+    AssistantCapabilitiesRequest,
+    AssistantCapabilitiesReply
+);
+review_path!(
+    provisioning,
+    AssistantProvisioningProvider,
+    install_persistent_uia_provisioning,
+    persistent_uia_provisioning_available,
+    persistent_uia_provisioning,
+    AssistantProvisioningRequest,
+    AssistantProvisioningReply
+);
+review_path!(
+    notices,
+    AssistantNoticesProvider,
+    install_persistent_uia_notices,
+    persistent_uia_notices_available,
+    persistent_uia_notices,
+    AssistantNoticesRequest,
+    AssistantNoticesReply
+);
+review_path!(
+    approvals,
+    AssistantApprovalsProvider,
+    install_persistent_uia_approvals,
+    persistent_uia_approvals_available,
+    persistent_uia_approvals,
+    AssistantApprovalsRequest,
+    AssistantApprovalsReply
+);
+review_path!(
+    work_list,
+    AssistantWorkListProvider,
+    install_persistent_uia_work_list,
+    persistent_uia_work_list_available,
+    persistent_uia_work_list,
+    AssistantWorkListRequest,
+    AssistantWorkListReply
+);
+review_path!(
+    work_control,
+    AssistantWorkControlProvider,
+    install_persistent_uia_work_control,
+    persistent_uia_work_control_available,
+    persistent_uia_work_control,
+    AssistantWorkControlRequest,
+    AssistantWorkControlReply
+);
+review_path!(
+    watches,
+    AssistantWatchesProvider,
+    install_persistent_uia_watches,
+    persistent_uia_watches_available,
+    persistent_uia_watches,
+    AssistantWatchesRequest,
+    AssistantWatchesReply
+);
+review_path!(
+    contact,
+    AssistantContactProvider,
+    install_persistent_uia_contact,
+    persistent_uia_contact_available,
+    persistent_uia_contact,
+    AssistantContactRequest,
+    AssistantContactReply
+);
+review_path!(
+    policy,
+    AssistantPolicyProvider,
+    install_persistent_uia_policy,
+    persistent_uia_policy_available,
+    persistent_uia_policy,
+    AssistantPolicyRequest,
+    AssistantPolicyReply
+);
+review_path!(
+    devices,
+    AssistantDevicesProvider,
+    install_persistent_uia_devices,
+    persistent_uia_devices_available,
+    persistent_uia_devices,
+    AssistantDevicesRequest,
+    AssistantDevicesReply
+);
+review_path!(
+    notebook2,
+    AssistantNotebook2Provider,
+    install_persistent_uia_notebook2,
+    persistent_uia_notebook2_available,
+    persistent_uia_notebook2,
+    AssistantNotebook2Request,
+    AssistantNotebook2Reply
+);
+review_path!(
+    automation,
+    AssistantAutomationProvider,
+    install_persistent_uia_automation,
+    persistent_uia_automation_available,
+    persistent_uia_automation,
+    AssistantAutomationRequest,
+    AssistantAutomationReply
+);
+review_path!(
+    topics,
+    AssistantTopicsProvider,
+    install_persistent_uia_topics,
+    persistent_uia_topics_available,
+    persistent_uia_topics,
+    AssistantTopicsRequest,
+    AssistantTopicsReply
+);
+review_path!(
+    result_decision,
+    AssistantResultDecisionProvider,
+    install_persistent_uia_result_decision,
+    persistent_uia_result_decision_available,
+    persistent_uia_result_decision,
+    AssistantResultDecisionRequest,
+    AssistantResultDecisionReply
+);
+review_path!(
+    cooperation,
+    AssistantCooperationProvider,
+    install_persistent_uia_cooperation,
+    persistent_uia_cooperation_available,
+    persistent_uia_cooperation,
+    AssistantCooperationRequest,
+    AssistantCooperationReply
+);
+review_path!(
+    defense,
+    AssistantDefenseProvider,
+    install_persistent_uia_defense,
+    persistent_uia_defense_available,
+    persistent_uia_defense,
+    AssistantDefenseRequest,
+    AssistantDefenseReply
+);
+review_path!(
+    session_control,
+    AssistantSessionControlProvider,
+    install_persistent_uia_session_control,
+    persistent_uia_session_control_available,
+    persistent_uia_session_control,
+    AssistantSessionRequest,
+    AssistantSessionReply
+);
+
+impl SessionHost {
+    /// Whether any scoped review kind can be negotiated. The listener sizes
+    /// its Assistant carrier from this. It admits nobody to a review.
+    #[must_use]
+    pub fn persistent_uia_review_available(&self) -> bool {
+        self.persistent_uia_learning_available()
+            || self.persistent_uia_memory_available()
+            || self.persistent_uia_planning_available()
+            || self.persistent_uia_outreach_available()
+            || self.persistent_uia_scheduling_available()
+            || self.persistent_uia_persona_editor_available()
+            || self.persistent_uia_learning_control_available()
+            || self.persistent_uia_chat_settings_available()
+            || self.persistent_uia_threads_available()
+            || self.persistent_uia_intents_available()
+            || self.persistent_uia_capabilities_available()
+            || self.persistent_uia_provisioning_available()
+            || self.persistent_uia_notices_available()
+            || self.persistent_uia_approvals_available()
+            || self.persistent_uia_work_list_available()
+            || self.persistent_uia_work_control_available()
+            || self.persistent_uia_watches_available()
+            || self.persistent_uia_contact_available()
+            || self.persistent_uia_policy_available()
+            || self.persistent_uia_devices_available()
+            || self.persistent_uia_notebook2_available()
+            || self.persistent_uia_automation_available()
+            || self.persistent_uia_topics_available()
+            || self.persistent_uia_result_decision_available()
+            || self.persistent_uia_cooperation_available()
+            || self.persistent_uia_defense_available()
+            || self.persistent_uia_session_control_available()
+    }
+}

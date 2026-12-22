@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_chat_home_read_only">Nur lesen. Dieses Gerät kann hier gerade nicht schreiben.</string>
+    <string name="uia_chat_home_reading">Dieses Gespräch ist nur zum Lesen geöffnet.</string>
+    <string name="uia_chat_home_older">Das sind ältere Nachrichten. Schreiben kannst du auf der neuesten Seite.</string>
+    <string name="uia_chat_home_paused">Das Schreiben ist pausiert. Öffne das Gespräch erneut, um fortzufahren. Ein nicht gesendeter Entwurf bleibt erhalten.</string>
+</resources>

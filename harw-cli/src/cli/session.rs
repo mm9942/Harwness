@@ -1,5 +1,5 @@
 //! Grammatik von `harw session`: gespeicherte Sitzungen auflisten, anzeigen
-//! und fortsetzen.
+//! und fortsetzen. `list --device` fragt stattdessen einen entfernten Host.
 
 use clap::{Subcommand, ValueHint};
 
@@ -28,11 +28,15 @@ pub enum SessionAction {
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u16).range(1..=60))]
         seconds: u16,
     },
-    /// Listet die gespeicherten Sitzungen des aktuellen Projekts auf.
+    /// Listet die gespeicherten Sitzungen des aktuellen Projekts oder eines entfernten Hosts auf.
     List {
         /// Sitzungen aller Projekte statt nur des aktuellen anzeigen.
         #[arg(long)]
         all: bool,
+        /// Für dieses Gerät freigegebene Sitzungen eines entfernten Hosts anzeigen,
+        /// ausgewählt über seinen eingerichteten Host-Alias.
+        #[arg(long, value_name = "ALIAS", value_hint = ValueHint::Other, conflicts_with = "all")]
+        device: Option<String>,
     },
     /// Zeigt Details zu einer Sitzung an.
     Show {

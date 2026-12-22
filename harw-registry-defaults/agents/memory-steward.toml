@@ -113,6 +113,9 @@ forbidden = [
   "browser.close",
 ]
 
+[selection]
+requires = ["fs.write"]
+
 # Reine, in sich geschlossene Konsolidierung ohne Kind-Agenten — dieselbe
 # Begruendung wie bei `context-steward`.
 [spawn]

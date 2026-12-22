@@ -59,6 +59,9 @@ Restart=on-failure
 RestartSec=5
 # 78 = EX_CONFIG: BPF object manifest refusal (see header), never retried.
 RestartPreventExitStatus=78
+# At most 300 journal lines per 10 minutes: five full starts stay readable.
+LogRateLimitIntervalSec=600
+LogRateLimitBurst=300
 
 # -- Hardening --
 NoNewPrivileges=yes

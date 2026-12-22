@@ -142,6 +142,7 @@ pub fn run(vars: Vec<(OsString, OsString)>, args: &EnvArgs) -> ToolOutput {
 #[harw_macros::tool(
     name = "sys.env",
     description = "Lists environment variables of the agent process like env, with secrets masked: values of names containing KEY, TOKEN, SECRET, PASSWORD, CREDENTIAL, AUTH and so on, and values that look like tokens or URLs with passwords, are replaced by ***. Use when you need to know a variable (PATH, HOME, LANG, proxy settings) instead of running env or printenv. Filter by exact names, prefix or name substring; filters never look at values. There is no way to reveal masked values. Returns JSON {variables:[{name,value,masked}], count, masked, truncated}.",
+    model_description = "Lists agent process environment variables, optionally filtered by name. Secret-looking names and values are masked as *** and cannot be revealed. Default 200, max 1000. Read-only.",
     permission = "execute_process",
     parallel_safe,
     skill = "sys-tools"

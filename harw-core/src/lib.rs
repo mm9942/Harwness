@@ -101,8 +101,8 @@ pub use child_controller::{
     RecoveredRootChild, RoleEffortWeights, TRANSFER_BUDGET_NOTE, TaskComplexity,
 };
 pub use compaction::{
-    CompactionObserver, CompactionOutcome, CompactionPlan, SUMMARY_MARKER, compact_session,
-    deterministic_pass,
+    CompactionObserver, CompactionOutcome, CompactionPlan, SUMMARY_MARKER,
+    compact_for_budget_cancellable, compact_session, deterministic_pass,
 };
 pub use context_budget::{
     ContextAssembly, ContextBudget, DEFAULT_BYTES_PER_TOKEN, TokenCalibration,
@@ -125,12 +125,14 @@ pub use history::{ConversationHistory, ModelMessage};
 pub use history_tail::{
     HISTORY_TAIL_GUARANTEED_GROUPS, HISTORY_TAIL_SECTION, HistoryTailRender, render_history_tail,
 };
-pub use media::{ModelImage, install_media_source, resolve_media, resolve_media_with};
+pub use media::{
+    ModelImage, forget_media, install_media_source, resolve_media, resolve_media_with,
+};
 pub use mode::InteractionMode;
-pub use model::current_session_id;
 pub use model::{
-    EchoModelProvider, ModelError, ModelFuture, ModelProvider, ModelRequest, ModelResponse,
-    REPLAY_UNAVAILABLE_CODE, RequestIdentity,
+    ActiveModelLimits, EchoModelProvider, ModelError, ModelFuture, ModelProvider, ModelRequest,
+    ModelResponse, REPLAY_UNAVAILABLE_CODE, RequestIdentity, current_session_id,
+    is_compaction_call,
 };
 pub use one_shot::{OneShotError, complete_text};
 pub use pinned_model::PinnedModelProvider;
@@ -150,7 +152,8 @@ pub use stream::{ModelStreamEvent, StreamSink};
 pub use testing::RecordingModelProvider;
 pub use tool_call_meter::{ToolCallAdmissionFuture, ToolCallMeter, ToolCallPermit};
 pub use turn_loop::{
-    ApprovalResolution, TurnInput, TurnOutcome, TurnTokenBudget, resume_after_approval,
-    resume_after_approval_durable, resume_after_child, resume_after_child_durable,
-    resume_after_resolved_approval, resume_after_resolved_question, run_turn, run_turn_durable,
+    ApprovalResolution, TurnInput, TurnOutcome, TurnTokenBudget, compact_session_now,
+    resume_after_approval, resume_after_approval_durable, resume_after_child,
+    resume_after_child_durable, resume_after_resolved_approval, resume_after_resolved_question,
+    run_turn, run_turn_durable,
 };

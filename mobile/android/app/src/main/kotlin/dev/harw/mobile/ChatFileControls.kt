@@ -161,7 +161,7 @@ internal fun ChatFileLinks(
 private object CreateChatDocument : ActivityResultContract<MobileChatFile, Uri?>() {
     override fun createIntent(context: Context, input: MobileChatFile): Intent =
         ActivityResultContracts.CreateDocument(input.mime.ifBlank { "application/octet-stream" })
-            .createIntent(context, safeChatFileName(input.name))
+            .createIntent(context, safeChatFileName(input.name, context.getString(R.string.small_screen_file_fallback_name)))
 
     override fun parseResult(resultCode: Int, intent: Intent?): Uri? =
         ActivityResultContracts.CreateDocument("application/octet-stream").parseResult(resultCode, intent)

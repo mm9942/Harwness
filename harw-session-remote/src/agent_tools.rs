@@ -9,7 +9,9 @@ use harw_protocol::session_port::{PortError, PortFuture};
 use harw_protocol::session_wire::{
     ClientCaps, HelloAck, HelloParams, ToolCallResultFrame, ToolCancelParams,
 };
+use harw_session_ws::limits::RenewalLimits;
 use harw_types::NodeId;
+use tokio::time::Instant;
 
 use crate::conn::{Effect, start};
 use crate::internal::InternalConnection;
@@ -20,9 +22,45 @@ use crate::{
 
 const TOOL_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// No new call starts in the last two minutes, so a running one can finish.
+const LAST_CALL_AGE: Duration = Duration::from_secs(RenewalLimits::DEFAULT.max_age.as_secs() - 120);
+
+/// The time in which one connection still accepts new tool calls.
+pub(crate) struct CallWindow(Instant);
+
+impl CallWindow {
+    pub(crate) fn open() -> Self {
+        Self(Instant::now() + LAST_CALL_AGE)
+    }
+
+    /// `Denied` states that the call was not sent.
+    pub(crate) fn admit(&self) -> Result<(), PortError> {
+        if Instant::now() < self.0 {
+            return Ok(());
+        }
+        Err(PortError::Denied(
+            "agent tool connection is close to its age limit; this call was not sent; \
+             open a new connection"
+                .into(),
+        ))
+    }
+}
+
 /// One pinned internal WebSocket with runtime proof and scoped hello complete.
+///
+/// It has no transparent successor. Every call is bound to the scope of this
+/// exact connection, and a new connection needs its own runtime proof, which is
+/// not kept here. The owner therefore admits a fresh connection when
+/// [`Self::wait_for_renewal`] resolves and lets this one finish.
+///
+/// New calls are refused unsent in the last two minutes before the age limit;
+/// listing and cancelling continue. That window covers the age only, not the
+/// traffic limit. A call without an answer at the hard limit ends with a
+/// transport error. Whether the peer executed it is then unknown, and it is
+/// never sent again.
 pub struct AgentToolConnection {
     wire: RemoteConnection,
+    calls: CallWindow,
     node: NodeId,
     node_key: [u8; 32],
     publication: InternalToolPublication,
@@ -42,6 +80,7 @@ impl AgentToolConnection {
             locator_generation: connection.profile().locator().generation().get(),
         };
         let mut socket = connection.upgrade_remote_tools(cancel).await?;
+        let calls = CallWindow::open();
         let authenticate = async {
             if !harw_session_ws::agent_proof::send_runtime_proof(&mut socket, proof).await {
                 return Err(PortError::Transport(
@@ -51,6 +90,7 @@ impl AgentToolConnection {
             let mut options = ConnectOptions::new("Harwness standalone tool runtime");
             options.requested_caps = Some(ClientCaps::TOOL_CALL);
             options.features.push(agent_tools::FEATURE.to_owned());
+            options.limits.renewal = Some(RenewalLimits::DEFAULT);
             start(socket, &options, Some(node.clone()), false).await
         };
         let stage = ConnectStage::SessionHello;
@@ -80,6 +120,7 @@ impl AgentToolConnection {
         }
         Ok(Self {
             wire,
+            calls,
             node,
             node_key,
             publication,
@@ -104,6 +145,13 @@ impl AgentToolConnection {
     #[must_use]
     pub fn host_epoch(&self) -> u64 {
         self.wire.hello_ack().host_epoch
+    }
+
+    /// Wait until the owner should admit a fresh connection with its own
+    /// runtime proof. This one stays usable for its running calls and is never
+    /// replaced in place.
+    pub async fn wait_for_renewal(&self) {
+        self.wire.wait_for_renewal().await;
     }
 
     async fn bounded<T>(
@@ -147,6 +195,7 @@ impl AgentToolPort for AgentToolConnection {
 
     fn call_bound_tool(&self, params: BoundToolCall) -> PortFuture<'_, ToolCallResultFrame> {
         Box::pin(async move {
+            self.calls.admit()?;
             self.bounded(self.wire.call(agent_tools::CALL, &params, Effect::None))
                 .await
         })
@@ -157,5 +206,21 @@ impl AgentToolPort for AgentToolConnection {
             self.bounded(self.wire.call(agent_tools::CANCEL, &params, Effect::None))
                 .await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn new_calls_stop_unsent_before_the_age_limit() {
+        let calls = CallWindow::open();
+        assert!(calls.admit().is_ok());
+        tokio::time::advance(LAST_CALL_AGE - Duration::from_secs(1)).await;
+        assert!(calls.admit().is_ok());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(calls.admit(), Err(PortError::Denied(_))));
+        assert!(LAST_CALL_AGE + TOOL_REQUEST_TIMEOUT < RenewalLimits::DEFAULT.max_age);
     }
 }

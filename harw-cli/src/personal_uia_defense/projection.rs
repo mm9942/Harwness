@@ -2,7 +2,7 @@
 //! uses the same primary, policy and verified export as the local assistant.
 //! Neither free text nor analysis inputs are part of these rows.
 
-use harw_protocol::uia::AssistantInstanceRef;
+use harw_protocol::uia::{AssistantInstanceRef, CoordinatorRef};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -30,6 +30,25 @@ pub(crate) struct Reader<'a> {
     pub until: i64,
 }
 
+/// Names the source of a snapshot by the live epoch. Its assignments can stem
+/// from different starts of the same host, its rows share one source.
+fn source_digest(
+    principal: &Principal,
+    epoch: NonZeroU64,
+    source: &Installation,
+) -> Result<ContentDigest> {
+    let coordinator = CoordinatorRef {
+        epoch,
+        ..principal.assistant.coordinator.clone()
+    };
+    digest(&(
+        "harw.dod.assignment.source.v1",
+        &principal.assistant.key.scope,
+        &coordinator,
+        source,
+    ))
+}
+
 impl AssignedSource {
     /// Keep the exact assignment writer excluded while publishing a private
     /// overview. This inspects only sealed local grants, never finding text.
@@ -38,18 +57,18 @@ impl AssignedSource {
         reader: Reader<'_>,
         row: &dod::AssignedIncident,
     ) -> Result<Box<dyn Send + Sync>> {
-        let principal = Principal::bind(reader.record, reader.member, reader.epoch, &row.rule)?;
-        let slot = principal.slot()?;
-        let saved = state::read(directory, &slot)?;
+        let scope = &reader.record.instance.scope;
+        let (slot, saved) =
+            state::covering(directory, scope, &row.rule, now())?.ok_or(HostError::Revoked)?;
         let pin = state::Pinned::hold(directory, slot, saved)?;
+        let assigned = pin.state.assignment.as_ref().ok_or(HostError::Revoked)?;
+        let principal = assigned.rebind(reader.record, reader.member, reader.epoch)?;
         let assignment = pin.state.current(&principal)?;
+        if !assignment.covers_rule(&row.rule) {
+            return Err(HostError::Revoked);
+        }
         let grant = assignment.grant.as_ref().ok_or(HostError::Revoked)?;
-        let source = digest(&(
-            "harw.dod.assignment.source.v1",
-            &principal.assistant.key.scope,
-            &principal.assistant.coordinator,
-            &assignment.source,
-        ))?;
+        let source = source_digest(&principal, reader.epoch, &assignment.source)?;
         if source.to_string() != row.source
             || principal.assistant.key.instance_id.as_str() != row.assistant_instance
             || reader.name != row.assistant_name
@@ -69,24 +88,23 @@ impl AssignedSource {
         Ok(Box::new(pin))
     }
 
+    /// `live` are the instances of this host with their live epoch.
     pub(crate) fn admitted(
         directory: &File,
         member: &VerifiedUserMembership,
+        live: &[AssistantInstanceRef],
         record: impl Fn(&AssistantInstanceRef) -> Result<Option<PersonalUiaRecord>>,
     ) -> Result<bool> {
-        for principal in Principal::assigned(directory, member)? {
-            let instance = &principal.assistant;
+        for assignment in Principal::assigned(directory, member)? {
+            let Some(instance) = live.iter().find(|instance| assignment.serves(instance)) else {
+                continue;
+            };
             let Some(current) = record(instance)? else {
                 continue;
             };
             if current.is_active()
-                && principal
-                    == Principal::bind(
-                        &current,
-                        member,
-                        instance.coordinator.epoch,
-                        &principal.rule,
-                    )?
+                && assignment.principal
+                    == assignment.rebind(&current, member, instance.coordinator.epoch)?
             {
                 return Ok(true);
             }
@@ -113,8 +131,8 @@ impl AssignedSource {
         {
             return Err(HostError::Revoked);
         }
-        // One slot per rule and Owner, irrespective of how many assistants
-        // are installed. Never enumerate local policy files.
+        // One live assignment per rule and Owner, irrespective of how many
+        // assistants are installed. Never enumerate local policy files.
         let mut assignments = BTreeMap::new();
         let rules: BTreeSet<_> = snapshot
             .findings
@@ -123,13 +141,15 @@ impl AssignedSource {
             .map(|row| &row.rule)
             .collect();
         for rule in rules {
-            let name = Principal::slot_for(scope, rule)?;
-            let saved = state::read(directory, &name)?;
+            let Some((name, saved)) = state::covering(directory, scope, rule, now())? else {
+                continue;
+            };
             let Some(a) = &saved.assignment else {
                 continue;
             };
             if a.principal.device != member.device
-                || !candidates.contains(&&a.principal.assistant)
+                || !a.covers_rule(rule)
+                || !candidates.iter().any(|instance| a.serves(instance))
                 || !a
                     .grant
                     .as_ref()
@@ -161,7 +181,7 @@ impl AssignedSource {
             pin.state
                 .assignment
                 .as_ref()
-                .is_some_and(|a| a.principal.assistant == *instance)
+                .is_some_and(|a| a.serves(instance))
         })
     }
 
@@ -192,14 +212,23 @@ impl AssignedSource {
             let Some(pin) = self.assignments.get(&row.rule) else {
                 continue;
             };
-            let principal = Principal::bind(reader.record, reader.member, reader.epoch, &row.rule)?;
+            let Some(assigned) = &pin.state.assignment else {
+                continue;
+            };
+            let principal = assigned.rebind(reader.record, reader.member, reader.epoch)?;
             let Ok(a) = pin.state.current(&principal) else {
                 continue;
             };
             let Some(grant) = &a.grant else {
                 continue;
             };
-            let until = reader.until.min(grant.expires_unix).min(a.expires_unix);
+            // A row is only valid for a day, the right behind it can last
+            // longer. Relative to the snapshot, as every reader checks it.
+            let until = reader
+                .until
+                .min(grant.expires_unix)
+                .min(a.expires_unix)
+                .min(horizon(self.frame.snapshot.as_of_unix));
             if a.source != self.installation || now() >= until {
                 continue;
             }
@@ -217,7 +246,7 @@ impl AssignedSource {
             } else {
                 DodReadDuty::Monitor
             };
-            let observation = a.policy(duty)?.read_incident(
+            let observation = a.policy_for(duty, &row.rule)?.read_incident(
                 incident,
                 self.frame.source.verified_export(),
                 OffsetDateTime::now_utc,
@@ -234,18 +263,22 @@ impl AssignedSource {
             let Ok(observation) = observation else {
                 continue;
             };
+            // Only the verified record names the sensor of this finding.
+            let finding = DodFinding {
+                rule: &observation.rule,
+                sensor: observation.sensor.as_deref(),
+            };
+            let needed = grant.orient.then_some(Duty::Orient);
+            if a.authorize_duty(&principal, needed, &finding, now()).is_err() {
+                continue;
+            }
             let Ok(evidence) = Evidence::project(&self.frame, observation) else {
                 continue;
             };
             let (advice, ticket, expires_unix) =
                 guidance(self.frame.inbox()?, grant, &evidence, until);
             let assistant = &principal.assistant;
-            let source = digest(&(
-                "harw.dod.assignment.source.v1",
-                &assistant.key.scope,
-                &assistant.coordinator,
-                &self.installation,
-            ))?;
+            let source = source_digest(&principal, reader.epoch, &self.installation)?;
             output.push(dod::AssignedIncident {
                 finding_id: evidence.finding,
                 record_digest: evidence.record.to_string(),
@@ -300,4 +333,55 @@ fn guidance(
         MonitorOnly
     };
     (advice, None, until)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::state::fixture;
+    use super::*;
+
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    fn granted(directory: &File, principal: &Principal, end: i64) -> TestResult {
+        let state = fixture::put(directory, principal, None, end)?;
+        let next = state.granted(principal, &[Duty::Orient], end, now())?;
+        let name = principal.slot()?;
+        let rule = principal.rule.clone();
+        Locked::at(directory, principal.clone(), state, name, rule).store(&next)?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_lasting_assignment_admits_an_overview_after_a_restart() -> TestResult {
+        let record = fixture::record()?;
+        let member = fixture::member()?;
+        let principal = Principal::bind(&record, &member, fixture::revision(5)?, "exec")?;
+        let at = |epoch| -> TestResult<AssistantInstanceRef> {
+            let mut instance = principal.assistant.clone();
+            instance.coordinator.epoch = fixture::revision(epoch)?;
+            Ok(instance)
+        };
+        let admitted = |directory: &File, live: AssistantInstanceRef, record: &PersonalUiaRecord| {
+            AssignedSource::admitted(directory, &member, &[live], |_| Ok(Some(record.clone())))
+        };
+
+        let temp = tempfile::tempdir()?;
+        let lasting = File::open(temp.path())?;
+        granted(&lasting, &principal, unlimited())?;
+        assert!(admitted(&lasting, at(5)?, &record)? && admitted(&lasting, at(9)?, &record)?);
+        assert!(!admitted(&lasting, at(4)?, &record)?);
+        let mut foreign = at(9)?;
+        foreign.coordinator.key_fingerprint = [9; 32];
+        assert!(!admitted(&lasting, foreign, &record)?);
+        let mut paused = record.clone();
+        paused.lifecycle.state = harw_session_host::uia_catalog::PersonalUiaState::Paused;
+        assert!(!admitted(&lasting, at(9)?, &paused)?);
+
+        let temp = tempfile::tempdir()?;
+        let timed = File::open(temp.path())?;
+        granted(&timed, &principal, now() + 600)?;
+        assert!(admitted(&timed, at(5)?, &record)?);
+        assert!(!admitted(&timed, at(9)?, &record)?);
+        Ok(())
+    }
 }

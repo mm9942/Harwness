@@ -31,3 +31,6 @@ description = "Beantwortet eine eng gefasste Rechercheaufgabe aus dem offenen We
 instructions_file = "system.md"
 
 skills = ["evidence-quality-review"]
+
+[selection]
+requires = ["web.search", "web.fetch"]

@@ -210,6 +210,7 @@ internal fun PrivateLibraryScreen(
     draftReceiver: PrivateLibraryDraftReceiver?,
     captionReceiver: PrivateLibraryCaptionReceiver? = null,
     assistantImageReceiver: PrivateLibraryImageReceiver? = null,
+    destination: UiaRoomDestination = UiaRoomDestination.Unknown,
 ) {
     val context = LocalContext.current
     val window = remember(context) { context.findActivity()?.window }
@@ -226,13 +227,15 @@ internal fun PrivateLibraryScreen(
     }
     if (!active || !hasWindow) {
         Column(Modifier.fillMaxSize()) {
-            HarwHeader(title = "Library", onBack = onBack) {}
-            Text("Die private Bibliothek ist gesperrt.", Modifier.padding(16.dp))
+            HarwHeader(title = stringResource(R.string.directory_library), onBack = onBack) {}
+            Text(stringResource(R.string.library_screen_locked), Modifier.padding(16.dp))
         }
         return
     }
     CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
-        PrivateLibraryUnlocked(port, onBack, draftReceiver, captionReceiver, assistantImageReceiver)
+        PrivateLibraryUnlocked(
+            port, onBack, draftReceiver, captionReceiver, assistantImageReceiver, destination,
+        )
     }
 }
 
@@ -243,6 +246,7 @@ private fun PrivateLibraryUnlocked(
     draftReceiver: PrivateLibraryDraftReceiver?,
     captionReceiver: PrivateLibraryCaptionReceiver?,
     assistantImageReceiver: PrivateLibraryImageReceiver?,
+    destination: UiaRoomDestination,
 ) {
     val context = LocalContext.current
     val app = context.applicationContext
@@ -330,7 +334,7 @@ private fun PrivateLibraryUnlocked(
     }
 
     Column(Modifier.fillMaxSize()) {
-        HarwHeader(title = "Library", onBack = onBack) {}
+        HarwHeader(title = stringResource(R.string.directory_library), onBack = onBack) {}
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -341,7 +345,7 @@ private fun PrivateLibraryUnlocked(
                     val revision = snapshot?.revision
                     if (revision != null && vault != null) gallery?.request?.invoke(vault, revision)
                 },
-            ) { Text("Aus Galerie") }
+            ) { Text(stringResource(R.string.library_screen_from_gallery)) }
             if (draftSupported) {
                 TextButton(
                     enabled = !busy && photo == null && selected.isNotEmpty(),
@@ -361,19 +365,19 @@ private fun PrivateLibraryUnlocked(
                             }
                         }
                     },
-                ) { Text("In neuen privaten Chat (${selected.size})") }
+                ) { Text(stringResource(R.string.library_screen_new_private_chat, selected.size)) }
             }
-            TextButton(enabled = !busy && photo == null, onClick = { perform { synchronize() } }) { Text("Aktualisieren") }
+            TextButton(enabled = !busy && photo == null, onClick = { perform { synchronize() } }) { Text(stringResource(R.string.cloud_shared_assistant_refresh)) }
         }
         if (!draftSupported && snapshot?.entries?.isNotEmpty() == true) Text(
             if (assistantImageReceiver != null) stringResource(R.string.private_library_assistant_photo_intro)
             else if (captionToAssistant) stringResource(R.string.private_library_assistant_text_only)
-            else "Bilder bleiben in der privaten Library. Aktuell ist kein Anhang für den privaten Assistenten möglich.",
+            else stringResource(R.string.library_screen_no_attachment),
             Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             style = MaterialTheme.typography.bodySmall,
         )
         if (!imageEditSupported) Text(
-            "API-Bildbearbeitung ist für diese private Geräte-Library nicht verfügbar.",
+            stringResource(R.string.library_screen_api_edit_unavailable),
             Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             style = MaterialTheme.typography.bodySmall,
         )
@@ -381,7 +385,7 @@ private fun PrivateLibraryUnlocked(
         issue?.let { Text(issueText(it), Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
         val current = snapshot
         if (current?.entries?.isEmpty() == true) {
-            Text("Noch keine Bilder in dieser privaten Bibliothek.", Modifier.padding(16.dp))
+            Text(stringResource(R.string.library_screen_empty), Modifier.padding(16.dp))
         }
         if (current != null) {
             LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
@@ -402,21 +406,21 @@ private fun PrivateLibraryUnlocked(
                             Column(Modifier.padding(start = 8.dp)) {
                                 Text(entry.name, style = MaterialTheme.typography.titleMedium)
                                 when (val caption = entry.description) {
-                                    PrivateLibraryDescription.Missing -> Text("Keine Beschreibung")
+                                    PrivateLibraryDescription.Missing -> Text(stringResource(R.string.cloud_screen_no_description))
                                     is PrivateLibraryDescription.Ready -> {
-                                        Text("Beschreibung vorhanden", style = MaterialTheme.typography.labelSmall)
+                                        Text(stringResource(R.string.library_screen_has_description), style = MaterialTheme.typography.labelSmall)
                                         Text(caption.text)
                                     }
                                 }
                             }
                         }
-                        if (captionActive == entry.id) Text("Das gewählte Modell erstellt eine Beschreibung …")
+                        if (captionActive == entry.id) Text(stringResource(R.string.library_screen_describing))
                         Row {
                             TextButton(enabled = !busy && photo == null, onClick = { edit = LibraryFieldEdit(current.revision, entry, true) }) {
-                                Text("Umbenennen")
+                                Text(stringResource(R.string.workspace_rename))
                             }
                             TextButton(enabled = !busy && photo == null, onClick = { edit = LibraryFieldEdit(current.revision, entry, false) }) {
-                                Text("Beschreibung")
+                                Text(stringResource(R.string.cloud_screen_description))
                             }
                             if (port.localCaptionSupported || imageEditSupported) {
                                 TextButton(
@@ -447,10 +451,10 @@ private fun PrivateLibraryUnlocked(
                                             caption = LibraryCaptionRequest(current.revision, entry, local + api)
                                         }
                                     },
-                                ) { Text("KI-Beschreibung") }
+                                ) { Text(stringResource(R.string.library_screen_ai_description)) }
                             }
                             TextButton(enabled = !busy && photo == null, onClick = { remove = LibraryRemoval(current.revision, entry) }) {
-                                Text("Entfernen")
+                                Text(stringResource(R.string.models_screen_remove))
                             }
                         }
                         if (assistantImageReceiver != null && vault != null) {
@@ -478,7 +482,7 @@ private fun PrivateLibraryUnlocked(
                                 if (port.active.value && lifecycle.currentState == Lifecycle.State.RESUMED) {
                                     imageEdit = PrivateLibraryImageEdit(port.lease, vault, current.revision, entry.id, entry.name)
                                 }
-                            }) { Text("Mit API bearbeiten") }
+                            }) { Text(stringResource(R.string.library_screen_edit_with_api)) }
                         }
                     }
                 }
@@ -493,7 +497,23 @@ private fun PrivateLibraryUnlocked(
                 onDismissRequest = { assistantPhoto = null },
                 properties = DialogProperties(securePolicy = SecureFlagPolicy.Inherit),
                 title = { Text(stringResource(R.string.private_library_assistant_attach_photo)) },
-                text = { Text(stringResource(R.string.private_library_assistant_photo_consent, selection.entry.name)) },
+                text = {
+                    // Only an on-device answerer may promise that nothing is uploaded.
+                    Text(
+                        when (destination) {
+                            UiaRoomDestination.OnDevice -> stringResource(
+                                R.string.private_library_assistant_photo_consent, selection.entry.name,
+                            )
+                            is UiaRoomDestination.Provider -> stringResource(
+                                R.string.private_library_assistant_photo_consent_provider,
+                                selection.entry.name, destination.name,
+                            )
+                            UiaRoomDestination.Unknown, UiaRoomDestination.NotChosen -> stringResource(
+                                R.string.private_library_assistant_photo_consent_open, selection.entry.name,
+                            )
+                        },
+                    )
+                },
                 confirmButton = {
                     TextButton(enabled = !busy && snapshot?.revision == selection.revision, onClick = {
                         if (assistantPhoto !== selection || !port.active.value || port.boundVault != vault ||
@@ -510,7 +530,7 @@ private fun PrivateLibraryUnlocked(
                         ) issue = PrivateLibraryIssue.AssistantDraftUnavailable
                     }) { Text(stringResource(R.string.private_library_assistant_stage_photo)) }
                 },
-                dismissButton = { TextButton(onClick = { assistantPhoto = null }) { Text("Abbrechen") } },
+                dismissButton = { TextButton(onClick = { assistantPhoto = null }) { Text(stringResource(R.string.common_cancel)) } },
             )
         }
     }
@@ -549,7 +569,7 @@ private fun PrivateLibraryUnlocked(
                 ) { Text(stringResource(R.string.private_library_assistant_stage_description)) }
             },
             dismissButton = {
-                TextButton(enabled = !busy, onClick = { assistantDescription = null }) { Text("Abbrechen") }
+                TextButton(enabled = !busy, onClick = { assistantDescription = null }) { Text(stringResource(R.string.common_cancel)) }
             },
         )
     }
@@ -607,14 +627,15 @@ private fun PrivateLibraryUnlocked(
 
     if (photo != null && gallery != null) {
         val revisionMatches = snapshot?.revision == photo.request.revision
+        val imageName = stringResource(R.string.library_screen_default_image_name)
         AlertDialog(
             onDismissRequest = { gallery.consume(photo) },
             properties = DialogProperties(securePolicy = if (readScreenshotProtection(context)) SecureFlagPolicy.SecureOn else SecureFlagPolicy.SecureOff),
-            title = { Text("Ausgewähltes Bild privat speichern?") },
+            title = { Text(stringResource(R.string.library_screen_save_photo_title)) },
             text = {
                 Text(if (snapshot == null || revisionMatches) {
-                    "Das Bild wird verschlüsselt in der lokalen Library gespeichert."
-                } else "Die Library hat sich geändert. Wähle das Bild erneut aus.")
+                    stringResource(R.string.library_screen_save_photo_info)
+                } else stringResource(R.string.library_screen_save_photo_changed))
             },
             confirmButton = {
                 TextButton(enabled = !busy && revisionMatches, onClick = {
@@ -624,14 +645,14 @@ private fun PrivateLibraryUnlocked(
                                 ?: throw PrivateLibraryException(PrivateLibraryIssue.InvalidPhoto)
                             try {
                                 if (!port.active.value) throw PrivateLibraryException(PrivateLibraryIssue.Locked)
-                                port.add(photo.request.revision, "Bild", jpeg)
+                                port.add(photo.request.revision, imageName, jpeg)
                             } finally { jpeg.fill(0) }
                         }
                         synchronize()
                     }
-                }) { Text("Verschlüsselt speichern") }
+                }) { Text(stringResource(R.string.vision_dialog_edit_confirm_save_private)) }
             },
-            dismissButton = { TextButton(onClick = { gallery.consume(photo) }) { Text("Abbrechen") } },
+            dismissButton = { TextButton(onClick = { gallery.consume(photo) }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }
 
@@ -640,14 +661,14 @@ private fun PrivateLibraryUnlocked(
         AlertDialog(
             onDismissRequest = { caption = null },
             properties = DialogProperties(securePolicy = if (readScreenshotProtection(context)) SecureFlagPolicy.SecureOn else SecureFlagPolicy.SecureOff),
-            title = { Text("Modell für Bildbeschreibung") },
+            title = { Text(stringResource(R.string.library_screen_model_title)) },
             text = {
                 Column {
-                    if (request.models.isEmpty()) Text("Kein Modell für Bildbeschreibungen verfügbar.")
+                    if (request.models.isEmpty()) Text(stringResource(R.string.library_screen_no_model))
                     LazyColumn(Modifier.heightIn(max = 280.dp)) {
                         items(request.models) { option ->
                             val label = when (option) {
-                                is LibraryCaptionModel.Local -> "Auf dem Gerät · ${option.choice.modelId}"
+                                is LibraryCaptionModel.Local -> stringResource(R.string.library_screen_on_device_model, option.choice.modelId)
                                 is LibraryCaptionModel.Api -> "${option.choice.routeId} · ${option.choice.modelId}"
                             }
                             TextButton(onClick = { model = option }) {
@@ -656,10 +677,10 @@ private fun PrivateLibraryUnlocked(
                         }
                     }
                     if (model is LibraryCaptionModel.Api) {
-                        Text("Beim Bestätigen wird das ausgewählte Foto an diesen API-Anbieter gesendet.")
+                        Text(stringResource(R.string.library_screen_api_send_warning))
                     }
                     if (request.entry.description is PrivateLibraryDescription.Ready) {
-                        Text("Eine vollständige Antwort ersetzt deine bisherige Beschreibung.")
+                        Text(stringResource(R.string.library_screen_replaces_description))
                     }
                 }
             },
@@ -710,9 +731,14 @@ private fun PrivateLibraryUnlocked(
                             } finally { captionActive = null }
                         }
                     },
-                ) { Text(if (model is LibraryCaptionModel.Api) "Foto senden & beschreiben" else "Lokal beschreiben") }
+                ) {
+                    Text(
+                        if (model is LibraryCaptionModel.Api) stringResource(R.string.library_screen_send_and_describe)
+                        else stringResource(R.string.library_screen_describe_locally),
+                    )
+                }
             },
-            dismissButton = { TextButton(onClick = { caption = null }) { Text("Abbrechen") } },
+            dismissButton = { TextButton(onClick = { caption = null }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }
 
@@ -727,12 +753,17 @@ private fun PrivateLibraryUnlocked(
         AlertDialog(
             onDismissRequest = { edit = null },
             properties = DialogProperties(securePolicy = if (readScreenshotProtection(context)) SecureFlagPolicy.SecureOn else SecureFlagPolicy.SecureOff),
-            title = { Text(if (change.rename) "Bild umbenennen" else "Beschreibung bearbeiten") },
+            title = {
+                Text(
+                    if (change.rename) stringResource(R.string.library_screen_rename_title)
+                    else stringResource(R.string.library_screen_edit_description_title),
+                )
+            },
             text = {
                 OutlinedTextField(
                     value = text, onValueChange = { if (it.length <= limit) text = it },
                     singleLine = change.rename,
-                    supportingText = if (change.rename) null else ({ Text("Leer lassen, um die Beschreibung zu entfernen.") }),
+                    supportingText = if (change.rename) null else ({ Text(stringResource(R.string.library_screen_clear_description_hint)) }),
                 )
             },
             confirmButton = {
@@ -747,9 +778,9 @@ private fun PrivateLibraryUnlocked(
                             synchronize()
                         }
                     },
-                ) { Text("Speichern") }
+                ) { Text(stringResource(R.string.common_save)) }
             },
-            dismissButton = { TextButton(onClick = { edit = null }) { Text("Abbrechen") } },
+            dismissButton = { TextButton(onClick = { edit = null }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }
 
@@ -757,8 +788,8 @@ private fun PrivateLibraryUnlocked(
         AlertDialog(
             onDismissRequest = { remove = null },
             properties = DialogProperties(securePolicy = if (readScreenshotProtection(context)) SecureFlagPolicy.SecureOn else SecureFlagPolicy.SecureOff),
-            title = { Text("Bild aus der Library entfernen?") },
-            text = { Text("Das Original in deiner Galerie bleibt erhalten.") },
+            title = { Text(stringResource(R.string.library_screen_remove_title)) },
+            text = { Text(stringResource(R.string.library_screen_remove_info)) },
             confirmButton = {
                 TextButton(
                     enabled = !busy,
@@ -769,9 +800,9 @@ private fun PrivateLibraryUnlocked(
                             synchronize()
                         }
                     },
-                ) { Text("Entfernen") }
+                ) { Text(stringResource(R.string.models_screen_remove)) }
             },
-            dismissButton = { TextButton(onClick = { remove = null }) { Text("Abbrechen") } },
+            dismissButton = { TextButton(onClick = { remove = null }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }
 }
@@ -797,7 +828,7 @@ private fun PrivateLibraryThumbnail(port: PrivateLibraryPort, revision: ULong, i
     }
     preview?.let { item ->
         Image(
-            item.bitmap.asImageBitmap(), "Private Bildvorschau", Modifier.size(64.dp),
+            item.bitmap.asImageBitmap(), stringResource(R.string.library_screen_preview_description), Modifier.size(64.dp),
             contentScale = ContentScale.Crop,
         )
     }
@@ -870,15 +901,14 @@ private class SensitiveLibraryJpeg : ByteArrayOutputStream(512 * 1024) {
 
 @Composable
 private fun issueText(issue: PrivateLibraryIssue): String = when (issue) {
-    PrivateLibraryIssue.Locked -> "Die Library ist gesperrt."
-    PrivateLibraryIssue.Changed -> "Der Inhalt wurde geändert. Bitte wähle erneut."
-    PrivateLibraryIssue.Full -> "Die private Library ist voll."
-    PrivateLibraryIssue.InvalidPhoto -> "Dieses Bild konnte nicht privat importiert werden."
-    PrivateLibraryIssue.Interrupted -> "Der Speichervorgang war unterbrochen. Prüfe den aktualisierten Stand."
-    PrivateLibraryIssue.Unavailable -> "Die private Library ist gerade nicht verfügbar."
-    PrivateLibraryIssue.LocalModelUnavailable ->
-        "Das gewählte lokale Bildmodell konnte nicht geöffnet werden. Prüfe Modell und Projektor in den Modelleinstellungen."
-    PrivateLibraryIssue.CaptionIncomplete -> "Keine vollständige Beschreibung. Es wurde nichts geändert."
+    PrivateLibraryIssue.Locked -> stringResource(R.string.library_screen_issue_locked)
+    PrivateLibraryIssue.Changed -> stringResource(R.string.library_screen_issue_changed)
+    PrivateLibraryIssue.Full -> stringResource(R.string.library_screen_issue_full)
+    PrivateLibraryIssue.InvalidPhoto -> stringResource(R.string.library_screen_issue_invalid_photo)
+    PrivateLibraryIssue.Interrupted -> stringResource(R.string.library_screen_issue_interrupted)
+    PrivateLibraryIssue.Unavailable -> stringResource(R.string.library_screen_issue_unavailable)
+    PrivateLibraryIssue.LocalModelUnavailable -> stringResource(R.string.library_screen_issue_local_model)
+    PrivateLibraryIssue.CaptionIncomplete -> stringResource(R.string.library_screen_issue_caption_incomplete)
     PrivateLibraryIssue.DescriptionMissing -> stringResource(R.string.private_library_assistant_description_missing)
     PrivateLibraryIssue.AssistantDraftUnavailable -> stringResource(R.string.private_library_assistant_draft_unavailable)
 }

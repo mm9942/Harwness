@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -67,7 +68,8 @@ internal object FleetRoleSession {
     private var mounted: Mounted? = null
     private var startControl: MobileFleetHubStart? = null
 
-    private data class Mounted(val ticket: FleetRoleLaunchGate.Ticket, val owner: MobileFleetHubOwner, val scope: CoroutineScope)
+    private data class Mounted(val ticket: FleetRoleLaunchGate.Ticket, val owner: MobileFleetHubOwner, val scope: CoroutineScope,
+        val app: Context)
 
     fun start(activity: Activity, origin: String) {
         val lifecycle = (activity as? LifecycleOwner)?.lifecycle ?: return
@@ -79,7 +81,7 @@ internal object FleetRoleSession {
             ContextCompat.startForegroundService(activity, Intent(activity, FleetHubRoleService::class.java)
                 .setAction(FleetHubRoleService.Start).putExtra(FleetHubRoleService.Ticket, ticket.id))
         } catch (_: Exception) {
-            finish(ticket, null, "Android denied Fleet foreground service startup.")
+            finish(ticket, null, activity.harwDisplayContext().getString(R.string.small_screen_fleet_start_denied))
         }
     }
 
@@ -101,17 +103,25 @@ internal object FleetRoleSession {
         check(gate.nativeStartReturned(ticket, owner))
     }
 
-    suspend fun reviewWorker(worker: MobileFleetHubWorker, profile: ServerProfile): FleetWorkerReview {
-        val running = checkNotNull(mounted) { "Start the pinned Fleet publication to check Worker authority." }
+    suspend fun reviewWorker(
+        context: Context, worker: MobileFleetHubWorker, profile: ServerProfile,
+    ): FleetWorkerReview {
+        val running = checkNotNull(mounted) {
+            context.harwDisplayContext().getString(R.string.small_screen_fleet_publication_required)
+        }
         check(active(running.ticket))
         val proof = withContext(Dispatchers.IO) { running.owner.reviewWorkerSession(worker, profile) }
-        check(mounted === running && active(running.ticket)) { "The Fleet role changed. Review the Worker again." }
+        check(mounted === running && active(running.ticket)) {
+            context.harwDisplayContext().getString(R.string.small_screen_fleet_role_changed)
+        }
         return FleetWorkerReview(running.ticket, proof)
     }
 
-    fun bind(ticket: FleetRoleLaunchGate.Ticket, owner: MobileFleetHubOwner, scope: CoroutineScope): Boolean {
+    fun bind(
+        ticket: FleetRoleLaunchGate.Ticket, owner: MobileFleetHubOwner, scope: CoroutineScope, context: Context,
+    ): Boolean {
         if (!active(ticket)) return false
-        mounted = Mounted(ticket, owner, scope)
+        mounted = Mounted(ticket, owner, scope, context.applicationContext)
         return true
     }
 
@@ -203,7 +213,10 @@ internal object FleetRoleSession {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                if (active(running.ticket)) mutable.value = mutable.value.copy(error = error.message ?: "Fleet request unavailable.")
+                if (active(running.ticket)) {
+                    mutable.value = mutable.value.copy(error = error.message
+                        ?: running.app.harwDisplayContext().getString(R.string.small_screen_fleet_request_unavailable))
+                }
             } finally {
                 if (active(running.ticket)) mutable.value = mutable.value.copy(busy = false)
             }
@@ -222,7 +235,8 @@ internal class FleetHubRoleService : Service() {
     override fun onCreate() {
         super.onCreate()
         notifications = checkNotNull(getSystemService(NotificationManager::class.java))
-        notifications.createNotificationChannel(NotificationChannel(Channel, "Fleet Hub", NotificationManager.IMPORTANCE_LOW))
+        notifications.createNotificationChannel(NotificationChannel(
+            Channel, harwDisplayContext().getString(R.string.small_screen_fleet_hub), NotificationManager.IMPORTANCE_LOW))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -242,10 +256,10 @@ internal class FleetHubRoleService : Service() {
         ticket = accepted
         try {
             val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
-            ServiceCompat.startForeground(this, NotificationId, notification(accepted, "Starting protected publication"), type)
+            ServiceCompat.startForeground(this, NotificationId, notification(accepted, harwDisplayContext().getString(R.string.fleet_screen_phase_starting)), type)
             foreground = true
         } catch (_: Exception) {
-            FleetRoleSession.finish(accepted, null, "Android denied Fleet foreground service startup.")
+            FleetRoleSession.finish(accepted, null, harwDisplayContext().getString(R.string.small_screen_fleet_start_denied))
             closeForeground(accepted)
             return START_NOT_STICKY
         }
@@ -294,7 +308,7 @@ internal class FleetHubRoleService : Service() {
             }
             native = owner
             FleetRoleSession.nativeStartReturned(accepted, owner = true)
-            if (FleetRoleSession.bind(accepted, owner, scope)) {
+            if (FleetRoleSession.bind(accepted, owner, scope, applicationContext)) {
                 observe(accepted, owner, scope)
             } else {
                 owner.stopPublication()
@@ -305,7 +319,8 @@ internal class FleetHubRoleService : Service() {
             throw error
         } catch (error: Exception) {
             if (FleetRoleSession.active(accepted)) {
-                detail = error.message ?: "The protected Fleet service is unavailable."
+                detail = error.message
+                    ?: harwDisplayContext().getString(R.string.small_screen_fleet_service_unavailable)
             }
         } finally {
             scope.cancel()
@@ -351,7 +366,8 @@ internal class FleetHubRoleService : Service() {
                 }
                 if (FleetRoleSession.active(accepted)) {
                     if (status == null) FleetRoleSession.clearStatus(accepted) else FleetRoleSession.update(accepted, status)
-                    val detail = status?.let { fleetHubPhaseLabel(it.phase) } ?: "Checking current Fleet authority"
+                    val detail = status?.let { fleetHubPhaseLabel(it.phase) }
+                        ?: harwDisplayContext().getString(R.string.small_screen_fleet_checking_authority)
                     notifications.notify(NotificationId, notification(accepted, detail))
                 }
                 delay(1_000L)
@@ -388,12 +404,13 @@ internal class FleetHubRoleService : Service() {
         val withdraw = PendingIntent.getService(this, 0, Intent(this, FleetHubRoleService::class.java)
             .setAction(Stop).setData(android.net.Uri.parse("harw-fleet://stop/${accepted.id}"))
             .putExtra(Ticket, accepted.id), PendingIntent.FLAG_IMMUTABLE)
+        val display = harwDisplayContext()
         return NotificationCompat.Builder(this, Channel)
             .setSmallIcon(R.drawable.ic_harw_notification)
-            .setContentTitle("Fleet Hub").setContentText(text)
+            .setContentTitle(display.getString(R.string.small_screen_fleet_hub)).setContentText(text)
             .setOngoing(true).setOnlyAlertOnce(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-            .addAction(0, "Stop publication", withdraw).build()
+            .addAction(0, display.getString(R.string.fleet_screen_stop_publication), withdraw).build()
     }
 
     companion object {

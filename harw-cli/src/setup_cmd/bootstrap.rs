@@ -368,6 +368,7 @@ mod tests {
             before: ContentDigest::of(b"missing"),
             after: None,
             satisfied: false,
+            plan: None,
         };
         let id = review.id()?;
         let journal = Journal::lock(site, root, id)?;

@@ -4,6 +4,7 @@
 
 pub(super) mod arguments;
 mod display;
+mod full;
 pub(super) mod review;
 mod suggestion;
 
@@ -73,19 +74,57 @@ fn unpack(command: NotebookCommand) -> Result<(Action, Option<String>), String> 
             expected,
             review,
         } => (Action::Delete { id, expected }, Some(review)),
+        // The complete notebook has its own route and never this one.
+        NotebookCommand::Full(_) => return Err(CHANGED.into()),
     };
     Ok(pair)
 }
 
 impl Chat {
     pub(super) async fn notebook_cli(&mut self, arguments: Arguments) -> Result<Report, String> {
-        let (command, confirmation) = arguments.command()?;
-        self.notebook_call(command, Approval::Cli(confirmation.as_deref()))
-            .await
+        match arguments.request()? {
+            arguments::Request::Command(command, confirmation) => {
+                self.notebook_route(command, Approval::Cli(confirmation.as_deref()))
+                    .await
+            }
+            arguments::Request::Change(input) => self.full_change(input).await,
+        }
     }
 
     pub(super) async fn notebook(&mut self, command: NotebookCommand) -> Result<Report, String> {
-        self.notebook_call(command, Approval::Interactive).await
+        self.notebook_route(command, Approval::Interactive).await
+    }
+
+    /// Only a first read without a review tries the complete notebook and may
+    /// continue with the first version. Every review value stays on the route
+    /// that issued it.
+    async fn notebook_route(
+        &mut self,
+        command: NotebookCommand,
+        approval: Approval<'_>,
+    ) -> Result<Report, String> {
+        let first = match &command {
+            NotebookCommand::Full(_) => None,
+            NotebookCommand::List {
+                query,
+                archived,
+                offset: 0,
+                review: None,
+            } => {
+                self.full_first(query.as_str().to_owned(), *archived, None)
+                    .await?
+            }
+            NotebookCommand::Get { id, review: None } => {
+                self.full_first(String::new(), true, Some(id.clone()))
+                    .await?
+            }
+            _ => None,
+        };
+        match (first, command) {
+            (Some(report), _) => Ok(report),
+            (None, NotebookCommand::Full(command)) => self.full_note(command).await,
+            (None, command) => self.notebook_call(command, approval).await,
+        }
     }
 
     async fn notebook_call(

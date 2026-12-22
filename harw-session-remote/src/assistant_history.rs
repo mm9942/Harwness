@@ -344,6 +344,7 @@ mod tests {
     use harw_types::{ContentDigest, ItemId, NodeId, TenantId};
 
     use super::*;
+    use harw_protocol::channel::ASSISTANT_SUBMIT_CANCEL_FEATURE;
 
     fn selection() -> Result<AssistantInstanceRef, Box<dyn std::error::Error>> {
         Ok(AssistantInstanceRef {
@@ -377,6 +378,14 @@ mod tests {
                 granted: options.requested_caps.unwrap_or(ClientCaps::NONE),
             };
             assert!(assistant_presentation::negotiated(&ack, &options));
+            // Only the conversation offer ends with the stop feature.
+            if ack
+                .features
+                .pop_if(|name| name.as_str() == ASSISTANT_SUBMIT_CANCEL_FEATURE)
+                .is_some()
+            {
+                assert!(assistant_presentation::negotiated(&ack, &options));
+            }
             assert_eq!(
                 ack.features.pop().as_deref(),
                 Some(ASSISTANT_HISTORY_OBSERVATION_FEATURE)

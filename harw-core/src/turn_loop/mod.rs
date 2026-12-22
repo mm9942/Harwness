@@ -62,6 +62,11 @@
 //!   (`CancelReason::Budget` bei einer Grenzwertverletzung); jeder noch offene
 //!   Tool-Call der Runde bekommt ein synthetisches Fehlerergebnis mit
 //!   `ResultTrust::Runtime`, damit der Verlauf provider-gültig bleibt.
+//! - **Geänderte Kontextquelle.** Ändert sich eine versionierte Quelle nach dem
+//!   Einsammeln und vor dem Senden, baut der Loop den Request höchstens zwei
+//!   Mal je Runde neu; erst danach wird der Turn abgelehnt. Verworfene Requests
+//!   wurden weder gesendet noch im Kontext-Ledger verbucht. Prüfungen während
+//!   der Provider-Wiederholungen bleiben endgültig.
 //! - **Vertrauen.** Werkzeugausgaben landen mit `ResultTrust::Untrusted` im
 //!   Verlauf; vom Harness erzeugte Ergebnisse (Ablehnung, Abbruch, fehlender
 //!   Kontext, fehlender Ausführer, deaktivierter Handoff) mit
@@ -93,10 +98,20 @@
 //!   `SpawnInput::instructions` aus `task`/`instructions`/`objective`/
 //!   `question` (plus optionalem `context`) bzw. dem Argument-JSON gefüllt.
 //!   Plan R9, Teil C: bei mehr als acht Zielen ersetzt das eine Werkzeug
-//!   `agents.delegate {agent, …}` die Einzelwerkzeuge (derselbe Spawn-Weg);
-//!   `agents.catalog` beschreibt die Ziele. Im Plan-Modus bleiben nur
-//!   lesende Ziele delegierbar (E1), ein anderes Ziel bekommt eine benannte
-//!   Ablehnung als Werkzeugergebnis.
+//!   `agents.delegate {task, agent?, role?, …}` die Einzelwerkzeuge (derselbe
+//!   Spawn-Weg); `agents.catalog` beschreibt die Ziele. Im Plan-Modus bleiben
+//!   nur lesende Ziele delegierbar (E1), ein anderes Ziel bekommt eine
+//!   benannte Ablehnung als Werkzeugergebnis.
+//! - **Auswahl des Ziels.** Fehlt `agent`, wählt
+//!   [`harw_extension_api::select_target`] nach `role`, `task_kind` und
+//!   Auftrag das beste Ziel; mit `continue_from` gilt die Rolle des eigenen
+//!   beendeten Kindes. Ein genanntes Ziel wird nie ersetzt: ist es ungeeignet,
+//!   nennt die Ablehnung den Grund. Passt statt eines genannten allgemeinen
+//!   Orchestrators ein Spezialist, startet nichts und das Ergebnis verweist
+//!   auf ihn; `task_kind = "mixed"` oder `user_named = true` lässt den
+//!   allgemeinen zu. Wie gewählt wurde, steht im `SelectionRecord`: er geht
+//!   vor dem Start an den Spawner und danach in den Spawn-Kontext und das
+//!   Werkzeugergebnis. Ein Feld `selection` des Modells wird verworfen.
 //!
 //! # AW1-03: warum Schritt 1 noch der alte Pfad ist
 //!
@@ -492,7 +507,14 @@
 //! - **Auto-Compaction** (`maybe_compact`): entscheidet über Prompt- +
 //!   Output-Tokens der letzten Runde plus die geschätzten seither angehängten
 //!   Tool-Ergebnisse, mit Hysterese (`AutoCompactPolicy::worth_compacting`);
-//!   ein No-op wird weder persistiert noch gemeldet.
+//!   ein No-op wird weder persistiert noch gemeldet. Ziel ist
+//!   `AutoCompactPolicy::regular_target_tokens`.
+//! - **Modellgrenzen**: vor jeder Runde und vor der Turn-Start-Verdichtung
+//!   übernimmt die Session die Grenzen, die der Provider für sie meldet
+//!   ([`ModelProvider::active_model_limits`]); nie in persönlichen Turns.
+//! - **Abbruch**: jede Verdichtung läuft gegen den `CancelToken` des Turns.
+//!   Ein Abbruch lässt die Historie unverändert und endet als `Cancelled`;
+//!   nach `TurnCompleted` beendet er nur noch die Verdichtung.
 //! - `TurnEvent::ContextUpdated` trägt zusätzlich Schätzung, Schwelle und
 //!   Reserve.
 //!
@@ -526,6 +548,7 @@ use discovery::{AdmittedTool, finish_tool_discovery, prepare_tool_discovery};
 use dispatch::{ParallelOutcome, admit_tool_call, try_execute_parallel_calls};
 use persistence::*;
 pub use personal::PersonalTurnPurpose;
+pub use round_context::compact_session_now;
 use round_context::*;
 
 #[cfg(test)]
@@ -545,8 +568,7 @@ use harw_extension_api::{
 };
 use harw_protocol::events::TurnEvent;
 use harw_protocol::items::{
-    AssistantMessageItem, ContentPart, OpaqueReasoning, ReasoningItem, ToolCallResult,
-    ToolPlacement, TurnItem,
+    ContentPart, OpaqueReasoning, ReasoningItem, ToolCallResult, ToolPlacement, TurnItem,
 };
 use harw_session_store::{ApprovalRecord, ApprovalStore};
 use harw_tools::executor::ExecutionPlacement;
@@ -876,6 +898,21 @@ fn spawn_rejection_text(role: &str, error: &harw_extension_api::AgentSpawnError)
              prüfe Rolle, Sandbox und Grenzen, oder schneide den Auftrag neu zu.",
             error.message
         )
+    }
+}
+
+/// The refusal of a granted target that cannot start right now, in the same
+/// words for a single delegation and a wave.
+///
+/// An orchestration limit keeps its marker at the start of the message, where
+/// [`crate::background_children::is_orchestration_limit_rejection`] looks for
+/// it.
+#[must_use]
+pub fn unsuitable_target_message(target: &str, reason: &str) -> String {
+    if crate::background_children::is_orchestration_limit_rejection(reason) {
+        format!("{reason} (Ziel {target})")
+    } else {
+        format!("Ziel {target} ist gerade ungeeignet: {reason}")
     }
 }
 
@@ -1754,6 +1791,15 @@ fn message_resume_handoff(
     call: &ToolCall,
 ) -> Option<(String, serde_json::Value)> {
     if call.name.as_str() != crate::child_comms::AGENT_MESSAGE_TOOL {
+        return None;
+    }
+    // Eine Nachricht mit fester ID wirkt höchstens einmal. Sie wird nie zu
+    // einem neuen Lauf, sonst würde eine unklare Zustellung wiederholt.
+    if call
+        .arguments
+        .get("message_id")
+        .is_some_and(|id| !id.is_null())
+    {
         return None;
     }
     let field = |name: &str| {
@@ -2713,6 +2759,7 @@ async fn run_turn_with_approvals(
     // aktuellen Verlauf sieht. `resume_after_child`/`resume_after_approval`
     // laufen nicht durch diese Funktion und sind damit keine Auftragsgrenze.
     if !personal_compose && input.rewind_before.is_none() {
+        apply_active_model_limits(session, model);
         maybe_hard_compact_at_turn_start(session, model, store).await;
     }
 
@@ -2750,7 +2797,10 @@ async fn transition_after_turn_failure(
     );
     // A reattaching client can observe the terminal event immediately. Save
     // the notice before that event, using the existing transcript sequence.
-    let notice = model_failure_notice(error).filter(|_| session.durable_model_notices());
+    // The notice for refused images is stored even when durable notices are
+    // off: later requests need it to leave those images out.
+    let notice = rejected_images_notice(error, session.history().unanswered_user_images())
+        .or_else(|| model_failure_notice(error).filter(|_| session.durable_model_notices()));
     if let Some(message) = notice {
         session.history_mut().push_error(message, retryable);
         if persist_last(session, store).await.is_err() {
@@ -3254,20 +3304,26 @@ async fn resume_after_approval_with_store(
                 // Freigabe Sichtbarkeit, Plan-Modus und Background-only, bevor
                 // ein Kind entsteht. Ein erzeugtes Delegationswerkzeug, das
                 // während der Freigabe abgeschaltet wurde, bleibt
-                // unerreichbar. Andere Operationen (auch `agent.message`)
-                // bleiben auf dem reinen Ausführerpfad.
+                // unerreichbar; ist nur sein Ziel ungeeignet geworden, nennt
+                // die Ablehnung den Grund. Andere Operationen (auch
+                // `agent.message`) bleiben auf dem reinen Ausführerpfad.
                 let (handoff, local_result) =
                     if crate::child_approval::is_generated_delegation_tool(&pending.call.name) {
                         if find_executor(session, &pending.call.name).is_none()
                             && !generated_delegation_tool_available(session, &pending.call.name)
                         {
-                            (
-                                None,
-                                Some(ToolCallResult::error(format!(
-                                    "{}: Werkzeug ist für diese Sitzung nicht verfügbar",
-                                    pending.call.name
-                                ))),
-                            )
+                            // Hier startet nie etwas: nur eine genauere
+                            // Ablehnung wird übernommen, ein Start verworfen.
+                            let refusal = delegation_step(session, &pending.call)
+                                .1
+                                .filter(|result| !result.is_success())
+                                .unwrap_or_else(|| {
+                                    ToolCallResult::error(format!(
+                                        "{}: Werkzeug ist für diese Sitzung nicht verfügbar",
+                                        pending.call.name
+                                    ))
+                                });
+                            (None, Some(refusal))
                         } else {
                             delegation_step(session, &pending.call)
                         }
@@ -3291,7 +3347,12 @@ async fn resume_after_approval_with_store(
                     return drive_turn(session, model, store, approvals, &ctx, handle, control)
                         .await;
                 }
-                if let Some((role, handoff_arguments)) = handoff {
+                if let Some(DelegationStart {
+                    role,
+                    arguments: handoff_arguments,
+                    selection,
+                }) = handoff
+                {
                     let spawner = session.registry().spawner().cloned().ok_or_else(|| {
                         CoreError::HandoffFailed {
                             role: role.clone(),
@@ -3300,11 +3361,17 @@ async fn resume_after_approval_with_store(
                     })?;
                     // Vor dem Verschieben der Argumente in den SpawnInput lesen.
                     let question = child_question(&handoff_arguments);
+                    let instructions = handoff_instructions(&handoff_arguments);
+                    let handoff_context = selection_context(
+                        handoff_arguments,
+                        instructions.as_deref(),
+                        selection.as_ref(),
+                    );
                     let input = SpawnInput {
                         parent_session_id: session.id().clone(),
                         handoff_call_id: pending.call.id.clone(),
-                        instructions: handoff_instructions(&handoff_arguments),
-                        context: handoff_arguments,
+                        instructions,
+                        context: handoff_context,
                         // Hereditär, nie neu erfunden: dieser Handoff deklariert
                         // selbst keine eigene Kontextdecke (`call.arguments`
                         // trägt keine), also reicht dieses Feld exakt die bereits
@@ -3331,6 +3398,9 @@ async fn resume_after_approval_with_store(
                                 .await;
                         }
                     };
+                    if let Some(record) = &selection {
+                        spawner.note_selection(session.id(), &pending.call.id, record.clone());
+                    }
                     let child = match spawner
                         .spawn_child(&role, input, context.sandbox, context.suggestions)
                         .await
@@ -3378,6 +3448,7 @@ async fn resume_after_approval_with_store(
                             role,
                         });
                     };
+                    let result = with_selection(result, selection.as_ref());
                     // Seiteneffekt-Grenze: Kind gespawnt und übergeben.
                     drop(permit);
                     notify_tool_outcome(
@@ -3586,6 +3657,11 @@ async fn drive_turn(
     // kostenpflichtigen Endlos-Loop; danach erhält der Aufrufer weiterhin den
     // ehrlichen `Truncated`-Ausgang mitsamt bereits persistiertem Teiltext.
     const MAX_AUTOMATIC_CONTINUATIONS: u32 = 3;
+    // Eine Kontextquelle kann sich zwischen Einsammeln und Senden ändern. Dann
+    // wird der noch nicht gesendete Request neu gebaut; die Obergrenze je
+    // Modellrunde verhindert eine Endlosschleife bei einer Quelle, die sich
+    // ständig ändert.
+    const MAX_CONTEXT_REBUILDS: u32 = 2;
     const CONTINUATION_INSTRUCTION: &str = "Die unmittelbar vorherige Assistant-Antwort wurde wegen eines Ausgabelimits abgeschnitten. Setze exakt an ihrer letzten Stelle fort, ohne Text zu wiederholen oder neu anzufangen. Schließe den ursprünglichen Auftrag eigenständig ab.";
     const TOOL_CALL_SPLIT_INSTRUCTION: &str = "Deine unmittelbar vorherigen Werkzeugaufrufe wurden wegen des Ausgabelimits abgeschnitten und NICHT ausgeführt. Wiederhole sie kleiner: weniger Aufrufe pro Antwort, weniger Ziele pro delegate_wave, kürzere Aufträge und Argumente.";
 
@@ -3623,6 +3699,12 @@ async fn drive_turn(
     let mut max_tokens_retry_used = false;
     let mut max_output_override: Option<u64> = None;
     let mut last_compaction_tokens_after: Option<u64> = None;
+    // Neubau nach geänderter Kontextquelle:
+    // - `context_rebuilds`: Neubauten der aktuellen Modellrunde.
+    // - `carried_compaction`: Stand der Pre-flight-Verdichtung des verworfenen
+    //   Requests, damit sein Neubau sie nicht wiederholt.
+    let mut context_rebuilds = 0u32;
+    let mut carried_compaction: Option<bool> = None;
     // Verlaufslänge direkt nach der zuletzt angenommenen Modellantwort — was
     // danach angehängt wird (Tool-Ergebnisse), deckt `last_round_usage` noch
     // nicht ab. Wie `last_round_usage` erst nach der ersten Antwort belegt.
@@ -3692,6 +3774,12 @@ async fn drive_turn(
         // Runde 9, E6: ein live gewechselter Modus des Baums gilt ab dieser
         // Runde (Werkzeugfläche neu geschnitten, Notiz im Verlauf).
         let _ = session.sync_live_mode();
+        // Fenster und Ausgabelimit des Modells, das diese Runde tatsächlich
+        // bedient — auch nach einer Rückfrage- oder Handoff-Pause, die nicht
+        // durch `run_turn` läuft.
+        if !personal_compose {
+            apply_active_model_limits(session, model);
+        }
 
         // 1./2./4a. Context + Instructions + Request-Montage (siehe
         // `assemble_round_request`). Eine Wiederholung nach Notfall-
@@ -3734,14 +3822,19 @@ async fn drive_turn(
         let budget = RoundBudget::of(session);
         let mut estimated_tokens =
             crate::context_budget::estimate_request_tokens(&request, session.token_calibration());
-        let mut preflight_compaction = false;
-        let needs_emergency = !personal_compose
-            && budget.window_tokens > 0
+        // `None`: für diesen Request noch nicht verdichtet; `Some(wirksam)`:
+        // bereits versucht. Eine Verdichtung kann selbst einen Modellaufruf
+        // auslösen, deshalb wiederholt ein Neubau sie nur, wenn der Request
+        // das Fenster tatsächlich sprengt.
+        let mut preflight_compaction: Option<bool> = carried_compaction.take();
+        let compaction_due = preflight_compaction.is_none()
             && (session.pending_compaction()
-                || budget.overflows(estimated_tokens)
                 || session
                     .auto_compact()
                     .is_some_and(|policy| policy.must_compact_before_send(estimated_tokens)));
+        let needs_emergency = !personal_compose
+            && budget.window_tokens > 0
+            && (budget.overflows(estimated_tokens) || compaction_due);
         if needs_emergency {
             tracing::warn!(
                 estimated_tokens,
@@ -3752,6 +3845,7 @@ async fn drive_turn(
             );
             let target = budget.emergency_target(EMERGENCY_PREFLIGHT_TARGET_PERCENT);
             let overhead = request_overhead_tokens(&request, session.token_calibration());
+            let mut compacted = preflight_compaction.unwrap_or(false);
             if let Some(outcome) = run_budget_compaction(
                 session,
                 model,
@@ -3763,8 +3857,9 @@ async fn drive_turn(
             .await
             {
                 last_compaction_tokens_after = Some(outcome.tokens_after);
-                preflight_compaction = !outcome.no_op;
+                compacted |= !outcome.no_op;
             }
+            preflight_compaction = Some(compacted);
             let Some(reassembled) = assemble_round_request(
                 session,
                 ctx,
@@ -3829,7 +3924,7 @@ async fn drive_turn(
                 &request,
                 request_size,
                 round.saturating_add(1),
-                preflight_compaction,
+                preflight_compaction.unwrap_or(false),
             ))),
         };
         // Races the model call itself against `control`'s `CancelToken`
@@ -3879,7 +3974,28 @@ async fn drive_turn(
                         attempt, async { model.respond(request).await },
                     ).await)
                 },
-            ) => result?,
+            ) => result,
+        };
+        // The outer error comes only from `before_dispatch`. A stale context
+        // source was noticed before anything was sent or written to the
+        // ledger, so the round may be assembled again. A staleness error from
+        // inside the provider is a `ModelError` and stays final.
+        let response = match response {
+            Ok(response) => response,
+            Err(error) if is_stale_context_rejection(&error) => {
+                // Cancellation wins over both the rebuild and the rejection.
+                if let Some(reason) = control.cancel_token().reason() {
+                    return cancel_turn(session, handle, total_usage, reason).await;
+                }
+                if context_rebuilds >= MAX_CONTEXT_REBUILDS {
+                    return Err(error);
+                }
+                context_rebuilds += 1;
+                carried_compaction = preflight_compaction;
+                tracing::debug!(rebuild = context_rebuilds, "turn_loop.context_rebuild");
+                continue;
+            }
+            Err(error) => return Err(error),
         };
         // `ModelError::Cancelled` can also surface from inside `respond()`
         // itself (a cancel-aware provider observed the token before this
@@ -3928,7 +4044,14 @@ async fn drive_turn(
                         last_compaction_tokens_after = Some(outcome.tokens_after);
                         continue;
                     }
-                    _ => return Err(error.into()),
+                    _ => {
+                        // Ein Abbruch während der Verdichtung ist kein
+                        // Provider-Fehler.
+                        if let Some(reason) = control.cancel_token().reason() {
+                            return cancel_turn(session, handle, total_usage, reason).await;
+                        }
+                        return Err(error.into());
+                    }
                 }
             }
             Err(error) => return Err(error.into()),
@@ -3938,6 +4061,7 @@ async fn drive_turn(
         notify_round_progress(session, &response.usage);
         total_usage.add(&response.usage);
         round += 1;
+        context_rebuilds = 0;
         last_round_usage = response.usage.clone();
         // Kalibrierung Bytes→Tokens mit der tatsächlichen Prompt-Belegung
         // nachführen (EMA, siehe `TokenCalibration::observe`).
@@ -4039,6 +4163,10 @@ async fn drive_turn(
             {
                 last_compaction_tokens_after = Some(outcome.tokens_after);
                 continue;
+            }
+            // Abbruch während der Verdichtung: die Antwort nicht übernehmen.
+            if let Some(reason) = control.cancel_token().reason() {
+                return cancel_turn(session, handle, total_usage, reason).await;
             }
         }
         if personal_compose && !response.tool_calls.is_empty() {
@@ -4152,7 +4280,6 @@ async fn drive_turn(
             } else {
                 Some(harw_types::MessagePhase::Commentary)
             };
-            let text_for_event = text.clone();
             session.history_mut().push_assistant_text(text, phase);
             if control.title_seed_pending()
                 && response_had_no_tool_calls
@@ -4165,19 +4292,17 @@ async fn drive_turn(
             } else {
                 persist_last(session, store).await?;
             }
-            emit(
-                session,
-                TurnEvent::ItemAdded {
-                    turn_id: handle.turn_id.clone(),
-                    item: TurnItem::AssistantMessage(AssistantMessageItem {
-                        id: harw_types::ItemId::new(),
-                        content: vec![ContentPart::Text {
-                            text: text_for_event,
-                        }],
-                        phase,
-                    }),
-                },
-            );
+            // Genau das gespeicherte Item melden: Live-Ansicht und Verlauf
+            // tragen so dieselbe Item-ID.
+            if let Some(item) = session.history().last().cloned() {
+                emit(
+                    session,
+                    TurnEvent::ItemAdded {
+                        turn_id: handle.turn_id.clone(),
+                        item,
+                    },
+                );
+            }
         }
 
         let unreliable_end = match &response_stop {
@@ -4660,18 +4785,31 @@ async fn drive_turn(
                 }
                 continue;
             }
-            if let Some((role, handoff_arguments)) = handoff {
+            if let Some(DelegationStart {
+                role,
+                arguments: handoff_arguments,
+                selection,
+            }) = handoff
+            {
                 let spawner = session.registry().spawner().cloned().ok_or_else(|| {
                     CoreError::HandoffFailed {
                         role: role.clone(),
                         reason: "no AgentSpawner registered".to_owned(),
                     }
                 })?;
+                // Vor dem Verschieben der Argumente in den SpawnInput lesen.
+                let question = child_question(&handoff_arguments);
+                let instructions = handoff_instructions(&handoff_arguments);
+                let handoff_context = selection_context(
+                    handoff_arguments,
+                    instructions.as_deref(),
+                    selection.as_ref(),
+                );
                 let spawn_input = SpawnInput {
                     parent_session_id: session.id().clone(),
                     handoff_call_id: call.id.clone(),
-                    instructions: handoff_instructions(&handoff_arguments),
-                    context: handoff_arguments.clone(),
+                    instructions,
+                    context: handoff_context,
                     // Siehe die Begründung an der Schwester-Konstruktionsstelle
                     // in `resume_after_approval_with_store`: hereditär, nie
                     // neu erfunden.
@@ -4716,6 +4854,9 @@ async fn drive_turn(
                         continue;
                     }
                 };
+                if let Some(record) = &selection {
+                    spawner.note_selection(session.id(), &call.id, record.clone());
+                }
                 let spawned = spawner
                     .spawn_child(&role, spawn_input, context.sandbox, context.suggestions)
                     .await;
@@ -4762,7 +4903,6 @@ async fn drive_turn(
                 let Ok(child) = spawned else {
                     continue;
                 };
-                let question = child_question(&handoff_arguments);
                 emit(
                     session,
                     TurnEvent::ChildSpawned {
@@ -4788,6 +4928,7 @@ async fn drive_turn(
                         role,
                     });
                 };
+                let result = with_selection(result, selection.as_ref());
                 // Seiteneffekt-Grenze: Kind gespawnt und übergeben.
                 drop(permit);
                 notify_tool_outcome(session, call.name.as_str(), &call.arguments, &result);
@@ -5071,6 +5212,8 @@ async fn drive_turn(
     // in-flight-Request existiert mehr, der nächste Turn beginnt erst mit
     // dem nächsten `run_turn`-Aufruf. `task_completed` wird wie oben vor dem
     // Aufruf ausgewertet (siehe Kommentar an der ersten Call-Site).
+    // `TurnCompleted` ist bereits gemeldet: ein Abbruch beendet ab hier nur
+    // noch diese Verdichtung, der Turn bleibt `Completed`.
     let task_completed = turn_completed_a_plan_step(session);
     let appended_tokens = appended_tokens_since(session, history_mark);
     maybe_compact(

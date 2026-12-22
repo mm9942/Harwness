@@ -10,6 +10,7 @@ code wins and the document is a bug.
 
 - [Installation](setup/install.md) — *implemented*
 - [Build prerequisites](setup/build-prerequisites.md)
+- [Logs and disk limits](setup/logs.md) — *implemented*
 - [Local models: vLLM, LM Studio and Ollama](setup/local-models.md)
 - [DoD (Detect · Orient · Defend)](setup/dod.md) — *partially implemented*
 - [Assign a DoD incident to a Personal UIA](setup/dod-assistant.md)

@@ -203,6 +203,7 @@ impl ChatApp {
             session_controller: Arc::new(TuiSessionController::new()),
             managed_spawner: None,
             plan_services: None,
+            assistant: super::assistant_pane::AssistantPane::default(),
             #[cfg(all(unix, feature = "onion-terminal"))]
             terminal_workspace: None,
             #[cfg(all(unix, feature = "onion-operator-command"))]

@@ -24,7 +24,11 @@ pub const EXEC_PROGRAM_NAME: &str = "dod_sched_process_exec";
 pub const EXIT_PROGRAM_NAME: &str = "dod_sched_process_exit";
 pub const TCP_V4_CONNECT_PROGRAM_NAME: &str = "dod_tcp_v4_connect";
 pub const TCP_V6_CONNECT_PROGRAM_NAME: &str = "dod_tcp_v6_connect";
+/// `category:name` of the kernel tracepoint, identical to the manifest's
+/// `attach` value. It names the hook only: the loader binds it through the
+/// kernel BTF (`tp_btf`), never through the trace directory.
 pub const EXEC_ATTACH_POINT: &str = "sched:sched_process_exec";
+/// As [`EXEC_ATTACH_POINT`], for process end.
 pub const EXIT_ATTACH_POINT: &str = "sched:sched_process_exit";
 pub const TCP_V4_CONNECT_ATTACH_POINT: &str = "tcp_v4_connect";
 pub const TCP_V6_CONNECT_ATTACH_POINT: &str = "tcp_v6_connect";
@@ -173,5 +177,25 @@ mod tests {
         ] {
             assert!(sources.contains(name));
         }
+        // The section decides how a program attaches. A classic tracepoint
+        // would need the trace directory, which the probe user cannot read.
+        for section in [
+            "SEC(\"tp_btf/sched_process_exec\")",
+            "SEC(\"tp_btf/sched_process_exit\")",
+            "SEC(\"fentry/tcp_v4_connect\")",
+            "SEC(\"fentry/tcp_v6_connect\")",
+        ] {
+            assert!(sources.contains(section), "{section}");
+        }
+        assert!(!sources.contains("SEC(\"tracepoint/"));
+    }
+
+    #[test]
+    fn c_tcp_v4_source_pads_the_wire_address_to_sixteen_bytes() {
+        // `hwd_emit_tcp` copies 16 bytes. Passing the 4-byte field itself
+        // would leak neighbouring stack bytes into the record.
+        let source = include_str!("../../../bpf/src/tcp_v4_connect.bpf.c");
+        assert!(source.contains("__u8 address[16] = {};"));
+        assert!(source.contains("hwd_emit_tcp(4, addr.port_be, address)"));
     }
 }

@@ -66,9 +66,11 @@ An optional private, separate `recovery_directory` receives the verified, ordere
 
 Use the [local operator workflow](../../guides/supervised-onion-rollover.md) with the separate [Internal recipient](../../setup/onion-internal-recipient.md). For fixed services see [encrypted backups](../../guides/fixed-onion-backups.md).
 
-`HARW_INTERNAL_PROBE_CONFIG` supplies the Internal locator, ServiceHandshake identity and independently pinned peers. An optional `[rollover_probe_policy]` binds the deployment, tenant, recipient, enrollment revision and policy revision. Its `peer_registry_digest` is the BLAKE3 digest of the compact JSON array of configured peers, in list order, with each record encoded as `node` followed by `public_key_hex`. Changing the probe file withdraws the installed peer admission.
+`HARW_INTERNAL_PROBE_CONFIG` supplies the Internal locator, ServiceHandshake identity and independently pinned peers. An optional `[rollover_probe_policy]` binds the deployment, tenant, recipient, enrollment revision and policy revision. Its `peer_registry_digest` is the BLAKE3 digest of the compact JSON array of configured peers, in list order, with each record encoded as `node` followed by `public_key_hex`. Changing the probe file withdraws the installed peer admission. The policy field `additional` names up to three further required peers.
 
 `HARW_AGENT_INTERNAL_ROLLOVER_CONFIG` can then name a separate private, signed Internal journal configuration. An optional candidate reserves a new identity before publication. A matching `commit` policy explicitly authorizes cutover after the exact ServiceHandshake proof is durably staged. The configured read-only readiness endpoint follows the committed locator. Internal and Client authorities, pins and recovery artifacts remain separately provisioned. The Internal controller writes an exact signed decision and a recovery bundle to its private exchange directory. The old Internal publication is withdrawn at its signed deadline before promotion.
+
+The controller field `recipients` holds one role for each entry in `additional`, in the same order. The controller retains the enrolled roles as `required-internal-recipients-v1.json` in the primary journal directory and refuses a configuration that differs from them. See [additional Internal peers](../../guides/supervised-onion-rollover.md#additional-internal-peers) for adding, rotating and removing one.
 
 ### Recover one direct ChildInfo receipt
 

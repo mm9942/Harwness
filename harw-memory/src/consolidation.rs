@@ -255,7 +255,8 @@ fn find_similar_description<'a>(
 }
 
 /// Sucht in `existing` den ersten noch nicht gematchten Fakt mit gleichem
-/// `fact_type` und mindestens einer gemeinsamen `source`.
+/// `fact_type` und mindestens einer gemeinsamen `source`. Gleiche
+/// Projekt-Herkunft allein ist kein Grund zum Zusammenführen.
 fn find_same_source_and_type<'a>(
     existing: &'a [Fact],
     matched: &HashSet<String>,
@@ -264,7 +265,9 @@ fn find_same_source_and_type<'a>(
     existing.iter().find(|e| {
         !matched.contains(&e.name)
             && e.fact_type == inc.fact_type
-            && slices_overlap(&e.sources, &inc.sources)
+            && e.sources.iter().any(|source| {
+                !crate::project_part::is_origin_label(source) && inc.sources.contains(source)
+            })
     })
 }
 

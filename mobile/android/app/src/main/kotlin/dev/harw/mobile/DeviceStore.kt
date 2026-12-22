@@ -14,12 +14,14 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.security.KeyStore
+import java.security.SecureRandom
 import java.util.UUID
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import uniffi.harw_mobile_ffi.KeystoreException
 
 internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDisk {
     private val identityFile = AtomicFile(File(context.noBackupFilesDir, "identity.aes"))
@@ -41,6 +43,11 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
     private val siwcHostFile = AtomicFile(File(context.noBackupFilesDir, "chatgpt-host-id"))
     private val siwcRegistrationFile = AtomicFile(File(context.noBackupFilesDir, "chatgpt-registration.json"))
     private val gatewaySiwcFile = AtomicFile(File(context.noBackupFilesDir, "chatgpt-gateway-registrations-v1.json"))
+
+    /** Messages that wait for the end of a reply. */
+    val followUps by lazy {
+        FollowUpStore(File(context.noBackupFilesDir, "follow-ups-v1"), ::followUpKey, ::syncDirectory)
+    }
 
     fun loadOrGenerateIdentity(generate: () -> ByteArray): ByteArray {
         val keyStore = KeyStore.getInstance(KeyStoreName).apply { load(null) }
@@ -97,6 +104,9 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
             } catch (_: Exception) {
                 personalUiaNoticesFile.deleteChecked()
             }
+            // Unsent messages must not outlive their profile. A changed document keeps its row id.
+            val kept = next.rows.map { it.id }.toSet()
+            expected.rows.map { it.id }.filterNot { it in kept }.forEach(followUps::eraseProfile)
         }
         expected.commitWithRecovery(next, erase = { slot -> personalUiaRecoveryFiles[slot].deleteChecked() }) {
             profileFile.writeAtomically(it, durableDirectory = true)
@@ -394,6 +404,8 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
             runCatching { siwcRegistrationFile.deleteChecked() }.exceptionOrNull(),
             runCatching { filePins.deleteChecked() }.exceptionOrNull(),
             runCatching { gatewaySiwcFile.deleteChecked() }.exceptionOrNull(),
+            runCatching { followUps.eraseAll() }.exceptionOrNull(),
+            runCatching { AndroidPlatformKeystore(context).delete(FollowUpKeySlot) }.exceptionOrNull(),
         ).filterNotNull()
         if (failures.isNotEmpty()) {
             val failure = failures.first()
@@ -457,22 +469,42 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
             failWrite(output)
             throw error
         }
-        if (durableDirectory) {
-            val directory = Os.open(
-                requireNotNull(baseFile.parent),
-                OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC or OsConstants.O_NONBLOCK,
-                0,
-            )
+        if (durableDirectory) syncDirectory(requireNotNull(baseFile.parentFile))
+        check(readFully().contentEquals(bytes)) { "Android could not confirm that connection data was saved." }
+    }
+
+    private fun syncDirectory(directory: File) {
+        val opened = Os.open(
+            directory.path,
+            OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC or OsConstants.O_NONBLOCK,
+            0,
+        )
+        try {
+            check(OsConstants.S_ISDIR(Os.fstat(opened).st_mode)) {
+                "Connection data sync target is not a directory."
+            }
+            Os.fsync(opened)
+        } finally {
+            Os.close(opened)
+        }
+    }
+
+    /** Own data key, so waiting messages never depend on the wrapping key of the device identity. */
+    private fun followUpKey(create: Boolean): ByteArray {
+        val keystore = AndroidPlatformKeystore(context)
+        return try {
+            keystore.unwrap(FollowUpKeySlot)
+        } catch (missing: KeystoreException.Missing) {
+            if (!create) throw missing
+            val generated = ByteArray(32).also(SecureRandom()::nextBytes)
             try {
-                check(OsConstants.S_ISDIR(Os.fstat(directory).st_mode)) {
-                    "Connection data sync target is not a directory."
-                }
-                Os.fsync(directory)
-            } finally {
-                Os.close(directory)
+                keystore.wrap(FollowUpKeySlot, generated.copyOf())
+                generated
+            } catch (error: Exception) {
+                generated.fill(0)
+                throw error
             }
         }
-        check(readFully().contentEquals(bytes)) { "Android could not confirm that connection data was saved." }
     }
 
     private fun AtomicFile.deleteChecked() {
@@ -497,6 +529,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
         val DodCheckpointStorageLock = Any()
         const val KeyStoreName = "AndroidKeyStore"
         const val KeyAlias = "dev.harw.mobile.identity.v1"
+        const val FollowUpKeySlot = "follow-ups-v1"
         const val Transformation = "AES/GCM/NoPadding"
         const val FormatVersion: Byte = 1
         const val IvBytes = 12

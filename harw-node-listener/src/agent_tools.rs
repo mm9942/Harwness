@@ -12,6 +12,7 @@ use harw_session_ws::agent_proof::receive_runtime_proof;
 use harw_session_ws::codec::CloseReason;
 use harw_session_ws::conn::{ConnectionAdmission, serve_admitted_scoped_connection_until};
 use harw_session_ws::dispatch::{Ports, is_hello};
+use harw_session_ws::limits::RenewalLimits;
 use harw_session_ws::{WebSocketStream, WsLimits};
 
 use crate::internal::{InternalPeerAdmission, InternalRemoteToolsHandler};
@@ -76,7 +77,11 @@ impl InternalRemoteToolsHandler for RemoteToolsHandler {
             serve_admitted_scoped_connection_until(
                 socket,
                 Ports::agent_only(port.session_port(), port),
-                WsLimits::default(),
+                // Ends a client that never opens a fresh connection.
+                WsLimits {
+                    renewal: Some(RenewalLimits::DEFAULT),
+                    ..WsLimits::default()
+                },
                 authority,
                 |method| {
                     is_hello(method)

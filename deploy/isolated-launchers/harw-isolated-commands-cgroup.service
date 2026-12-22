@@ -1,0 +1,59 @@
+# Holds the cgroup in which the isolated commands launcher runs its jobs. The
+# launcher pins this cgroup's inode in its journal, so it must outlive every
+# restart of the launcher. Stopping this unit ends every session and blocks
+# the launcher until the next reboot.
+[Unit]
+Description=Harw isolated commands cgroup custody
+ConditionPathExists=/etc/harw-isolated-launchers/commands.enable
+
+[Service]
+Type=exec
+User=harw-isolated-commands
+Group=harw-isolated-commands
+Slice=harw-isolated-commands.slice
+Delegate=cpu memory pids
+DelegateSubgroup=manager
+TasksMax=1024
+OOMPolicy=continue
+UMask=0077
+# The only step that runs as root. Each job moves itself from the launcher's
+# cgroup into its own leaf below this unit. The kernel allows that only with
+# write access to cgroup.procs of the common ancestor, the dedicated slice.
+# This gives the launcher account that one file and nothing else.
+ExecStartPre=+/usr/bin/chown harw-isolated-commands /sys/fs/cgroup/harw.slice/harw-isolated.slice/harw-isolated-commands.slice/cgroup.procs
+ExecStart=/usr/bin/sleep infinity
+KillMode=control-group
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=500
+
+# Sandbox. No capability is needed after the root step of the custody unit.
+# Left out on purpose:
+#   ProtectControlGroups=      the launcher writes its delegated subtree
+#   MemoryDenyWriteExecute=    every started program would inherit it
+#   PrivateUsers=              the peers check each other's real UIDs
+#   ProcSubset=pid             hides the kernel's boot_id
+#   an @system-service allow list or a denied @debug set
+#                              the launcher confirms each exec with ptrace
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=~@clock @cpu-emulation @module @mount @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM

@@ -12,6 +12,7 @@
 //! | `skills.entries[i].hash` | `skill` · `skills/<name>/instructions.md` |
 //! | UIA bundle files | `knowledge` · `knowledge/<file>` |
 //! | `spawn.delegation_targets`, `spawn.child_orchestrators` | `children[]` → `agents/<id>.json` |
+//! | `"*"` in `spawn.child_orchestrators` | none: the runtime expands it, it has no `children[]` entry |
 //!
 //! Every hash is lowercase hex BLAKE3 of the bytes. Entries carry the IR
 //! without its trace (timestamps and file labels), which keeps the artifact
@@ -118,6 +119,35 @@ pub(crate) fn requires_persona_ir(bundle: &Bundle) -> bool {
         })
 }
 
+/// A runner must know the persona values per language and the reflection
+/// bindings if any bundled entry carries one. The key alone decides, not its
+/// value, as in [`requires_selection_ir`].
+pub(crate) fn requires_persona_fields_ir(bundle: &Bundle) -> bool {
+    std::iter::once(&bundle.header.ir)
+        .chain(bundle.agents.values().map(|entry| &entry.ir))
+        .any(|ir| {
+            ir.get("persona").is_some_and(|persona| {
+                persona.get("by_language").is_some() || persona.get("reflection").is_some()
+            })
+        })
+}
+
+/// A runner must know the selection and pass-on fields if any bundled entry
+/// carries one. The key alone decides, not its value: a decoder without the
+/// field refuses even an empty one. `"*"` in `child_orchestrators` is an
+/// ordinary string to such a decoder and requires nothing.
+pub(crate) fn requires_selection_ir(bundle: &Bundle) -> bool {
+    std::iter::once(&bundle.header.ir)
+        .chain(bundle.agents.values().map(|entry| &entry.ir))
+        .any(|ir| {
+            ir.get("selection").is_some()
+                || ir.get("spawn").is_some_and(|spawn| {
+                    spawn.get("pass_on_tools").is_some()
+                        || spawn.get("child_orchestrators_stated").is_some()
+                })
+        })
+}
+
 /// Reads the root IR back from an artifact.
 ///
 /// # Errors
@@ -154,4 +184,109 @@ fn decode_ir(value: serde_json::Value, context: &str) -> Result<AgentIr, Compile
         )));
     }
     Ok(ir)
+}
+
+#[cfg(test)]
+mod tests {
+    use harw_agent_dsl::diagnostics::SourceFile;
+    use harw_agent_dsl::ids::DefinitionId;
+    use harw_agent_dsl::layers::DefinitionLayer;
+    use harw_agent_dsl::{LowerSources, compile_agent};
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn input(name: &str, ir: Value) -> AgentInput {
+        AgentInput {
+            id: format!("test.agent.{name}@1"),
+            name: name.to_owned(),
+            ir,
+            files: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    /// Whether a bundle of `root` and one child needs the capability.
+    fn required(root: Value, child: Value) -> TestResult<bool> {
+        let artifact = BundleBuilder::new(input("root", root))
+            .add_agent(input("child", child))
+            .build()?;
+        Ok(requires_selection_ir(&bundle_of(&artifact)?))
+    }
+
+    #[test]
+    fn test_every_new_key_requires_the_selection_capability() -> TestResult {
+        let plain = json!({"name": "demo", "spawn": {"child_orchestrators": []}});
+        for ir in [
+            json!({"selection": {"generic": true}}),
+            json!({"selection": {}}),
+            json!({"spawn": {"pass_on_tools": ["shell.exec"]}}),
+            json!({"spawn": {"child_orchestrators_stated": true}}),
+        ] {
+            assert!(required(ir.clone(), plain.clone())?, "root: {ir}");
+            assert!(required(plain.clone(), ir.clone())?, "child: {ir}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_older_fields_do_not_require_the_selection_capability() -> TestResult {
+        for ir in [
+            json!({"name": "demo"}),
+            json!({"spawn": {"child_orchestrators": ["*"]}}),
+        ] {
+            assert!(!required(ir.clone(), json!({"name": "child"}))?, "{ir}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_only_the_later_persona_keys_require_the_persona_fields_capability() -> TestResult {
+        let plain = json!({"name": "demo"});
+        for (ir, expected) in [
+            (json!({"persona": {"by_language": {"de": {}}}}), true),
+            (json!({"persona": {"reflection": {}}}), true),
+            (json!({"persona": {"identity": {}}}), false),
+            (json!({"persona": null}), false),
+            (json!({"by_language": {}, "reflection": {}}), false),
+            (plain.clone(), false),
+        ] {
+            for (root, child) in [(&ir, &plain), (&plain, &ir)] {
+                let artifact = BundleBuilder::new(input("root", root.clone()))
+                    .add_agent(input("child", child.clone()))
+                    .build()?;
+                let bundle = bundle_of(&artifact)?;
+                assert_eq!(
+                    requires_persona_fields_ir(&bundle),
+                    expected,
+                    "root: {root}, child: {child}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_plain_header_has_none_of_the_new_keys() -> TestResult {
+        let files = [SourceFile::new(
+            DefinitionLayer::UserGlobal,
+            "agents/t/definition.toml",
+            "schema = \"harwness.agent/v1\"\nid = \"acme.agent.t@1\"\nversion = \"1.0.0\"\nrole = \"worker\"\nspecialization = \"t\"\n",
+        )];
+        let ir = compile_agent(
+            &DefinitionId::parse("acme.agent.t@1")?,
+            &LowerSources::new(&files),
+            time::OffsetDateTime::UNIX_EPOCH,
+        )
+        .map_err(|diagnostics| diagnostics.to_string())?;
+        let header = header_value(&ir)?;
+        assert!(header.get("selection").is_none(), "{header}");
+        let spawn = header.get("spawn").ok_or("spawn")?;
+        assert!(spawn.get("pass_on_tools").is_none(), "{spawn}");
+        assert!(spawn.get("child_orchestrators_stated").is_none(), "{spawn}");
+        assert!(!required(header, json!({"name": "child"}))?);
+        Ok(())
+    }
 }

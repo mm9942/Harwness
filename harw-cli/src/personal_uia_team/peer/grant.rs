@@ -76,6 +76,9 @@ impl Grant {
         // Each separate catalog is issued by its own Client coordinator.
         // Match the exact tenant/user pair and require both owners to bind
         // both Client references to different Internal service identities.
+        // Two instances on one coordinator are never a remote pair. They use
+        // the explicit local case, `TeamContributionStore::submit`, so this
+        // rule must stay as strict as it is.
         if a.validate().is_err()
             || b.validate().is_err()
             || a.key.instance_id == b.key.instance_id

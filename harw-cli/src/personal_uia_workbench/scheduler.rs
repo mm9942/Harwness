@@ -2,24 +2,29 @@
 //! Only the network request leaves the short authority transaction.
 //! Recovery proceeds by the original job, then the original inbox event.
 
-use std::{os::fd::AsFd as _, path::Path};
+use std::{os::fd::AsFd as _, path::Path, time::Duration};
 
 use harw_fsutil::{ensure_owned_directory, open_dir_at};
 use harw_ops::workbench::agenda::{Action, Binding, Entry, MAX_ACTIVE, Notification, Run, Status};
-use harw_protocol::uia::AssistantInstanceRef;
+use harw_protocol::uia::{AssistantInstanceRef, AssistantNoticeKind, AssistantNoticeSource};
 use harw_session_host::HostError;
-use harw_types::{DeviceId, WorkId};
-use jiff::Timestamp;
+use harw_session_store::JobStore;
+use harw_types::{ContentDigest, DeviceId, WorkId};
+use jiff::{SignedDuration, Timestamp};
 
 use crate::{
+    personal_uia_budget::{CheckBudget, Permit, reserve_check},
     personal_uia_grant::Target,
-    personal_uia_outreach::enqueue_reminder,
+    personal_uia_outreach::{
+        enqueue_reminder,
+        notices::{self, Writer},
+    },
     personal_uia_provision::{STORE, open_private},
     session_serve_remote::personal_uia::load_profile,
 };
 
 use super::{
-    Mount, Owner, Session,
+    Mount, Owner, Session, digest,
     jobs::{self, Attempt, Receipt, Step},
     research::Started,
     store::due_devices,
@@ -27,6 +32,12 @@ use super::{
 };
 
 const SWEEP_ERROR: &str = "Ein geplanter Notizbuchvorgang konnte nicht geprüft werden.";
+/// Retry window of one recurring reminder. The inbox keeps every event until
+/// its retries are over, so the expiry of a long series would fill it.
+const RECURRING_RETRY: SignedDuration = SignedDuration::from_hours(7 * 24);
+/// Reserved wall time of one check, equal to the job budgets in `jobs.rs`.
+const RESEARCH_WALL: Duration = Duration::from_secs(45);
+const SETUP_WALL: Duration = Duration::from_secs(90);
 
 #[derive(Default)]
 struct Routes {
@@ -108,7 +119,8 @@ pub(crate) async fn tick(
 }
 
 enum Advance {
-    Fetch(Attempt, Started),
+    /// The reservation is settled once the result is recorded.
+    Fetch(Attempt, Started, Option<Box<Permit>>),
     Done(Option<Run>),
 }
 
@@ -153,10 +165,10 @@ pub(super) async fn run_due(
         });
         let result = match advance {
             Ok(Advance::Done(result)) => Ok(result),
-            Ok(Advance::Fetch(attempt, request)) => {
+            Ok(Advance::Fetch(attempt, request, permit)) => {
                 fetch_started = true;
                 let observation = request.observe().await;
-                with_owner(home, target, mount, |owner, session| {
+                let result = with_owner(home, target, mount, |owner, session| {
                     let binding = owner.enrollment(session)?;
                     let row = authorized(owner, session, &binding, &id)?;
                     if session.state.notes.resolve(&row.plan.source).is_none() {
@@ -168,7 +180,11 @@ pub(super) async fn run_due(
                     let deadline = row.plan.expires_at;
                     let receipt = jobs::complete(owner, row, &attempt, observation)?;
                     record(owner, session, &id, receipt, deadline).map(Some)
-                })
+                });
+                if let Some(permit) = permit {
+                    permit.settle_check();
+                }
+                result
             }
             Err(reason) => Err(reason),
         };
@@ -254,14 +270,36 @@ fn begin_current(
         return Err(HostError::Revoked);
     }
     let expiry = row.plan.expires_at;
-    if row
-        .runs
-        .iter()
-        .any(|run| run.inbox == Notification::Pending)
-    {
+    // A notice held during quiet hours does not block the next check.
+    if row.notice_due(now) {
         return deliver(owner, session, id, deadline).map(|run| Advance::Done(Some(run)));
     }
     let already_reserved = row.reservation.is_some();
+    let wall = match &row.plan.action {
+        Action::Research { .. } => Some(RESEARCH_WALL),
+        Action::SetupHealth { .. } => Some(SETUP_WALL),
+        Action::Reminder | Action::PersonaAnniversary { .. } => None,
+    };
+    // A check is new work and stays due. A reminder or an anniversary is
+    // contact with the owner, which has its own pause.
+    if !already_reserved && wall.is_some() && owner.catalog.work_intake(owner.record)?.paused {
+        return Ok(Advance::Done(None));
+    }
+    // The same before and after the calendar reservation and a restart.
+    let check = match wall {
+        Some(wall) => Some((
+            digest(&(
+                "harw.personal-uia.notebook.owner-budget/v1",
+                owner.scope,
+                &row.plan.id,
+                row.approval,
+                row.next_due,
+                row.revision,
+            ))?,
+            wall,
+        )),
+        None => None,
+    };
     let Some(_) = session
         .state
         .agenda
@@ -270,14 +308,72 @@ fn begin_current(
     else {
         return Ok(Advance::Done(None));
     };
+    let permit = match check {
+        Some((occurrence, wall)) => match shared_budget(owner, occurrence, wall)? {
+            CheckBudget::Unmetered => None,
+            CheckBudget::Reserved(permit) => Some(permit),
+            // The calendar changed only in memory. Without a save the
+            // occurrence stays due and uses no daily web slot.
+            CheckBudget::Waiting => return Ok(Advance::Done(None)),
+        },
+        None => None,
+    };
     if !already_reserved {
         // Persist the logical slot and rolling charge before the job outbox.
-        session.save(expiry.min(owner.grant.expires_at))?;
+        if let Err(error) = session.save(expiry.min(owner.grant.expires_at)) {
+            if let Some(permit) = permit {
+                permit.release();
+            }
+            return Err(error);
+        }
     }
+    let mut attempted = false;
+    let mut advance = dispatch(owner, session, id, binding, deadline, &mut attempted);
+    match (&mut advance, permit) {
+        (_, None) => {}
+        (Ok(Advance::Fetch(_, _, slot)), permit) => *slot = permit,
+        // Waiting or cancelled. This pass claimed no attempt.
+        (Ok(Advance::Done(None)), Some(permit)) => permit.release(),
+        // Refused before the claim, or an earlier result was recorded. Nothing ran.
+        (_, Some(permit)) if !attempted => permit.release(),
+        // Recorded, or failed in this process. The attempt is over.
+        (_, Some(permit)) => permit.settle_check(),
+    }
+    advance
+}
+
+/// Ask the shared owner budget once. This runs under the notebook locks and
+/// must not wait for a turn.
+fn shared_budget(
+    owner: &Owner<'_>,
+    occurrence: ContentDigest,
+    wall: Duration,
+) -> Result<CheckBudget, HostError> {
+    let profile = harw_home::profile_dir(owner.home, owner.target.profile_name())
+        .map_err(|_| unavailable())?;
+    reserve_check(
+        owner.target.remote_dir(),
+        &owner.record.instance,
+        &JobStore::new(&profile),
+        occurrence,
+        wall,
+    )
+    .map_err(HostError::Storage)
+}
+
+/// `attempted` stays false only if this pass certainly claimed no job.
+fn dispatch(
+    owner: &Owner<'_>,
+    session: &mut Session<'_>,
+    id: &WorkId,
+    binding: &Binding,
+    deadline: Timestamp,
+    attempted: &mut bool,
+) -> Result<Advance, HostError> {
     let row = authorized(owner, session, binding, id)?;
-    match jobs::begin(owner, row)? {
+    match jobs::begin(owner, row, attempted)? {
         Step::Waiting => Ok(Advance::Done(None)),
-        Step::Fetch(attempt, request) => Ok(Advance::Fetch(attempt, request)),
+        Step::Fetch(attempt, request) => Ok(Advance::Fetch(attempt, request, None)),
         Step::Cancelled => {
             let row = session
                 .state
@@ -321,10 +417,33 @@ fn record(
     // A crash before this write reopens the terminal JobStore result. A
     // crash afterwards sees only the pending notification, never a new GET.
     session.save(deadline)?;
-    if result.inbox == Notification::Pending {
+    let publish = result.inbox == Notification::Pending
+        && session
+            .state
+            .agenda
+            .find(id)
+            .is_some_and(|row| row.notice_due(Timestamp::now()));
+    if publish {
         deliver(owner, session, id, contact_deadline)
     } else {
         Ok(result)
+    }
+}
+
+fn pending(row: &mut Entry) -> Result<&mut Run, HostError> {
+    row.runs
+        .iter_mut()
+        .find(|run| run.inbox == Notification::Pending)
+        .ok_or_else(unavailable)
+}
+
+/// Notice kind of a checked result. None is a requested reminder, which keeps
+/// its own write path so that retries of stored rows still match.
+fn checked_kind(action: &Action) -> Option<AssistantNoticeKind> {
+    match action {
+        Action::Research { .. } => Some(AssistantNoticeKind::Research),
+        Action::SetupHealth { .. } => Some(AssistantNoticeKind::Watch),
+        Action::Reminder | Action::PersonaAnniversary { .. } => None,
     }
 }
 
@@ -335,7 +454,40 @@ fn deliver(
     contact_deadline: Timestamp,
 ) -> Result<Run, HostError> {
     let binding = owner.enrollment(session)?;
-    let row = authorized(owner, session, &binding, id)?;
+    let expiry = authorized(owner, session, &binding, id)?.plan.expires_at;
+    let deadline = expiry.min(owner.grant.expires_at);
+    let mut retry_until = deadline.min(contact_deadline);
+    let now = Timestamp::now();
+    let row = session
+        .state
+        .agenda
+        .find_mut(id)
+        .ok_or(HostError::NotFound)?;
+    // A late pass may fall into the next quiet window.
+    let deferred = row.defer_notice(now);
+    if deferred || !row.notice_due(now) {
+        let held = pending(row)?.clone();
+        if deferred {
+            session.save(deadline)?;
+        }
+        return Ok(held);
+    }
+    owner.require_live(deadline)?;
+    if row.plan.recurrence.is_some() && matches!(row.plan.action, Action::Reminder) {
+        let run = pending(row)?;
+        let until = run
+            .completed_at
+            .checked_add(RECURRING_RETRY)
+            .map_err(|_| unavailable())?;
+        if now >= until {
+            run.inbox = Notification::Suppressed;
+            let result = run.clone();
+            session.save(deadline)?;
+            return Ok(result);
+        }
+        retry_until = retry_until.min(until);
+    }
+    let row = session.state.agenda.find(id).ok_or(HostError::NotFound)?;
     let source = session
         .state
         .notes
@@ -346,8 +498,6 @@ fn deliver(
         .iter()
         .find(|run| run.inbox == Notification::Pending)
         .ok_or_else(unavailable)?;
-    let deadline = row.plan.expires_at.min(owner.grant.expires_at);
-    owner.require_live(deadline)?;
     let message = match &row.plan.action {
         Action::Reminder | Action::PersonaAnniversary { .. } => source.text.clone(),
         Action::SetupHealth {
@@ -371,27 +521,44 @@ fn deliver(
         }
         _ => return Err(HostError::Revoked),
     };
-    enqueue_reminder(
-        owner.dir,
-        owner.record,
-        owner.target.member(),
-        &run.work_id,
-        &message,
-        run.reservation.due_at,
-        run.completed_at,
-        owner.grant.revision,
-        deadline.min(contact_deadline),
-    )?;
+    if let Some(kind) = checked_kind(&row.plan.action) {
+        notices::enqueue(
+            &Writer {
+                dir: owner.dir,
+                record: owner.record,
+                member: owner.target.member(),
+                grant_revision: owner.grant.revision,
+                due: Some(run.reservation.due_at),
+                created_at: run.completed_at,
+                retry_until,
+            },
+            kind,
+            &run.work_id,
+            Some(AssistantNoticeSource::Schedule {
+                id: row.plan.id.as_str().to_owned(),
+            }),
+            &message,
+            None,
+        )?;
+    } else {
+        enqueue_reminder(
+            owner.dir,
+            owner.record,
+            owner.target.member(),
+            &run.work_id,
+            &message,
+            run.reservation.due_at,
+            run.completed_at,
+            owner.grant.revision,
+            retry_until,
+        )?;
+    }
     let row = session
         .state
         .agenda
         .find_mut(id)
         .ok_or(HostError::NotFound)?;
-    let run = row
-        .runs
-        .iter_mut()
-        .find(|run| run.inbox == Notification::Pending)
-        .ok_or_else(unavailable)?;
+    let run = pending(row)?;
     run.inbox = Notification::Published;
     let result = run.clone();
     session.save(deadline)?;
@@ -407,4 +574,38 @@ pub(super) fn invalidate(
     row.suppress_pending();
     row.stop(status);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_checked_results_leave_the_reminder_path() {
+        let research = Action::Research {
+            url: "https://example.org/".into(),
+            term: "fixture".into(),
+            source_turn: None,
+            interval_seconds: 3600,
+            max_runs: 1,
+            notify_changes: true,
+        };
+        let setup = Action::SetupHealth {
+            receipt: ContentDigest::of(b"receipt"),
+            interval_seconds: 3600,
+            max_runs: 1,
+            notify_changes: true,
+        };
+        let anniversary = Action::PersonaAnniversary {
+            calendar_year: 2027,
+            anchor: ContentDigest::of(b"anchor"),
+            persona_revision: 1,
+            quiet_from: jiff::civil::Time::midnight(),
+            quiet_until: jiff::civil::Time::midnight(),
+        };
+        assert_eq!(checked_kind(&research), Some(AssistantNoticeKind::Research));
+        assert_eq!(checked_kind(&setup), Some(AssistantNoticeKind::Watch));
+        assert_eq!(checked_kind(&Action::Reminder), None);
+        assert_eq!(checked_kind(&anniversary), None);
+    }
 }

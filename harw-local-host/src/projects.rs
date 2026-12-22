@@ -195,6 +195,7 @@ impl ProfileIndex for FolderProfileIndex {
                 session_count: group.as_ref().map_or(0, |g| g.count),
                 last_activity: group.map_or(folder_time, |g| g.last),
                 active_count: 0,
+                memory: None,
             });
         }
         // Sessions ohne (oder mit nicht mehr vorhandenem) Projekt.
@@ -210,6 +211,7 @@ impl ProfileIndex for FolderProfileIndex {
                 session_count: group.count,
                 last_activity: group.last,
                 active_count: 0,
+                memory: None,
             });
         }
         let query = params.query.as_deref().map(str::trim).unwrap_or_default();

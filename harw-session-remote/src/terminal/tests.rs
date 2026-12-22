@@ -860,3 +860,337 @@ async fn keyboard_burst_stops_after_an_incomplete_write() -> TestResult {
     }
     Ok(())
 }
+
+const DUE: RenewalLimits = RenewalLimits {
+    renew_bytes: 1,
+    jitter_permille: 0,
+    ..RenewalLimits::DEFAULT
+};
+
+fn snapshot_at(epoch: u64, state: TerminalState) -> TerminalSnapshot {
+    let mut session = snapshot();
+    session.handle.epoch = epoch;
+    session.state = state;
+    session
+}
+
+/// An attached connection past its soft limit and the owner of its renewal.
+/// The first dial returns `next`, every later one fails.
+async fn due_pair(
+    next: TerminalConnection<DuplexStream>,
+) -> TestResult<(
+    TerminalConnection<DuplexStream>,
+    Peer,
+    TerminalRenewal<DuplexStream>,
+)> {
+    let (mut client, peer) = attached_pair(TerminalVersion::V2).await?;
+    client.budget = Arc::new(Renewal::new(DUE));
+    let mut next = Some(next);
+    let renewal = client.renew_with(move || std::future::ready(next.take().ok_or(())))?;
+    client.budget.record(1);
+    Ok((client, peer, renewal))
+}
+
+/// Runs the check of the successor while the old generation is attached.
+async fn prepared(renewal: &mut TerminalRenewal<DuplexStream>, peer: &mut Peer) -> TestResult {
+    let ((), served) = tokio::join!(renewal.prepare(), async {
+        assert_eq!(
+            request(peer).await?,
+            Client::Status {
+                handle: snapshot_at(2, TerminalState::Attached).handle
+            }
+        );
+        text(
+            peer,
+            Server::Status {
+                session: snapshot_at(2, TerminalState::Attached),
+            },
+        )
+        .await
+    });
+    served?;
+    assert!(renewal.is_prepared());
+    Ok(())
+}
+
+/// The host side of one complete handover to generation 3.
+async fn serve_handover(old: &mut Peer, next: &mut Peer, offset: u64, input: u64) -> TestResult {
+    assert_eq!(request(old).await?, Client::Detach);
+    let mut session = snapshot_at(2, TerminalState::Detached);
+    session.input_offset = input;
+    let handle = session.handle.clone();
+    text(old, Server::Detached { session }).await?;
+    assert_eq!(
+        request(next).await?,
+        Client::Attach {
+            handle,
+            output_offset: offset
+        }
+    );
+    let mut session = snapshot_at(3, TerminalState::Attached);
+    session.input_offset = input;
+    text(next, Server::Attached { session }).await
+}
+
+async fn input_block(peer: &mut Peer) -> TestResult<TerminalBlock> {
+    match peer.next().await.transpose()? {
+        Some(Message::Binary(block)) => Ok(TerminalBlock::decode(&block)?),
+        _ => Err(std::io::Error::other("expected terminal input").into()),
+    }
+}
+
+/// The client dropped this socket without sending anything else on it.
+async fn ended_silently(peer: &mut Peer) -> bool {
+    !matches!(peer.next().await, Some(Ok(_)))
+}
+
+#[tokio::test]
+async fn handover_moves_the_writer_without_repeating_input_or_output() -> TestResult {
+    let (next, mut new_peer) = pair_with_version(TerminalVersion::V2).await?;
+    let (mut client, mut old_peer, mut renewal) = due_pair(next).await?;
+    assert_eq!(client.hand_over(&mut renewal).await, Ok(None));
+    prepared(&mut renewal, &mut new_peer).await?;
+
+    let block = TerminalBlock {
+        offset: 4,
+        bytes: b"abc".to_vec(),
+    };
+    old_peer
+        .send(Message::Binary(block.encode()?.into()))
+        .await?;
+    let (moved, served) = tokio::join!(
+        client.hand_over(&mut renewal),
+        serve_handover(&mut old_peer, &mut new_peer, 7, 10)
+    );
+    served?;
+    assert_eq!(moved?, Some(snapshot_at(3, TerminalState::Attached)));
+    assert!(ended_silently(&mut old_peer).await);
+    assert!(client.limited);
+    assert!(Arc::ptr_eq(&client.budget, &renewal.budget));
+    assert!(!client.budget.is_due());
+    assert_eq!(renewal.writer.handle.epoch, 3);
+
+    assert!(matches!(client.next_event().await?, TerminalEvent::Output(held) if held == block));
+    let later = TerminalBlock {
+        offset: 7,
+        bytes: b"d".to_vec(),
+    };
+    new_peer
+        .send(Message::Binary(later.encode()?.into()))
+        .await?;
+    assert!(matches!(client.next_event().await?, TerminalEvent::Output(new) if new == later));
+    client.send_input(b"k").await?;
+    assert_eq!(
+        input_block(&mut new_peer).await?,
+        TerminalBlock {
+            offset: 10,
+            bytes: b"k".to_vec()
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn handover_waits_for_the_receipt_of_pending_input() -> TestResult {
+    let (next, mut new_peer) = pair_with_version(TerminalVersion::V2).await?;
+    let (mut client, mut old_peer, mut renewal) = due_pair(next).await?;
+    prepared(&mut renewal, &mut new_peer).await?;
+    client.send_input(b"a").await?;
+    assert_eq!(client.hand_over(&mut renewal).await, Ok(None));
+    assert!(renewal.is_prepared());
+    assert!(client.has_pending());
+
+    assert_eq!(input_block(&mut old_peer).await?.offset, 10);
+    text(&mut old_peer, Server::InputConsumed { offset: 11 }).await?;
+    assert!(matches!(
+        client.next_event().await?,
+        TerminalEvent::InputConsumed {
+            offset: 11,
+            bytes: 1
+        }
+    ));
+    // The detach is the first frame after the input block.
+    let (moved, served) = tokio::join!(
+        client.hand_over(&mut renewal),
+        serve_handover(&mut old_peer, &mut new_peer, 4, 11)
+    );
+    served?;
+    assert_eq!(moved?.map(|session| session.handle.epoch), Some(3));
+    client.send_input(b"b").await?;
+    assert_eq!(input_block(&mut new_peer).await?.offset, 11);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsuitable_successor_leaves_the_old_connection_in_service() -> TestResult {
+    for other_account in [true, false] {
+        let (mut next, mut new_peer) = pair_with_version(TerminalVersion::V2).await?;
+        if other_account {
+            next.profiles[0].account = "other-account".into();
+        }
+        let (mut client, mut old_peer, mut renewal) = due_pair(next).await?;
+        let refused = tokio::select! {
+            () = renewal.prepare() => false,
+            refused = async {
+                if other_account {
+                    return ended_silently(&mut new_peer).await;
+                }
+                matches!(request(&mut new_peer).await, Ok(Client::Status { .. }))
+                    && text(&mut new_peer, Server::Error { code: Refusal::NotFound })
+                        .await
+                        .is_ok()
+                    && ended_silently(&mut new_peer).await
+            } => refused,
+        };
+        assert!(refused);
+        assert!(!renewal.is_prepared());
+        assert!(!client.budget.is_due());
+        assert_eq!(client.hand_over(&mut renewal).await, Ok(None));
+        client.send_input(b"a").await?;
+        // The input is the first frame, so no detach was sent.
+        assert_eq!(input_block(&mut old_peer).await?.offset, 10);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn successor_that_ended_after_its_check_is_dropped_before_the_detach() -> TestResult {
+    let (next, mut new_peer) = pair_with_version(TerminalVersion::V2).await?;
+    let (mut client, mut old_peer, mut renewal) = due_pair(next).await?;
+    prepared(&mut renewal, &mut new_peer).await?;
+    drop(new_peer);
+    assert_eq!(client.hand_over(&mut renewal).await, Ok(None));
+    assert!(!renewal.is_prepared());
+    client.send_input(b"a").await?;
+    assert_eq!(input_block(&mut old_peer).await?.offset, 10);
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_attach_after_the_detach_is_tried_once() -> TestResult {
+    let (next, mut new_peer) = pair_with_version(TerminalVersion::V2).await?;
+    let (mut client, mut old_peer, mut renewal) = due_pair(next).await?;
+    prepared(&mut renewal, &mut new_peer).await?;
+    let (moved, served) = tokio::join!(client.hand_over(&mut renewal), async {
+        assert_eq!(request(&mut old_peer).await?, Client::Detach);
+        text(
+            &mut old_peer,
+            Server::Detached {
+                session: snapshot_at(2, TerminalState::Detached),
+            },
+        )
+        .await?;
+        assert!(matches!(
+            request(&mut new_peer).await?,
+            Client::Attach { .. }
+        ));
+        text(
+            &mut new_peer,
+            Server::Error {
+                code: Refusal::Busy,
+            },
+        )
+        .await
+    });
+    served?;
+    assert_eq!(moved, Err(TerminalError::Refused(Refusal::Busy)));
+    assert!(ended_silently(&mut new_peer).await);
+    assert!(ended_silently(&mut old_peer).await);
+    assert_eq!(
+        client.send_input(b"a").await,
+        Err(TerminalError::Disconnected(Disconnect::Unavailable))
+    );
+    assert!(matches!(
+        client.next_event().await,
+        Err(TerminalError::Disconnected(Disconnect::Unavailable))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn hard_limit_needs_an_owner_and_keeps_pending_input_unknown() -> TestResult {
+    let limits = RenewalLimits {
+        max_bytes: 64,
+        ..DUE
+    };
+    let output = TerminalBlock {
+        offset: 4,
+        bytes: vec![b'x'; 64],
+    };
+    for (owner, pending) in [(true, true), (true, false), (false, true)] {
+        let (mut client, mut peer) = attached_pair(TerminalVersion::V2).await?;
+        client.budget = Arc::new(Renewal::new(limits));
+        if owner {
+            let _renewal = client.renew_with(|| {
+                std::future::ready(Err::<TerminalConnection<DuplexStream>, _>(()))
+            })?;
+        }
+        if pending {
+            client.send_input(b"a").await?;
+            assert_eq!(input_block(&mut peer).await?.offset, 10);
+        }
+        peer.send(Message::Binary(output.encode()?.into())).await?;
+        assert!(matches!(
+            client.next_event().await?,
+            TerminalEvent::Output(_)
+        ));
+        match (owner, pending) {
+            (true, true) => assert!(matches!(
+                client.next_event().await,
+                Err(TerminalError::OutcomeUnknown(Disconnect::Renewal))
+            )),
+            (true, false) => {
+                assert_eq!(
+                    client.send_input(b"a").await,
+                    Err(TerminalError::Disconnected(Disconnect::Renewal))
+                );
+                assert!(ended_silently(&mut peer).await);
+            }
+            (false, _) => {
+                text(&mut peer, Server::InputConsumed { offset: 11 }).await?;
+                assert!(matches!(
+                    client.next_event().await?,
+                    TerminalEvent::InputConsumed { offset: 11, .. }
+                ));
+                client.send_input(b"b").await?;
+                assert_eq!(input_block(&mut peer).await?.offset, 11);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_that_ends_during_the_detach_is_reported_and_not_attached() -> TestResult {
+    let mut exited = snapshot_at(2, TerminalState::Exited);
+    exited.exit_code = Some(0);
+    let mut drained = exited.clone();
+    drained.output_end = 4;
+    for reply in [
+        Server::Status { session: drained },
+        Server::Detached { session: exited },
+    ] {
+        let lost_output = matches!(reply, Server::Detached { .. });
+        let (next, mut new_peer) = pair_with_version(TerminalVersion::V2).await?;
+        let (mut client, mut old_peer, mut renewal) = due_pair(next).await?;
+        prepared(&mut renewal, &mut new_peer).await?;
+        let (moved, served) = tokio::join!(client.hand_over(&mut renewal), async {
+            assert_eq!(request(&mut old_peer).await?, Client::Detach);
+            text(&mut old_peer, reply).await
+        });
+        served?;
+        assert_eq!(moved?, None);
+        if lost_output {
+            assert!(matches!(
+                client.next_event().await?,
+                TerminalEvent::OutputGap { from: 4, to: 20 }
+            ));
+        }
+        assert!(matches!(
+            client.next_event().await?,
+            TerminalEvent::State(session) if session.exit_code == Some(0)
+        ));
+        assert!(ended_silently(&mut new_peer).await);
+    }
+    Ok(())
+}

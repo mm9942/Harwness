@@ -220,9 +220,22 @@ impl State {
                 "owner_override":snapshot.fields.owner().owns(field),
             })
         });
+        // Readable projection only. The stored policy keeps its exact deadline.
+        let policies = self
+            .policies
+            .iter()
+            .map(|policy| {
+                let mut row = json!(policy);
+                if policy.expires_at == Timestamp::MAX {
+                    row["expires_at"] = Value::Null;
+                    row["until_revoked"] = Value::Bool(true);
+                }
+                row
+            })
+            .collect::<Vec<_>>();
         json!({
             "generation":self.generation, "paused":self.paused, "fields":controls,
-            "policies":self.policies, "active":snapshot.fields.preferences(),
+            "policies":policies, "active":snapshot.fields.preferences(),
             "observations":self.checks.len(), "last":self.checks.last(),
             "pending":self.pending.iter().map(|row| row.event).collect::<Vec<_>>(),
             "incomplete":self.incomplete,

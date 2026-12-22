@@ -132,7 +132,8 @@ impl CommandEnrollment {
             selected: custody.clone(),
         };
         let credentials = NodeCredentials::new(custody.node.as_str(), public_key.clone(), signer)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())?
+            .with_required_transport(custody.required_transport);
         let tor_root = pins.state_dir.join("operator-command-tor-client");
         let state = tor_root.join("state");
         let cache = tor_root.join("cache");

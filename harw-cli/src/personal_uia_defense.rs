@@ -1,12 +1,19 @@
 //! Optional local, rule-scoped DoD assistance. Only the authenticated owner
 //! enters this path. No assistant tool, remote caller, incident text or learned
 //! preference can turn it into an operator answer, service change or signature.
+//! An owner device reaches the assignment itself only through `remote`.
 
 mod analysis;
 mod assessment;
+// The retirement of an assistant calls this separately.
+#[allow(dead_code)]
+pub(crate) mod ending;
 mod preferences;
 mod projection;
 pub(crate) use projection::{AssignedSource, Reader as AssignedReader};
+// The session host mounts the provider of this review separately.
+#[allow(dead_code)]
+pub(crate) mod remote;
 mod state;
 
 use std::path::PathBuf;
@@ -14,13 +21,18 @@ use std::sync::Arc;
 
 use harw_dod_client::FindingsCursor;
 use harw_ops::dod_assignment::{
-    CurrentDodReadGrant, DodAssignmentPolicy, DodAssignmentScope, DodAssignmentSource,
+    CurrentDodReadGrant, DodAssignmentPolicy, DodAssignmentScope, DodAssignmentSource, DodFinding,
     DodIncidentRef, DodReadAssignment, DodReadDuty, valid_rule,
 };
-use harw_protocol::dod::{self, Snapshot};
+use harw_protocol::{
+    dod::{self, Snapshot},
+    uia::{
+        AssistantDefenseContact, AssistantDefensePolicy, AssistantDefenseScope, AssistantQuietHours,
+    },
+};
 use harw_runtime::dod_watch::DodSystemSource;
 use harw_session_host::HostError;
-use harw_types::{ContentDigest, DeviceId, FindingId};
+use harw_types::{ContentDigest, DeviceId, FindingId, ImpactSeverity};
 use serde::Serialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -28,14 +40,25 @@ use tokio::runtime::Runtime;
 
 use crate::{
     cli::{
-        DodAssistantAction as Action, DodAssistantArgs, DodDecisionUse, DodOccurrence,
-        DodPreferenceAction as Preference, DodReview, GlobalArgs,
+        DodAssignmentTerms, DodAssistantAction as Action, DodAssistantArgs, DodDecisionUse,
+        DodOccurrence, DodPreferenceAction as Preference, DodReview, DodSeverity, DodSharingAccess,
+        GlobalArgs,
     },
     dod_cmd::{EXIT_OK, EXIT_REFUSED, Outcome},
     personal_uia_grant::Target,
 };
 use assessment::Evidence;
-use state::{Assignment, Grant, Installation, Locked, State, expiry, now, with_locked};
+use state::{
+    Assignment, Charge, Duty, Grant, Installation, Locked, Reach, State, Terms, expiry, now,
+    shown_end, unlimited, with_locked, with_locked_at,
+};
+
+/// Runtime limit of the analysis job plus its margin for start and cleanup.
+const ANALYSIS_SECS: i64 = 12;
+
+/// Previews and shown hints stay bound to recent data, even if the right
+/// behind them has no end.
+const WINDOW_SECS: i64 = 12 * 60 * 60;
 
 type Result<T> = std::result::Result<T, HostError>;
 
@@ -47,6 +70,20 @@ fn digest(payload: &impl Serialize) -> Result<ContentDigest> {
     serde_json::to_vec(payload)
         .map(|bytes| ContentDigest::of(&bytes))
         .map_err(|_| denied("DoD-Prüfdaten sind ungültig."))
+}
+
+/// End of the next window, 12 to 24 hours after `at`. Equal for every read in
+/// one window, because clients compare two consecutive reads exactly.
+fn horizon(at: i64) -> i64 {
+    at.div_euclid(WINDOW_SECS)
+        .saturating_add(2)
+        .saturating_mul(WINDOW_SECS)
+}
+
+/// A confirmation is accepted in the window of its preview and in the next.
+fn confirms(given: &str, at: i64, token: impl Fn(i64) -> Result<ContentDigest>) -> Result<bool> {
+    let slot = at.div_euclid(WINDOW_SECS);
+    Ok(given == token(slot)?.to_string() || given == token(slot.saturating_sub(1))?.to_string())
 }
 
 pub(crate) fn run(global: &GlobalArgs, args: DodAssistantArgs) -> Outcome {
@@ -67,6 +104,28 @@ pub(crate) fn run(global: &GlobalArgs, args: DodAssistantArgs) -> Outcome {
     }
 }
 
+/// Commands which only take something back. The owner can always use them,
+/// also for a paused, retired or released assistant.
+fn withdrawal(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Forget(_)
+            | Action::Unassign(_)
+            | Action::Revoke(_)
+            | Action::Decision {
+                usage: DodDecisionUse::Forget,
+                ..
+            }
+            | Action::Preferences {
+                action: Preference::Disable(_) | Preference::Clear(_)
+            }
+            | Action::Share {
+                access: DodSharingAccess::Off,
+                ..
+            }
+    )
+}
+
 struct Session<'a> {
     global: &'a GlobalArgs,
     args: &'a DodAssistantArgs,
@@ -77,7 +136,8 @@ struct Session<'a> {
 
 impl<'a> Session<'a> {
     fn open(global: &'a GlobalArgs, args: &'a DodAssistantArgs) -> Result<Self> {
-        if !valid_rule(&args.rule) {
+        let sharing = matches!(args.action, Action::Share { .. });
+        if !sharing && !valid_rule(&args.rule) {
             return Err(denied("Eine eindeutige Regel ist erforderlich."));
         }
         let home = crate::home::resolve_home(global.home.clone())
@@ -87,9 +147,13 @@ impl<'a> Session<'a> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let target = runtime
-            .block_on(Target::open(&home, &device, Some(&args.instance)))
-            .map_err(HostError::Denied)?;
+        let instance = Some(args.instance.as_str());
+        let target = if withdrawal(&args.action) {
+            runtime.block_on(Target::open_for_lifecycle(&home, &device, instance))
+        } else {
+            runtime.block_on(Target::open(&home, &device, instance))
+        }
+        .map_err(HostError::Denied)?;
         let session = Self {
             global,
             args,
@@ -97,37 +161,40 @@ impl<'a> Session<'a> {
             target: Arc::new(target),
             runtime,
         };
-        session.locked(|_| Ok(()))?;
+        if !sharing {
+            session.locked(|_| Ok(()))?;
+        }
         Ok(session)
     }
 
-    fn locked<T>(&self, check: impl FnOnce(Locked<'_>) -> Result<T>) -> Result<T> {
+    /// Without an active assistant hosted here only a withdrawal remains
+    /// possible. The profile has to match for every command.
+    fn hosted(&self, withdrawal: bool) -> Result<()> {
         let active = harw_home::active_profile_name(&self.home);
-        let withdrawal = matches!(
-            &self.args.action,
-            Action::Forget(_)
-                | Action::Unassign(_)
-                | Action::Revoke(_)
-                | Action::Decision {
-                    usage: DodDecisionUse::Forget,
-                    ..
-                }
-                | Action::Preferences {
-                    action: Preference::Disable(_) | Preference::Clear(_)
-                }
-        );
-        if (!withdrawal && !self.target.record().is_active())
-            || self.target.profile_name() != active
+        let record = self.target.record();
+        if self.target.profile_name() != active
             || self
                 .global
                 .profile
                 .as_deref()
                 .is_some_and(|name| name != active)
-            || !crate::personal_uia_lifecycle::hosted_here(&self.home, self.target.record())
+            || (!withdrawal
+                && !(record.is_active()
+                    && crate::personal_uia_lifecycle::hosted_here(&self.home, record)))
         {
             return Err(HostError::Revoked);
         }
-        with_locked(&self.target, &self.args.rule, check)
+        Ok(())
+    }
+
+    fn locked<T>(&self, check: impl FnOnce(Locked<'_>) -> Result<T>) -> Result<T> {
+        let reach = match &self.args.action {
+            action if withdrawal(action) => Reach::Withdrawal,
+            Action::Show => Reach::Stale,
+            _ => Reach::Current,
+        };
+        self.hosted(reach == Reach::Withdrawal)?;
+        with_locked_at(&self.target, &self.args.rule, reach, check)
     }
 
     fn execute(&self) -> Result<Value> {
@@ -202,7 +269,11 @@ impl<'a> Session<'a> {
             | Action::Decision { .. } => {
                 self.locked(|locked| change(locked, &self.args.action, None))
             }
+            Action::Share { access, review } => remote::manage(self, *access, review),
             Action::Analyze { occurrence, review } => analysis::run(self, occurrence, review),
+            Action::Incident { id } => {
+                self.locked(|locked| assessment::show_incident(&locked, id))
+            }
             Action::Observe(occurrence)
             | Action::Orient(occurrence)
             | Action::Recommend(occurrence)
@@ -212,7 +283,13 @@ impl<'a> Session<'a> {
                 self.locked(|locked| {
                     let assignment = self.require(&locked, &state)?;
                     frame.revalidate(&assignment.source)?;
-                    assessment::present(&locked, &self.args.action, &frame, &evidence)
+                    let mut value =
+                        assessment::present(&locked, &self.args.action, &frame, &evidence)?;
+                    // The assignment names its leading rule, the finding its own.
+                    if value.get("rule").is_some() {
+                        value["rule"] = json!(self.args.rule);
+                    }
+                    Ok(value)
                 })
             }
         }
@@ -260,28 +337,45 @@ impl<'a> Session<'a> {
         }
         let assignment = locked.current.current(&locked.principal)?;
         assignment.authorize(&locked.principal, &self.args.action, now())?;
+        if !assignment.covers_rule(&self.args.rule) {
+            return Err(HostError::Revoked);
+        }
         Ok(assignment)
     }
 
     fn acquire(&self, occurrence: &DodOccurrence) -> Result<(State, Frame, Evidence)> {
         let incident = exact_incident(occurrence)?;
         // Fence the owner and grant before contacting the observer at all.
-        let (state, policy) = self.locked(|locked| {
+        let (state, policy, leading) = self.locked(|locked| {
             let a = self.require(&locked, &locked.current)?;
+            // Stored decisions and the analysis job know only the leading
+            // rule. Refuse them for another rule before any reservation.
+            let leading = a.principal.rule == self.args.rule;
+            if !leading
+                && matches!(
+                    self.args.action,
+                    Action::Analyze { .. } | Action::Learn { .. } | Action::Preferences { .. }
+                )
+            {
+                return Err(denied(&format!(
+                    "Analyse und Lernen sind nur für die führende Regel {} dieser Zuweisung verfügbar.",
+                    a.principal.rule
+                )));
+            }
             let duty = if matches!(self.args.action, Action::Observe(_)) {
                 DodReadDuty::Monitor
             } else {
                 DodReadDuty::Orient
             };
-            let policy = a.policy(duty)?;
-            Ok((locked.current, policy))
+            let policy = a.policy_for(duty, &self.args.rule)?;
+            Ok((locked.current, policy, leading))
         })?;
         let frame = match &self.args.action {
             Action::Learn { receipt, .. }
             | Action::Preferences {
                 action: Preference::Record { receipt, .. },
             } => self.frame(Some(receipt.clone()))?,
-            Action::Recommend(_) => self
+            Action::Recommend(_) if leading => self
                 .frame_for_learning(&state)
                 .or_else(|_| self.frame(None))?,
             _ => self.frame(None)?,
@@ -307,13 +401,25 @@ impl<'a> Session<'a> {
                 },
             )
             .map_err(|error| HostError::Denied(error.to_string()))?;
+        // The sensor is known only now. Check the whole scope before use.
+        self.locked(|locked| {
+            let a = self.require(&locked, &state)?;
+            let finding = DodFinding {
+                rule: &observation.rule,
+                sensor: observation.sensor.as_deref(),
+            };
+            let duty = state::required(&self.args.action)?;
+            a.authorize_duty(&locked.principal, duty, &finding, now())
+                .map(|_| ())
+        })?;
         let evidence = Evidence::project(&frame, observation)?;
         Ok((state, frame, evidence))
     }
 }
 
 impl Assignment {
-    fn policy(&self, duty: DodReadDuty) -> Result<DodAssignmentPolicy> {
+    /// The caller has already checked that the assignment covers `rule`.
+    fn policy_for(&self, duty: DodReadDuty, rule: &str) -> Result<DodAssignmentPolicy> {
         let grant = self.grant.as_ref().ok_or(HostError::Revoked)?;
         let assistant = &self.principal.assistant;
         let scope = DodAssignmentScope {
@@ -327,7 +433,7 @@ impl Assignment {
             assignment_revision: self.revision,
             grant_revision: grant.revision,
             duty,
-            rule: self.principal.rule.clone(),
+            rule: rule.to_owned(),
         };
         let expires_at = OffsetDateTime::from_unix_timestamp(self.expires_unix)
             .map_err(|_| HostError::Revoked)?;
@@ -411,6 +517,19 @@ impl Frame {
     }
 }
 
+/// Shows the end of a right under `key`, without a date if it has no end.
+fn show_end(view: &mut Value, key: &str, end_unix: i64) {
+    let end = shown_end(end_unix);
+    view[key] = json!(end);
+    view["until_revoked"] = json!(end.is_none());
+}
+
+fn grant_view(grant: &Grant) -> Value {
+    let mut view = json!(grant);
+    show_end(&mut view, "expires_unix", grant.expires_unix);
+    view
+}
+
 fn status(session: &Session<'_>, locked: &Locked<'_>, frame: Option<&Frame>) -> Result<Value> {
     let Some(a) = &locked.current.assignment else {
         return Ok(json!({"state":"disabled", "revision":locked.current.revision}));
@@ -425,41 +544,109 @@ fn status(session: &Session<'_>, locked: &Locked<'_>, frame: Option<&Frame>) -> 
         .grant
         .as_ref()
         .filter(|g| g.expires_unix > at && a.expires_unix > at);
-    Ok(json!({
+    let mut view = json!({
         "state": if a.expires_unix <= at { "expired" } else if grant.is_some() {
             "configured_recheck_required"
         } else { "assigned_without_active_grant" },
         "revision": locked.current.revision, "assignment_revision":a.revision,
-        "principal": a.principal, "source":a.source, "expires_unix": a.expires_unix,
-        "grant":grant, "destination":"local_only", "defense_authority":false,
-        "learning": grant.filter(|g| g.learn).and_then(|_|frame).and_then(|frame|preferences::retained(a,frame,at).ok()),
+        "principal": a.principal, "source":a.source,
+        "expires_unix": shown_end(a.expires_unix), "until_revoked": a.permanent(),
+        "grant":grant.map(grant_view), "destination":"local_only", "defense_authority":false,
+        "learning": grant.filter(|g| g.learn).and_then(|_|frame)
+            .and_then(|frame|preferences::retained(a,frame,at).ok())
+            .map(|rows| rows.into_iter().map(assessment::Decision::view).collect::<Vec<_>>()),
         "analysis":a.execution,
         "analysis_job":a.execution.as_ref().map(|execution|
             execution.reconcile(session).unwrap_or_else(|_| json!({"state":"unknown", "automatic_retry":false}))),
-    }))
+    });
+    if let Some(terms) = &a.terms {
+        let unknown = || json!({"state":"unknown"});
+        view["terms"] = json!(terms);
+        view["usage"] = locked.usage(at).unwrap_or_else(|_| unknown());
+        let optional = Charge::Contact {
+            severity: terms.policy.contact.severity_floor,
+        };
+        view["contact_open"] = match locked.room(&optional, at) {
+            Ok(()) => json!(grant.is_some_and(|g| g.has(Duty::Notify))),
+            Err(HostError::Storage(_)) => unknown(),
+            Err(_) => json!(false),
+        };
+    }
+    Ok(view)
+}
+
+fn severity(value: DodSeverity) -> ImpactSeverity {
+    match value {
+        DodSeverity::Info => ImpactSeverity::Info,
+        DodSeverity::Low => ImpactSeverity::Low,
+        DodSeverity::Medium => ImpactSeverity::Medium,
+        DodSeverity::High => ImpactSeverity::High,
+        DodSeverity::Critical => ImpactSeverity::Critical,
+    }
+}
+
+/// None keeps the assignment at exactly the one requested rule.
+fn terms(args: &DodAssignmentTerms, rule: &str) -> Result<Option<Terms>> {
+    if !args.requested() {
+        return Ok(None);
+    }
+    let quiet = match (&args.quiet_zone, args.quiet_from, args.quiet_until) {
+        (None, None, None) => None,
+        (Some(zone), Some(from_minute), Some(until_minute)) => Some(AssistantQuietHours {
+            time_zone: zone.clone(),
+            from_minute,
+            until_minute,
+        }),
+        _ => return Err(denied("Ruhezeiten benötigen Zeitzone, Beginn und Ende.")),
+    };
+    let mut rules = vec![rule.to_owned()];
+    rules.extend(args.also_rule.iter().cloned());
+    let scope = AssistantDefenseScope {
+        rules,
+        classes: args.class.clone(),
+        sources: args.source.clone(),
+    };
+    let policy = AssistantDefensePolicy {
+        cadence_secs: args.cadence_secs.unwrap_or(3600),
+        max_runs: args.max_runs.unwrap_or(24),
+        max_tokens: args.max_tokens.unwrap_or(0),
+        concurrency: args.concurrency.unwrap_or(1),
+        contact: AssistantDefenseContact {
+            quiet,
+            min_interval_secs: args.min_interval_secs.unwrap_or(3600),
+            severity_floor: args.severity_floor.map_or(ImpactSeverity::Medium, severity),
+        },
+        retain_secs: args.retain_secs,
+    };
+    Terms::new(scope, policy).map(Some)
 }
 
 fn change(locked: Locked<'_>, action: &Action, frame: Option<&Frame>) -> Result<Value> {
     let at = now();
-    let revision = locked.current.next_revision()?;
-    let mut next = locked.current.clone();
-    next.revision = revision.get();
-    let (purpose, review) = match action {
-        Action::Assign { expires_at, review } => {
+    let current = &locked.current;
+    let edited = || -> Result<State> {
+        let mut next = current.clone();
+        next.revision = current.next_revision()?.get();
+        Ok(next)
+    };
+    let (next, purpose, review) = match action {
+        Action::Assign {
+            expires_at,
+            terms: limits,
+            review,
+        } => {
             let frame = frame.ok_or(HostError::Revoked)?;
             let source = frame.installation()?;
             frame.revalidate(&source)?;
-            next.preferences.reset();
-            next.assignment = Some(Assignment {
-                principal: locked.principal.clone(),
-                source,
-                revision,
-                expires_unix: expiry(expires_at, at)?,
-                grant: None,
-                decisions: Vec::new(),
-                execution: None,
-            });
-            ("assign", review)
+            let limits = terms(limits, &locked.rule)?;
+            let end = expires_at
+                .as_deref()
+                .map_or_else(|| Ok(unlimited()), |value| expiry(value, at))?;
+            let next = current.assigned(&locked.renewed(), source, limits, end)?;
+            if let Some(other) = locked.conflict(&next)? {
+                return Err(other.occupied());
+            }
+            (next, "assign", review)
         }
         Action::Grant {
             expires_at,
@@ -468,51 +655,56 @@ fn change(locked: Locked<'_>, action: &Action, frame: Option<&Frame>) -> Result<
             analyze,
             recover,
             learn,
+            notify,
+            correlate,
+            diagnose,
+            chat_evidence,
+            custody,
             review,
         } => {
-            let current = locked.current.current(&locked.principal)?;
+            let assignment = current.current(&locked.principal)?;
             frame
                 .ok_or(HostError::Revoked)?
-                .revalidate(&current.source)?;
-            let expires_unix = expiry(expires_at, at)?;
-            if expires_unix > current.expires_unix {
-                return Err(HostError::Revoked);
-            }
-            next.preferences.reset();
-            let a = next.edit(&locked.principal)?;
-            a.grant = Some(Grant {
-                revision,
-                expires_unix,
-                orient: *orient,
-                recommend: *recommend,
-                analyze: *analyze,
-                recover: *recover,
-                learn: *learn,
-            });
-            // A new retention grant must never silently renew previous lessons.
-            a.decisions.clear();
-            ("grant_read", review)
+                .revalidate(&assignment.source)?;
+            let duties: Vec<Duty> = [
+                (*orient, Duty::Orient),
+                (*recommend, Duty::Recommend),
+                (*analyze, Duty::Analyze),
+                (*recover, Duty::Recover),
+                (*learn, Duty::Learn),
+                (*notify, Duty::Notify),
+                (*correlate, Duty::Correlate),
+                (*diagnose, Duty::Diagnose),
+                (*chat_evidence, Duty::ChatEvidence),
+                (*custody, Duty::Custody),
+            ]
+            .into_iter()
+            .filter_map(|(selected, duty)| selected.then_some(duty))
+            .collect();
+            // Exactly the end of the assignment, so that the preview and its
+            // confirmation name the same one.
+            let end = expires_at
+                .as_deref()
+                .map_or(Ok(assignment.expires_unix), |value| expiry(value, at))?;
+            let next = current.granted(&locked.principal, &duties, end, at)?;
+            (next, "grant_read", review)
         }
-        Action::Revoke(review) => {
-            next.preferences.reset();
-            let a = next.edit(&locked.principal)?;
-            a.grant = None;
-            a.decisions.clear();
-            ("revoke", review)
-        }
+        Action::Revoke(review) => (current.revoked(&locked.principal)?, "revoke", review),
         Action::Forget(review) => {
+            let mut next = edited()?;
             let decisions = std::mem::take(&mut next.edit(&locked.principal)?.decisions);
             for decision in &decisions {
                 next.preferences.withdraw(decision, true)?;
             }
             next.preferences.reset();
-            ("forget", review)
+            (next, "forget", review)
         }
         Action::Decision {
             receipt,
             usage,
             review,
         } => {
+            let mut next = edited()?;
             let prior = next
                 .edit(&locked.principal)?
                 .decisions
@@ -534,27 +726,28 @@ fn change(locked: Locked<'_>, action: &Action, frame: Option<&Frame>) -> Result<
                 json!({"request_id":receipt, "usage":usage, "authority_changed":false}),
             );
         }
-        Action::Unassign(review) => {
-            next.edit(&locked.principal)?;
-            next.preferences.reset();
-            next.assignment = None;
-            ("unassign", review)
-        }
+        Action::Unassign(review) => (current.unassigned(&locked.principal)?, "unassign", review),
         _ => return Err(HostError::Revoked),
     };
-    let view = json!({
+    let mut view = json!({
         "primary_already_set":locked.current.assignment.is_some(),
         "assignment_revision": next.assignment.as_ref().map(|a| a.revision),
-        "assignment_expires_unix": next.assignment.as_ref().map(|a| a.expires_unix),
+        "assignment_expires_unix":
+            next.assignment.as_ref().and_then(|a| shown_end(a.expires_unix)),
+        "assignment_until_revoked": next.assignment.as_ref().map(Assignment::permanent),
         "source":next.assignment.as_ref().map(|a| &a.source),
-        "grant":next.assignment.as_ref().and_then(|a| a.grant.as_ref()),
+        "grant":next.assignment.as_ref().and_then(|a| a.grant.as_ref()).map(grant_view),
         "decision_history_cleared":true,
     });
+    if let Some(terms) = next.assignment.as_ref().and_then(|a| a.terms.as_ref()) {
+        view["terms"] = json!(terms);
+    }
     commit(&locked, next, purpose, review, view)
 }
 
 /// The review token binds the exact before/after state and the current
-/// principal. It is not a bearer grant and never enters DoD or its audit.
+/// principal. It is not a bearer grant and never enters DoD or its audit. It
+/// also ends with its time window, a right until revoked has no other end.
 fn commit(
     locked: &Locked<'_>,
     next: State,
@@ -562,27 +755,44 @@ fn commit(
     review: &DodReview,
     details: Value,
 ) -> Result<Value> {
-    let token = digest(&(
-        "harw.dod.owner-review.v1",
-        purpose,
-        &locked.principal,
-        &locked.current,
-        &next,
-        &details,
-    ))?;
+    let at = now();
+    let token = |slot: i64| {
+        digest(&(
+            "harw.dod.owner-review.v2",
+            slot,
+            purpose,
+            &locked.principal,
+            &locked.current,
+            &next,
+            &details,
+        ))
+    };
     let mut out = json!({
         "action":purpose, "principal":locked.principal, "revision":next.revision,
         "details":details, "destination":"local_only", "defense_authority":false,
     });
+    // The only command which starts work of its own. The counters stay out
+    // of the token, a full budget refuses the unchanged preview as well.
+    let run = (purpose == "analyze_metadata").then(|| Charge::Run {
+        tokens: 0,
+        until: now().saturating_add(ANALYSIS_SECS),
+    });
     if let Some(confirm) = &review.confirm {
-        if confirm != &token.to_string() {
+        if !confirms(confirm, at, token)? {
             return Err(denied("Die DoD-Vorschau ist nicht mehr aktuell."));
+        }
+        if let Some(run) = &run {
+            locked.charge(run, now())?;
         }
         locked.store(&next)?;
         out["state"] = json!("committed");
     } else {
+        if let Some(run) = &run {
+            locked.room(run, now())?;
+        }
         out["state"] = json!("preview");
-        out["confirm"] = json!(token);
+        out["confirm"] = json!(token(at.div_euclid(WINDOW_SECS))?);
+        out["confirm_until_unix"] = json!(horizon(at));
     }
     Ok(out)
 }

@@ -2,17 +2,23 @@
 
 use std::num::NonZeroU16;
 
-use harw_session_remote::{AssistantConversationConnection, ConnectCancellation};
+use harw_session_remote::{
+    AssistantConversationConnection, AssistantConversationV2Connection, ConnectCancellation,
+};
+use harw_types::ThreadId;
 
 use crate::{
     AssistantHistoryCursor, AssistantHistoryPart, AssistantHistoryPartCursor,
-    AssistantPresentationSnapshot, AssistantSubmitIntent, RemoteCallErrorKind, SdkError,
+    AssistantPresentationSnapshot, AssistantSubmitIntent, AssistantSubmitReceipt,
+    AssistantSubmitV2Outcome, RemoteCallErrorKind, SdkError,
     assistant_submit_receipt::AssistantReceiptSelection,
 };
 
 pub use harw_session_remote::{
     AssistantConversationObservation, AssistantConversationPage,
-    AssistantConversationPageWithParts, AssistantSubmissionError, AssistantSubmitOutcome,
+    AssistantConversationPageWithParts, AssistantConversationV2Page, AssistantHistoryV2Cursor,
+    AssistantHistoryV2Part, AssistantHistoryV2PartCursor, AssistantSubmissionError,
+    AssistantSubmitOutcome, AssistantSubmitStop, AssistantTurnOptions,
     MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
 
@@ -202,6 +208,164 @@ impl<'selection> AssistantConversation<'selection> {
 }
 
 impl Drop for AssistantConversation<'_> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// One message of the second conversation version, bound to the newest page of
+/// its thread on one visit.
+pub struct AssistantSubmitV2Intent {
+    inner: harw_session_remote::AssistantSubmitV2Intent,
+    receipt: AssistantSubmitReceipt,
+}
+
+impl AssistantSubmitV2Intent {
+    /// The receipt of this message. Keep it before dispatch if the caller needs
+    /// to recover the result after a disconnected reply.
+    #[must_use]
+    pub fn receipt_handle(&self) -> AssistantSubmitReceipt {
+        self.receipt.clone()
+    }
+
+    /// The identity of this message on the live view. Read it before
+    /// `submit_prepared` and pass it to [`LiveTurn::stop`] or
+    /// [`LiveTurn::withdraw`]. It is no receipt and grants nothing.
+    ///
+    /// [`LiveTurn::stop`]: crate::LiveTurn::stop
+    /// [`LiveTurn::withdraw`]: crate::LiveTurn::withdraw
+    #[must_use]
+    pub fn request_id(&self) -> &str {
+        self.inner.request_id()
+    }
+}
+
+/// One separately negotiated visit of the second conversation version. A
+/// selection change requires dropping the visit and opening another.
+pub struct AssistantConversationV2<'selection> {
+    channel: AssistantConversationV2Connection,
+    selection: &'selection AssistantPresentationSnapshot,
+    receipts: &'selection AssistantReceiptSelection,
+    cancellation: ConnectCancellation,
+}
+
+impl<'selection> AssistantConversationV2<'selection> {
+    pub(crate) fn new(
+        channel: AssistantConversationV2Connection,
+        selection: &'selection AssistantPresentationSnapshot,
+        receipts: &'selection AssistantReceiptSelection,
+        cancellation: ConnectCancellation,
+    ) -> Self {
+        Self {
+            channel,
+            selection,
+            receipts,
+            cancellation,
+        }
+    }
+
+    /// Fetch one page of the thread, where `None` is the canonical
+    /// conversation. Only a newest page can permit one message, and only in
+    /// this thread. Use its text cursors before loading another page.
+    ///
+    /// # Errors
+    /// Rejects stale selections, foreign cursors and refused or revoked reads.
+    pub async fn page(
+        &mut self,
+        thread: Option<&ThreadId>,
+        before: Option<&AssistantHistoryV2Cursor>,
+        limit: NonZeroU16,
+    ) -> crate::Result<AssistantConversationV2Page> {
+        self.channel
+            .history(
+                &self.selection.instance,
+                self.selection.config_revision,
+                thread,
+                before,
+                limit,
+                &self.cancellation,
+            )
+            .await
+            .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+    }
+
+    /// Read one more bounded text segment of a message in this thread. A part
+    /// read never issues or renews permission to submit.
+    ///
+    /// # Errors
+    /// Rejects cursors of another visit or thread and changed authorization.
+    pub async fn history_part(
+        &self,
+        thread: Option<&ThreadId>,
+        cursor: &AssistantHistoryV2PartCursor,
+    ) -> crate::Result<AssistantHistoryV2Part> {
+        self.channel
+            .history_part(
+                &self.selection.instance,
+                self.selection.config_revision,
+                thread,
+                cursor,
+                &self.cancellation,
+            )
+            .await
+            .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+    }
+
+    /// Whether this live visit has the one-use proof of its last newest page.
+    #[must_use]
+    pub fn can_submit(&self) -> bool {
+        !self.cancellation.is_cancelled() && self.channel.can_submit()
+    }
+
+    /// Whether a running message can be stopped on this live visit.
+    #[must_use]
+    pub fn can_stop(&self) -> bool {
+        !self.cancellation.is_cancelled() && self.channel.can_stop_submit()
+    }
+
+    /// Prepare one message for the thread in `options`. Nothing is sent yet.
+    ///
+    /// # Errors
+    /// Requires the newest page of exactly this thread and valid choices.
+    pub fn prepare_submit(
+        &self,
+        text: &str,
+        options: AssistantTurnOptions,
+    ) -> crate::Result<AssistantSubmitV2Intent, AssistantSubmissionError> {
+        let inner = self.channel.prepare_submit(
+            &self.selection.instance,
+            self.selection.config_revision,
+            text,
+            options,
+        )?;
+        let receipt = self.receipts.track(inner.receipt_handle())?;
+        Ok(AssistantSubmitV2Intent { inner, receipt })
+    }
+
+    /// Attempt this exact prepared message once. `stop` can end it from another
+    /// task. A RefreshRequired outcome leaves submission disabled until the
+    /// newest authorized page is read. Never send the message again by itself.
+    ///
+    /// # Errors
+    /// Fails before the send if the proof, the visit or the selection is no
+    /// longer current, or if the stop was requested first.
+    pub async fn submit_prepared(
+        &mut self,
+        intent: AssistantSubmitV2Intent,
+        stop: &AssistantSubmitStop,
+    ) -> crate::Result<AssistantSubmitV2Outcome, AssistantSubmissionError> {
+        self.channel
+            .submit_prepared(intent.inner, stop, &self.cancellation)
+            .await
+    }
+
+    /// Cancel this exact conversation visit.
+    pub fn cancel(&self) {
+        self.cancellation.cancel();
+    }
+}
+
+impl Drop for AssistantConversationV2<'_> {
     fn drop(&mut self) {
         self.cancel();
     }

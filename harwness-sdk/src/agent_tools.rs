@@ -112,9 +112,16 @@ pub struct AgentToolResult {
 
 /// A single, authenticated scoped agent connection. Clones share its catalog
 /// and lifetime. Use a newly admitted connection after a grant changes.
+///
+/// A session ends after 60 minutes or 512 MiB, whichever comes first. New
+/// calls are refused unsent about two minutes before the age limit. When
+/// [`Self::wait_for_renewal`] resolves, call [`AgentToolContext::connect`]
+/// again with the runtime proof, use the new session for new work and let
+/// running calls finish on the old one. Nothing is moved or sent again.
 #[derive(Clone)]
 pub struct AgentToolSession {
     pub(crate) client: Arc<ScopedToolClient>,
+    renewal: Arc<dyn RenewablePort>,
     executor: tokio::runtime::Handle,
 }
 
@@ -131,6 +138,14 @@ impl AgentToolSession {
     #[must_use]
     pub fn gateway_node(&self) -> &str {
         self.client.scope().node.as_str()
+    }
+
+    /// Wait until the owner should admit a fresh session, well before this one
+    /// reaches its limits. This session stays usable for its running calls and
+    /// is never replaced in place. It does not resolve because the connection
+    /// ended early; `catalog` reports that.
+    pub async fn wait_for_renewal(&self) {
+        self.renewal.wait_for_renewal().await;
     }
 
     /// The catalog confirmed on the live authenticated connection.
@@ -376,9 +391,27 @@ impl Drop for PendingAdmission {
     }
 }
 
+/// A wire port that reports when its owner should admit a fresh connection.
+trait RenewablePort: AgentToolPort {
+    fn wait_for_renewal(&self) -> BoxFuture<'_, ()>;
+}
+
+impl RenewablePort for harw_session_remote::agent_tools::AgentToolConnection {
+    fn wait_for_renewal(&self) -> BoxFuture<'_, ()> {
+        // The inherent method, not this one.
+        Box::pin(harw_session_remote::agent_tools::AgentToolConnection::wait_for_renewal(self))
+    }
+}
+
 struct OwnedAgentPort<P> {
     wire: P,
     _runtime: Arc<InternalRuntime>,
+}
+
+impl<P: RenewablePort> RenewablePort for OwnedAgentPort<P> {
+    fn wait_for_renewal(&self) -> BoxFuture<'_, ()> {
+        self.wire.wait_for_renewal()
+    }
 }
 
 impl<P: AgentToolPort> AgentToolPort for OwnedAgentPort<P> {
@@ -458,7 +491,7 @@ impl AgentToolContext {
 }
 
 impl InternalRuntime {
-    async fn admit<P: AgentToolPort + 'static>(
+    async fn admit<P: RenewablePort + 'static>(
         self: &Arc<Self>,
         open: BoxFuture<'static, Result<(P, ScopedToolTarget)>>,
     ) -> Result<AgentToolSession> {
@@ -491,11 +524,12 @@ impl InternalRuntime {
                 wire,
                 _runtime: owner,
             });
-            let client = ScopedToolClient::connect(port, &target)
+            let client = ScopedToolClient::connect(port.clone(), &target)
                 .await
                 .map_err(port_error)?;
             Ok(AgentToolSession {
                 client: Arc::new(client),
+                renewal: port,
                 executor,
             })
         });

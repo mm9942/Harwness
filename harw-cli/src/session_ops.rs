@@ -12,7 +12,8 @@
 //!   forms of `command.run` dispatch the operation directly.
 //! - Slice 2 (session): `/stop`, `/cancel`, `/mode`, `/effort`, `/model switch`
 //!   return an [`OpsRun::Session`] action; the host runs it over its typed
-//!   session ways.
+//!   session ways. `/compact` and every form of `/budget` go the same way, and
+//!   the host writes their answer itself.
 //! - Slice 3 (global writes): plan, park behind a step-up ([`StepUpRegistry`]),
 //!   write only after `stepup.confirm`. Gated by
 //!   `harw_ops::command_meta::REMOTE_ENABLED_SLICE` (see [`HostedOps::stepup_enabled`]).
@@ -1070,6 +1071,9 @@ fn session_action(
     verb: &RemoteVerb,
     args: &[String],
 ) -> Option<Result<SessionAction, String>> {
+    if let Some(action) = harw_session_host::ops::session_command_action(path, args) {
+        return Some(action);
+    }
     match (path, verb.cap) {
         ("/stop" | "/cancel", RemoteCap::Steer) => Some(Ok(SessionAction::Interrupt)),
         ("/mode", RemoteCap::Control) => Some(match args {
@@ -2065,6 +2069,66 @@ mod tests {
             Some(Err(_))
         ));
         assert_eq!(session_action("/status", &steer, &[]), None);
+        assert_eq!(
+            session_action("/compact", &steer, &[]),
+            Some(Ok(SessionAction::Compact))
+        );
+        // A read form as well: the numbers belong to the hosted session.
+        let read = RemoteVerb::read(&["-"]);
+        assert_eq!(
+            session_action("/budget", &read, &[]),
+            Some(Ok(SessionAction::ShowBudget))
+        );
+        assert!(matches!(
+            session_action("/budget", &control, &args(&["set", "rounds=5"])),
+            Some(Ok(SessionAction::SetBudget(_)))
+        ));
+        assert!(matches!(
+            session_action("/budget", &control, &args(&["set", "rounds=0"])),
+            Some(Err(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn compact_and_budget_are_session_actions() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ops = ops(dir.path())?;
+        let run = ops
+            .command_run(
+                caller(ClientCaps::OPERATE),
+                Some(hosted_session()),
+                run_params("/compact", "c-1"),
+            )
+            .await
+            .map_err(ctx("command_run"))?;
+        assert!(matches!(
+            run,
+            OpsRun::Session {
+                action: SessionAction::Compact,
+                ..
+            }
+        ));
+
+        let without_control = run_done(
+            &ops,
+            &caller(ClientCaps::OPERATE),
+            Some(hosted_session()),
+            "/budget set rounds=5",
+            "b-1",
+        )
+        .await?;
+        assert!(!without_control.ok);
+        let bad_value = run_done(
+            &ops,
+            &caller(OWNER_CAPS),
+            Some(hosted_session()),
+            "/budget set rounds=0",
+            "b-2",
+        )
+        .await?;
+        assert_eq!(code(&bad_value), refusal_codes::OP_FAILED);
+        assert!(bad_value.text.contains("rounds"), "{bad_value:?}");
+        Ok(())
     }
 
     #[test]

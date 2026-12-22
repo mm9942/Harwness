@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="l10n_models_name_in_use">El nombre del modelo ya está en uso.</string>
+    <string name="l10n_models_partial_not_file">La descarga parcial del modelo no es un archivo.</string>
+    <string name="l10n_models_partial_remove_failed">No se puede eliminar la descarga parcial demasiado grande del modelo.</string>
+    <string name="l10n_models_address_not_allowed">La dirección de descarga no está permitida.</string>
+    <string name="l10n_models_download_incomplete">La descarga está incompleta.</string>
+    <string name="l10n_models_network_error">Error de red.</string>
+    <string name="l10n_models_storage_denied">Se denegó el acceso al almacenamiento de modelos.</string>
+    <string name="l10n_models_verification_failed">No se pudo verificar el modelo.</string>
+    <string name="l10n_models_server_file_mismatch">El archivo del servidor no coincide con el catálogo.</string>
+    <string name="l10n_models_redirect_not_allowed">La redirección del servidor no está permitida.</string>
+    <string name="l10n_models_too_many_redirects">El servidor redirigió demasiadas veces.</string>
+    <string name="l10n_models_server_http">El servidor respondió con HTTP %1$d.</string>
+    <string name="l10n_models_server_size_mismatch">El tamaño del archivo en el servidor no coincide con el catálogo.</string>
+</resources>

@@ -51,6 +51,8 @@ impl Fixture {
             member: &self.member,
             identity: Identity::from_member(&self.member),
             send: discloses.then_some(&self.send),
+            device_grant: (self.mode == Mode::Hosted)
+                .then_some((self.send.revision, self.send.expires_at)),
             processor: discloses.then_some("fixture-route"),
             source_epoch: (self.mode == Mode::Hosted).then_some(NonZeroU64::MIN),
             now: Timestamp::now(),
@@ -62,8 +64,17 @@ impl Fixture {
             args.action.discloses()
                 || matches!(args.action, Action::Clients(clients::Command::Share { .. })),
         );
+        self.call_as(&context, args, body)
+    }
+
+    pub(super) fn call_as(
+        &self,
+        context: &Context<'_>,
+        args: &SpaceArgs,
+        body: Option<&str>,
+    ) -> Result<Value, HostError> {
         execute(
-            &context,
+            context,
             &self.namespace()?,
             args,
             body,
@@ -126,10 +137,25 @@ impl Fixture {
         let right = scope.right;
         Action::Grant {
             scope,
-            expires_at: self.send.expires_at.to_string(),
+            expires_at: Some(self.send.expires_at.to_string()),
             allow_canonical_readership: matches!(right, Right::Inference | Right::Outreach),
             allow_background: right == Right::Outreach,
         }
+    }
+
+    /// The device grant lasts until it is revoked, as for an Owner device.
+    pub(super) fn until_revoked(mode: Mode) -> TestResult<Self> {
+        let mut fixture = Self::new(mode)?;
+        fixture.send.expires_at = Timestamp::MAX;
+        Ok(fixture)
+    }
+
+    pub(super) fn expiring(&self, scope: GrantScope, end: Option<Timestamp>) -> Action {
+        let mut action = self.grant(scope);
+        if let Action::Grant { expires_at, .. } = &mut action {
+            *expires_at = end.map(|time| time.to_string());
+        }
+        action
     }
 
     pub(super) fn allow(&self, id: &str, right: Right, space: &str) -> TestResult {
@@ -244,6 +270,39 @@ fn cli_space_selection_keeps_global_session_mode_separate() -> TestResult {
         .is_ok()
     );
     assert!(parse(&["clients", "share", "--view"]).is_err());
+    // A right between assistants needs a recipient and never a date.
+    let access = [
+        "shared",
+        "grant",
+        "--space",
+        "family",
+        "--assistant",
+        "second-uia",
+        "--right",
+        "read",
+    ];
+    assert!(parse(&access).is_ok());
+    assert!(parse(&[access.as_slice(), &["--purpose", "lessons"]].concat()).is_ok());
+    assert!(parse(&["shared", "grant", "--space", "family", "--right", "read"]).is_err());
+    assert!(parse(&["shared", "revoke", "--space", "family", "--right", "read"]).is_err());
+    assert!(parse(&["shared", "list"]).is_ok());
+    // The end is optional here. `space_expiry` and `share_expiry` decide.
+    assert!(parse(&["clients", "share", "--spaces", "a", "--view"]).is_ok());
+    let grant = ["grant", "--right", "write", "--space", "a"];
+    assert!(parse(&grant).is_ok());
+    assert!(parse(&[grant.as_slice(), &["--expires-at", "2027-01-02T03:04:05Z"]].concat()).is_ok());
+    // One question to a processor keeps its own mandatory limit.
+    let ask = [
+        "ask",
+        "--thread",
+        "art",
+        "--provider-id",
+        "local-gguf",
+        "--model-id",
+        "model",
+    ];
+    assert!(parse(&ask).is_err());
+    assert!(parse(&[ask.as_slice(), &["--expires-at", "2027-01-02T03:04:05Z"]].concat()).is_ok());
     let project = [
         "clients",
         "share",
@@ -816,5 +875,262 @@ fn retired_mutation_id_cannot_repeat_its_effect() -> TestResult {
     let state = fixture.state()?;
     assert_eq!((state.retired, state.revision), (1, 3));
     assert_eq!(state.spaces.len(), 2);
+    Ok(())
+}
+
+/// One undated grant per right on `a`, and a writable destination `c`.
+fn undated_fixture() -> TestResult<Fixture> {
+    let fixture = Fixture::until_revoked(Mode::Hosted)?;
+    for space in ["a", "c"] {
+        fixture.create(space)?;
+        let grant = fixture.expiring(scope(Right::Write, space), None);
+        fixture.change(&format!("write-{space}"), grant, None)?;
+    }
+    fixture.select(&["a", "c"], "a", 0)?;
+    fixture.change("fact", write("a", 0, None), Some("reviewed body\n"))?;
+    for (id, right) in [
+        ("read", Right::Read),
+        ("derive", Right::Derive),
+        ("inference", Right::Inference),
+        ("outreach", Right::Outreach),
+    ] {
+        let grant = fixture.expiring(scope(right, "a"), None);
+        let applied = fixture.change(id, grant, None)?;
+        assert!(applied["details"]["expires_at"].is_null());
+        assert_eq!(applied["details"]["until_revoked"], true);
+        assert_eq!(applied["details"]["device_grant_revision"], 1);
+    }
+    fixture.select(&["a", "c"], "c", 1)?;
+    Ok(fixture)
+}
+
+#[test]
+fn undated_grants_work_only_with_the_device_grant_they_were_approved_with() -> TestResult {
+    let mut fixture = undated_fixture()?;
+    let route = "fixture-route";
+    let source = selector("a").checked()?;
+    let state = fixture.state()?;
+    assert_eq!(state.grants.len(), 6);
+    assert!(state.grants.values().all(|grant| {
+        grant.expires_at == Timestamp::MAX && grant.device_grant == Some(fixture.send.revision)
+    }));
+    assert!(
+        fixture
+            .authorize("a:label", Right::Inference, route)
+            .is_ok()
+    );
+    assert!(fixture.authorize("a:label", Right::Outreach, route).is_ok());
+    let derived = || write("c", 0, Some("a:label"));
+    assert!(fixture.prepare(derived(), Some("derived\n")).is_ok());
+    let inspected = fixture.prepare(Action::Inspect(selector("a")), None)?;
+    assert!(
+        inspected["grants"]
+            .as_array()
+            .ok_or("grants")?
+            .iter()
+            .all(|grant| grant["until_revoked"] == true && grant["device_grant_revision"] == 1)
+    );
+
+    // A withdrawn device grant and a renewed one refuse every bound right,
+    // including one whose disclosure is not checked here.
+    let renewed = NonZeroU64::new(2).map(|revision| (revision, Timestamp::MAX));
+    let review = |action| SpaceArgs {
+        mode: Mode::Hosted,
+        action,
+        mutation_id: Some("review".into()),
+        confirm: None,
+    };
+    let query = |action| SpaceArgs {
+        mode: Mode::Hosted,
+        action,
+        mutation_id: None,
+        confirm: None,
+    };
+    for device_grant in [None, renewed] {
+        let context = Context {
+            device_grant,
+            ..fixture.context(true)
+        };
+        assert!(state.read_right(&context, &source).is_err());
+        for right in [
+            Right::Read,
+            Right::Write,
+            Right::Derive,
+            Right::Inference,
+            Right::Outreach,
+        ] {
+            assert!(state.grant(&context, &scope(right, "a")).is_err());
+        }
+        for (action, body) in [(derived(), "derived\n"), (write("c", 0, None), "direct\n")] {
+            assert!(
+                fixture
+                    .call_as(&context, &review(action), Some(body))
+                    .is_err()
+            );
+        }
+        let read = query(Action::Read(selector("a")));
+        assert!(fixture.call_as(&context, &read, None).is_err());
+        let found = fixture.call_as(
+            &context,
+            &query(Action::Search { limit: 1 }),
+            Some("reviewed"),
+        )?;
+        assert_eq!(found["matches"], json!([]));
+    }
+
+    // Withdrawal needs no device grant.
+    let context = Context {
+        device_grant: None,
+        ..fixture.context(false)
+    };
+    let mut revoke = SpaceArgs {
+        mode: Mode::Hosted,
+        action: Action::Revoke(scope(Right::Read, "a")),
+        mutation_id: Some("withdraw".into()),
+        confirm: None,
+    };
+    let preview = fixture.call_as(&context, &revoke, None)?;
+    revoke.confirm = preview["confirmation"].as_str().map(str::to_owned);
+    let applied = fixture.call_as(&context, &revoke, None)?;
+    assert_eq!(applied["state"], "applied");
+
+    fixture.send.revision = NonZeroU64::new(2).ok_or("revision")?;
+    assert!(
+        fixture
+            .prepare(write("c", 0, None), Some("direct\n"))
+            .is_err()
+    );
+    let again = fixture.expiring(scope(Right::Write, "c"), None);
+    fixture.change("write-again", again, None)?;
+    assert!(
+        fixture
+            .prepare(write("c", 0, None), Some("direct\n"))
+            .is_ok()
+    );
+    Ok(())
+}
+
+#[test]
+fn only_a_date_within_a_day_stands_without_a_device_grant() -> TestResult {
+    let fixture = Fixture::until_revoked(Mode::Hosted)?;
+    let live = fixture.context(false);
+    let day = jiff::SignedDuration::from_secs(24 * 60 * 60);
+    let now = live.now;
+    let short = now.checked_add(day)?;
+    let long = short.checked_add(day)?;
+    let resolve = |context: &Context<'_>, mode, end: Option<Timestamp>| {
+        let end = end.map(|time| time.to_string());
+        mutations::space_expiry(context, mode, end.as_deref())
+    };
+    let revision = fixture.send.revision;
+    assert!(resolve(&live, Mode::Hosted, Some(short))? == (short, None));
+    assert!(resolve(&live, Mode::Hosted, Some(long))? == (long, Some(revision)));
+    assert!(resolve(&live, Mode::Hosted, None)? == (Timestamp::MAX, Some(revision)));
+    assert!(resolve(&live, Mode::Hosted, Some(now)).is_err());
+    assert!(mutations::space_expiry(&live, Mode::Hosted, Some("tomorrow")).is_err());
+
+    let bare = Context {
+        device_grant: None,
+        now,
+        ..fixture.context(false)
+    };
+    assert!(resolve(&bare, Mode::Hosted, Some(short))? == (short, None));
+    for end in [None, Some(long)] {
+        assert!(resolve(&bare, Mode::Hosted, end).is_err());
+        for mode in [Mode::Local, Mode::Private] {
+            assert!(resolve(&live, mode, end).is_err());
+        }
+    }
+
+    // A timed device grant also limits what is bound to it.
+    let timed = Context {
+        device_grant: Some((revision, long)),
+        now,
+        ..fixture.context(false)
+    };
+    assert!(resolve(&timed, Mode::Hosted, None)? == (long, Some(revision)));
+    assert!(resolve(&timed, Mode::Hosted, Some(long.checked_add(day)?)).is_err());
+
+    for mode in [Mode::Local, Mode::Private] {
+        let device = Fixture::until_revoked(mode)?;
+        device.create("a")?;
+        let undated = device.expiring(scope(Right::Write, "a"), None);
+        assert!(device.prepare(undated, None).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn dated_grants_keep_their_stored_form_and_their_independence() -> TestResult {
+    let fixture = Fixture::until_revoked(Mode::Hosted)?;
+    let soon = Timestamp::now().checked_add(jiff::SignedDuration::from_secs(600))?;
+    fixture.create("a")?;
+    fixture.select(&["a"], "a", 0)?;
+    for right in [Right::Write, Right::Read] {
+        if right == Right::Read {
+            fixture.change("fact", write("a", 0, None), Some("reviewed body\n"))?;
+        }
+        let grant = fixture.expiring(scope(right, "a"), Some(soon));
+        let applied = fixture.change(&format!("{right:?}").to_lowercase(), grant, None)?;
+        assert_eq!(applied["details"]["expires_at"], soon.to_string());
+        assert!(applied["details"].get("until_revoked").is_none());
+    }
+    let state = fixture.state()?;
+    for grant in state.grants.values() {
+        let row = serde_json::to_value(grant)?;
+        assert!(row.get("device_grant").is_none());
+        let loaded: model::Grant = serde_json::from_value(row)?;
+        assert!(loaded.device_grant.is_none());
+    }
+    let context = Context {
+        device_grant: None,
+        ..fixture.context(false)
+    };
+    assert!(
+        state
+            .read_right(&context, &selector("a").checked()?)
+            .is_ok()
+    );
+    let dated = json!(fixture.expiring(scope(Right::Read, "a"), Some(soon)));
+    assert_eq!(dated["expires_at"], soon.to_string());
+
+    // An undated disclosure is refused rather than shortened to its read grant.
+    let undated = fixture.expiring(scope(Right::Inference, "a"), None);
+    assert!(matches!(
+        fixture.prepare(undated, None),
+        Err(HostError::Denied(text)) if text == mutations::READ_ENDS_FIRST
+    ));
+    // A device-local store can never hold a row bound to a device grant.
+    let mut foreign = undated_fixture()?.state()?;
+    assert!(foreign.valid(&foreign.namespace.clone()));
+    foreign.namespace.mode = Mode::Local;
+    assert!(!foreign.valid(&foreign.namespace.clone()));
+    Ok(())
+}
+
+#[test]
+fn an_undated_review_does_not_depend_on_the_clock_but_on_the_device_grant() -> TestResult {
+    let mut fixture = Fixture::until_revoked(Mode::Hosted)?;
+    fixture.create("a")?;
+    let token = |fixture: &Fixture, end, later: i64| -> TestResult<Value> {
+        let context = Context {
+            now: Timestamp::now().checked_add(jiff::SignedDuration::from_secs(later))?,
+            ..fixture.context(false)
+        };
+        let args = SpaceArgs {
+            mode: Mode::Hosted,
+            action: fixture.expiring(scope(Right::Write, "a"), end),
+            mutation_id: Some("review".into()),
+            confirm: None,
+        };
+        Ok(fixture.call_as(&context, &args, None)?["confirmation"].clone())
+    };
+    let soon = Timestamp::now().checked_add(jiff::SignedDuration::from_secs(600))?;
+    let undated = token(&fixture, None, 0)?;
+    let dated = token(&fixture, Some(soon), 0)?;
+    assert!(undated.is_string() && undated == token(&fixture, None, 90)?);
+    fixture.send.revision = NonZeroU64::new(2).ok_or("revision")?;
+    assert_ne!(undated, token(&fixture, None, 0)?);
+    assert_eq!(dated, token(&fixture, Some(soon), 0)?);
     Ok(())
 }

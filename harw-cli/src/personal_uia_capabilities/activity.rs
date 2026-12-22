@@ -12,14 +12,16 @@ use harw_protocol::uia::{
 use harw_session_host::{
     HostError, membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord,
 };
-use harw_session_store::JobStore;
+use harw_session_store::{JobStore, SessionStoreError};
 use harw_types::{ApprovalActor, ContentDigest, IngressSurface, WorkId};
 use jiff::Timestamp;
 
 use super::{DetachedOrigin, open_target, origin, owner_fingerprint};
 use crate::{cli::GlobalArgs, output::Printer};
 
+pub(crate) mod approvals;
 pub(crate) mod control;
+pub(crate) mod list;
 pub(crate) mod workbench;
 
 const ATTEMPT_EPOCH: u64 = 1;
@@ -66,17 +68,7 @@ impl ApprovedWorkDriver {
             return Err(unavailable());
         }
         let job = jobs.get(work_id).map_err(|_| unavailable())?;
-        let local = crate::runtime_entry::local_principal(IngressSurface::Tui);
-        if job.job.id != *work_id
-            || !harw_ops::work_driver::is_work_driver_job(&job)
-            || !harw_ops::work_driver::admitted_launch_matches(
-                &job,
-                Some(ContentDigest::of(&launch)),
-            )
-            || !matches!(job.scope.submitter(), ApprovalActor::Operator { id } if id == local.id())
-            || job.job.retry.max_attempts != 1
-            || job.job.attempts > 1
-        {
+        if !approved_launch(&job, work_id, &launch) {
             return Err(unavailable());
         }
         let (attempt_epoch, continuation) = observed_attempt(jobs, &job).ok_or_else(unavailable)?;
@@ -221,31 +213,7 @@ impl ApprovedWorkDriver {
         if self.selector(request.instance.coordinator.epoch) != *request {
             return Err(unavailable());
         }
-        let state = match (self.job.job.state, self.job.disposition()) {
-            (JobState::Pending, JobDisposition::Active) => AssistantJobState::Pending,
-            (JobState::Ready, JobDisposition::Active) => AssistantJobState::Ready,
-            (JobState::Running, JobDisposition::Active) => {
-                let lease = self
-                    .job
-                    .lease
-                    .as_ref()
-                    .filter(|lease| {
-                        lease.work_id == self.job.job.id && lease.epoch == self.job.lease_epoch
-                    })
-                    .ok_or_else(unavailable)?;
-                if lease.is_expired(now) {
-                    AssistantJobState::OutcomeUnknown
-                } else {
-                    AssistantJobState::Running
-                }
-            }
-            (JobState::Blocked, JobDisposition::Blocked) => AssistantJobState::Blocked,
-            (JobState::Completed, JobDisposition::Succeeded) => AssistantJobState::Completed,
-            (JobState::Failed, JobDisposition::Failed) => AssistantJobState::Failed,
-            (JobState::Failed, JobDisposition::TimedOut) => AssistantJobState::TimedOut,
-            (JobState::Cancelled, JobDisposition::Cancelled) => AssistantJobState::Cancelled,
-            _ => return Err(unavailable()),
-        };
+        let state = job_state(&self.job, now)?;
         let result = AssistantWorkDriverStatusReply {
             request: request.clone(),
             job_revision: self.job.revision,
@@ -256,6 +224,79 @@ impl ApprovedWorkDriver {
         result.validate_for(request).map_err(|_| unavailable())?;
         Ok(result)
     }
+}
+
+/// The stored job is still the one a local operator approved for this launch.
+fn approved_launch(job: &StoredJob, work_id: &WorkId, launch: &[u8]) -> bool {
+    let local = crate::runtime_entry::local_principal(IngressSurface::Tui);
+    job.job.id == *work_id
+        && harw_ops::work_driver::is_work_driver_job(job)
+        && harw_ops::work_driver::admitted_launch_matches(job, Some(ContentDigest::of(launch)))
+        && matches!(job.scope.submitter(), ApprovalActor::Operator { id } if id == local.id())
+        && job.job.retry.max_attempts == 1
+        && job.job.attempts <= 1
+}
+
+fn job_state(job: &StoredJob, now: Timestamp) -> Result<AssistantJobState, HostError> {
+    Ok(match (job.job.state, job.disposition()) {
+        (JobState::Pending, JobDisposition::Active) => AssistantJobState::Pending,
+        (JobState::Ready, JobDisposition::Active) => AssistantJobState::Ready,
+        (JobState::Running, JobDisposition::Active) => {
+            let lease = job
+                .lease
+                .as_ref()
+                .filter(|lease| lease.work_id == job.job.id && lease.epoch == job.lease_epoch)
+                .ok_or_else(unavailable)?;
+            if lease.is_expired(now) {
+                AssistantJobState::OutcomeUnknown
+            } else {
+                AssistantJobState::Running
+            }
+        }
+        (JobState::Blocked, JobDisposition::Blocked) => AssistantJobState::Blocked,
+        (JobState::Completed, JobDisposition::Succeeded) => AssistantJobState::Completed,
+        (JobState::Failed, JobDisposition::Failed) => AssistantJobState::Failed,
+        (JobState::Failed, JobDisposition::TimedOut) => AssistantJobState::TimedOut,
+        (JobState::Cancelled, JobDisposition::Cancelled) => AssistantJobState::Cancelled,
+        _ => return Err(unavailable()),
+    })
+}
+
+/// One linked job for the read-only list, without any authority over it.
+struct ObservedDriver {
+    job: StoredJob,
+    state: AssistantJobState,
+    attempt: u64,
+}
+
+/// The caller obtained `link` from [`origin::linked_jobs`] for its record.
+/// `None` means there is no such job or it is not the approved one. A record
+/// that cannot be read is an error, never a missing job. The stored job scope
+/// carries the local sandbox tenant, so the link alone binds the instance.
+fn observe_linked(
+    jobs: &JobStore,
+    link: &origin::JobLink,
+    now: Timestamp,
+) -> Result<Option<ObservedDriver>, HostError> {
+    let job = match jobs.get(&link.job) {
+        Ok(job) => job,
+        Err(SessionStoreError::JobNotFound { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let (origin, launch) = crate::chat_work_driver::personal_activity_binding(jobs, &link.job)
+        .map_err(|_| unavailable())?;
+    let origin: DetachedOrigin = serde_json::from_slice(&origin).map_err(|_| unavailable())?;
+    if origin.work != link.work || !approved_launch(&job, &link.job, &launch) {
+        return Ok(None);
+    }
+    let Some((attempt, _)) = observed_attempt(jobs, &job) else {
+        return Ok(None);
+    };
+    Ok(Some(ObservedDriver {
+        state: job_state(&job, now)?,
+        job,
+        attempt,
+    }))
 }
 
 // Both WorkDriver success formats are proposals. Match the private target
@@ -827,6 +868,21 @@ mod tests {
         let ready = approved.status(&request, now)?;
         assert_eq!(ready.state, AssistantJobState::Ready);
         assert_eq!(ready.attempt_epoch, 0);
+        // The list reads the same state and attempt as the exact selector.
+        let mut links = origin::linked_jobs(&state, &record, 8)?.jobs;
+        let mut link = links.pop().ok_or("missing link")?;
+        assert!(links.is_empty() && link.job == work_id);
+        let same = |link: &origin::JobLink,
+                    status: &AssistantWorkDriverStatusReply,
+                    now: Timestamp|
+         -> Result<bool, HostError> {
+            Ok(observe_linked(&jobs, link, now)?.is_some_and(|seen| {
+                seen.job.job.id == work_id
+                    && seen.state == status.state
+                    && seen.attempt == status.attempt_epoch
+            }))
+        };
+        assert!(same(&link, &ready, now)?);
 
         let ttl = SignedDuration::from_secs(5);
         let mut claim = jobs.claim(
@@ -841,6 +897,10 @@ mod tests {
         assert_eq!(observed.state, AssistantJobState::Running);
         assert_eq!(observed.attempt_epoch, claim.lease.epoch);
         assert!(observed.follows(&ready));
+        assert!(same(&link, &observed, now)?);
+        link.job = WorkId::new();
+        assert!(observe_linked(&jobs, &link, now)?.is_none());
+        link.job = work_id.clone();
         let epoch = NonZeroU64::MIN
             .checked_add(1)
             .ok_or("coordinator successor")?;
@@ -871,6 +931,7 @@ mod tests {
             )?;
             let blocked = recover()?.status(&repinned, now)?;
             assert_eq!(blocked.state, AssistantJobState::Blocked);
+            assert!(same(&link, &blocked, now)?);
             assert!(blocked.follows(&observed));
             assert!(recover()?.success_report(&jobs, epoch).is_err());
             let reopened = JobStore::new(&profile);

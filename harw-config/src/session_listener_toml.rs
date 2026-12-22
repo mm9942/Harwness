@@ -16,6 +16,26 @@ use serde::{Deserialize, Serialize};
 /// Default listen address: loopback only.
 pub const DEFAULT_SESSION_LISTENER_ADDR: &str = "127.0.0.1:7443";
 
+/// Minimum transport class of a connection, weakest first. It is compared
+/// with the class observed on the authenticated connection
+/// (`harw_node_transport::TransportClass`) and can only refuse connections,
+/// never enable one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequiredTransportToml {
+    /// `"in_process"`: adds nothing to the existing rules.
+    InProcess,
+    /// `"kernel_ipc"`: local IPC with kernel-verified peer credentials.
+    KernelIpc,
+    /// `"encrypted_ipc"`: local IPC with encryption and key authentication.
+    EncryptedIpc,
+    /// `"remote_tls"`: TLS plus the mutual node handshake.
+    RemoteTls,
+    /// `"recipient_e2ee"`: end-to-end encryption to the recipient. No node
+    /// connection reaches it, so this refuses all of them.
+    RecipientE2ee,
+}
+
 /// `[session_listener]`.
 ///
 /// # Examples
@@ -96,6 +116,15 @@ pub struct SessionListenerSection {
     /// `<dir>/<slug>` (only with `share_profile_sessions = "continue"`). `None` = off.
     #[serde(default)]
     pub share_new_project_root: Option<String>,
+    /// Minimum transport class of the connections this gateway accepts. Adds
+    /// a requirement only; `None` keeps the existing rules.
+    #[serde(default)]
+    pub required_transport: Option<RequiredTransportToml>,
+    /// Minimum transport class of the node connections this machine dials
+    /// with its enrolled identity ([`Self::node_id`]). Adds a requirement
+    /// only; `None` keeps the existing rules.
+    #[serde(default)]
+    pub required_client_transport: Option<RequiredTransportToml>,
 }
 
 /// Default for `share_profile_sessions`.
@@ -139,6 +168,8 @@ impl Default for SessionListenerSection {
             share_since: None,
             share_roots: Vec::new(),
             share_new_project_root: None,
+            required_transport: None,
+            required_client_transport: None,
         }
     }
 }
@@ -169,6 +200,43 @@ mod tests {
         assert_eq!(s.share_legacy_rows, 5);
         assert_eq!(s.share_since.as_deref(), Some("2026-01-01"));
         assert_eq!(s.share_roots, vec!["/srv/a".to_owned()]);
+    }
+
+    #[test]
+    fn required_transport_keys_parse_and_default_to_none() {
+        let d = SessionListenerSection::default();
+        assert_eq!(d.required_transport, None);
+        assert_eq!(d.required_client_transport, None);
+        for (name, class) in [
+            ("in_process", RequiredTransportToml::InProcess),
+            ("kernel_ipc", RequiredTransportToml::KernelIpc),
+            ("encrypted_ipc", RequiredTransportToml::EncryptedIpc),
+            ("remote_tls", RequiredTransportToml::RemoteTls),
+            ("recipient_e2ee", RequiredTransportToml::RecipientE2ee),
+        ] {
+            let toml =
+                format!("required_transport = \"{name}\"\nrequired_client_transport = \"{name}\"");
+            let s: SessionListenerSection = toml::from_str(&toml).expect("valid");
+            assert_eq!(s.required_transport, Some(class));
+            assert_eq!(s.required_client_transport, Some(class));
+            let written = toml::to_string(&s).expect("serializes");
+            for line in toml.lines() {
+                assert!(written.contains(line), "{written}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_transport_class_is_rejected() {
+        for key in ["required_transport", "required_client_transport"] {
+            for value in ["none", "RemoteTls", ""] {
+                let toml = format!("{key} = \"{value}\"");
+                assert!(
+                    toml::from_str::<SessionListenerSection>(&toml).is_err(),
+                    "{toml}"
+                );
+            }
+        }
     }
 
     #[test]

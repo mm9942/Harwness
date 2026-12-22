@@ -18,6 +18,11 @@ use tokio::sync::{mpsc, oneshot};
 
 const BUDGET: Duration = Duration::from_secs(15);
 const MAX_PROBE_CONNECTIONS: usize = 2;
+/// Every recipient of a group may use its connections at the same time. The
+/// transport of one intake admits eight connections in total.
+const MAX_REQUIRED_ROUTES: usize = 3;
+/// A held stage reply of one recipient outlasts the visits of the others.
+const GROUP_WINDOW: Duration = Duration::from_secs(120);
 type PolicyCurrent = dyn Fn() -> bool + Send + Sync;
 
 pub struct InternalCandidateOwner {
@@ -31,6 +36,8 @@ pub struct InternalCandidateOwner {
 pub struct InternalCandidateRoute {
     reservation: Arc<Reservation>,
     withdrawn: watch::Receiver<bool>,
+    /// Routes of the additional required recipients. They never nest.
+    required: Arc<[InternalCandidateRoute]>,
 }
 
 struct Reservation {
@@ -154,6 +161,32 @@ impl InternalStageObservation {
             Some(self.observed_at_ms),
         ))
     }
+
+    /// Continue the same durable stage on the live channel of an exact
+    /// repeated lookup. The original observation time never changes.
+    pub fn renew(&mut self, request: &InternalStageRequest) -> bool {
+        if request.observed_at_ms.is_some()
+            || !same_stage(
+                (&self.route.reservation, &self.probe),
+                (&request.route.reservation, &request.probe),
+            )
+            || !request.publication.same_launch(&self.publication)
+            || !self.route.admits(&self.publication, &request.channel)
+            || !self.route.current(&self.publication)
+        {
+            return false;
+        }
+        self.channel = request.channel.clone();
+        true
+    }
+}
+
+/// Exactly the same reservation and challenge, never equal values of another.
+fn same_stage(
+    held: (&Arc<Reservation>, &CandidateResponse),
+    lookup: (&Arc<Reservation>, &CandidateResponse),
+) -> bool {
+    Arc::ptr_eq(held.0, lookup.0) && held.1 == lookup.1
 }
 
 impl InternalStageRequest {
@@ -209,6 +242,11 @@ impl InternalStageRequest {
 }
 
 impl InternalProbeIntake {
+    /// Full public key of the independently configured service identity.
+    pub fn local_public_key(&self) -> &[u8] {
+        self.transport.local_public_key()
+    }
+
     /// Build the intake for an already verified committed locator. Clones
     /// share the same predecessor fence when the next handover begins.
     pub fn committed_rollover_intake(
@@ -242,7 +280,40 @@ impl InternalProbeIntake {
         offer: SignedOffer,
         policy_current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<(InternalCandidateOwner, InternalCandidateRoute), ListenerError> {
-        self.configure_rollover_candidate(scope, authority, anchor, offer, None, policy_current)
+        self.configure_rollover_candidate(
+            scope,
+            authority,
+            anchor,
+            offer,
+            None,
+            None,
+            policy_current,
+        )
+    }
+
+    /// Authorize the separately signed reservation of one additional required
+    /// recipient. It may only name the exact transition of the primary route,
+    /// and `recovered` follows whether that route is already committed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_required_candidate(
+        &self,
+        primary: &InternalCandidateRoute,
+        scope: &RouteScope,
+        authority: &[u8],
+        anchor: Digest,
+        offer: SignedOffer,
+        recovered: Option<&SignedDecision>,
+        policy_current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<(InternalCandidateOwner, InternalCandidateRoute), ListenerError> {
+        self.configure_rollover_candidate(
+            scope,
+            authority,
+            anchor,
+            offer,
+            recovered,
+            Some(primary),
+            policy_current,
+        )
     }
 
     /// Reopen an already committed route from the controller's verified journal.
@@ -261,10 +332,12 @@ impl InternalProbeIntake {
             anchor,
             offer,
             Some(decision),
+            None,
             policy_current,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn configure_rollover_candidate(
         &self,
         scope: &RouteScope,
@@ -272,6 +345,7 @@ impl InternalProbeIntake {
         anchor: Digest,
         offer: SignedOffer,
         recovered: Option<&SignedDecision>,
+        primary: Option<&InternalCandidateRoute>,
         policy_current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<(InternalCandidateOwner, InternalCandidateRoute), ListenerError> {
         let recipient =
@@ -303,6 +377,13 @@ impl InternalProbeIntake {
             .anchor(scope, harw_protocol::onion_rollover::digest(authority))
             .ok()
                 == Some(anchor);
+        let configured = match primary {
+            Some(primary) => {
+                Arc::ptr_eq(&self.peers, &primary.reservation.peers)
+                    && primary.accepts_required(&offer, &recipient, recovered.is_some())
+            }
+            None => configured_prior || configured_candidate || configured_genesis,
+        };
         if scope.plane != RolloverPlane::Internal
             || anchor == [0; 32]
             || scope.service != self.service.as_str()
@@ -311,7 +392,7 @@ impl InternalProbeIntake {
             || !self.peers.admits(&recipient, scope.recipient_fingerprint)
             || !policy_current()
             || offer.offer.scope != *scope
-            || !(configured_prior || configured_candidate || configured_genesis)
+            || !configured
             || prior.host() == candidate.host()
             || prior.to_string() != offer.offer.prior.locator
             || candidate.to_string() != offer.offer.candidate.locator
@@ -378,6 +459,7 @@ impl InternalProbeIntake {
             InternalCandidateRoute {
                 reservation,
                 withdrawn,
+                required: Vec::new().into(),
             },
         ))
     }
@@ -409,14 +491,22 @@ impl InternalProbeIntake {
             })?;
         let until = route.reservation.offer.offer.expires_at_ms;
         let now = now_ms().ok_or(ListenerError::UnknownPeer)?;
-        let timeout = BUDGET.min(Duration::from_millis(until.saturating_sub(now)));
+        let remaining = Duration::from_millis(until.saturating_sub(now));
+        // Only an authenticated peer gains the longer window of a group. The
+        // handshake keeps the budget of a single recipient.
+        let timeout = BUDGET.min(remaining);
+        let window = if route.required.is_empty() {
+            timeout
+        } else {
+            GROUP_WINDOW.min(remaining)
+        };
         let service = CandidateService::new(route.clone(), publication.clone());
         let mut withdrawn = route.withdrawn;
         tokio::select! {
             biased;
             _ = withdrawn.wait_for(|closed| *closed) => Ok(()),
             () = publication.retired() => Ok(()),
-            () = tokio::time::sleep(timeout) => Ok(()),
+            () = tokio::time::sleep(window) => Ok(()),
             result = self.transport.serve_io(io, service, timeout) =>
                 result.map_err(|_| ListenerError::Io("internal candidate probe ended".into())),
         }
@@ -436,6 +526,19 @@ impl InternalCandidateOwner {
 
     pub async fn next_confirmation(&mut self) -> Option<InternalCommitRequest> {
         self.confirmations.recv().await
+    }
+
+    /// Poll form of [`Self::next_stage`] for a group of owners.
+    pub fn poll_stage(&mut self, cx: &mut Context<'_>) -> Poll<Option<InternalStageRequest>> {
+        self.stages.poll_recv(cx)
+    }
+
+    /// Poll form of [`Self::next_confirmation`] for a group of owners.
+    pub fn poll_confirmation(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<InternalCommitRequest>> {
+        self.confirmations.poll_recv(cx)
     }
 
     /// Switch the exact live publisher to the committed application route.
@@ -474,6 +577,62 @@ impl InternalCandidateOwner {
 }
 
 impl InternalCandidateRoute {
+    /// Serve the additional required recipients on the same publication, each
+    /// on its own reservation. Nothing is combined between the recipients.
+    pub fn with_required(mut self, required: Vec<Self>) -> Result<Self, ListenerError> {
+        if required.is_empty() {
+            return Ok(self);
+        }
+        if !self.required.is_empty() || required.len() > MAX_REQUIRED_ROUTES {
+            return Err(ListenerError::UnknownPeer);
+        }
+        let primary = &self.reservation;
+        for (index, route) in required.iter().enumerate() {
+            let next = &route.reservation;
+            if !route.required.is_empty()
+                || !Arc::ptr_eq(&next.peers, &primary.peers)
+                || !primary.same_transition(&next.offer)
+                || next.recipient == primary.recipient
+                || required[..index]
+                    .iter()
+                    .any(|other| other.reservation.recipient == next.recipient)
+            {
+                return Err(ListenerError::UnknownPeer);
+            }
+        }
+        self.reservation
+            .slots
+            .add_permits(MAX_PROBE_CONNECTIONS * required.len());
+        self.required = required.into();
+        Ok(self)
+    }
+
+    /// Whether this primary route may be extended by exactly this offer.
+    fn accepts_required(&self, offer: &SignedOffer, recipient: &NodeId, committed: bool) -> bool {
+        self.required.is_empty()
+            && self.reservation.same_transition(offer)
+            && self.reservation.recipient != *recipient
+            && self
+                .reservation
+                .activation
+                .lock()
+                .is_ok_and(|mode| matches!(*mode, Activation::Committed { .. }) == committed)
+    }
+
+    /// The reservation of the authenticated peer. Any other peer keeps the
+    /// primary route, which refuses it.
+    fn for_recipient(&self, node: &NodeId, key: Option<[u8; 32]>) -> &Self {
+        std::iter::once(self)
+            .chain(self.required.iter())
+            .find(|route| route.serves(node, key))
+            .unwrap_or(self)
+    }
+
+    fn serves(&self, node: &NodeId, key: Option<[u8; 32]>) -> bool {
+        *node == self.reservation.recipient
+            && key == Some(self.reservation.offer.offer.scope.recipient_fingerprint)
+    }
+
     fn active(&self, publication: &OnionPublication) -> bool {
         if !self.reservation.matches(publication) {
             return false;
@@ -534,13 +693,27 @@ impl InternalCandidateRoute {
         (self.current(publication) || self.active(publication))
             && channel.is_live()
             && !channel.is_dialer()
-            && channel.peer().node_id == self.reservation.recipient
-            && channel.verified_peer_key_fingerprint()
-                == Some(self.reservation.offer.offer.scope.recipient_fingerprint)
+            && self.serves(
+                &channel.peer().node_id,
+                channel.verified_peer_key_fingerprint(),
+            )
     }
 }
 
 impl Reservation {
+    /// Another recipient of the same service and tenant, moving between the
+    /// same two locators. The signatures are verified separately.
+    fn same_transition(&self, other: &SignedOffer) -> bool {
+        let (own, next) = (&self.offer.offer, &other.offer);
+        own.prior == next.prior
+            && own.candidate == next.candidate
+            && own.scope.deployment == next.scope.deployment
+            && own.scope.service == next.scope.service
+            && own.scope.node == next.scope.node
+            && own.scope.tenant == next.scope.tenant
+            && own.scope.transport_fingerprint == next.scope.transport_fingerprint
+    }
+
     fn matches(&self, publication: &OnionPublication) -> bool {
         let offer = &self.offer.offer;
         publication.is_live()
@@ -620,6 +793,23 @@ impl CandidateService {
     }
 
     pub(super) async fn handle(&self, request: Request<Incoming>) -> Response<NodeBody> {
+        if self.route.required.is_empty() {
+            return self.serve(request).await;
+        }
+        let mut service = self.clone();
+        if let Some(channel) = owner_process_channel_binding_of(&request) {
+            service.route = self
+                .route
+                .for_recipient(
+                    &channel.peer().node_id,
+                    channel.verified_peer_key_fingerprint(),
+                )
+                .clone();
+        }
+        service.serve(request).await
+    }
+
+    async fn serve(&self, request: Request<Incoming>) -> Response<NodeBody> {
         let refuse = || box_response(status(StatusCode::FORBIDDEN, ""));
         if request.uri().path() == STATE_PATH {
             return self.decision(request);
@@ -995,6 +1185,185 @@ mod tests {
         ] {
             assert!(verify_commit(&offer, digest, &authority, &sign(wrong)?).is_err());
         }
+        Ok(())
+    }
+
+    const PRIOR: &str = "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead.onion:443";
+    const NEXT: &str = "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443";
+    const OTHER: &str = "ambqgaydambqgaydambqgaydambqgaydambqgaydambqgaydambqoyyd.onion:443";
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn peers(ids: &[u8]) -> TestResult<Arc<PeerPolicy>> {
+        let mut pinned = HashMap::new();
+        for id in ids {
+            pinned.insert(node(*id)?, [*id; 32]);
+        }
+        Ok(Arc::new(PeerPolicy {
+            pinned,
+            current: Arc::new(|_, _| true),
+        }))
+    }
+
+    fn node(id: u8) -> TestResult<NodeId> {
+        Ok(NodeId::try_from_str(&format!("peer-{id}"))?)
+    }
+
+    fn offer(id: u8, candidate: &str) -> SignedOffer {
+        SignedOffer {
+            offer: RouteOffer {
+                version: VERSION,
+                scope: RouteScope {
+                    deployment: "test".into(),
+                    service: "agent-internal".into(),
+                    plane: RolloverPlane::Internal,
+                    node: "host".into(),
+                    transport_fingerprint: [99; 32],
+                    tenant: "tenant".into(),
+                    recipient_node: format!("peer-{id}"),
+                    recipient_fingerprint: [id; 32],
+                    enrollment_revision: u64::from(id),
+                    policy_revision: 1,
+                    authority_id: format!("agent-{id}"),
+                    authority_version: 1,
+                },
+                prior: RouteVersion {
+                    generation: 1,
+                    locator: PRIOR.into(),
+                },
+                prior_record: [3; 32],
+                prior_lineage: [4; 32],
+                prior_high_water: 1,
+                candidate: RouteVersion {
+                    generation: 2,
+                    locator: candidate.into(),
+                },
+                rotation_id: [id; 16],
+                probe_nonce: [id; 32],
+                not_before_ms: 100,
+                expires_at_ms: 200,
+            },
+            signature: Vec::new(),
+        }
+    }
+
+    fn route(
+        peers: &Arc<PeerPolicy>,
+        id: u8,
+        candidate: &str,
+    ) -> TestResult<InternalCandidateRoute> {
+        Ok(InternalCandidateRoute {
+            reservation: Arc::new(Reservation {
+                offer: offer(id, candidate),
+                digest: [id; 32],
+                checkpoint: [id; 32],
+                anchor: [id; 32],
+                locator: LocatorVersion::new(LocatorGeneration::new(2)?, candidate.parse()?),
+                authority: Vec::new(),
+                recipient: node(id)?,
+                peers: Arc::clone(peers),
+                policy_current: Arc::new(|| true),
+                slots: tokio::sync::Semaphore::new(MAX_PROBE_CONNECTIONS),
+                stages: mpsc::channel(1).0,
+                confirmations: mpsc::channel(1).0,
+                activation: Mutex::new(Activation::Pending),
+                retained_stage: Mutex::new(None),
+                draining: watch::channel(false).0,
+            }),
+            withdrawn: watch::channel(false).1,
+            required: Vec::new().into(),
+        })
+    }
+
+    #[test]
+    fn every_authenticated_recipient_reaches_only_its_own_reservation() -> TestResult {
+        let peers = peers(&[1, 2, 3, 4])?;
+        let group = route(&peers, 1, NEXT)?
+            .with_required(vec![route(&peers, 2, NEXT)?, route(&peers, 3, NEXT)?])?;
+        assert_eq!(
+            group.reservation.slots.available_permits(),
+            3 * MAX_PROBE_CONNECTIONS
+        );
+        let chosen = |id: u8, key: Option<[u8; 32]>| -> TestResult<Digest> {
+            Ok(group.for_recipient(&node(id)?, key).reservation.digest)
+        };
+        for id in 1..=3 {
+            assert_eq!(chosen(id, Some([id; 32]))?, [id; 32]);
+        }
+        // An optional peer, a foreign key or a missing witness stays on the
+        // primary reservation, which does not serve it.
+        for (id, key) in [(4, Some([4; 32])), (2, Some([3; 32])), (2, None)] {
+            assert_eq!(chosen(id, key)?, [1; 32]);
+            assert!(!group.serves(&node(id)?, key));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn required_routes_share_one_transition_and_never_nest() -> TestResult {
+        let shared = peers(&[1, 2, 3, 4, 5])?;
+        let foreign = peers(&[1, 2, 3, 4, 5])?;
+        let primary = route(&shared, 1, NEXT)?;
+        let nested = route(&shared, 2, NEXT)?.with_required(vec![route(&shared, 3, NEXT)?])?;
+        for refused in [
+            vec![route(&foreign, 2, NEXT)?],
+            vec![route(&shared, 1, NEXT)?],
+            vec![route(&shared, 2, NEXT)?, route(&shared, 2, NEXT)?],
+            vec![route(&shared, 2, OTHER)?],
+            vec![nested],
+            vec![
+                route(&shared, 2, NEXT)?,
+                route(&shared, 3, NEXT)?,
+                route(&shared, 4, NEXT)?,
+                route(&shared, 5, NEXT)?,
+            ],
+        ] {
+            assert!(primary.clone().with_required(refused).is_err());
+        }
+        assert_eq!(
+            primary.reservation.slots.available_permits(),
+            MAX_PROBE_CONNECTIONS
+        );
+        assert!(
+            primary
+                .clone()
+                .with_required(Vec::new())?
+                .required
+                .is_empty()
+        );
+        assert!(primary.accepts_required(&offer(2, NEXT), &node(2)?, false));
+        assert!(!primary.accepts_required(&offer(2, NEXT), &node(2)?, true));
+        assert!(!primary.accepts_required(&offer(2, OTHER), &node(2)?, false));
+        assert!(!primary.accepts_required(&offer(1, NEXT), &node(1)?, false));
+        let mut tenant = offer(2, NEXT);
+        tenant.offer.scope.tenant = "other".into();
+        assert!(!primary.accepts_required(&tenant, &node(2)?, false));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_exact_durable_probe_can_renew_a_stage() -> TestResult {
+        let peers = peers(&[1, 2])?;
+        let (own, equal) = (route(&peers, 1, NEXT)?, route(&peers, 1, NEXT)?);
+        let probe = |challenge: Digest| CandidateResponse {
+            challenge: CandidateChallenge {
+                version: VERSION,
+                scope: own.reservation.offer.offer.scope.clone(),
+                candidate: own.reservation.offer.offer.candidate.clone(),
+                offer_digest: own.reservation.digest,
+                rotation_id: own.reservation.offer.offer.rotation_id,
+                probe_nonce: own.reservation.offer.offer.probe_nonce,
+                staged_checkpoint: own.reservation.checkpoint,
+                challenge,
+            },
+            publication_generation: 7,
+        };
+        let held = probe([7; 32]);
+        let holds = |reservation: &Arc<Reservation>, lookup: &CandidateResponse| {
+            same_stage((&own.reservation, &held), (reservation, lookup))
+        };
+        assert!(holds(&own.reservation, &probe([7; 32])));
+        assert!(!holds(&own.reservation, &probe([8; 32])));
+        assert!(!holds(&equal.reservation, &held));
         Ok(())
     }
 }

@@ -258,6 +258,7 @@ fn first_stable_version(versions: &[VersionMeta]) -> Option<String> {
 #[harw_macros::tool(
     name = "web.crates_io",
     description = "Liefert kompakte Metadaten einer Crate von crates.io (Version, MSRV, Lizenz, Repository).",
+    model_description = "crates.io metadata for one crate: version, MSRV, license, repository. Invalid crate names are refused. Read-only, needs network access.",
     permission = "network_access",
     parallel_safe
 )]

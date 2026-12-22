@@ -27,11 +27,14 @@
 //! project_trust::run(home_override, action)?;
 //! ```
 
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use harw_home::TrustStatus;
+use harw_home::{ProjectId, ProjectRegistry, RegistryState, TrustRecord, TrustStatus, TrustStore};
 
 use crate::cli::ProjectAction;
+
+const NOT_REVIEWABLE: &str = "Projekt nicht registriert, in Bearbeitung oder Ordner geändert. Mit harw project status prüfen.";
 
 /// Führt `harw project <action>` aus und druckt das Ergebnis auf `stdout`.
 ///
@@ -125,6 +128,89 @@ fn project_root(path: Option<PathBuf>) -> Result<PathBuf, String> {
 /// [`harw_home::untrust_project`].
 fn display_root(root: &Path) -> PathBuf {
     std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+/// One registered folder as the guided setup reviews it. No `Debug` and no
+/// `Serialize`, because the folder itself is never shown.
+#[derive(PartialEq, Eq)]
+pub(crate) struct ProjectReview {
+    pub(crate) name: String,
+    pub(crate) revision: u64,
+    pub(crate) root: PathBuf,
+    pub(crate) uid: u32,
+    pub(crate) digest: String,
+    pub(crate) status: TrustStatus,
+    pub(crate) prior: Option<TrustRecord>,
+}
+
+/// Reads the registered folder `id` and its trust. Writes nothing.
+///
+/// # Errors
+/// A fixed text without a path if the project is unknown, has an unfinished
+/// operation, or its folder is no longer the registered one.
+pub(crate) fn review(home: &Path, id: &ProjectId) -> Result<ProjectReview, String> {
+    let RegistryState::Present(registry) =
+        ProjectRegistry::load(home).map_err(|_| NOT_REVIEWABLE)?
+    else {
+        return Err(NOT_REVIEWABLE.into());
+    };
+    let record = registry
+        .get(id)
+        .filter(|record| record.pending.is_none())
+        .ok_or(NOT_REVIEWABLE)?;
+    let root = record.canonical_root.clone();
+    let uid = root.metadata().map_err(|_| NOT_REVIEWABLE)?.uid();
+    if root.canonicalize().map_err(|_| NOT_REVIEWABLE)? != root || uid != record.owner_uid {
+        return Err(NOT_REVIEWABLE.into());
+    }
+    let digest = harw_home::trust::project_digest(&root).map_err(|_| NOT_REVIEWABLE)?;
+    let prior = TrustStore::load(home)
+        .map_err(|_| NOT_REVIEWABLE)?
+        .get(&root)
+        .cloned();
+    // Same rule as `project_trust_status`, on the digest reviewed here.
+    let status = match &prior {
+        None => TrustStatus::Untrusted,
+        Some(prior) if prior.owner_uid == uid && prior.digest == digest => TrustStatus::Trusted,
+        Some(_) => TrustStatus::Changed,
+    };
+    Ok(ProjectReview {
+        name: record.name.clone(),
+        revision: record.revision,
+        root,
+        uid,
+        digest,
+        status,
+        prior,
+    })
+}
+
+/// Trusts exactly the reviewed content. The stored digest is the reviewed
+/// one, so a later change of the folder can never become trusted with it.
+///
+/// # Errors
+/// A fixed text without a path if anything differs from the review or the
+/// trust store cannot be written.
+pub(crate) fn trust_reviewed(
+    home: &Path,
+    id: &ProjectId,
+    reviewed: &ProjectReview,
+) -> Result<(), String> {
+    if review(home, id)? != *reviewed {
+        return Err(NOT_REVIEWABLE.into());
+    }
+    let mut store = TrustStore::load(home).map_err(|_| NOT_REVIEWABLE)?;
+    if store.get(&reviewed.root) != reviewed.prior.as_ref() {
+        return Err(NOT_REVIEWABLE.into());
+    }
+    store.upsert(TrustRecord {
+        canonical_root: reviewed.root.clone(),
+        owner_uid: reviewed.uid,
+        digest: reviewed.digest.clone(),
+    });
+    store
+        .save()
+        .map_err(|_| "Projektfreigabe konnte nicht gespeichert werden.".into())
 }
 
 #[cfg(test)]

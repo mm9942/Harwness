@@ -2400,6 +2400,28 @@ pub(super) fn settle_unresolved_usage(
     }
 }
 
+/// Bewiesener Token-Stand eines Jobs über alle Versuche, nur lesend.
+///
+/// # Returns
+/// `None`, wenn Job, Marker oder Rundenreservierung nicht lesbar sind oder
+/// eine Runde nie verbucht wurde: unbekannt ist nicht null. Der Marker wird
+/// vor dem Job gelesen, weil er erst nach dessen Festschreiben verschwindet.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) fn measured_tokens(store: &JobStore, work: &WorkId) -> Option<u64> {
+    let markers = usage_marker::UsageMarkerStore::in_job_root(store.root());
+    let marked = markers.read(work.as_str()).ok()?;
+    let reserved = markers.read_in_flight(work.as_str()).ok()?;
+    let stored = store.get(work).ok()?.job.usage;
+    let usage = match marked {
+        Some(marker) => usage_marker::UsageMarkerStore::merged(&marker.usage, &stored),
+        None => stored,
+    };
+    if reserved.is_some_and(|round| !round.superseded_by(&usage)) {
+        return None;
+    }
+    Some(usage.tokens)
+}
+
 // Entfernt den eben verrechneten Marker, soweit `settled` ihn abdeckt; ein
 // seither (ohne Job-Sperre) gewachsener Marker bleibt liegen und geht in den
 // gelieferten Stand ein. Der Aufrufer hält die Lease. Blockierend.

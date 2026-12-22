@@ -10,7 +10,7 @@
     <string name="uia_cap_activity">Read work status</string>
     <string name="uia_cap_delegate">Delegate approved work</string>
     <string name="uia_cap_persona">Read persona revision</string>
-    <string name="uia_cap_lifecycle">Pause or resume the UIA</string>
+    <string name="uia_cap_lifecycle">Pause or resume the UIA or its new work</string>
     <string name="uia_management_title">Pause or resume</string>
     <string name="uia_management_unconfirmed">Change unconfirmed. Reopen this UIA and check its current state before continuing.</string>
     <string name="uia_management_unavailable">Current access could not be verified.</string>
@@ -24,4 +24,14 @@
     <string name="uia_review_resume">This UIA is paused. Resume it on the coordinator for all devices? No previous message will be resent.</string>
     <string name="uia_pause">Pause UIA</string>
     <string name="uia_resume">Resume UIA</string>
+    <string name="uia_work_title">New work</string>
+    <string name="uia_work_revision">Work state revision %1$s</string>
+    <string name="uia_work_unreported">The coordinator did not report whether new work is paused. It cannot be changed here.</string>
+    <string name="uia_review_work_pause">New work is active, not paused. Pause it on the coordinator for all devices? No new jobs will be accepted. Conversation and running jobs are not changed.</string>
+    <string name="uia_review_work_resume">New work is paused. Allow it again on the coordinator for all devices? Refused jobs are not started later.</string>
+    <string name="uia_work_pause">Pause new work</string>
+    <string name="uia_work_resume">Allow new work</string>
+    <string name="uia_work_paused_confirmed">New work paused. Reopen this UIA to check its new state.</string>
+    <string name="uia_work_resumed_confirmed">New work allowed again. Reopen this UIA to check its new state.</string>
+    <string name="uia_grant_permanent">This access has no end date. It lasts until you withdraw it.</string>
 </resources>

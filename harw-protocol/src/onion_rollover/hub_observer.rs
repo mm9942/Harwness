@@ -8,9 +8,11 @@ use serde::{Deserialize, Serialize};
 use super::{Digest, RolloverPlane, RouteScope, RouteVersion, ShapeError, append_text, digest};
 use crate::channel::CLIENT_ONION_SERVICE;
 
+pub mod genesis_status;
 pub mod managed_status;
 
 pub const HUB_OBSERVER_VERSION: u16 = 1;
+pub const HUB_GENESIS_PROOF_VERSION: u16 = 1;
 
 /// Fresh Owner-process proof on the exact committed managed Client publication.
 pub const HUB_SUCCESSOR_PROOF_PATH: &str = "/v1/hub/owner-observer-successor";
@@ -154,6 +156,54 @@ impl HubObserverCheckpoint {
     }
 }
 
+/// The exact enrolled genesis anchor, named by the independent observer
+/// before the first Client Commit. It is a different record than the
+/// checkpoint and never satisfies a managed successor check.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubGenesisProof {
+    pub version: u16,
+    pub scope: Digest,
+    pub genesis_route: RouteVersion,
+    /// The enrolled root anchor of the Client route, not a decision digest.
+    pub genesis_record: Digest,
+    pub owner_transport_key: Digest,
+    pub client_authority_key: Digest,
+}
+
+impl HubGenesisProof {
+    /// Canonical bytes for the independently enrolled observer signature.
+    /// The verifier still compares the anchor with its own Client history
+    /// and keeps the genesis address distinct from the Hub address.
+    pub fn transcript(&self, scope: &HubObserverScope) -> Result<Vec<u8>, ShapeError> {
+        if self.version != HUB_GENESIS_PROOF_VERSION {
+            return Err(ShapeError::Version);
+        }
+        if self.genesis_route.generation != 1 {
+            return Err(ShapeError::Generation);
+        }
+        if self.scope != scope.commitment()?
+            || self.genesis_record == [0; 32]
+            || self.owner_transport_key != scope.owner_transport_key
+            || self.client_authority_key != scope.client_authority_key
+        {
+            return Err(ShapeError::Field);
+        }
+        let mut bytes = b"harw:onion-rollover:hub-genesis-proof:v1\0".to_vec();
+        bytes.extend(self.version.to_be_bytes());
+        bytes.extend(self.scope);
+        self.genesis_route.append(&mut bytes)?;
+        bytes.extend(self.genesis_record);
+        bytes.extend(self.owner_transport_key);
+        bytes.extend(self.client_authority_key);
+        Ok(bytes)
+    }
+
+    pub fn commitment(&self, scope: &HubObserverScope) -> Result<Digest, ShapeError> {
+        Ok(digest(&self.transcript(scope)?))
+    }
+}
+
 // Bound canonical textual shape. Arti's v3 checksum and version are still
 // verified by the Onion adapter before dial or enrollment.
 fn onion_host(locator: &str) -> Result<&str, ShapeError> {
@@ -216,6 +266,80 @@ mod tests {
             client_record: [7; 32],
         };
         Ok((scope, client, initial))
+    }
+
+    fn genesis_proof(scope: &HubObserverScope, initial: &HubObserverCheckpoint) -> HubGenesisProof {
+        HubGenesisProof {
+            version: HUB_GENESIS_PROOF_VERSION,
+            scope: initial.scope,
+            genesis_route: initial.owner_route.clone(),
+            genesis_record: initial.client_record,
+            owner_transport_key: scope.owner_transport_key,
+            client_authority_key: scope.client_authority_key,
+        }
+    }
+
+    #[test]
+    fn genesis_transcript_keeps_its_signed_bytes() -> Result<(), ShapeError> {
+        let (scope, _, initial) = fixture()?;
+        let proof = genesis_proof(&scope, &initial);
+        let mut expected = b"harw:onion-rollover:hub-genesis-proof:v1\0".to_vec();
+        expected.extend([0, 1]);
+        expected.extend(scope.commitment()?);
+        expected.extend([0, 0, 0, 0, 0, 0, 0, 1]);
+        // 56 label bytes, ".onion" and ":443".
+        expected.extend([0, 66]);
+        expected.extend(format!("{}.onion:443", "b".repeat(56)).as_bytes());
+        expected.extend([7; 32]);
+        expected.extend([1; 32]);
+        expected.extend([2; 32]);
+        assert_eq!(proof.transcript(&scope)?, expected);
+        assert_eq!(proof.commitment(&scope)?, digest(&expected));
+        Ok(())
+    }
+
+    #[test]
+    fn genesis_transcript_refuses_every_foreign_field() -> Result<(), ShapeError> {
+        let (scope, _, initial) = fixture()?;
+        let changes: [(fn(&mut HubGenesisProof), ShapeError); 7] = [
+            (|proof| proof.version = 2, ShapeError::Version),
+            (
+                |proof| proof.genesis_route.generation = 2,
+                ShapeError::Generation,
+            ),
+            (
+                |proof| proof.genesis_route.generation = 0,
+                ShapeError::Generation,
+            ),
+            (|proof| proof.genesis_record = [0; 32], ShapeError::Field),
+            (|proof| proof.scope = [9; 32], ShapeError::Field),
+            (
+                |proof| proof.owner_transport_key = [9; 32],
+                ShapeError::Field,
+            ),
+            (
+                |proof| proof.client_authority_key = [9; 32],
+                ShapeError::Field,
+            ),
+        ];
+        for (change, refusal) in changes {
+            let mut proof = genesis_proof(&scope, &initial);
+            change(&mut proof);
+            assert_eq!(proof.transcript(&scope), Err(refusal));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn genesis_proof_and_checkpoint_never_parse_as_each_other()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (scope, _, initial) = fixture()?;
+        let genesis = serde_json::to_vec(&genesis_proof(&scope, &initial))?;
+        let managed = serde_json::to_vec(&initial)?;
+        assert!(serde_json::from_slice::<HubGenesisProof>(&genesis).is_ok());
+        assert!(serde_json::from_slice::<HubObserverCheckpoint>(&genesis).is_err());
+        assert!(serde_json::from_slice::<HubGenesisProof>(&managed).is_err());
+        Ok(())
     }
 
     #[test]

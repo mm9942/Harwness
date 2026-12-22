@@ -140,6 +140,47 @@ impl AssistantSubmitReply {
     }
 }
 
+/// Ask for a stop of the exact submission running on this same connection. The
+/// identifiers only select it and grant nothing.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantSubmitCancelRequest {
+    pub instance_id: AssistantInstanceId,
+    pub config_revision: NonZeroU64,
+    pub request_id: String,
+}
+
+impl AssistantSubmitCancelRequest {
+    pub fn validate(&self) -> Result<(), UiaProtocolError> {
+        if !valid_request_id(&self.request_id) {
+            return Err(UiaProtocolError::Submit);
+        }
+        Ok(())
+    }
+}
+
+/// `stopped` is true only if the turn ended without a committed reply. False
+/// claims nothing about the turn.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantSubmitCancelReply {
+    pub request_id: String,
+    pub stopped: bool,
+}
+
+impl AssistantSubmitCancelReply {
+    pub fn validate_for(
+        &self,
+        request: &AssistantSubmitCancelRequest,
+    ) -> Result<(), UiaProtocolError> {
+        request.validate()?;
+        if self.request_id != request.request_id {
+            return Err(UiaProtocolError::Submit);
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn valid_request_id(value: &str) -> bool {
     value.len() <= MAX_REQUEST_ID_BYTES && super::opaque_token(value)
 }
@@ -151,4 +192,55 @@ pub(super) fn valid_item(value: &ItemId) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cancel_request_is_exact_and_strict() -> Result<(), Box<dyn std::error::Error>> {
+        let value = json!({"instance_id":"one","config_revision":2,"request_id":"request-1"});
+        let request: AssistantSubmitCancelRequest = serde_json::from_value(value.clone())?;
+        assert!(request.validate().is_ok());
+        assert_eq!(serde_json::to_value(&request)?, value);
+        for refused in [
+            json!({"instance_id":"one","config_revision":0,"request_id":"request-1"}),
+            json!({"instance_id":"one","request_id":"request-1"}),
+            json!({"instance_id":"one","config_revision":2,"request_id":"request-1","owner":"x"}),
+        ] {
+            assert!(serde_json::from_value::<AssistantSubmitCancelRequest>(refused).is_err());
+        }
+        for request_id in [String::new(), "x".repeat(MAX_REQUEST_ID_BYTES + 1)] {
+            let invalid = AssistantSubmitCancelRequest {
+                request_id,
+                ..request.clone()
+            };
+            assert!(invalid.validate().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_reply_answers_only_its_own_request() -> Result<(), Box<dyn std::error::Error>> {
+        let request: AssistantSubmitCancelRequest = serde_json::from_value(
+            json!({"instance_id":"one","config_revision":2,"request_id":"request-1"}),
+        )?;
+        let reply: AssistantSubmitCancelReply =
+            serde_json::from_value(json!({"request_id":"request-1","stopped":true}))?;
+        assert!(reply.validate_for(&request).is_ok());
+        let foreign = AssistantSubmitCancelReply {
+            request_id: "request-2".into(),
+            stopped: true,
+        };
+        assert!(foreign.validate_for(&request).is_err());
+        for refused in [
+            json!({"request_id":"request-1"}),
+            json!({"request_id":"request-1","stopped":true,"text":"x"}),
+        ] {
+            assert!(serde_json::from_value::<AssistantSubmitCancelReply>(refused).is_err());
+        }
+        Ok(())
+    }
 }

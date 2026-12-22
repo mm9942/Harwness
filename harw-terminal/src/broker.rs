@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::ops::RangeInclusive;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -22,7 +23,8 @@ use tokio::sync::watch;
 
 use crate::{ExecutionScope, LauncherInspection, launcher, local, state};
 
-const LIMITS: TerminalLimits = TerminalLimits {
+/// In effect for every limit the root-owned startup file leaves out.
+const DEFAULT_LIMITS: TerminalLimits = TerminalLimits {
     max_block_bytes: MAX_TERMINAL_BLOCK_BYTES as u32,
     output_buffer_bytes: 256 * 1024,
     detached_grace_secs: 60 * 60,
@@ -33,6 +35,13 @@ const LIMITS: TerminalLimits = TerminalLimits {
 };
 const MAX_RECORDS: usize = 32;
 const MAX_LISTED: usize = 8;
+/// The launcher ends every lease at its own ceiling, so no timer may exceed it.
+const TIMER_SECS: RangeInclusive<u32> = 60..=launcher::MAX_LIFETIME.as_secs() as u32;
+/// The ring must hold one whole block. The upper bound caps memory per session.
+const OUTPUT_BUFFER_BYTES: RangeInclusive<u32> = MAX_TERMINAL_BLOCK_BYTES as u32..=1024 * 1024;
+/// Every live session stays listable, and each launcher keeps worker slots free
+/// for probes and recovery.
+const SESSIONS: RangeInclusive<u32> = 1..=MAX_LISTED as u32;
 const TERMINAL_SOCKETS_PER_NODE: u8 = 32;
 const MAX_PROFILES: usize = 8;
 const MAX_GRANTS: usize = 128;
@@ -432,11 +441,83 @@ pub struct TerminalServiceConfig {
     pub grants: Arc<TerminalGrantTable>,
 }
 
+/// Optional overrides from the root-owned startup file. No value comes from the peer.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ConfiguredLimits {
+    lifetime_secs: Option<u32>,
+    idle_secs: Option<u32>,
+    detached_grace_secs: Option<u32>,
+    sessions_per_device: Option<u32>,
+    sessions_per_node: Option<u32>,
+    output_buffer_bytes: Option<u32>,
+}
+
+impl ConfiguredLimits {
+    /// Fill in the defaults and refuse, never clamp, a value outside its bounds.
+    fn resolve(self) -> io::Result<TerminalLimits> {
+        let bounded =
+            |name: &str, value: Option<u32>, default: u32, bounds: RangeInclusive<u32>| {
+                let value = value.unwrap_or(default);
+                if bounds.contains(&value) {
+                    Ok(value)
+                } else {
+                    Err(io::Error::other(format!(
+                        "terminal limit {name} must be between {} and {}, got {value}",
+                        bounds.start(),
+                        bounds.end()
+                    )))
+                }
+            };
+        Ok(TerminalLimits {
+            max_block_bytes: DEFAULT_LIMITS.max_block_bytes,
+            output_buffer_bytes: bounded(
+                "output_buffer_bytes",
+                self.output_buffer_bytes,
+                DEFAULT_LIMITS.output_buffer_bytes,
+                OUTPUT_BUFFER_BYTES,
+            )?,
+            detached_grace_secs: bounded(
+                "detached_grace_secs",
+                self.detached_grace_secs,
+                DEFAULT_LIMITS.detached_grace_secs,
+                TIMER_SECS,
+            )?,
+            idle_secs: bounded(
+                "idle_secs",
+                self.idle_secs,
+                DEFAULT_LIMITS.idle_secs,
+                TIMER_SECS,
+            )?,
+            lifetime_secs: bounded(
+                "lifetime_secs",
+                self.lifetime_secs,
+                DEFAULT_LIMITS.lifetime_secs,
+                TIMER_SECS,
+            )?,
+            sessions_per_device: bounded(
+                "sessions_per_device",
+                self.sessions_per_device,
+                DEFAULT_LIMITS.sessions_per_device,
+                SESSIONS,
+            )?,
+            sessions_per_node: bounded(
+                "sessions_per_node",
+                self.sessions_per_node,
+                DEFAULT_LIMITS.sessions_per_node,
+                SESSIONS,
+            )?,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     #[serde(default)]
     execution_scope: ExecutionScope,
+    #[serde(default)]
+    limits: ConfiguredLimits,
     node: NodeId,
     state_dir: PathBuf,
     state_dir_identity: TerminalDirectoryIdentity,
@@ -459,6 +540,7 @@ struct Record {
 
 struct Session {
     record: Record,
+    limits: TerminalLimits,
     lease: Option<local::Lease>,
     current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     output: VecDeque<u8>,
@@ -499,18 +581,20 @@ impl Session {
         record: Record,
         lease: Option<local::Lease>,
         current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        limits: TerminalLimits,
     ) -> Self {
         let now = Instant::now();
         Self {
             recovery_pending: lease.is_none() && record.snapshot.state == TerminalState::Closing,
             record,
+            limits,
             lease,
             current,
             output: VecDeque::new(),
             output_changes: watch::channel(()).0,
             timers: Timers::new(now),
             close_state: TerminalState::Exited,
-            input_credit: u64::from(LIMITS.max_block_bytes),
+            input_credit: u64::from(limits.max_block_bytes),
             refreshed_credit: now,
             process_exit: None,
             opening: false,
@@ -568,14 +652,15 @@ impl Session {
     }
 
     fn deadline_expired(&self, now: Instant) -> bool {
-        if now.duration_since(self.timers.started).as_secs() >= u64::from(LIMITS.lifetime_secs) {
+        let age = now.duration_since(self.timers.started).as_secs();
+        if age >= u64::from(self.limits.lifetime_secs) {
             return true;
         }
         let idle = now.duration_since(self.timers.activity).as_secs();
         if self.timers.detached.is_some() {
-            self.cpu_usage.is_some() && idle >= u64::from(LIMITS.detached_grace_secs)
+            self.cpu_usage.is_some() && idle >= u64::from(self.limits.detached_grace_secs)
         } else {
-            idle >= u64::from(LIMITS.idle_secs)
+            idle >= u64::from(self.limits.idle_secs)
         }
     }
 
@@ -601,7 +686,7 @@ impl Session {
     fn push_output(&mut self, bytes: &[u8]) -> Result<(), Refusal> {
         let end = self.snapshot().output_end;
         let end = next_block_offset(end, end, bytes.len()).map_err(|_| Refusal::Invalid)?;
-        let capacity = LIMITS.output_buffer_bytes as usize;
+        let capacity = self.limits.output_buffer_bytes as usize;
         let evicted = (self.output.len() + bytes.len()).saturating_sub(capacity);
         self.output.drain(..evicted);
         self.output.extend(bytes);
@@ -650,11 +735,11 @@ impl Session {
             .as_micros()
             .saturating_mul(u128::from(INPUT_BYTES_PER_SECOND))
             / 1_000_000)
-            .min(u128::from(LIMITS.max_block_bytes));
+            .min(u128::from(self.limits.max_block_bytes));
         if earned > 0 {
             self.refreshed_credit = Instant::now();
             self.input_credit =
-                (self.input_credit + earned as u64).min(u64::from(LIMITS.max_block_bytes));
+                (self.input_credit + earned as u64).min(u64::from(self.limits.max_block_bytes));
         }
         if self.input_credit < block.bytes.len() as u64 {
             return Err(Refusal::Backpressure);
@@ -686,6 +771,7 @@ impl Session {
 /// A trusted node listener mounts this broker only on its typed Onion intake.
 pub struct TerminalService {
     execution_scope: ExecutionScope,
+    limits: TerminalLimits,
     node: NodeId,
     boot: String,
     profiles: BTreeMap<String, TerminalProfile>,
@@ -696,12 +782,15 @@ pub struct TerminalService {
 }
 
 impl TerminalService {
-    /// Bounds attached and directory sockets for one device.
-    pub const SOCKETS_PER_DEVICE: usize = 4;
+    /// Bounds attached and directory sockets for one device. Twice the four
+    /// windows of a client, because a planned renewal attaches its successor
+    /// before the old socket ends.
+    pub const SOCKETS_PER_DEVICE: usize = 8;
 
     /// A root-owned, bounded startup file referencing an independent root-owned grant file.
     pub fn from_file(path: &Path) -> io::Result<Arc<Self>> {
         let config: FileConfig = load_trusted(path)?;
+        let limits = config.limits.resolve()?;
         let grants =
             TerminalGrantTable::from_terminal_file(config.grant_file, config.execution_scope)?;
         Self::start_scoped(
@@ -713,6 +802,7 @@ impl TerminalService {
                 grants: Arc::new(grants),
             },
             config.execution_scope,
+            limits,
         )
     }
 
@@ -725,6 +815,7 @@ impl TerminalService {
     /// timeouts per profile, so call this from a blocking context.
     pub fn inspect(path: &Path) -> io::Result<LauncherInspection> {
         let config: FileConfig = load_trusted(path)?;
+        config.limits.resolve()?;
         let scope = config.execution_scope;
         let local_uid = check_catalog(&config.profiles, scope)?;
         let profiles = indexed_profiles(config.profiles, local_uid, scope)?;
@@ -747,12 +838,13 @@ impl TerminalService {
     }
 
     pub fn start(config: TerminalServiceConfig) -> io::Result<Arc<Self>> {
-        Self::start_scoped(config, ExecutionScope::Isolated)
+        Self::start_scoped(config, ExecutionScope::Isolated, DEFAULT_LIMITS)
     }
 
     fn start_scoped(
         config: TerminalServiceConfig,
         execution_scope: ExecutionScope,
+        limits: TerminalLimits,
     ) -> io::Result<Arc<Self>> {
         let local_uid = check_catalog(&config.profiles, execution_scope)?;
         if execution_scope == ExecutionScope::OwnerHost {
@@ -786,7 +878,7 @@ impl TerminalService {
             ) {
                 record.snapshot.state = TerminalState::Closing;
             }
-            let mut session = Session::new(record, None, None);
+            let mut session = Session::new(record, None, None, limits);
             // No in-memory transcript survives the gateway restart.
             session.snapshot_mut().output_start = session.snapshot().output_end;
             if session.recovery_pending {
@@ -797,6 +889,7 @@ impl TerminalService {
         }
         let broker = Arc::new(Self {
             execution_scope,
+            limits,
             node: config.node,
             boot,
             profiles,
@@ -1241,7 +1334,7 @@ impl TerminalAccess {
                 Refusal::Denied
             });
         }
-        Ok((ready, LIMITS))
+        Ok((ready, self.broker.limits))
     }
 
     pub fn open(
@@ -1293,12 +1386,13 @@ impl TerminalAccess {
             }
             return Ok((None, session.snapshot().clone()));
         }
-        if sessions.values().filter(|item| item.live()).count() >= LIMITS.sessions_per_node as usize
+        let limits = self.broker.limits;
+        if sessions.values().filter(|item| item.live()).count() >= limits.sessions_per_node as usize
             || sessions
                 .values()
                 .filter(|item| item.live() && item.record.owner.device == self.identity.device)
                 .count()
-                >= LIMITS.sessions_per_device as usize
+                >= limits.sessions_per_device as usize
         {
             return Err(Refusal::Busy);
         }
@@ -1342,7 +1436,7 @@ impl TerminalAccess {
                 signal: None,
             },
         };
-        let mut session = Session::new(record, None, Some(Arc::clone(&self.current)));
+        let mut session = Session::new(record, None, Some(Arc::clone(&self.current)), limits);
         session.opening = true;
         sessions.insert(reserved.clone(), session);
         drop(sessions);

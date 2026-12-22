@@ -50,4 +50,5 @@
   <string name="unified_home_interrupted">Unterbrochen</string>
   <string name="unified_home_failed">Fehlgeschlagen</string>
   <string name="unified_home_closed">Geschlossen</string>
+  <string name="unified_home_private_chats">Private Chats</string>
 </resources>

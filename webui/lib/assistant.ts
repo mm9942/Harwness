@@ -2,7 +2,7 @@
 // Proofs, actual SDK cursors, authorization scopes and host pins stay in Rust.
 
 export type Action =
-  | { action: "login" | "resume" | "logout" | "discover" | "refresh" | "reconnect" }
+  | { action: "login" | "resume" | "summary" | "logout" | "discover" | "refresh" | "reconnect" }
   | { action: "session_context" }
   | { action: "endpoints" | "invite_endpoint" | "close_endpoints" }
   | { action: "endpoint"; target: string; operation: import("./diagnostics").Operation }
@@ -17,6 +17,7 @@ export type Action =
   | { action: "original_question"; review: string }
   | { action: "manage"; operation: import("./assistantManagement").ManagementCommand }
   | { action: "notebook"; operation: import("./assistantNotebook").NotebookCommand }
+  | { action: "domain"; domain: string; operation: unknown }
   | { action: "apply_lifecycle"; review: string }
   | { action: "apply_settings"; review: string; choice: number }
   | { action: "watch"; kind: ActivityKind; document: string }
@@ -36,6 +37,8 @@ export type View = {
   avatar_png?: number[] | null;
   grant_ms?: number;
   grant_expires_at?: string;
+  // Only present for a grant without an end. The host still checks every use.
+  grant_until_revoked?: true;
 };
 export type Entry = { choice: string; view: View };
 export type Message = {
@@ -52,6 +55,12 @@ export type Model = { model: string; provider: string; effort?: string };
 export type Settings = {
   current: Model | null;
   choices: { value: Model; review: string }[];
+};
+// Without a reported work state `work` is null, never active or paused.
+export type Lifecycle = {
+  paused: boolean;
+  review: string;
+  work: { paused: boolean; review: string } | null;
 };
 export type Cycle = {
   id: string;
@@ -92,11 +101,16 @@ export type Session = {
   watching: boolean;
   inbox_alert_ms?: number | null;
   permissions_supported?: boolean;
+  domains?: string[];
 };
 
+export type Summary = { name: string | null; unread: number | null; valid_ms: number };
+
+// A summary is never a session: every session reader sees `unsupported`.
+// Only the navigation reads `summary`.
 export type Reply =
   | (Session & { state: "ok"; data: unknown })
-  | { state: Failure; csrf?: string; selection?: string | null; pending?: boolean };
+  | { state: Failure; csrf?: string; selection?: string | null; pending?: boolean; summary?: Summary };
 
 export function isToken(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
@@ -126,9 +140,10 @@ function isView(value: unknown): value is View {
     && Array.isArray(view.capabilities) && view.capabilities.includes("discover")
     && view.capabilities.every(c => typeof c === "string")
     && new Set(view.capabilities).size === view.capabilities.length
-    && ((view.grant_ms === undefined && view.grant_expires_at === undefined)
+    && ((view.grant_ms === undefined && view.grant_expires_at === undefined && view.grant_until_revoked === undefined)
       || (typeof view.grant_ms === "number" && Number.isSafeInteger(view.grant_ms)
-        && view.grant_ms >= 0 && view.grant_ms <= 86_400_000 && typeof view.grant_expires_at === "string"
+        && view.grant_ms >= 0 && typeof view.grant_expires_at === "string"
+        && (view.grant_until_revoked === undefined || view.grant_until_revoked === true)
         && Number.isFinite(Date.parse(view.grant_expires_at))))
     && (view.initials === undefined || (typeof view.initials === "string" && Array.from(view.initials).length <= 2))
     && (view.unread === null || (view.capabilities.includes("read_conversation")
@@ -137,14 +152,25 @@ function isView(value: unknown): value is View {
       && view.capabilities.includes("read_conversation") && png(view.avatar_png)));
 }
 
+function readSummary(value: unknown): Reply {
+  const { name, unread, valid_ms } = value as Summary;
+  if ((name !== null && (typeof name !== "string" || !name))
+    || (unread !== null && (name === null || !Number.isSafeInteger(unread) || unread < 0))
+    || !Number.isSafeInteger(valid_ms) || valid_ms < 0 || valid_ms > 900_000) {
+    return { state: "unsupported" };
+  }
+  return { state: "unsupported", summary: { name, unread, valid_ms } };
+}
+
 export function readReply(value: unknown): Reply {
   const result = value as Reply | undefined;
   if (!result || typeof result.state !== "string") return { state: "unsupported" };
+  if ((result.state as string) === "summary") return readSummary(value);
   if (result.state !== "ok") {
     const allowed = ["login_required", "expired", "signed_out", "cleanup_failed", "withdrawn", "changed",
       "unsupported", "invalid", "offline", "unknown", "busy", "restart", "refresh",
       "review", "page_expired", "recovery"];
-    return allowed.includes(result.state) ? result : { state: "unsupported" };
+    return allowed.includes(result.state) && result.summary === undefined ? result : { state: "unsupported" };
   }
   if (!isToken(result.csrf) || !Number.isInteger(result.expires_in) || result.expires_in < 0
     || result.expires_in > 900 || typeof result.host !== "string"
@@ -158,6 +184,8 @@ export function readReply(value: unknown): Reply {
       || result.watching || result.exportable || result.permissions_supported || result.expires_in > 600))
     || (result.restored !== undefined && typeof result.restored !== "boolean")
     || (result.restored && (!result.pending || result.exportable || !result.selection || !result.permissions_supported))
+    || (result.domains !== undefined && (!Array.isArray(result.domains) || !result.selection || !result.permissions_supported
+      || result.domains.some(name => typeof name !== "string")))
     || (result.permissions_supported === true) !== (result.view?.grant_ms !== undefined)
     || (result.selection === null ? result.view !== null : !isToken(result.selection) || !isView(result.view))) {
     return { state: "unsupported" };
@@ -175,6 +203,15 @@ export function directory(data: unknown): Entry[] {
     || new Set(rows.map(row => row.view.instance)).size !== rows.length
     || new Set(rows.map(row => row.choice)).size !== rows.length) throw Error();
   return rows;
+}
+
+// An older gateway omits the work state.
+export function readLifecycle(data: unknown): Lifecycle {
+  const { paused, review, work } = data as Lifecycle;
+  if (typeof paused !== "boolean" || !isToken(review)
+    || (work != null && (typeof work.paused !== "boolean" || !isToken(work.review)
+      || work.review === review))) throw Error();
+  return { paused, review, work: work ? { paused: work.paused, review: work.review } : null };
 }
 
 function recorded(value: unknown): boolean {

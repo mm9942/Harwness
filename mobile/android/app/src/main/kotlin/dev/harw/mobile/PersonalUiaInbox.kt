@@ -79,6 +79,10 @@ internal fun PersonalUiaAvatar(badge: PersonalUiaBadge, modifier: Modifier) {
     }
 }
 
+/** DENIED covers the inbox only. Without the conversation right its own reads close the visit. */
+internal fun personalUiaInboxCloses(status: Status): Boolean =
+    status == Status.REVOKED || status == Status.REFRESH_REQUIRED
+
 private class InboxRequest(val mark: MobilePersonalUiaInboxReview? = null)
 
 @Composable
@@ -152,10 +156,8 @@ internal fun PersonalUiaInbox(
                         review = reply.review
                         retained = true
                     }
-                } else if (result == Status.REVOKED || result == Status.REFRESH_REQUIRED) {
+                } else if (personalUiaInboxCloses(result)) {
                     onRetire(personalSettingsNotice(result))
-                } else if (result == Status.DENIED && page != null) {
-                    onRetire(R.string.uia_inbox_denied)
                 }
             } finally {
                 if (!retained) reply?.review?.close()

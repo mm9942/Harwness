@@ -174,6 +174,13 @@ Omit static proof endpoints on this row. Repeat the phone check on the
 committed successor. If proof is unavailable, preserve the floor and pins
 and investigate the failed check without reverting to a predecessor or TCP.
 
+Before the first Client Commit, a separate generation-one lane can carry the
+status check. The Owner enables it with `genesis_status = true`, the Hub with
+`genesis_proof_file`. It ends at the first signed Commit and never replaces the
+managed check above. The lane is written in the source, but nothing of it has
+been built or tested yet, so do not rely on it. See
+[Status before the first Commit](../design/managed-owner-status.md#status-before-the-first-commit).
+
 ## CLI host aliases
 
 `harw attach --host <alias>` and `harw gateway control --host <alias>` accept the

@@ -73,8 +73,8 @@
     <string name="personal_uia_local_definitions">Lokale UIA-Definitionen</string>
     <string name="personal_uia_unnamed_local_definition">Unbenannte lokale UIA</string>
     <string name="personal_uia_option_number">Auswahl %1$d</string>
-    <string name="personal_uia_inherit_default">Projekt- oder Profilstandard</string>
-    <string name="personal_uia_use_profile">Aktive Profil-UIA verwenden</string>
+    <string name="personal_uia_inherit_default">Projektstandard, sonst Einstellungen &gt; Persönliche UIA &gt; Lokal</string>
+    <string name="personal_uia_use_profile">UIA aus Einstellungen &gt; Persönliche UIA &gt; Lokal verwenden</string>
     <string name="personal_uia_set_project">%1$s als Standard für dieses Projekt verwenden</string>
     <string name="personal_uia_clear_project">Projektstandard entfernen (%1$s)</string>
     <string name="personal_uia_directory_phone">Auf diesem Gerät</string>
@@ -88,8 +88,6 @@
     <string name="personal_uia_draft_title">Lokalen Entwurf für diese UIA übernehmen?</string>
     <string name="personal_uia_draft_detail">Für den Entwurf gilt eine andere UIA-Auswahl. Prüfe Text, Anhänge und Modellwahl vor dem Senden mit dieser UIA. Bei Abbruch bleibt der Entwurf unverändert.</string>
     <string name="personal_uia_draft_review">Entwurf prüfen</string>
-    <string name="personal_uia_directory_switch">UIA wechseln</string>
-    <string name="personal_uia_directory_saved">Gespeicherte Auswahlen verwalten</string>
     <string name="personal_uia_directory_work">Jobstatus und Arbeitsreferenzen</string>
     <string name="personal_uia_directory_details">UIA-Details und Jobstatus</string>
     <string name="personal_uia_persona_check">Persona-Version prüfen</string>

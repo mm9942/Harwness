@@ -407,6 +407,7 @@ mod platform {
 /// Zeigt, welche Prozesse eine Auswahl treffen würde, ohne zu signalisieren.
 #[harw_macros::tool(
     name = "process.list",
+    model_description = "Read-only preview of processes matching exact names and/or pids (at least one required; uid only filters). Never selects PID 1, the agent or its ancestors. Returns escaped names and argc, never argument values. Use before process.kill. Linux only.",
     description = "Lists the processes a selection would match, without sending any signal. \
                    Select by 'names' (exact process names) and/or 'pids'; at least one of the \
                    two is required. Optional 'uid' only keeps processes of that user. PID 1, \
@@ -438,6 +439,7 @@ async fn process_list(
 /// Beendet ausgewählte eigene Prozesse mit SIGKILL (zweiter Versuch nach Timeout).
 #[harw_macros::tool(
     name = "process.kill",
+    model_description = "DESTRUCTIVE: SIGKILLs processes matching exact names and/or pids (at least one required; uid only filters), retrying survivors after timeout_secs (1-60, default 5), then waiting kill_wait_secs (1-30, default 2). Current user only, no sudo; PID 1, the agent and its ancestors are protected. Run process.list first. Linux only. Requires user approval.",
     description = "DESTRUCTIVE: terminates the selected processes with SIGKILL (no graceful \
                    shutdown). Select by 'names' (exact process names) and/or 'pids'; at least \
                    one of the two is required; optional 'uid' only filters. Survivors get a \
@@ -592,6 +594,27 @@ mod tests {
         let tools = provider.tools();
         let names: Vec<&str> = tools.iter().map(harw_tools::ToolSpec::name).collect();
         assert_eq!(names, PROCESS_TOOL_NAMES.to_vec());
+    }
+
+    #[test]
+    fn authored_help_is_concise_and_keeps_the_callable_contract() -> TestResult {
+        let provider = ProcessToolProvider::new();
+        for spec in provider.tools() {
+            let projected = provider
+                .model_tool_spec(&ToolName::new(spec.name()))
+                .ok_or(TestError::Missing("authored projection"))?;
+            harw_tools::model_schema::authored_model_spec(&spec, projected.clone())
+                .map_err(ctx("same callable contract"))?;
+            let (harw_tools::ToolSpec::Function(full), harw_tools::ToolSpec::Function(concise)) =
+                (spec, projected);
+            assert!(concise.description.len() < full.description.len());
+            assert!(concise.description.contains("Linux only"));
+            if full.name.as_str() == "process.kill" {
+                assert!(concise.description.contains("DESTRUCTIVE"));
+                assert!(concise.description.contains("Requires user approval"));
+            }
+        }
+        Ok(())
     }
 
     // PL-100 Phase 4: die Beschreibung nennt die maskierte Form von

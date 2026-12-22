@@ -17,6 +17,7 @@
     <string name="schedule_id">Nouvel identifiant de planification</string>
     <string name="schedule_zone">Fuseau horaire · ex. Europe/Paris</string>
     <string name="schedule_times_hint">Utilisez AAAA-MM-JJ HH:mm dans le fuseau choisi. L’expiration doit suivre le rappel, dans les 366 jours et avant la fin de l’autorisation le %1$s.</string>
+    <string name="schedule_times_hint_permanent">Utilisez AAAA-MM-JJ HH:mm dans le fuseau choisi. L’expiration doit suivre le rappel, dans les 366 jours.</string>
     <string name="schedule_time_rule">Saisissez un identifiant et deux dates futures. Choisissez UTC pour les heures ambiguës ou sautées.</string>
     <string name="schedule_create">Créer le rappel %1$s ?</string>
     <string name="schedule_message">Texte exact du rappel</string>

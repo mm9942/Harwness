@@ -33,6 +33,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -52,6 +55,7 @@ private const val ProbeListLimit = 60
  */
 @Composable
 internal fun ModelListDialog(store: ProviderStore, route: ProviderRoute, onDone: (saved: Boolean) -> Unit) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var models by remember { mutableStateOf(listOf<String>()) }
     var probe by remember { mutableStateOf<ProviderValidation?>(null) }
@@ -74,11 +78,11 @@ internal fun ModelListDialog(store: ProviderStore, route: ProviderRoute, onDone:
 
     AlertDialog(
         onDismissRequest = { if (!saving) onDone(false) },
-        title = { Text("Modelle von ${route.id}") },
+        title = { Text(stringResource(R.string.models_screen_dialog_title, route.id)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "Das erste Modell ist der Standard. Diese Liste erscheint später in der Modellauswahl.",
+                    stringResource(R.string.models_screen_list_intro),
                     style = MaterialTheme.typography.bodySmall,
                 )
                 models.forEachIndexed { index, name ->
@@ -86,7 +90,15 @@ internal fun ModelListDialog(store: ProviderStore, route: ProviderRoute, onDone:
                         OutlinedTextField(
                             value = name,
                             onValueChange = { value -> models = models.toMutableList().also { it[index] = value } },
-                            label = { Text(if (index == 0) "Modell (Standard)" else "Modell ${index + 1}") },
+                            label = {
+                                Text(
+                                    if (index == 0) {
+                                        stringResource(R.string.models_screen_list_default)
+                                    } else {
+                                        stringResource(R.string.models_screen_list_numbered, index + 1)
+                                    },
+                                )
+                            },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
                         )
@@ -99,26 +111,26 @@ internal fun ModelListDialog(store: ProviderStore, route: ProviderRoute, onDone:
                                 contentColor = if (pressed) Color(0xFFE53935) else MaterialTheme.colorScheme.onSurfaceVariant,
                             ),
                         ) {
-                            Icon(Icons.Filled.Delete, contentDescription = "Modell entfernen")
+                            Icon(Icons.Filled.Delete, contentDescription = stringResource(R.string.models_screen_list_remove))
                         }
                     }
                 }
                 OutlinedButton(onClick = { models = models + "" }) {
                     Icon(Icons.Filled.Add, contentDescription = null)
-                    Text("  Modell hinzufügen")
+                    Text("  " + stringResource(R.string.models_screen_list_add))
                 }
                 OutlinedTextField(
                     value = contextWindow,
                     onValueChange = { contextWindow = it.filter { c -> c.isDigit() }.take(8) },
                     singleLine = true,
-                    label = { Text("Kontextfenster manuell überschreiben") },
-                    supportingText = { Text("Leer lassen, um die vorhandenen Werte pro Modell beizubehalten.") },
+                    label = { Text(stringResource(R.string.models_screen_context_override)) },
+                    supportingText = { Text(stringResource(R.string.models_screen_context_hint)) },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Column(Modifier.weight(1f)) {
-                        Text("Antworten ohne Stream abrufen")
-                        Text("Nur für neue Anfragen dieses Providers. Standard ist Streaming.", style = MaterialTheme.typography.bodySmall)
+                        Text(stringResource(R.string.models_screen_sync_title))
+                        Text(stringResource(R.string.models_screen_sync_hint), style = MaterialTheme.typography.bodySmall)
                     }
                     Switch(checked = synchronous, onCheckedChange = { synchronous = it }, enabled = modeLoaded && !saving)
                 }
@@ -132,26 +144,29 @@ internal fun ModelListDialog(store: ProviderStore, route: ProviderRoute, onDone:
                             try {
                                 probe = withContext(Dispatchers.IO) { store.validateRoute(route.id) }
                             } catch (e: Exception) {
-                                error = e.message ?: "Abruf fehlgeschlagen"
+                                error = e.message ?: context.getString(R.string.models_screen_fetch_failed)
                             }
                             probing = false
                         }
                     },
-                ) { Text(if (probing) "Frage Anbieter ab …" else "Beim Anbieter abrufen") }
+                ) { Text(if (probing) stringResource(R.string.models_screen_fetching) else stringResource(R.string.models_screen_fetch)) }
                 if (!route.hasSecret) {
                     Text(
-                        "Zum Abrufen fehlt der Schlüssel. Erst „Schlüssel eintragen“.",
+                        stringResource(R.string.models_screen_key_missing),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
                 probe?.let { result ->
                     if (result.outcome == ValidationOutcome.VALID || result.models.isNotEmpty()) {
-                        Text("${result.modelCount} Modelle beim Anbieter gefunden.", style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            pluralStringResource(R.plurals.models_screen_found, result.modelCount.toInt(), result.modelCount.toInt()),
+                            style = MaterialTheme.typography.labelMedium,
+                        )
                         OutlinedTextField(
                             value = filter,
                             onValueChange = { filter = it },
-                            label = { Text("Filter") },
+                            label = { Text(stringResource(R.string.models_screen_filter)) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -159,7 +174,10 @@ internal fun ModelListDialog(store: ProviderStore, route: ProviderRoute, onDone:
                         Row {
                             TextButton(onClick = {
                                 models = (models.filter { it.isNotBlank() } + shown).distinct()
-                            }) { Text("Alle ${minOf(shown.size, ProbeListLimit)} sichtbaren hinzufügen") }
+                            }) {
+                                val visible = minOf(shown.size, ProbeListLimit)
+                                Text(pluralStringResource(R.plurals.models_screen_add_visible, visible, visible))
+                            }
                         }
                         shown.take(ProbeListLimit).forEach { id ->
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -173,17 +191,21 @@ internal fun ModelListDialog(store: ProviderStore, route: ProviderRoute, onDone:
                             }
                         }
                         if (shown.size > ProbeListLimit) {
-                            Text("… weitere ${shown.size - ProbeListLimit}: Filter eingrenzen.", style = MaterialTheme.typography.bodySmall)
+                            val hidden = shown.size - ProbeListLimit
+                            Text(
+                                pluralStringResource(R.plurals.models_screen_more, hidden, hidden),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
                         }
                     } else {
                         Text(
-                            friendlyProviderError(result.detail ?: "Der Anbieter hat keine Modellliste geliefert."),
+                            friendlyProviderError(result.detail ?: stringResource(R.string.models_screen_no_model_list)),
                             color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodySmall,
                         )
                         XaiVpnHint(result.outcome, route)
                         Text(
-                            "Manche Anbieter (z. B. Azure) listen nur eigene Bereitstellungen oder gar keine Modelle. Trage den Namen dann von Hand ein.",
+                            stringResource(R.string.models_screen_manual_hint),
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
@@ -206,13 +228,13 @@ internal fun ModelListDialog(store: ProviderStore, route: ProviderRoute, onDone:
                             }
                             onDone(true)
                         } catch (e: Exception) {
-                            error = e.message ?: "Speichern fehlgeschlagen"
+                            error = e.message ?: context.getString(R.string.models_screen_save_failed)
                             saving = false
                         }
                     }
                 },
-            ) { Text(if (saving) "Speichere …" else "Speichern") }
+            ) { Text(if (saving) stringResource(R.string.models_screen_saving) else stringResource(R.string.common_save)) }
         },
-        dismissButton = { TextButton(enabled = !saving, onClick = { onDone(false) }) { Text("Abbrechen") } },
+        dismissButton = { TextButton(enabled = !saving, onClick = { onDone(false) }) { Text(stringResource(R.string.common_cancel)) } },
     )
 }

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_image_send_to">Images go to %1$s</string>
+    <string name="chat_image_send_to_chat_model">Images go to this chat’s model</string>
+    <string name="chat_image_send_described">Images are first described locally by %1$s (image mode of this chat)</string>
+    <string name="chat_image_send_unsupported">%1$s cannot view images</string>
+    <string name="chat_image_send_warning_title">Images cannot be viewed</string>
+    <string name="chat_image_send_warning_body">Nothing has been sent. Choose another model, or start the separate image description in the chat settings.</string>
+    <string name="chat_image_send_choose_model">Choose another model</string>
+    <string name="chat_image_send_open_settings">Open chat settings</string>
+    <string name="chat_image_send_anyway">Send anyway</string>
+    <string name="chat_image_send_progress">Uploading image %1$d of %2$d</string>
+    <string name="chat_image_send_memory_limit">%1$d of %2$d images added. The app does not have enough memory for more. Images already attached stay.</string>
+    <string name="chat_image_send_rejected">This message was rejected with its images. The images are not sent again.</string>
+    <string name="chat_image_send_restore">Bring back message with images</string>
+    <string name="chat_image_send_show_more">Show more images (%1$d)</string>
+</resources>

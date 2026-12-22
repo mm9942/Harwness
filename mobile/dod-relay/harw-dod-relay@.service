@@ -18,6 +18,8 @@ TimeoutStartSec=2s
 RuntimeMaxSec=9s
 TimeoutStopSec=500ms
 Restart=no
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=500
 
 UMask=0077
 LimitCORE=0

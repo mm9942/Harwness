@@ -55,6 +55,9 @@ forbidden = [
   "web.crates_io",
 ]
 
+[selection]
+requires = ["fs.write"]
+
 [spawn]
 max_depth = 0
 

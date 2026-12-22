@@ -33,9 +33,9 @@ use http_body_util::BodyExt;
 
 use super::{
     ActiveOwnerLifecycle, DirectOwnerStatusPlan, HubIngressError, HubSessionGrants,
-    HubTransportIngress, OwnerFence, OwnerPlacementLookupPair, PlacementBinding, ensure_before,
-    owner_placement, owner_placement_listener, owner_report, placement_json_response,
-    process_proof_refusal,
+    HubTransportIngress, OwnerFence, OwnerPlacementLookupPair, PlacementBinding, PlacementLane,
+    ensure_before, owner_placement, owner_placement_listener, owner_report,
+    placement_json_response, process_proof_refusal,
 };
 use crate::owner_placement_listener::{OwnerPlacementProofExchange, OwnerPlacementProofLink};
 
@@ -43,6 +43,12 @@ use crate::owner_placement_listener::{OwnerPlacementProofExchange, OwnerPlacemen
 /// independently enrolled Owner. A failed or withdrawn source must refuse.
 pub trait ManagedStatusSource: Send + Sync {
     fn current(&self) -> Result<ManagedStatusEvidence, HubIngressError>;
+
+    /// Separate evidence before the first signed Commit. A managed source has
+    /// none.
+    fn current_genesis(&self) -> Result<super::GenesisStatusEvidence, HubIngressError> {
+        Err(HubIngressError::Forbidden)
+    }
 }
 
 /// Inputs from the retained signed observer floor and independently replayed
@@ -107,7 +113,7 @@ impl ManagedStatusEvidence {
 
 impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress<L, A> {
     /// Register trusted sources for the exact Owner nodes selected at startup.
-    /// Those nodes require the managed lane even when their source is stale.
+    /// Those nodes require a signed lane even when their source is stale.
     pub fn with_managed_status_sources(
         mut self,
         sources: BTreeMap<String, Arc<dyn ManagedStatusSource>>,
@@ -164,6 +170,10 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
                 }
                 Err(HubIngressError::Forbidden)
             }
+            PlacementBinding::Genesis(expected) => {
+                self.confirm_genesis_binding(fence, expected, deadline)
+                    .await
+            }
             PlacementBinding::Static => Err(HubIngressError::Forbidden),
         }
     }
@@ -176,7 +186,7 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         B: BodyExt + Unpin + Send,
         B::Data: AsRef<[u8]> + Send,
     {
-        self.placement_presign_response(request, MANAGED_OWNER_PRESIGN_PATH, true)
+        self.placement_presign_response(request, MANAGED_OWNER_PRESIGN_PATH, PlacementLane::Managed)
             .await
     }
 
@@ -189,7 +199,11 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         B::Data: AsRef<[u8]> + Send,
     {
         let result = self
-            .dispatch_owner_placement(request, MANAGED_OWNER_PLACEMENT_PATH, true)
+            .dispatch_owner_placement(
+                request,
+                MANAGED_OWNER_PLACEMENT_PATH,
+                PlacementLane::Managed,
+            )
             .await;
         if let Ok((lookup, PlacementBinding::Managed(stamp))) = result
             && let Ok(body) = serde_json::to_vec(&ManagedOwnerPlacementLookup { lookup, stamp })
@@ -415,17 +429,96 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, num::NonZeroU64, os::unix::fs::DirBuilderExt, path::PathBuf, time::Duration};
+    use std::{
+        fs, num::NonZeroU64, os::unix::fs::DirBuilderExt, path::PathBuf, sync::atomic::AtomicUsize,
+        time::Duration,
+    };
 
     use crate::owner_directory::{InitialOwner, OwnerDirectory};
-    use crate::owner_ingress::{GrantFuture, placement_nonce};
+    use crate::owner_ingress::{GenesisStatusEvidence, GrantFuture, placement_nonce};
     use crate::owner_liveness::{HubOwnerRoutes, OwnerReportError};
+    use crate::owner_process_proof::{
+        genesis_status::{SignedGenesisFixture, signed_genesis_for_keys},
+        managed_status::signed_status_fixture,
+    };
     use crate::route_admission::{AttachKind, CallerGrant, RouteRefusal};
-    use harw_node_transport::AuthenticatedPeer;
+    use harw_node_transport::{AuthenticatedPeer, ML_DSA_65_PUBLIC_KEY_LEN};
+    use harw_protocol::onion_rollover::hub_observer::{
+        genesis_status::GenesisStatusStamp, managed_status::ManagedStatusStamp,
+    };
 
     use super::*;
 
     mod withdrawal;
+
+    /// Evidence before the first signed Commit. Its managed lane is absent.
+    struct GenesisFloor {
+        evidence: GenesisStatusEvidence,
+        withdrawn: AtomicBool,
+        reads: AtomicUsize,
+        refusals: AtomicUsize,
+    }
+
+    impl GenesisFloor {
+        fn new(
+            signed: SignedGenesisFixture,
+        ) -> Result<(Self, DestinationProcessKeyPin), Box<dyn std::error::Error>> {
+            let evidence = GenesisStatusEvidence {
+                client_authority: signed.scope.client_authority_key,
+                proof_id: signed
+                    .proof
+                    .commitment(&signed.scope)
+                    .map_err(|_| "genesis proof id")?,
+                genesis_route: signed.proof.genesis_route.clone(),
+                genesis_record: signed.proof.genesis_record,
+                scope: signed.scope,
+                client_scope: signed.client_scope,
+                proof: signed.proof,
+                observer_key: signed.observer_public.into(),
+                observer_signature: signed.observer_signature,
+            };
+            let floor = Self {
+                evidence,
+                withdrawn: AtomicBool::new(false),
+                reads: AtomicUsize::new(0),
+                refusals: AtomicUsize::new(0),
+            };
+            Ok((floor, signed.pin))
+        }
+
+        fn stamp(&self) -> Result<GenesisStatusStamp, Box<dyn std::error::Error>> {
+            Ok(
+                GenesisStatusStamp::from_proof(&self.evidence.scope, &self.evidence.proof)
+                    .map_err(|_| "genesis stamp")?,
+            )
+        }
+    }
+
+    impl ManagedStatusSource for GenesisFloor {
+        fn current(&self) -> Result<ManagedStatusEvidence, HubIngressError> {
+            Err(HubIngressError::Forbidden)
+        }
+
+        fn current_genesis(&self) -> Result<GenesisStatusEvidence, HubIngressError> {
+            if self.withdrawn.load(Ordering::Acquire) {
+                self.refusals.fetch_add(1, Ordering::AcqRel);
+                return Err(HubIngressError::Forbidden);
+            }
+            self.reads.fetch_add(1, Ordering::AcqRel);
+            let floor = &self.evidence;
+            Ok(GenesisStatusEvidence {
+                scope: floor.scope.clone(),
+                client_scope: floor.client_scope.clone(),
+                client_authority: floor.client_authority,
+                proof: floor.proof.clone(),
+                genesis_route: floor.genesis_route.clone(),
+                genesis_record: floor.genesis_record,
+                proof_id: floor.proof_id,
+                observer_key: floor.observer_key.clone(),
+                observer_signature: floor.observer_signature.clone(),
+            })
+        }
+    }
 
     struct PrivateTestDir(PathBuf);
 
@@ -474,7 +567,7 @@ mod tests {
     #[test]
     fn managed_report_requires_the_signed_client_tenant() -> Result<(), Box<dyn std::error::Error>>
     {
-        let fixture = crate::owner_process_proof::managed_status::signed_status_fixture()?;
+        let fixture = signed_status_fixture()?;
         let trust = OwnerProcessTrustSet::new(vec![fixture.pin])?;
         let link = ConfiguredOwnerDirectLink::new_onion(
             fixture.checkpoint.owner_route.locator.parse()?,
@@ -649,6 +742,116 @@ mod tests {
                 .await,
             Ok(())
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_lane_confirms_the_binding_of_another() -> Result<(), Box<dyn std::error::Error>> {
+        let later = signed_status_fixture()?;
+        let managed = PlacementBinding::Managed(
+            ManagedStatusStamp::from_checkpoint(&later.scope, &later.checkpoint)
+                .map_err(|_| "managed stamp")?,
+        );
+        let signed = signed_genesis_for_keys([4; ML_DSA_65_PUBLIC_KEY_LEN], [5; 32], [6; 32])?;
+        let (floor, pin) = GenesisFloor::new(signed)?;
+        let genesis = PlacementBinding::Genesis(floor.stamp()?);
+        assert!(PlacementBinding::Static.lane() == PlacementLane::Static);
+        assert!(managed.lane() == PlacementLane::Managed);
+        assert!(genesis.lane() == PlacementLane::Genesis);
+        assert!(PlacementLane::Static != PlacementLane::Managed);
+        assert!(PlacementLane::Static != PlacementLane::Genesis);
+        assert!(PlacementLane::Managed != PlacementLane::Genesis);
+
+        let fence = OwnerFence {
+            tenant: "tenant".into(),
+            session_id: "session".into(),
+            node_id: "owner".into(),
+            host_instance: "instance".into(),
+            generation: NonZeroU64::MIN,
+            owner_epoch: 1,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let dir = PrivateTestDir::create()?;
+        let hub = |name: &str,
+                   pin: DestinationProcessKeyPin,
+                   source: Arc<dyn ManagedStatusSource>|
+         -> Result<_, Box<dyn std::error::Error>> {
+            let directory = OwnerDirectory::provision(&dir.0.join(name))?;
+            let lifecycle = |_: &str| None;
+            Ok(
+                HubTransportIngress::new(HubOwnerRoutes::new(directory, lifecycle), NoGrants)
+                    .with_owner_process_trust(OwnerProcessTrustSet::new(vec![pin])?)
+                    .with_managed_status_sources(BTreeMap::from([("owner".to_owned(), source)])),
+            )
+        };
+
+        let floor = Arc::new(floor);
+        let before_commit = hub("genesis", pin, floor.clone())?;
+        assert_eq!(
+            before_commit
+                .confirm_managed_binding(&fence, genesis, deadline)
+                .await,
+            Ok(())
+        );
+        for foreign in [PlacementBinding::Static, managed] {
+            assert_eq!(
+                before_commit
+                    .confirm_managed_binding(&fence, foreign, deadline)
+                    .await,
+                Err(HubIngressError::Forbidden)
+            );
+        }
+        floor.withdrawn.store(true, Ordering::Release);
+        assert_eq!(
+            before_commit
+                .confirm_managed_binding(&fence, genesis, deadline)
+                .await,
+            Err(HubIngressError::Forbidden)
+        );
+
+        let without_genesis = hub("managed", later.pin, Arc::new(WithdrawnSource::default()))?;
+        assert_eq!(
+            without_genesis
+                .confirm_managed_binding(&fence, genesis, deadline)
+                .await,
+            Err(HubIngressError::Forbidden)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn genesis_report_requires_the_exact_first_route_and_tenant()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let signed = signed_genesis_for_keys([4; ML_DSA_65_PUBLIC_KEY_LEN], [5; 32], [6; 32])?;
+        let owner = harw_node_transport::NodeIdentity {
+            node_id: serde_json::from_value(serde_json::json!("owner"))?,
+            public_key: vec![4; ML_DSA_65_PUBLIC_KEY_LEN],
+            key_ref: String::new(),
+        };
+        let link = |locator: &str| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(ConfiguredOwnerDirectLink::new_onion(
+                locator.parse()?,
+                owner.clone(),
+            )?)
+        };
+        let first = link(&signed.proof.genesis_route.locator)?;
+        let later = link(&signed_status_fixture()?.checkpoint.owner_route.locator)?;
+        let (floor, pin) = GenesisFloor::new(signed)?;
+        let trust = OwnerProcessTrustSet::new(vec![pin])?;
+        let mut report = OwnerFence {
+            tenant: "tenant".into(),
+            session_id: "session".into(),
+            node_id: "owner".into(),
+            host_instance: "instance".into(),
+            generation: NonZeroU64::MIN,
+            owner_epoch: 1,
+        };
+        let evidence = &floor.evidence;
+        assert!(evidence.matches_report(&report, &trust, Some(&first)));
+        assert!(!evidence.matches_report(&report, &trust, Some(&later)));
+        assert!(!evidence.matches_report(&report, &trust, None));
+        report.tenant = "other-tenant".into();
+        assert!(!evidence.matches_report(&report, &trust, Some(&first)));
         Ok(())
     }
 }

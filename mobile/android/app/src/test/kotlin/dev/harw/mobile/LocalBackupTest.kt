@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import com.google.gson.JsonNull
 import com.google.gson.JsonParser
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -55,6 +56,31 @@ class LocalBackupTest {
         assertEquals("uia-new", selections.getAsJsonObject("sessions").get("other").asString)
         assertEquals("api/new", selections.getAsJsonObject("models").get("other").asString)
         assertEquals(listOf("other"), selections.getAsJsonArray("caption_chats").map { it.asString })
+    }
+
+    @Test
+    fun restoringUiaModelsKeepsCurrentEntriesAndIgnoresChatConflicts() {
+        val source = files.newFolder()
+        val target = files.newFolder()
+        write(source, transcript, "old chat")
+        write(source, chatSelections, """
+            {"uia_models":{"uia-a":{"model":"api/old","effort":"low"},
+             "uia-b":{"model":"api/new","effort":null},"chat":{"model":"api/key","effort":null}}}
+        """.trimIndent())
+        write(target, transcript, "current chat")
+        write(target, chatSelections, """{"uia_models":{"uia-a":{"model":"api/current","effort":null}}}""")
+
+        restore(target, LocalBackup.encode(source, password))
+
+        val models = JsonParser.parseString(File(target, chatSelections).readText()).asJsonObject
+            .getAsJsonObject("uia_models")
+        assertEquals("current chat", File(target, transcript).readText())
+        assertEquals(setOf("uia-a", "uia-b", "chat"), models.keySet())
+        // The current entry wins as a whole; the saved effort is not mixed in.
+        assertEquals("api/current", models.getAsJsonObject("uia-a").get("model").asString)
+        assertEquals(JsonNull.INSTANCE, models.getAsJsonObject("uia-a").get("effort"))
+        assertEquals("api/new", models.getAsJsonObject("uia-b").get("model").asString)
+        assertEquals("api/key", models.getAsJsonObject("chat").get("model").asString)
     }
 
     @Test
@@ -129,7 +155,8 @@ class LocalBackupTest {
         write(source, chatSelections, """
             {"sessions":{"chat":"backup-uia","fresh":"fresh-uia"},
              "models":{"chat":"provider/old","fresh":"provider/new"},
-             "projects":{"project":"project-uia"},"caption_chats":["chat","fresh"]}
+             "projects":{"project":"project-uia"},"caption_chats":["chat","fresh"],
+             "uia_models":{"backup-uia":{"model":"provider/uia","effort":"high"}}}
         """.trimIndent())
         write(target, transcript, """{"message":"different local chat"}""")
 
@@ -143,6 +170,9 @@ class LocalBackupTest {
         assertEquals("provider/new", restored.getAsJsonObject("models").get("fresh").asString)
         assertEquals("project-uia", restored.getAsJsonObject("projects").get("project").asString)
         assertEquals(listOf("fresh"), restored.getAsJsonArray("caption_chats").map { it.asString })
+        val uiaModel = restored.getAsJsonObject("uia_models").getAsJsonObject("backup-uia")
+        assertEquals("provider/uia", uiaModel.get("model").asString)
+        assertEquals("high", uiaModel.get("effort").asString)
     }
 
     @Test

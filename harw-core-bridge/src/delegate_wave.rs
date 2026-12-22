@@ -26,18 +26,28 @@
 //! Plan-Modus-Regel — im Plan-Modus nur lesende Ziele). Davon bleiben die
 //! Rollen mit bekanntem Autoritäts-Reducer (fail-closed). Die in der
 //! Definition deklarierten Ziele (`[delegation].targets`, über
-//! [`DelegateWavePolicy`]) verengen nur optional:
+//! [`DelegateWavePolicy`]) verengen die Worker:
 //! - eine Deklaration, die ausschließlich eingebaute Rollen nennt (die
 //!   eingebauten Autoritätslisten), verengt nur eingebaute Ziele —
 //!   benutzerdefinierte Agenten bleiben sichtbar;
 //! - eine Deklaration, die benutzerdefinierte Agenten nennt (etwa die
 //!   eigene Liste einer Analyse-Familie), ist vollständig;
-//! - bliebe nach der Verengung nichts übrig, gilt die sichtbare Menge.
+//! - ohne passende Deklaration bleibt kein Worker übrig; es gibt keinen
+//!   Rückfall auf die sichtbare Menge.
+//!
+//! Orchestratoren regelt allein ihre exakte Freigabe, die schon in der
+//! sichtbaren Menge steckt; die Deklaration gilt für sie nicht.
 //!
 //! Ein abgelehntes Ziel erscheint als `"unavailable"` mit einer benannten,
 //! aufruferbezogenen Meldung: „Ziel X ist für dich nicht delegierbar;
-//! delegierbar sind: …“ bzw. die Plan-Modus-Meldung. Genannt werden nur Ziele,
-//! die der Aufrufer ohnehin sieht — kein Agentenkatalog-Orakel.
+//! delegierbar sind: …“, die Plan-Modus-Meldung oder der Grund, aus dem ein
+//! freigegebenes Ziel gerade nicht starten kann — in denselben Worten wie bei
+//! einer einzelnen Delegation
+//! ([`harw_core::turn_loop::unsuitable_target_message`]). Ungeeignet ist auch
+//! ein Ziel, dem die für die Welle verengte Sandbox ein nötiges Recht nimmt.
+//! Genannt werden nur Ziele, die der Aufrufer ohnehin sieht — kein
+//! Agentenkatalog-Orakel. Eine Welle wählt nicht: jedes Ziel behält genau
+//! seine genannte Rolle.
 //!
 //! # Ausführung
 //! Admission ist fail-fast und all-or-nothing: es gibt keine Warteschlange.
@@ -84,11 +94,15 @@
 //! Verdict-Vertrag startet nicht.
 //!
 //! # Budget
-//! Jedes Kind bekommt höchstens das Budget des **Aufrufers** (sein eigener
-//! Admission-Record, `ManagedAgentSpawner::child_budget`), verschnitten mit
-//! seiner eigenen Agent-IR — ein Kind verfügt nie über mehr als sein Parent.
-//! Eine echte Anrechnung des Kind-Verbrauchs auf den Parent (Restbudget statt
-//! Deckel) braucht den Kind-Controller; siehe [`wave_budget_cap`].
+//! Alle Ziele einer Welle teilen sich den **Rest** des Aufrufers: sein Limit
+//! (bei der Wurzel das Limit des Auftrags) abzüglich des Verbrauchs und der
+//! Reservierungen laufender Kinder. Passen die Budgets aller Rollen hinein,
+//! bekommt jedes Ziel sein volles Budget, sonst einen Anteil im Verhältnis
+//! dazu (`ManagedAgentSpawner::split_remaining_budget`). Reicht ein Anteil
+//! nicht zum Start, wird die ganze Welle abgelehnt, bevor etwas startet; die
+//! Meldung nennt die Zahl der Ziele, die Platz hätten. Hat der Turn der Wurzel
+//! eine Frist, enden die Kinder vorher, damit er ihr Ergebnis noch verwerten
+//! kann.
 //!
 //! # Nebenläufigkeit
 //! Alle Plätze werden in **einer** Task gemeinsam gepollt
@@ -103,13 +117,15 @@
 //! Fehler)“, die Plan-Modus-Meldung oder „keine delegierbaren Ziele“). Das
 //! Scheitern einzelner Kinder ist immer ein Eintrag der Ergebnismenge.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 
+use harw_authority::PermissionSet;
 use harw_core::child_controller::{AgentBudget, ChildRegistryFactory, JoinSemantics};
+use harw_extension_api::{DelegationTargetInfo, TargetGroup};
 use harw_operations::context::OpContext;
 use harw_operations::error::OpError;
 use harw_operations::op_schema::{
@@ -126,7 +142,9 @@ use harw_core::child_controller::ManagedAgentSpawner;
 use harw_core::child_handoff::{ContinuationSeed, continuation_task};
 use harw_types::SessionId;
 
-use crate::agent_tool::{ChildReturnContract, VerdictWave, fanout_children_with};
+use crate::agent_tool::{
+    ChildReturnContract, VerdictWave, fanout_children_with, resolve_authority_reducer,
+};
 use crate::context_ext::OpContextCoreExt;
 // PL-100 WP 2.3: Bindung und Ablage eines Triage-Verdicts je Ziel.
 use crate::security_verdict::{VerdictBinding, VerdictSink};
@@ -588,89 +606,114 @@ impl DeclaredTargets {
 /// Die für `delegate_wave` delegierbaren Rollen des Aufrufers.
 ///
 /// # Beschreibung
-/// Sichtbare Rollen mit Reducer, optional verengt durch die Deklaration;
-/// bliebe nach der Verengung nichts übrig, gelten alle sichtbaren Rollen mit
-/// Reducer (Plan R9, Teil C: die Deklaration ist nur ein Filter).
+/// Sichtbare Rollen mit Reducer. Worker verengt zusätzlich die Deklaration;
+/// passt keine, bleibt die Liste leer. Die Namen in `orchestrators` hängen
+/// nur an ihrer Freigabe, die `visible` schon berücksichtigt; auch sie
+/// brauchen einen Reducer.
 ///
 /// # Returns
 /// Sortiert (Cache-stabil, deterministische Meldungen).
 #[must_use]
 pub fn delegable_roles(
     visible: &BTreeSet<String>,
+    orchestrators: &BTreeSet<String>,
     declared: &DeclaredTargets,
     policy: &DelegateWavePolicy,
 ) -> Vec<String> {
-    let with_reducer: Vec<String> = visible
+    visible
         .iter()
         .filter(|role| (policy.reducer_for_role)(role.as_str()).is_some())
+        .filter(|role| {
+            orchestrators.contains(role.as_str()) || declared.admits(role.as_str(), policy)
+        })
         .cloned()
-        .collect();
-    let narrowed: Vec<String> = with_reducer
-        .iter()
-        .filter(|role| declared.admits(role.as_str(), policy))
-        .cloned()
-        .collect();
-    if narrowed.is_empty() {
-        with_reducer
-    } else {
-        narrowed
-    }
+        .collect()
 }
 
 /// Entscheidet je Ziel über die Zulassung.
 ///
 /// # Argumente
 /// - `request`: die geprüfte Anfrage.
-/// - `visible`: die Laufzeit-Sichtbarkeit des Aufrufers (bereits nach
-///   Plan-Modus gefiltert).
+/// - `delegable`: die startbaren Rollen des Aufrufers ([`delegable_roles`]
+///   ohne die ungeeigneten); nur sie nennt eine Ablehnung.
 /// - `withheld`: sichtbare Ziele, die allein der Plan-Modus zurückhält.
-/// - `declared`: die deklarierte Zielmenge des Aufrufers.
+/// - `unsuitable`: freigegebene Ziele, die gerade nicht starten können, mit
+///   der fertigen Meldung.
 /// - `policy`: liefert die Reducer-Kennungen.
 ///
 /// # Returns
 /// Positionsgleich zu `request.targets`: `Ok(reducer)` für ein zugelassenes
-/// Ziel, `Err(meldung)` für ein abgelehntes — die Plan-Modus-Meldung oder
-/// „Ziel X ist für dich nicht delegierbar; delegierbar sind: …“ (nur Ziele,
-/// die der Aufrufer ohnehin sieht).
+/// Ziel, `Err(meldung)` für ein abgelehntes — der Grund eines ungeeigneten
+/// Ziels, die Plan-Modus-Meldung oder „Ziel X ist für dich nicht delegierbar;
+/// delegierbar sind: …“ (nur Ziele, die der Aufrufer ohnehin sieht).
 #[must_use]
 pub fn admit_targets(
     request: &DelegateWaveRequest,
-    visible: &BTreeSet<String>,
+    delegable: &[String],
     withheld: &BTreeSet<String>,
-    declared: &DeclaredTargets,
+    unsuitable: &BTreeMap<String, String>,
     policy: &DelegateWavePolicy,
 ) -> Vec<Result<&'static str, String>> {
-    let delegable = delegable_roles(visible, declared, policy);
     request
         .targets
         .iter()
         .map(|target| {
             let role = target.role.as_str();
+            if let Some(message) = unsuitable.get(role) {
+                return Err(message.clone());
+            }
             if withheld.contains(role) {
-                return Err(harw_core::delegation_visibility::plan_mode_refusal(
-                    &delegable,
-                ));
+                return Err(harw_core::delegation_visibility::plan_mode_refusal(delegable));
             }
             if !delegable.iter().any(|allowed| allowed == role) {
                 return Err(harw_core::delegation_visibility::not_delegable_message(
-                    role, &delegable,
+                    role, delegable,
                 ));
             }
             (policy.reducer_for_role)(role).ok_or_else(|| {
-                harw_core::delegation_visibility::not_delegable_message(role, &delegable)
+                harw_core::delegation_visibility::not_delegable_message(role, delegable)
             })
         })
         .collect()
 }
 
-/// Der Budgetdeckel jedes Kindes einer Welle.
+/// Ob der verengten Sandbox einer Welle ein Recht fehlt, ohne das `target`
+/// nicht starten darf.
 ///
 /// # Beschreibung
-/// Quelle ist das **Restbudget** des Aufrufers
-/// (`ManagedAgentSpawner::remaining_budget`: Budget minus Verbrauch seiner
-/// Kinder; `None` für die Wurzelsitzung → kein zusätzlicher Deckel).
-/// `fanout_children` verschneidet ihn je Kind mit dessen Agent-IR, je
-/// Dimension gewinnt die strengere Grenze.
+/// Der Kern prüft die nötigen Rechte gegen die Sandbox des Aufrufers. Eine
+/// Welle verengt sie zusätzlich über den Reducer der Rolle; ein Ziel, das
+/// schreiben muss, liefe dort halb ausgestattet.
+///
+/// # Argumente
+/// - `target`: das sichtbare Ziel mit seinen nötigen Rechten.
+/// - `reduced`: die Rechte der verengten Sandbox.
+///
+/// # Returns
+/// Die Meldung mit dem fehlenden Recht und dem Weg der einzelnen Delegation,
+/// sonst `None`.
+fn wave_permission_refusal(
+    target: &DelegationTargetInfo,
+    reduced: &PermissionSet,
+) -> Option<String> {
+    let permission = target
+        .required_permissions
+        .iter()
+        .find(|permission| !reduced.contains(**permission))?;
+    let name = &target.name;
+    Some(format!(
+        "Ziel {name} kann nicht in einer Welle laufen: ihrer verengten Sandbox fehlt \
+         {permission:?}. Starte es einzeln mit `agents.delegate` (oder `transfer_to_{name}`)."
+    ))
+}
+
+/// Das Restbudget eines Aufrufers als Deckel für ein einzelnes Kind.
+///
+/// # Beschreibung
+/// Allgemeiner Helfer für `ManagedAgentSpawner::remaining_budget`: `None`
+/// (kein Limit) heißt kein zusätzlicher Deckel. `delegate_wave` nutzt
+/// stattdessen die Aufteilung `ManagedAgentSpawner::split_remaining_budget`;
+/// dieser Deckel gäbe jedem Ziel den ganzen Rest.
 #[must_use]
 pub fn wave_budget_cap(caller_budget: Option<AgentBudget>) -> AgentBudget {
     caller_budget.unwrap_or_default()
@@ -890,8 +933,48 @@ pub async fn delegate_wave(
     let caller = spawner.child_record(ctx.session_id());
     let declared =
         DeclaredTargets::for_caller(policy, caller.as_ref().map(|record| record.role.as_str()));
-    let delegable = delegable_roles(&visible, &declared, policy);
-    if delegable.is_empty() {
+    let orchestrators: BTreeSet<String> = delegation
+        .targets
+        .iter()
+        .filter(|target| {
+            TargetGroup::of_role_label(&target.role) == Some(TargetGroup::Orchestrator)
+        })
+        .map(|target| target.name.clone())
+        .collect();
+    let mut delegable = delegable_roles(&visible, &orchestrators, &declared, policy);
+    // Freigegebene, aber gerade nicht startbare Ziele: der Kern nennt sie mit
+    // Grund; dazu kommen die, denen erst die Verengung der Welle ein Recht
+    // nimmt.
+    let mut unsuitable: BTreeMap<String, String> = delegation
+        .unsuitable
+        .iter()
+        .map(|target| {
+            (
+                target.name.clone(),
+                harw_core::turn_loop::unsuitable_target_message(&target.name, &target.reason),
+            )
+        })
+        .collect();
+    for target in &delegation.targets {
+        if !delegable.contains(&target.name) {
+            continue;
+        }
+        let Some(reducer) = (policy.reducer_for_role)(target.name.as_str()) else {
+            continue;
+        };
+        let reduced = resolve_authority_reducer(reducer)(ctx.sandbox());
+        if let Some(message) = wave_permission_refusal(target, reduced.permissions()) {
+            unsuitable.insert(target.name.clone(), message);
+        }
+    }
+    delegable.retain(|role| !unsuitable.contains_key(role));
+    // Ein gefragtes ungeeignetes Ziel nennt seinen Grund je Ziel; die
+    // Pauschalmeldung würde ihn verdecken.
+    let names_unsuitable = request
+        .targets
+        .iter()
+        .any(|target| unsuitable.contains_key(&target.role));
+    if delegable.is_empty() && !names_unsuitable {
         let reason = if withheld.is_empty() {
             NO_TARGETS.to_owned()
         } else {
@@ -899,8 +982,7 @@ pub async fn delegate_wave(
         };
         return Err(OpError::NotAvailable(format!("delegate_wave: {reason}")));
     }
-    let admission = admit_targets(request, &visible, &withheld, &declared, policy);
-    let budget = wave_budget_cap(spawner.remaining_budget(ctx.session_id()));
+    let admission = admit_targets(request, &delegable, &withheld, &unsuitable, policy);
 
     let size = request.targets.len();
     let mut statuses: Vec<Option<TargetStatus>> = (0..size).map(|_| None).collect();
@@ -1006,6 +1088,15 @@ pub async fn delegate_wave(
     spawner
         .preflight_wave_admission(ctx.session_id(), &wave_roles)
         .map_err(|error| OpError::NotAvailable(format!("delegate_wave: {error}")))?;
+    let shares = spawner.split_remaining_budget(ctx.session_id(), &wave_roles);
+    spawner
+        .verify_budget_split(ctx.session_id(), &wave_roles, &shares)
+        .map_err(|error| OpError::NotAvailable(format!("delegate_wave: {error}")))?;
+    // Je Zielposition ihr Anteil; nicht gestartete Ziele brauchen keinen.
+    let mut budgets = vec![AgentBudget::default(); size];
+    for ((position, _), share) in queue.iter().zip(shares) {
+        budgets[*position] = share;
+    }
     tracing::info!(
         targets = size,
         admitted = queue.len(),
@@ -1026,7 +1117,7 @@ pub async fn delegate_wave(
                 &target.role,
                 std::slice::from_ref(&payloads[position]),
                 reducer,
-                budget,
+                budgets[position],
                 1,
                 JoinSemantics::AllTerminal,
                 contracts[position],
@@ -1355,14 +1446,15 @@ mod tests {
         DeclaredTargets, DelegateWaveOperation, DelegateWavePolicy, DelegateWaveReport,
         DelegateWaveRequest, TargetReport, TargetStatus, WaveComplexity, WaveJoin, admit_targets,
         delegable_roles, delegate_wave, is_pause_report, verdict_binding_refusal,
-        verdict_binding_refused, verdict_wave_for, wave_budget_cap,
+        verdict_binding_refused, verdict_wave_for, wave_budget_cap, wave_permission_refusal,
     };
     use crate::ChildReturnContract;
     use crate::context_ext::OpContextCoreExt;
     use crate::security_verdict::{VerdictBinding, VerdictSink};
     use crate::test_support::{TestError, TestResult, ctx};
+    use harw_extension_api::DelegationTargetInfo;
     use harw_types::{ContentDigest, FindingId};
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     // PL-100 WP 2.3: exportierte Befund-ID eines Testbefunds (UUIDv4-Form).
     const BOUND_FINDING: &str = "7f1c2a4e-0b8d-4c55-9a1e-3d2f6b7c8e90";
@@ -1627,7 +1719,24 @@ mod tests {
         names.iter().map(|name| (*name).to_owned()).collect()
     }
 
-    /// Plan R9, Teil C: sichtbar ∩ Reducer, optional verengt durch die
+    /// Die Zulassung ohne freigegebene Orchestratoren, ohne vom Plan-Modus
+    /// zurückgehaltene und ohne ungeeignete Ziele.
+    fn admit(
+        request: &DelegateWaveRequest,
+        visible: &BTreeSet<String>,
+        declared: &DeclaredTargets,
+        policy: &DelegateWavePolicy,
+    ) -> Vec<Result<&'static str, String>> {
+        admit_targets(
+            request,
+            &delegable_roles(visible, &BTreeSet::new(), declared, policy),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            policy,
+        )
+    }
+
+    /// Plan R9, Teil C: sichtbar ∩ Reducer, für Worker verengt durch die
     /// Deklaration; jede Ablehnung nennt nur sichtbare Ziele.
     #[test]
     fn test_admission_uses_visibility_reducer_and_optional_declaration() -> TestResult {
@@ -1649,7 +1758,7 @@ mod tests {
             )
         };
         assert_eq!(
-            admit_targets(&request, &visible, &BTreeSet::new(), &declared, &policy),
+            admit(&request, &visible, &declared, &policy),
             vec![
                 Ok("reduce_to_read_explore"),
                 Ok("reduce_to_read_registry"),
@@ -1662,7 +1771,7 @@ mod tests {
         // Wurzelsitzung: allein die Sichtbarkeit (plus Reducer).
         let unrestricted = DeclaredTargets::for_caller(&policy, None);
         assert_eq!(unrestricted, DeclaredTargets::Unrestricted);
-        let admitted = admit_targets(&request, &visible, &BTreeSet::new(), &unrestricted, &policy);
+        let admitted = admit(&request, &visible, &unrestricted, &policy);
         assert_eq!(
             admitted[..3],
             [
@@ -1681,15 +1790,110 @@ mod tests {
             "ohne Reducer nicht delegierbar"
         );
 
-        // Eine Deklaration, die nichts Sichtbares übrig ließe, fällt auf die
-        // sichtbare Menge zurück (sie ist nur ein Filter).
-        let nothing = DeclaredTargets::Only(set(&["gibt-es-nicht"]));
-        assert_eq!(
-            delegable_roles(&visible, &nothing, &policy),
-            vec!["explorer", "planner", "researcher-web"]
-        );
+        // Eine Deklaration ohne passendes oder ganz ohne Ziel lässt keines
+        // übrig; es gibt keinen Rückfall auf die sichtbare Menge.
+        let none = BTreeSet::new();
+        for declared in [
+            DeclaredTargets::Only(set(&["gibt-es-nicht"])),
+            DeclaredTargets::Only(BTreeSet::new()),
+            DeclaredTargets::for_caller(&policy, Some("explorer")),
+        ] {
+            assert!(
+                delegable_roles(&visible, &none, &declared, &policy).is_empty(),
+                "{declared:?}"
+            );
+        }
         // Ohne sichtbare Ziele (ein Worker) bleibt es leer.
-        assert!(delegable_roles(&BTreeSet::new(), &nothing, &policy).is_empty());
+        assert!(delegable_roles(&none, &none, &unrestricted, &policy).is_empty());
+        Ok(())
+    }
+
+    /// Ein freigegebener Orchestrator steht in keiner Worker-Deklaration und
+    /// bleibt trotzdem zugelassen; einen Reducer braucht auch er.
+    #[test]
+    fn test_granted_orchestrators_pass_the_worker_declaration() {
+        let visible = set(&["explorer", "planner", "executor"]);
+        let policy = policy();
+        let declared = DeclaredTargets::Only(set(&["explorer"]));
+        assert_eq!(
+            delegable_roles(&visible, &BTreeSet::new(), &declared, &policy),
+            vec!["explorer"]
+        );
+        assert_eq!(
+            delegable_roles(&visible, &set(&["planner", "executor"]), &declared, &policy),
+            vec!["explorer", "planner"],
+            "`executor` hat in dieser Politik keinen Reducer"
+        );
+        // Eine Freigabe allein macht ein unsichtbares Ziel nicht sichtbar.
+        assert!(
+            delegable_roles(
+                &BTreeSet::new(),
+                &set(&["planner"]),
+                &DeclaredTargets::Unrestricted,
+                &policy
+            )
+            .is_empty()
+        );
+    }
+
+    /// Der Grund eines ungeeigneten Ziels geht jeder anderen Meldung vor.
+    #[test]
+    fn test_admission_names_the_reason_of_an_unsuitable_target() -> TestResult {
+        let request = parse(json!({ "targets": [
+            { "role": "planner", "task": "a" },
+            { "role": "explorer", "task": "b" },
+            { "role": "geheim", "task": "c" },
+        ] }))?;
+        let reason = "Ziel planner ist gerade ungeeignet: fs.read cannot be passed on";
+        let admitted = admit_targets(
+            &request,
+            &["explorer".to_owned()],
+            &set(&["planner"]),
+            &BTreeMap::from([("planner".to_owned(), reason.to_owned())]),
+            &policy(),
+        );
+        assert_eq!(
+            admitted,
+            vec![
+                Err(reason.to_owned()),
+                Ok("reduce_to_read_explore"),
+                Err(
+                    "Ziel geheim ist für dich nicht delegierbar; delegierbar sind: explorer"
+                        .to_owned()
+                ),
+            ]
+        );
+        Ok(())
+    }
+
+    /// Nur ein Recht, das der verengten Sandbox wirklich fehlt, hält ein Ziel
+    /// zurück; die Meldung nennt es und den Weg der einzelnen Delegation.
+    #[test]
+    fn test_wave_permission_refusal_names_the_missing_permission() -> TestResult {
+        let reduced =
+            PermissionSet::from_policy([Permission::ReadWorkspace, Permission::ExecuteProcess]);
+        let target = |required: &[Permission]| DelegationTargetInfo {
+            required_permissions: required.iter().copied().collect(),
+            ..DelegationTargetInfo::named("builder".to_owned())
+        };
+        let held: [&[Permission]; 2] = [&[], &[Permission::ExecuteProcess]];
+        for required in held {
+            assert_eq!(wave_permission_refusal(&target(required), &reduced), None);
+        }
+        let message = wave_permission_refusal(
+            &target(&[Permission::ExecuteProcess, Permission::WriteWorkspace]),
+            &reduced,
+        )
+        .ok_or(TestError::Missing("Ablehnung"))?;
+        for part in [
+            "builder",
+            "WriteWorkspace",
+            "`agents.delegate`",
+            "`transfer_to_builder`",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        assert!(!message.contains("ExecuteProcess"), "{message}");
         Ok(())
     }
 
@@ -1703,9 +1907,9 @@ mod tests {
         ] }))?;
         let admitted = admit_targets(
             &request,
-            &set(&["explorer", "planner"]),
+            &["explorer".to_owned(), "planner".to_owned()],
             &set(&["executor"]),
-            &DeclaredTargets::Unrestricted,
+            &BTreeMap::new(),
             &policy(),
         );
         assert_eq!(
@@ -1754,7 +1958,7 @@ mod tests {
 
         let root = DeclaredTargets::for_caller(&policy, Some("root-orchestrator"));
         assert_eq!(
-            delegable_roles(&visible, &root, &policy),
+            delegable_roles(&visible, &BTreeSet::new(), &root, &policy),
             vec!["evidence-critic", "explorer", "synthesis-writer"]
         );
 
@@ -1764,7 +1968,7 @@ mod tests {
             { "role": "explorer", "task": "x" },
         ] }))?;
         assert_eq!(
-            admit_targets(&request, &visible, &BTreeSet::new(), &intel, &policy),
+            admit(&request, &visible, &intel, &policy),
             vec![
                 Ok("reduce_to_read_explore"),
                 Err(
@@ -2065,7 +2269,9 @@ mod tests {
             Permission, PermissionSet, SandboxSpec, WorkspaceRegistration, WorkspaceRegistry,
         };
         use harw_catalog::AgentSuggestions;
-        use harw_core::child_controller::{ChildRegistryFactory, ManagedAgentSpawner};
+        use harw_core::child_controller::{
+            ChildRegistryFactory, ManagedAgentSpawner, RootOrderLimits,
+        };
         use harw_core::{
             ChildLimits, InMemoryStateStore, ModelFuture, ModelProvider, ModelRequest,
             ModelResponse, SessionActivation, SessionManager, SpawnContext, StateStore,
@@ -2078,6 +2284,7 @@ mod tests {
             SpawnInput,
         };
         use harw_operations::context::{OpContext, ServiceMap};
+        use harw_operations::error::OpError;
         use harw_session_store::VerdictStore;
         use harw_types::{
             AgentRole, ApprovalActor, ContentDigest, FindingId, SessionId, TenantId, TurnId,
@@ -2501,6 +2708,43 @@ contract = "{}"
             );
             assert_eq!(started, 0, "das Kind wurde nie gestartet");
             assert!(persisted.map_err(ctx("records"))?.is_empty());
+            Ok(())
+        }
+
+        /// Reicht das Limit des Auftrags nicht für alle Ziele, startet keines;
+        /// die Meldung nennt, wie viele Platz hätten.
+        #[tokio::test]
+        async fn a_wave_beyond_the_order_budget_is_refused_as_a_whole() -> TestResult {
+            let wave = wave_runtime("order-budget", verdict_answer(binding()?.record_digest)?)?;
+            let spawner = wave
+                .context
+                .managed_spawner()
+                .ok_or(TestError::Missing("Spawner im Kontext"))?;
+            spawner.begin_root_order(
+                wave.context.session_id(),
+                RootOrderLimits {
+                    max_tokens: Some(10_000),
+                    deadline: None,
+                },
+            );
+            let request = parse(json!({
+                "targets": [
+                    { "role": TEXT_ROLE, "task": "Teil A lesen" },
+                    { "role": TEXT_ROLE, "task": "Teil B lesen" }
+                ]
+            }))?;
+            let result = delegate_wave(&wave.context, &request, &wave_policy()).await;
+            let started = wave.started_text.load(Ordering::SeqCst);
+            std::fs::remove_dir_all(&wave.tmp).ok();
+
+            let Err(OpError::NotAvailable(message)) = result else {
+                return Err(TestError::Unexpected(
+                    "die Welle darf nicht starten".to_owned(),
+                ));
+            };
+            assert!(message.contains("budget_exceeded: tokens"), "{message}");
+            assert!(message.contains("1 of them would fit"), "{message}");
+            assert_eq!(started, 0, "kein Kind wurde gestartet");
             Ok(())
         }
     }

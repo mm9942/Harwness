@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 
 use harw_protocol::{
     HostedState,
-    onion_rollover::hub_observer::managed_status::ManagedStatusStamp,
+    onion_rollover::hub_observer::{
+        genesis_status::{GENESIS_OWNER_STATUS_FEATURE, GenesisStatusStamp},
+        managed_status::{MANAGED_OWNER_STATUS_FEATURE, ManagedStatusStamp},
+    },
     owner_placement::{
         FencedDirectOwnerStatus, OwnerObservationReservationId, OwnerPlacementLookupId,
         OwnerPlacementLookupPair, OwnerPlacementLookupPhase,
@@ -283,6 +286,36 @@ pub trait DirectOwnerPlacementAuthority: Send + Sync {
     ) -> PortFuture<'_, (CurrentOwnerPlacement, ManagedStatusStamp)> {
         Box::pin(async { Err(unavailable().into()) })
     }
+
+    /// Separate opt-in for the lane before the first Client Commit.
+    fn supports_genesis_status(&self) -> bool {
+        false
+    }
+
+    fn lookup_genesis(
+        &self,
+        _id: OwnerPlacementLookupId,
+    ) -> PortFuture<'_, (CurrentOwnerPlacement, GenesisStatusStamp)> {
+        Box::pin(async { Err(unavailable().into()) })
+    }
+}
+
+/// Exactly one signed lane per status task. Stamps of different lanes never
+/// compare equal, whatever digests they carry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SignedStatusStamp {
+    Managed(ManagedStatusStamp),
+    Genesis(GenesisStatusStamp),
+}
+
+impl SignedStatusStamp {
+    /// The only hello feature a task on this lane may negotiate.
+    pub(super) const fn feature(self) -> &'static str {
+        match self {
+            Self::Managed(_) => MANAGED_OWNER_STATUS_FEATURE,
+            Self::Genesis(_) => GENESIS_OWNER_STATUS_FEATURE,
+        }
+    }
 }
 
 /// Trusted listener lifetime check for one accepted, committed Client
@@ -300,7 +333,7 @@ pub(super) struct DirectOwnerStatus {
     listener_closed: watch::Receiver<bool>,
     connection: OnceLock<Weak<HostConnection>>,
     admission: Option<crate::listeners::ListenerAdmission>,
-    managed: Option<(ManagedStatusStamp, Arc<dyn ManagedOwnerStatusPublication>)>,
+    managed: Option<(SignedStatusStamp, Arc<dyn ManagedOwnerStatusPublication>)>,
 }
 
 impl DirectOwnerStatus {
@@ -318,7 +351,7 @@ impl DirectOwnerStatus {
             && !*self.listener_closed.borrow()
     }
 
-    pub(super) fn managed_stamp(&self) -> Option<ManagedStatusStamp> {
+    pub(super) fn managed_stamp(&self) -> Option<SignedStatusStamp> {
         self.managed.as_ref().map(|(stamp, _)| *stamp)
     }
 
@@ -389,6 +422,58 @@ impl HostConnection {
         {
             return Err(unavailable());
         }
+        self.bind_signed_status(
+            pin,
+            task_closed,
+            listener_closed,
+            admission,
+            SignedStatusStamp::Managed(stamp),
+            publication,
+        )
+    }
+
+    /// Bind an authenticated status task of the lane before the first Commit.
+    /// The stamp comes from the trusted signed genesis proof and the matching
+    /// live first Client publication, never from client input.
+    #[doc(hidden)]
+    pub fn bind_genesis_owner_status(
+        &mut self,
+        pin: Arc<OwnerProcessPin>,
+        task_closed: watch::Receiver<bool>,
+        listener_closed: watch::Receiver<bool>,
+        admission: crate::listeners::ListenerAdmission,
+        stamp: GenesisStatusStamp,
+        publication: Arc<dyn ManagedOwnerStatusPublication>,
+    ) -> Result<(), HostError> {
+        if self.direct_owner_status.is_some()
+            || stamp.canonical_bytes().is_err()
+            || !self
+                .host
+                .direct_owner_placement
+                .get()
+                .is_some_and(|authority| authority.supports_genesis_status())
+        {
+            return Err(unavailable());
+        }
+        self.bind_signed_status(
+            pin,
+            task_closed,
+            listener_closed,
+            admission,
+            SignedStatusStamp::Genesis(stamp),
+            publication,
+        )
+    }
+
+    fn bind_signed_status(
+        &mut self,
+        pin: Arc<OwnerProcessPin>,
+        task_closed: watch::Receiver<bool>,
+        listener_closed: watch::Receiver<bool>,
+        admission: crate::listeners::ListenerAdmission,
+        stamp: SignedStatusStamp,
+        publication: Arc<dyn ManagedOwnerStatusPublication>,
+    ) -> Result<(), HostError> {
         self.bind_owner_status_lane(
             pin,
             task_closed,
@@ -410,7 +495,7 @@ impl HostConnection {
         task_closed: watch::Receiver<bool>,
         listener_closed: watch::Receiver<bool>,
         admission: Option<crate::listeners::ListenerAdmission>,
-        managed: Option<(ManagedStatusStamp, Arc<dyn ManagedOwnerStatusPublication>)>,
+        managed: Option<(SignedStatusStamp, Arc<dyn ManagedOwnerStatusPublication>)>,
     ) {
         if self.direct_owner_status.is_some()
             || self.wire_minor.load(std::sync::atomic::Ordering::Acquire) != 0
@@ -598,16 +683,20 @@ impl HostConnection {
         };
         let expected_stamp = binding.managed_stamp();
         let lookup = |id| async move {
-            if let Some(expected) = expected_stamp {
-                let (row, actual) = authority
+            let (row, actual) = match expected_stamp {
+                None => return authority.lookup(id).await.map_err(|_| unavailable()),
+                Some(SignedStatusStamp::Managed(_)) => authority
                     .lookup_managed(id)
                     .await
-                    .map_err(|_| unavailable())?;
-                require_status_stamp(Some(expected), Some(actual))?;
-                Ok(row)
-            } else {
-                authority.lookup(id).await.map_err(|_| unavailable())
+                    .map(|(row, stamp)| (row, SignedStatusStamp::Managed(stamp))),
+                Some(SignedStatusStamp::Genesis(_)) => authority
+                    .lookup_genesis(id)
+                    .await
+                    .map(|(row, stamp)| (row, SignedStatusStamp::Genesis(stamp))),
             }
+            .map_err(|_| unavailable())?;
+            require_status_stamp(expected_stamp, Some(actual))?;
+            Ok(row)
         };
         let (before_id, after_id) = tickets.into_ids();
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
@@ -643,8 +732,8 @@ impl HostConnection {
 }
 
 fn require_status_stamp(
-    expected: Option<ManagedStatusStamp>,
-    actual: Option<ManagedStatusStamp>,
+    expected: Option<SignedStatusStamp>,
+    actual: Option<SignedStatusStamp>,
 ) -> Result<(), HostError> {
     if expected != actual {
         return Err(unavailable());
@@ -664,9 +753,9 @@ mod managed_status_tests {
         commit: u8,
         observer_scope: u8,
         checkpoint: u8,
-    ) -> ManagedStatusStamp {
+    ) -> SignedStatusStamp {
         let bytes = |byte| vec![byte; 32];
-        serde_json::from_value(json!({
+        let stamp = serde_json::from_value(json!({
             "client": {
                 "scope": bytes(scope),
                 "locator_generation": generation,
@@ -675,7 +764,28 @@ mod managed_status_tests {
             "observer_scope": bytes(observer_scope),
             "observer_checkpoint": bytes(checkpoint)
         }))
-        .expect("valid managed status test stamp")
+        .expect("valid managed status test stamp");
+        SignedStatusStamp::Managed(stamp)
+    }
+
+    #[test]
+    fn genesis_and_managed_stamps_never_stand_in_for_each_other() {
+        let bytes = |byte| vec![byte; 32];
+        let genesis = SignedStatusStamp::Genesis(
+            serde_json::from_value(json!({
+                "genesis": { "scope": bytes(1), "genesis_record": bytes(3) },
+                "observer_scope": bytes(4),
+                "observer_proof": bytes(5)
+            }))
+            .expect("valid genesis status test stamp"),
+        );
+        let managed = stamp(1, 2, 3, 4, 5);
+        assert!(require_status_stamp(Some(genesis), Some(genesis)).is_ok());
+        assert!(require_status_stamp(Some(genesis), Some(managed)).is_err());
+        assert!(require_status_stamp(Some(managed), Some(genesis)).is_err());
+        assert!(require_status_stamp(Some(genesis), None).is_err());
+        assert!(require_status_stamp(None, Some(genesis)).is_err());
+        assert_ne!(genesis.feature(), managed.feature());
     }
 
     struct TestPublication(std::sync::atomic::AtomicBool);

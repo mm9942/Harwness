@@ -114,6 +114,9 @@ forbidden = [
   "browser.close",
 ]
 
+[selection]
+requires = ["shell.exec"]
+
 # Ein reiner Ausführungs-Job braucht keine eigenen Kind-Agenten: `executor`
 # führt die ihm übergebene Befehlsfolge selbst aus und meldet zurück, statt
 # weiter zu delegieren.

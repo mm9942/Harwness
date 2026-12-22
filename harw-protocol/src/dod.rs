@@ -739,6 +739,9 @@ pub struct SensorRow {
     #[serde(default, skip_serializing_if = "is_false")]
     pub errors_reported: bool,
     pub reason: Option<String>,
+    /// Absent when the producer or host predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<SensorDetail>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -891,15 +894,27 @@ pub struct FindingRow {
     pub record_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub containment: Option<LiveContainment>,
+    /// Absent when the host did not check it. A checked but unknown
+    /// attribution is present with empty fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<FindingAttribution>,
 }
 
 mod assigned;
+mod attribution;
+pub mod incident;
 mod overview;
+mod sensor;
 mod severity;
 mod wake;
 pub use assigned::{AssignedIncident, AssignmentAdvice, MAX_ASSIGNED_INCIDENTS};
+pub use attribution::{FindingAttribution, FindingCgroup, FindingProcess};
 pub use overview::{
     MAX_OVERVIEW_PEERS, OverviewReply, OverviewRequest, OverviewScope, OverviewSummary,
+};
+pub use sensor::{
+    MAX_CAPABILITY_BYTES, MAX_SENSOR_HISTORY, SensorDetail, SensorFamily, SensorProvenance,
+    SensorTransition,
 };
 pub use severity::SeverityCounts;
 pub use wake::{MAX_WAKE_MESSAGE_BYTES, MAX_WAKE_TTL_SECS, WakeReply, WakeRequest};
@@ -1134,6 +1149,10 @@ impl Snapshot {
                         .reason
                         .as_ref()
                         .is_none_or(|reason| reason.len() <= MAX_LABEL_BYTES)
+                    && row
+                        .detail
+                        .as_ref()
+                        .is_none_or(|detail| detail.valid(self.source == ExportSource::System))
             })
     }
 
@@ -1193,7 +1212,8 @@ impl Snapshot {
                     && (verified
                         || (row.basis.is_none()
                             && row.sensor.is_none()
-                            && row.record_digest.is_none()))
+                            && row.record_digest.is_none()
+                            && row.attribution.is_none()))
             })
     }
 }
@@ -1210,6 +1230,10 @@ impl FindingRow {
             && self.summary.len() <= MAX_SUMMARY_BYTES
             && self.sensor.as_deref().is_none_or(label)
             && self.record_digest.as_deref().is_none_or(digest_hex)
+            && self
+                .attribution
+                .as_ref()
+                .is_none_or(|known| known.valid(self.scope_obfuscated))
             && match (&self.instance, self.sequence) {
                 (Some(instance), Some(sequence)) => FeedCursor {
                     instance: instance.clone(),
@@ -1306,6 +1330,7 @@ mod tests {
     use super::*;
 
     mod assignments;
+    mod detail;
 
     fn empty() -> Snapshot {
         Snapshot {
@@ -1446,6 +1471,7 @@ mod tests {
             basis: Some(FindingBasis::Observed),
             record_digest: Some("ab".repeat(32)),
             containment: Some(sample),
+            attribution: None,
         });
         snapshot.validate()?;
         assert_eq!(
@@ -1668,6 +1694,7 @@ mod tests {
             sensor: None,
             record_digest: None,
             containment: None,
+            attribution: None,
         };
         let request = FeedRequest {
             after: Some(pos(4)),

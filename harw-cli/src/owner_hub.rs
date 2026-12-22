@@ -18,9 +18,8 @@ use std::sync::Arc;
 use harw_cloud_gateway::owner_direct_link::{ConfiguredOwnerDirectLink, OwnerDirectLinks};
 use harw_cloud_gateway::owner_directory::OwnerDirectory;
 use harw_cloud_gateway::owner_ingress::HubTransportIngress;
+use harw_cloud_gateway::owner_netsec::NetsecOwnerLifecycle;
 use harw_cloud_gateway::owner_placement_listener::serve_owner_placement_listener;
-#[cfg(feature = "owner-placement-hub-onion")]
-use harw_cloud_gateway::owner_placement_listener::serve_owner_placement_onion;
 use harw_cloud_gateway::owner_process_proof::{DestinationProcessKeyPin, OwnerProcessTrustSet};
 use harw_cloud_gateway::owner_proof_exchange::PinnedOwnerPlacementProofExchange;
 use harw_cloud_gateway::owner_session_grants::ExplicitDirectObserveGrants;
@@ -41,12 +40,16 @@ use serde::Deserialize;
 use crate::session_listener::{HubSign, NODE_IDENTITY_NAMESPACE, PEERS_FILE, decode_hex};
 
 #[cfg(feature = "owner-placement-hub-onion")]
+mod genesis;
+#[cfg(feature = "owner-placement-hub-onion")]
 mod managed_observer;
 #[cfg(all(test, feature = "owner-placement-hub-onion"))]
 pub(crate) mod managed_status_fixture;
 #[cfg(feature = "owner-placement-hub-onion")]
 pub(crate) mod observer_floor;
 mod preparation;
+#[cfg(feature = "owner-placement-hub-onion")]
+mod renewal;
 #[cfg(test)]
 mod replay;
 
@@ -120,6 +123,68 @@ impl Owner {
         #[cfg(not(feature = "owner-placement-hub-onion"))]
         false
     }
+}
+
+/// Failed admission step. `class` names the step for the log and never
+/// contains inputs, routes or identities. `message` is for the operator.
+struct Refusal {
+    class: &'static str,
+    message: String,
+}
+
+impl From<String> for Refusal {
+    fn from(message: String) -> Self {
+        Self {
+            class: "hub_configuration",
+            message,
+        }
+    }
+}
+
+impl From<&'static str> for Refusal {
+    fn from(message: &'static str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+/// Operator selections fixed for this process. Changed trust pins need a new
+/// process. Everything behind them is read again for each activation.
+struct Startup {
+    config: Config,
+    remote: PathBuf,
+    transport_peers: PathBuf,
+    hub_node: NodeId,
+    hub_pin: [u8; 32],
+    policy_pin: [u8; 32],
+    provision_observer: bool,
+    #[cfg(feature = "owner-placement-hub-onion")]
+    home: PathBuf,
+    #[cfg(feature = "owner-placement-hub-onion")]
+    config_path: PathBuf,
+    #[cfg(feature = "owner-placement-hub-onion")]
+    source: String,
+}
+
+/// Local inputs of one activation, read before any network use.
+struct Prepared {
+    peers: PinnedPeers,
+    owners: Vec<PreparedOwner>,
+    #[cfg(feature = "owner-placement-hub-onion")]
+    destinations: BTreeSet<String>,
+    directory: OwnerDirectory,
+    netsec: OwnerEpochClient,
+    grants: ExplicitDirectObserveGrants,
+}
+
+/// One admitted state. Its links, tickets and floors end with it.
+struct Activation {
+    server: NodeTransportServer,
+    ingress: Arc<HubTransportIngress<NetsecOwnerLifecycle, ExplicitDirectObserveGrants>>,
+    #[cfg(feature = "owner-placement-hub-onion")]
+    watched: Vec<Arc<managed_observer::WatchInput>>,
+    /// Each resolves once the matching retained floor is unlocked again.
+    #[cfg(feature = "owner-placement-hub-onion")]
+    leases: Vec<tokio::sync::oneshot::Receiver<()>>,
 }
 
 struct PreparedOwner {
@@ -498,6 +563,206 @@ fn prepare_session_to(
     }))
 }
 
+impl Startup {
+    /// Read the peer pins, owner pins, directory and policy as they are now.
+    fn prepare(&self, route: &HubRoute) -> Result<Prepared, Refusal> {
+        let config = &self.config;
+        let hub_pin = self.hub_pin;
+        let (peers, peer_keys) = read_exact_peers(&self.transport_peers, &self.hub_node, hub_pin)?;
+
+        if self.provision_observer && config.owners.len() != 1 {
+            return Err(
+                "Owner Hub: provision exactly one independently selected observer at a time".into(),
+            );
+        }
+        let mut owners = Vec::with_capacity(config.owners.len());
+        let mut destinations = BTreeSet::new();
+        let mut seen_nodes = HashSet::new();
+        let mut seen_process_keys = BTreeSet::new();
+        let enrolled_keys: BTreeSet<_> = peer_keys.values().map(Vec::as_slice).collect();
+        for owner in &config.owners {
+            let error = "Owner Hub: invalid, unknown or reused owner proof pin";
+            let id = NodeId::try_from_str(&owner.node_id).map_err(|_| error)?;
+            let key = peer_keys.get(id.as_str()).ok_or(error)?;
+            let process_key = decode_hex(&owner.process_public_key_hex).ok_or(error)?;
+            let process_pin = node_key_fingerprint(&process_key).ok_or(error)?;
+            if process_pin == hub_pin
+                || enrolled_keys.contains(process_key.as_slice())
+                || !seen_nodes.insert(id.clone())
+                || !seen_process_keys.insert(process_pin)
+            {
+                return Err(error.into());
+            }
+            let pin = DestinationProcessKeyPin::new(
+                id.as_str(),
+                &owner.instance,
+                owner.epoch,
+                &process_key,
+                key,
+            )
+            .map_err(|_| error)?;
+            let identity = NodeIdentity {
+                node_id: id,
+                public_key: key.clone(),
+                key_ref: String::new(), // public-only remote pin; never used for signing
+            };
+            let link = if owner.managed_observer.is_some() {
+                if !route.accepts_managed_owner()
+                    || owner.proof_addr.is_some()
+                    || owner.proof_onion.is_some()
+                {
+                    return Err(
+                        "Owner Hub: a managed observer needs Onion mode and an exclusive proof route"
+                            .into(),
+                    );
+                }
+                None
+            } else {
+                Some(route.owner_link(owner, identity.clone(), &mut destinations)?)
+            };
+            owners.push(PreparedOwner {
+                pin,
+                link,
+                #[cfg(feature = "owner-placement-hub-onion")]
+                identity,
+            });
+        }
+
+        // No auto-bootstrap and no synthetic Active owner state. Every grant
+        // is checked against both the pinned policy and live profile membership.
+        let directory = OwnerDirectory::open(&config.owner_directory)
+            .map_err(|_| "Owner Hub: provision the exact owner directory before starting")?;
+        let netsec = OwnerEpochClient::new(config.netsec_socket.as_path(), config.netsec_peer_uid)
+            .map_err(|_| "Owner Hub: invalid NetSec socket configuration")?;
+        let membership = Arc::new(crate::admin::membership::Registry::open(
+            self.remote.clone(),
+        )?);
+        let grants = ExplicitDirectObserveGrants::open(
+            &config.observe_policy_directory, config.observe_policy_revision, self.policy_pin, membership,
+        ).map_err(|_| "Owner Hub: explicit Observe policy is missing, unsafe or does not match the selected revision and hash")?;
+        Ok(Prepared {
+            peers,
+            owners,
+            #[cfg(feature = "owner-placement-hub-onion")]
+            destinations,
+            directory,
+            netsec,
+            grants,
+        })
+    }
+
+    /// Admit every configured Owner and compose one fresh ingress. `None`
+    /// reports a completed observer provisioning, which never serves.
+    async fn activate(
+        &self,
+        prepared: Prepared,
+        local: &LocalNode,
+        #[cfg(feature = "owner-placement-hub-onion")] route: &HubRoute,
+        #[cfg(feature = "owner-placement-hub-onion")] tor: Option<&OnionClient>,
+    ) -> Result<Option<Activation>, Refusal> {
+        #[cfg(feature = "owner-placement-hub-onion")]
+        let mut destinations = prepared.destinations;
+        #[cfg(feature = "owner-placement-hub-onion")]
+        let mut watched = Vec::new();
+        #[cfg(feature = "owner-placement-hub-onion")]
+        let mut leases = Vec::new();
+        // Keep the exclusive independent floor leases for the lifetime of
+        // this activation. The next activation builds a fresh proof cache.
+        #[cfg(feature = "owner-placement-hub-onion")]
+        let mut status_sources = BTreeMap::<
+            String,
+            Arc<dyn harw_cloud_gateway::owner_ingress::ManagedStatusSource>,
+        >::new();
+        #[cfg(feature = "owner-placement-hub-onion")]
+        let selection_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut links = Vec::with_capacity(prepared.owners.len());
+        let mut process_pins = Vec::with_capacity(prepared.owners.len());
+        for (_owner, selected) in self.config.owners.iter().zip(prepared.owners) {
+            let link = match selected.link {
+                Some(link) => link,
+                #[cfg(feature = "owner-placement-hub-onion")]
+                None => {
+                    let HubRoute::Onion { locator, .. } = route else {
+                        return Err("Owner Hub: managed observer requires Onion mode".into());
+                    };
+                    let context = managed_observer::LinkContext {
+                        hub_locator: locator,
+                        local,
+                        tor: tor.ok_or("Owner Hub: expected Onion client")?,
+                        home: &self.home,
+                        onion: self
+                            .config
+                            .onion
+                            .as_ref()
+                            .ok_or("Owner Hub: expected Onion configuration")?,
+                        owner_directory: &self.config.owner_directory,
+                        observe_directory: &self.config.observe_policy_directory,
+                        deadline: selection_deadline,
+                    };
+                    let owner_node = selected.identity.node_id.as_str().to_owned();
+                    let mut observer = _owner
+                        .managed_observer
+                        .as_ref()
+                        .ok_or("Owner Hub: missing independent observer enrollment")?
+                        .select(
+                            &context,
+                            selected.identity,
+                            &selected.pin,
+                            &mut destinations,
+                        )
+                        .await?;
+                    watched.append(&mut observer.watched);
+                    leases.extend(observer.lease);
+                    if status_sources.insert(owner_node, observer.status).is_some() {
+                        return Err("Owner Hub: duplicate managed status enrollment".into());
+                    }
+                    observer.link
+                }
+                #[cfg(not(feature = "owner-placement-hub-onion"))]
+                None => return Err("Owner Hub: managed observer requires Onion support".into()),
+            };
+            links.push(link);
+            process_pins.push(selected.pin);
+        }
+        if self.provision_observer {
+            return Ok(None);
+        }
+        let links = OwnerDirectLinks::new(links).map_err(|error| error.to_string())?;
+        let process_pins =
+            OwnerProcessTrustSet::new(process_pins).map_err(|error| error.to_string())?;
+        let ingress = HubTransportIngress::with_pinned_netsec(
+            prepared.directory,
+            prepared.netsec,
+            prepared.grants,
+        )
+        .with_owner_process_trust(process_pins)
+        .with_owner_direct_links(links);
+        #[cfg(feature = "owner-placement-hub-onion")]
+        let ingress = ingress.with_managed_status_sources(status_sources);
+
+        let server = NodeTransportServer::new(
+            local.clone(),
+            Arc::new(TranscriptWrappedVerifier::new(prepared.peers)),
+            ServerOptions::default(),
+        )
+        .map_err(|_| "Owner Hub: could not initialize authenticated node transport")?;
+        Ok(Some(Activation {
+            server,
+            ingress: Arc::new(ingress),
+            #[cfg(feature = "owner-placement-hub-onion")]
+            watched,
+            #[cfg(feature = "owner-placement-hub-onion")]
+            leases,
+        }))
+    }
+}
+
+/// A refused first start ends the process with its operator message.
+fn startup_refused(refusal: Refusal) -> String {
+    tracing::warn!(reason = refusal.class, "Owner Hub admission refused");
+    refusal.message
+}
+
 pub(crate) fn run(home_override: Option<PathBuf>, path: &Path) -> Result<(), String> {
     let source = read_private(path, CONFIG_MAX)
         .ok_or("Owner Hub: select an existing bounded operator-private absolute config file")?;
@@ -529,11 +794,10 @@ pub(crate) fn run(home_override: Option<PathBuf>, path: &Path) -> Result<(), Str
         .join("remote");
     // Transport pins can exclude the Hub's own key while the selected
     // profile keeps the Hub pin needed by its Owner process.
-    let profile_peers = remote.join(PEERS_FILE);
     let transport_peers = config
         .transport_peers_file
-        .as_deref()
-        .unwrap_or(&profile_peers);
+        .clone()
+        .unwrap_or_else(|| remote.join(PEERS_FILE));
 
     // These pins come from the selected profile and the explicit operator
     // configuration, not from a network handshake/report. A colliding or
@@ -543,87 +807,33 @@ pub(crate) fn run(home_override: Option<PathBuf>, path: &Path) -> Result<(), Str
     let hub_pin = fixed_pin(&config.hub_key_blake3).ok_or("Owner Hub: invalid Hub node key pin")?;
     let policy_pin =
         fixed_pin(&config.observe_policy_sha256).ok_or("Owner Hub: invalid policy hash")?;
-    let (peers, peer_keys) = read_exact_peers(transport_peers, &hub_node, hub_pin)?;
+    let startup = Startup {
+        provision_observer: config.owners.iter().any(Owner::provision_observer),
+        config,
+        remote,
+        transport_peers,
+        hub_node,
+        hub_pin,
+        policy_pin,
+        #[cfg(feature = "owner-placement-hub-onion")]
+        home,
+        #[cfg(feature = "owner-placement-hub-onion")]
+        config_path: path.to_path_buf(),
+        #[cfg(feature = "owner-placement-hub-onion")]
+        source,
+    };
+    let prepared = startup.prepare(&route).map_err(startup_refused)?;
 
-    let provision_observer = config.owners.iter().any(Owner::provision_observer);
-    if provision_observer && config.owners.len() != 1 {
-        return Err(
-            "Owner Hub: provision exactly one independently selected observer at a time".into(),
-        );
-    }
-    let mut prepared = Vec::with_capacity(config.owners.len());
-    let mut destinations = BTreeSet::new();
-    let mut seen_nodes = HashSet::new();
-    let mut seen_process_keys = BTreeSet::new();
-    let enrolled_keys: BTreeSet<_> = peer_keys.values().map(Vec::as_slice).collect();
-    for owner in &config.owners {
-        let error = "Owner Hub: invalid, unknown or reused owner proof pin";
-        let id = NodeId::try_from_str(&owner.node_id).map_err(|_| error)?;
-        let key = peer_keys.get(id.as_str()).ok_or(error)?;
-        let process_key = decode_hex(&owner.process_public_key_hex).ok_or(error)?;
-        let process_pin = node_key_fingerprint(&process_key).ok_or(error)?;
-        if process_pin == hub_pin
-            || enrolled_keys.contains(process_key.as_slice())
-            || !seen_nodes.insert(id.clone())
-            || !seen_process_keys.insert(process_pin)
-        {
-            return Err(error.into());
-        }
-        let pin = DestinationProcessKeyPin::new(
-            id.as_str(),
-            &owner.instance,
-            owner.epoch,
-            &process_key,
-            key,
-        )
-        .map_err(|_| error)?;
-        let identity = NodeIdentity {
-            node_id: id,
-            public_key: key.clone(),
-            key_ref: String::new(), // public-only remote pin; never used for signing
-        };
-        let link = if owner.managed_observer.is_some() {
-            if !route.accepts_managed_owner()
-                || owner.proof_addr.is_some()
-                || owner.proof_onion.is_some()
-            {
-                return Err(
-                    "Owner Hub: a managed observer needs Onion mode and an exclusive proof route"
-                        .into(),
-                );
-            }
-            None
-        } else {
-            Some(route.owner_link(owner, identity.clone(), &mut destinations)?)
-        };
-        prepared.push(PreparedOwner {
-            pin,
-            link,
-            #[cfg(feature = "owner-placement-hub-onion")]
-            identity,
-        });
-    }
-
-    // No auto-bootstrap and no synthetic Active owner state. Every grant
-    // is checked against both the pinned policy and live profile membership.
-    let directory = OwnerDirectory::open(&config.owner_directory)
-        .map_err(|_| "Owner Hub: provision the exact owner directory before starting")?;
-    let netsec = OwnerEpochClient::new(config.netsec_socket, config.netsec_peer_uid)
-        .map_err(|_| "Owner Hub: invalid NetSec socket configuration")?;
-    let membership = Arc::new(crate::admin::membership::Registry::open(remote)?);
-    let grants = ExplicitDirectObserveGrants::open(
-        &config.observe_policy_directory, config.observe_policy_revision, policy_pin, membership,
-    ).map_err(|_| "Owner Hub: explicit Observe policy is missing, unsafe or does not match the selected revision and hash")?;
-
-    let token = config
+    let token = startup
+        .config
         .auth_token_file
         .as_deref()
         .map(BearerToken::read_from_file)
         .transpose()
         .map_err(|_| "Owner Hub: configured AuthHub credential is unavailable")?;
     let auth = AuthHubClient::new_uid_pinned(
-        config.auth_socket,
-        config.auth_peer_uid,
+        startup.config.auth_socket.clone(),
+        startup.config.auth_peer_uid,
         token,
         ClientOptions::default(),
     )
@@ -633,7 +843,8 @@ pub(crate) fn run(home_override: Option<PathBuf>, path: &Path) -> Result<(), Str
         .enable_all()
         .build()
         .map_err(|_| "Owner Hub: runtime unavailable")?;
-    runtime.block_on(async move {
+    let result: Result<(), String> = runtime.block_on(async move {
+        let hub_node = startup.hub_node.clone();
         let key = KeyRef::latest(NODE_IDENTITY_NAMESPACE, hub_node.as_str())
             .map_err(|_| "Owner Hub: invalid AuthHub node identity reference")?;
         let public_key = auth
@@ -641,7 +852,7 @@ pub(crate) fn run(home_override: Option<PathBuf>, path: &Path) -> Result<(), Str
             .await
             .map_err(|_| "Owner Hub: could not read the already-provisioned AuthHub node key")?
             .into_vec();
-        if node_key_fingerprint(&public_key) != Some(hub_pin) {
+        if node_key_fingerprint(&public_key) != Some(startup.hub_pin) {
             return Err("Owner Hub: AuthHub node key does not match the independent pin".into());
         }
         let signer = AuthHubNodeSigner::new(Arc::new(HubSign(auth)), &hub_node)
@@ -664,85 +875,20 @@ pub(crate) fn run(home_override: Option<PathBuf>, path: &Path) -> Result<(), Str
             )),
         };
         #[cfg(feature = "owner-placement-hub-onion")]
-        let mut watched_inputs = Vec::new();
-        // Keep the exclusive independent floor leases for the lifetime of
-        // this listener. The next incarnation builds a fresh proof cache.
-        #[cfg(feature = "owner-placement-hub-onion")]
-        let mut status_sources = std::collections::BTreeMap::<
-            String,
-            Arc<dyn harw_cloud_gateway::owner_ingress::ManagedStatusSource>,
-        >::new();
-        #[cfg(feature = "owner-placement-hub-onion")]
-        let selection_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let mut links = Vec::with_capacity(prepared.len());
-        let mut process_pins = Vec::with_capacity(prepared.len());
-        for (_owner, selected) in config.owners.iter().zip(prepared) {
-            let link = match selected.link {
-                Some(link) => link,
-                #[cfg(feature = "owner-placement-hub-onion")]
-                None => {
-                    let HubRoute::Onion { locator, .. } = &route else {
-                        return Err("Owner Hub: managed observer requires Onion mode".into());
-                    };
-                    let context = managed_observer::LinkContext {
-                        hub_locator: locator,
-                        local: &local,
-                        tor: tor.as_deref().ok_or("Owner Hub: expected Onion client")?,
-                        home: &home,
-                        onion: config
-                            .onion
-                            .as_ref()
-                            .ok_or("Owner Hub: expected Onion configuration")?,
-                        owner_directory: &config.owner_directory,
-                        observe_directory: &config.observe_policy_directory,
-                        deadline: selection_deadline,
-                    };
-                    let owner_node = selected.identity.node_id.as_str().to_owned();
-                    let mut observer = _owner
-                        .managed_observer
-                        .as_ref()
-                        .ok_or("Owner Hub: missing independent observer enrollment")?
-                        .select(
-                            &context,
-                            selected.identity,
-                            &selected.pin,
-                            &mut destinations,
-                        )
-                        .await?;
-                    watched_inputs.append(&mut observer.watched);
-                    if status_sources.insert(owner_node, observer.status).is_some() {
-                        return Err("Owner Hub: duplicate managed status enrollment".into());
-                    }
-                    observer.link
-                }
-                #[cfg(not(feature = "owner-placement-hub-onion"))]
-                None => return Err("Owner Hub: managed observer requires Onion support".into()),
-            };
-            links.push(link);
-            process_pins.push(selected.pin);
-        }
-        if provision_observer {
+        let activation = startup
+            .activate(prepared, &local, &route, tor.as_deref())
+            .await;
+        #[cfg(not(feature = "owner-placement-hub-onion"))]
+        let activation = startup.activate(prepared, &local).await;
+        let Some(activation) = activation.map_err(startup_refused)? else {
             return Ok(());
-        }
-        let links = OwnerDirectLinks::new(links).map_err(|error| error.to_string())?;
-        let process_pins =
-            OwnerProcessTrustSet::new(process_pins).map_err(|error| error.to_string())?;
-        let ingress = HubTransportIngress::with_pinned_netsec(directory, netsec, grants)
-            .with_owner_process_trust(process_pins)
-            .with_owner_direct_links(links);
-        #[cfg(feature = "owner-placement-hub-onion")]
-        let ingress = ingress.with_managed_status_sources(status_sources);
-        let ingress = Arc::new(ingress);
-
-        let server = NodeTransportServer::new(
-            local.clone(),
-            Arc::new(TranscriptWrappedVerifier::new(peers)),
-            ServerOptions::default(),
-        )
-        .map_err(|_| "Owner Hub: could not initialize authenticated node transport")?;
-        match route {
+        };
+        match &route {
             HubRoute::Loopback(address) => {
-                let listener = tokio::net::TcpListener::bind(address)
+                let Activation {
+                    server, ingress, ..
+                } = activation;
+                let listener = tokio::net::TcpListener::bind(*address)
                     .await
                     .map_err(|_| "Owner Hub: configured loopback listener is unavailable")?;
                 serve_owner_placement_listener(
@@ -756,42 +902,14 @@ pub(crate) fn run(home_override: Option<PathBuf>, path: &Path) -> Result<(), Str
                 .map_err(|error| format!("Owner Hub listener stopped: {error}"))
             }
             #[cfg(feature = "owner-placement-hub-onion")]
-            HubRoute::Onion {
-                locator,
-                server: onion_server,
-                ..
-            } => {
-                use std::sync::atomic::{AtomicBool, Ordering};
-                let exchange = Arc::new(PinnedOwnerPlacementProofExchange::new_onion(
-                    local,
-                    tor.ok_or("Owner Hub: expected Onion client")?,
-                ));
-                let restart_requested = AtomicBool::new(false);
-                let shutdown = async {
-                    tokio::select! {
-                        () = crate::gateway::shutdown_signal() => {},
-                        () = managed_observer::wait_for_change(watched_inputs) => {
-                            restart_requested.store(true, Ordering::Release);
-                        },
-                    }
-                };
-                let result = serve_owner_placement_onion(
-                    server,
-                    onion_server,
-                    &locator,
-                    ingress,
-                    exchange,
-                    shutdown,
-                )
-                .await;
-                if restart_requested.load(Ordering::Acquire) {
-                    return Err(
-                        "Owner Hub: managed observer inputs changed; restart for fresh admission"
-                            .into(),
-                    );
-                }
-                result.map_err(|_| "Owner Hub: pinned Onion listener unavailable".to_owned())
+            HubRoute::Onion { .. } => {
+                let tor = tor.ok_or("Owner Hub: expected Onion client")?;
+                renewal::serve(&startup, &route, activation, local, tor).await
             }
         }
-    })
+    });
+    // Dropping the runtime would wait without limit for its blocking jobs. A
+    // stuck publisher or floor reader must not keep a closed Hub alive.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    result
 }

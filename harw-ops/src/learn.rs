@@ -61,6 +61,13 @@
 //!    Vorschläge (gleicher Fingerabdruck aus Ziel + normalisiertem Text,
 //!    unabhängig vom Status) werden nicht erneut angelegt.
 //!
+//! # Isoliertes Projekt
+//! Lern- und Skill-Vorschläge liegen dann im Anteil des Projekts
+//! (`learn/proposals/`, `skills/`), auch wenn Ablagen des Profils injiziert
+//! sind. Vorschläge für Agentenprofile gibt es dort nicht, weil sie auf
+//! gemeinsame Dateien zielen: `note --target agent` und das Annehmen werden
+//! abgelehnt, `scan` lässt solche Kandidaten aus und nennt ihre Zahl.
+//!
 //! Ist kein `StateStore` registriert, meldet bare `/learn` das ehrlich und
 //! verweist auf `/learn note <text> [--target memory|skill|agent]`, das einen
 //! Vorschlag aus explizitem Text anlegt.
@@ -84,7 +91,9 @@
 //! - [`OpError::InvalidArguments`] — Grammatik, unbekannte Id, falscher
 //!   Status, Entscheidung eines Skill-Vorschlags über `/learn`.
 //! - [`OpError::NotAvailable`] — weder eine Ablage injiziert noch ein
-//!   Root-Space an die Sitzung gebunden (kein Rückfall auf `HARW_HOME`).
+//!   Root-Space an die Sitzung gebunden (kein Rückfall auf `HARW_HOME`); oder
+//!   das Projektgedächtnis ist nicht verfügbar, geändert oder darf aus dieser
+//!   Unterhaltung nicht lernen.
 //! - [`OpError::Execution`] — Ein-/Ausgabe, Lesefehler des `StateStore`.
 
 use std::io::ErrorKind;
@@ -100,6 +109,8 @@ use harw_registry_defaults::skill_proposal_tools::{
     SkillProposalStore,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::project_memory::{self, refuse_isolated};
 
 /// Höchstzahl neuer Kandidaten je `/learn`-Lauf.
 pub const MAX_CANDIDATES: usize = 8;
@@ -529,13 +540,27 @@ impl harw_operations::FromRawArgs for LearnArgs {
     )
 )]
 async fn learn(ctx: &OpContext, args: LearnArgs) -> Result<OpOutput, OpError> {
+    dispatch(ctx, args)
+        .await
+        .map_err(|error| project_memory::redact(ctx, error))
+}
+
+/// Prüft, dass aus der Sitzung gelernt werden darf; `true` bei einem isolierten
+/// Projekt.
+fn learnable(ctx: &OpContext) -> Result<bool, OpError> {
+    Ok(project_memory::resolve_learnable(ctx)?.is_some_and(|scope| scope.is_isolated()))
+}
+
+/// Verteilt auf die Subcommands.
+async fn dispatch(ctx: &OpContext, args: LearnArgs) -> Result<OpOutput, OpError> {
     let tokens = args.tokens;
     let tail = tokens.get(1..).unwrap_or_default();
     match tokens.first().map(String::as_str) {
         None | Some("scan") => scan(ctx).await,
         Some("note") => {
+            let isolated = learnable(ctx)?;
             let learn_store = learn_store(ctx)?;
-            note(&learn_store, &|| skill_store(ctx), tail)
+            note(&learn_store, &|| skill_store(ctx), tail, isolated)
         }
         Some("list") => {
             let learn_store = learn_store(ctx)?;
@@ -544,8 +569,10 @@ async fn learn(ctx: &OpContext, args: LearnArgs) -> Result<OpOutput, OpError> {
             render_list(&learn_store, skills.as_deref(), all)
         }
         Some("show") => render_show(&*learn_store(ctx)?, tail),
-        Some("accept") => decide(&*learn_store(ctx)?, tail, true),
-        Some("reject") => decide(&*learn_store(ctx)?, tail, false),
+        Some(verb @ ("accept" | "reject")) => {
+            let isolated = learnable(ctx)?;
+            decide(&*learn_store(ctx)?, tail, verb == "accept", isolated)
+        }
         Some(other) => Err(OpError::InvalidArguments(format!(
             "unbekannter /learn-Subcommand: {other} (scan, note, list, show, accept, reject)"
         ))),
@@ -561,6 +588,7 @@ async fn scan(ctx: &OpContext) -> Result<OpOutput, OpError> {
     let Some(state_store) = ctx.state_store() else {
         return Ok(OpOutput::from(NO_HISTORY_MESSAGE.to_owned()));
     };
+    let isolated = learnable(ctx)?;
     let history = state_store
         .load_history(ctx.session_id())
         .await
@@ -573,10 +601,16 @@ async fn scan(ctx: &OpContext) -> Result<OpOutput, OpError> {
             _ => None,
         })
         .collect();
-    let candidates = extract_candidates(&user_messages);
+    let mut candidates = extract_candidates(&user_messages);
+    let found = candidates.len();
+    if isolated {
+        candidates.retain(|candidate| candidate.target != LearnTarget::Agent);
+    }
+    let left_out = found - candidates.len();
     let learn_store = learn_store(ctx)?;
     let source = format!("session:{}", ctx.session_id());
-    let report = file_candidates(&learn_store, &|| skill_store(ctx), &candidates, &source);
+    let mut report = file_candidates(&learn_store, &|| skill_store(ctx), &candidates, &source);
+    report.left_out = left_out;
     Ok(OpOutput::from(render_scan_report(
         user_messages.len(),
         &report,
@@ -759,6 +793,8 @@ struct FileReport {
     created: Vec<LearnProposal>,
     known: Vec<LearnProposal>,
     failed: Vec<(LearnCandidate, String)>,
+    /// Kandidaten für Agentenprofile, die ein isoliertes Projekt nicht ablegt.
+    left_out: usize,
 }
 
 fn file_candidates(
@@ -938,6 +974,7 @@ fn note(
     learn_store: &LearnProposalStore,
     skills: &dyn Fn() -> Result<Arc<SkillProposalStore>, OpError>,
     tail: &[String],
+    isolated: bool,
 ) -> Result<OpOutput, OpError> {
     const USAGE: &str = "/learn note <text…> [--target memory|skill|agent]";
     let mut target = LearnTarget::Memory;
@@ -964,6 +1001,9 @@ fn note(
             None => words.push(token),
         }
         index += 1;
+    }
+    if isolated && target == LearnTarget::Agent {
+        return Err(refuse_isolated("--target agent"));
     }
     let text = words.join(" ").trim().to_owned();
     if text.is_empty() {
@@ -1053,6 +1093,13 @@ fn render_scan_report(message_count: usize, report: &FileReport) -> String {
             "! nicht abgelegt [{}] „{}“: {error}\n",
             candidate.target.as_str(),
             truncate_chars(&candidate.text, 80)
+        ));
+    }
+    if report.left_out > 0 {
+        buf.push_str(&format!(
+            "{} Kandidat(en) für Agentenprofile ausgelassen: das Projekt hat ein isoliertes \
+             Gedächtnis.\n",
+            report.left_out
         ));
     }
     buf
@@ -1151,11 +1198,13 @@ fn render_show(learn_store: &LearnProposalStore, tail: &[String]) -> Result<OpOu
 }
 
 /// Markiert einen `memory`/`agent`-Vorschlag. Schreibt ausschließlich die
-/// eine Vorschlagsdatei — nie einen Fakt, ein Profil oder einen Skill.
+/// eine Vorschlagsdatei — nie einen Fakt, ein Profil oder einen Skill. In einem
+/// isolierten Projekt lässt sich ein `agent`-Vorschlag nur ablehnen.
 fn decide(
     learn_store: &LearnProposalStore,
     tail: &[String],
     accept: bool,
+    isolated: bool,
 ) -> Result<OpOutput, OpError> {
     let verb = if accept { "accept" } else { "reject" };
     let id = tail
@@ -1172,6 +1221,9 @@ fn decide(
             "{id} ist bereits entschieden ({:?})",
             proposal.status
         )));
+    }
+    if accept && isolated && proposal.target == LearnTarget::Agent {
+        return Err(refuse_isolated("Agentenprofil"));
     }
     proposal.status = if accept {
         LearnStatus::Accepted
@@ -1196,8 +1248,13 @@ fn decide(
     }
     let apply = match proposal.target {
         LearnTarget::Memory => format!(
-            "Anwenden (eigener Schritt): /memory record {} [--project|--global]",
-            proposal.text
+            "Anwenden (eigener Schritt): /memory record {}{}",
+            proposal.text,
+            if isolated {
+                ""
+            } else {
+                " [--project|--global]"
+            }
         ),
         LearnTarget::Agent => "Anwenden (eigener Schritt): Agentenprofil über den \
                                Agentendefinitions-Vorschlagsweg oder von Hand anpassen."
@@ -1218,10 +1275,31 @@ fn profile_dir(ctx: &OpContext) -> Result<PathBuf, OpError> {
     Ok(crate::config_util::bound_home(ctx)?.profile_dir.clone())
 }
 
-/// Injizierte Lern-Ablage oder
+/// Der Anteil eines isolierten Projekts, bereit zum Schreiben; `None` ohne
+/// Bindung und im gewöhnlichen Projekt.
+///
+/// # Errors
+/// [`OpError::NotAvailable`], wenn das Projektgedächtnis nicht verfügbar oder
+/// der Anteil nicht aktiv ist.
+fn part_layout(ctx: &OpContext) -> Result<Option<harw_home::PartLayout>, OpError> {
+    match project_memory::resolve(ctx)? {
+        Some(scope) => {
+            scope.prepare_part()?;
+            Ok(scope.layout())
+        }
+        None => Ok(None),
+    }
+}
+
+/// Lern-Ablage im Anteil eines isolierten Projekts, sonst die injizierte oder
 /// `<gebundener Root-Space>/profiles/<profil>/learn/proposals`; ohne beides
 /// [`OpError::NotAvailable`].
 pub(crate) fn learn_store(ctx: &OpContext) -> Result<Arc<LearnProposalStore>, OpError> {
+    if let Some(layout) = part_layout(ctx)? {
+        return Ok(Arc::new(LearnProposalStore::new(
+            layout.learn.join("proposals"),
+        )));
+    }
     if let Some(store) = ctx.service::<Arc<LearnProposalStore>>() {
         return Ok(Arc::clone(store));
     }
@@ -1230,10 +1308,14 @@ pub(crate) fn learn_store(ctx: &OpContext) -> Result<Arc<LearnProposalStore>, Op
     )))
 }
 
-/// Injizierte Skill-Vorschlagsablage oder die unter
+/// Skill-Vorschlagsablage im Anteil eines isolierten Projekts, sonst die
+/// injizierte oder die unter
 /// `<gebundener Root-Space>/profiles/<profil>/skills` (wie `/skills`); ohne
 /// beides [`OpError::NotAvailable`].
 pub(crate) fn skill_store(ctx: &OpContext) -> Result<Arc<SkillProposalStore>, OpError> {
+    if let Some(layout) = part_layout(ctx)? {
+        return Ok(Arc::new(SkillProposalStore::new(layout.skills)));
+    }
     if let Some(store) = ctx.service::<Arc<SkillProposalStore>>() {
         return Ok(Arc::clone(store));
     }
@@ -1756,6 +1838,80 @@ mod tests {
             matches!(listed, Err(OpError::NotAvailable(_))),
             "{listed:?}"
         );
+        Ok(())
+    }
+
+    /// Ein isoliertes Projekt legt alles im eigenen Anteil ab, auch wenn die
+    /// Ablagen des Profils injiziert sind, und nichts für Agentenprofile.
+    #[tokio::test]
+    async fn an_isolated_project_learns_only_into_its_part() -> TestResult {
+        use crate::project_memory::fixture::{IsolatedProject, Reads};
+
+        let fixture = Fixture::new()?;
+        let project = IsolatedProject::new(Reads::default())?;
+        let mut services = project.services();
+        services.insert(Arc::clone(&fixture.learn));
+        services.insert(Arc::clone(&fixture.skills));
+        let op_ctx = crate::knowledge_test_support::op_context(services)?;
+        let layout = project.layout()?;
+
+        run(&op_ctx, &["note", "Beete", "werden", "morgens", "gegossen"])
+            .await
+            .map_err(ctx("note memory"))?;
+        run(
+            &op_ctx,
+            &["note", "Erst", "jäten,", "dann", "gießen", "--target=skill"],
+        )
+        .await
+        .map_err(ctx("note skill"))?;
+        let own = LearnProposalStore::new(layout.learn.join("proposals"));
+        assert_eq!(own.list().map_err(ctx("list part"))?.len(), 2);
+        assert!(layout.skills.is_dir());
+        assert!(walk_files(&fixture.root).is_empty());
+
+        let agent = run(&op_ctx, &["note", "Reviewer", "zuerst", "--target=agent"]).await;
+        assert!(
+            matches!(agent, Err(OpError::InvalidArguments(_))),
+            "{agent:?}"
+        );
+
+        // Ein Agenten-Vorschlag aus früherer Zeit lässt sich nur ablehnen.
+        let (earlier, _) = file_external_proposal(
+            &own,
+            &|| skill_store(&op_ctx),
+            LearnTarget::Agent,
+            "Reviewer prüft zuerst Tests",
+            "note",
+        )
+        .map_err(ctx("earlier agent proposal"))?;
+        let accepted = run(&op_ctx, &["accept", &earlier.id]).await;
+        assert!(
+            matches!(accepted, Err(OpError::InvalidArguments(_))),
+            "{accepted:?}"
+        );
+        assert_eq!(
+            own.load(&earlier.id).map_err(ctx("load proposal"))?.status,
+            LearnStatus::Pending
+        );
+        run(&op_ctx, &["reject", &earlier.id])
+            .await
+            .map_err(ctx("reject agent proposal"))?;
+
+        let memory = own
+            .list()
+            .map_err(ctx("list part again"))?
+            .into_iter()
+            .find(|proposal| proposal.target == LearnTarget::Memory)
+            .ok_or(TestError::Missing("memory proposal"))?;
+        let accepted = run(&op_ctx, &["accept", &memory.id])
+            .await
+            .map_err(ctx("accept memory proposal"))?;
+        assert!(
+            accepted.text.contains("/memory record"),
+            "{}",
+            accepted.text
+        );
+        assert!(!accepted.text.contains("--global"), "{}", accepted.text);
         Ok(())
     }
 }

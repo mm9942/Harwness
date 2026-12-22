@@ -24,6 +24,10 @@ pub enum OAuthError {
     },
     /// HTTP-Transportfehler (Netzwerk, TLS, …).
     Http(String),
+    /// Der Endpunkt für Zugangsdaten ist weder `https` noch `http` zu einem
+    /// Loopback-Host. Die URL wird nicht mitgeführt, da sie Zugangsdaten
+    /// enthalten kann.
+    InsecureEndpoint,
     /// Eine erwartete Antwort-Struktur/-Feld fehlte.
     MissingField(&'static str),
     /// Die vom Nutzer eingegebene Callback-Eingabe war unbrauchbar.
@@ -53,6 +57,12 @@ impl fmt::Display for OAuthError {
                 write!(f, "OAuth token exchange failed (HTTP {status}): {body}")
             }
             Self::Http(reason) => write!(f, "OAuth HTTP transport failed: {reason}"),
+            Self::InsecureEndpoint => {
+                write!(
+                    f,
+                    "OAuth endpoint must use HTTPS (plain HTTP only for loopback hosts)"
+                )
+            }
             Self::MissingField(field) => {
                 write!(f, "OAuth response missing required field: {field}")
             }

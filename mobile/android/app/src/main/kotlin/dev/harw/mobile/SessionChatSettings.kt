@@ -224,6 +224,8 @@ private fun ScopedChatSettings(
     }
     val openOverview = remember { { page = ChatSettingsPage.Overview } }
     var localModelRefresh by remember { mutableIntStateOf(0) }
+    // Both only increase, so the sum changes with either a new model or a new UIA of this chat.
+    val localModelKey = localModelRefresh + agentVersion
     val pickerProject = window.projectKey
     val currentPickerTarget = {
         val latest = connection.state.value
@@ -235,7 +237,7 @@ private fun ScopedChatSettings(
     val localAgent = if (state.local) {
         rememberChatAgentControl(sessionId, window.projectKey, agentVersion, currentPickerTarget, onAgentChanged)
     } else null
-    val localModelLabel = if (state.local) rememberLocalModelLabel(localModelRefresh, sessionId = sessionId).value else null
+    val localModelLabel = if (state.local) rememberLocalModelLabel(localModelKey, sessionId = sessionId).value else null
     val sessionCatalog = state.manage.catalog?.takeIf { state.manage.catalogSessionId == sessionId }
     val placeholder = stringResource(R.string.live_chat_model)
     val cloudModelLabel = modelChipLabel(session?.model, sessionCatalog?.liveModel, sessionCatalog?.liveProvider)
@@ -272,11 +274,11 @@ private fun ScopedChatSettings(
     }
     // Keep launcher and download completion alive when the settings sheet is hidden.
     val localVisionHint = if (state.local) {
-        rememberLocalVisionHint(window.draft(ChatFileSlot(ChatFileOwner.of(state), sessionId)).images.isNotEmpty(), localModelRefresh, sessionId = sessionId) { localModelRefresh++ }
+        rememberLocalVisionHint(window.draft(ChatFileSlot(ChatFileOwner.of(state), sessionId)).images.isNotEmpty(), localModelKey, sessionId = sessionId) { localModelRefresh++ }
     } else null
 
     IconButton(onClick = { page = ChatSettingsPage.Overview }) {
-        Icon(Icons.Outlined.Tune, contentDescription = "Chat-Einstellungen")
+        Icon(Icons.Outlined.Tune, contentDescription = stringResource(R.string.chat_screen_settings))
     }
     if (page != null) {
         ModalBottomSheet(
@@ -289,8 +291,8 @@ private fun ScopedChatSettings(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Chat-Einstellungen", style = MaterialTheme.typography.titleMedium)
-                    TextButton(onClick = { page = ChatSettingsPage.Overview }) { Text("Übersicht") }
+                    Text(stringResource(R.string.chat_screen_settings), style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = { page = ChatSettingsPage.Overview }) { Text(stringResource(R.string.chat_screen_overview)) }
                 }
                 if (state.local) LocalModelSheet(onChanged = { localModelRefresh++ }, canChange = canChangeModel, sessionId = sessionId)
                 else ModelSwitchSheet(state, connection, sessionId, active, canChange = canChangeModel)
@@ -298,7 +300,7 @@ private fun ScopedChatSettings(
                 Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 15.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("UIA", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                        TextButton(onClick = { page = ChatSettingsPage.Overview }) { Text("Übersicht") }
+                        TextButton(onClick = { page = ChatSettingsPage.Overview }) { Text(stringResource(R.string.chat_screen_overview)) }
                     }
                     if (localAgent?.canChoose == true) localAgent.choices { page = null }
                 }
@@ -307,7 +309,7 @@ private fun ScopedChatSettings(
                     Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text("Chat-Einstellungen", style = MaterialTheme.typography.titleLarge)
+                    Text(stringResource(R.string.chat_screen_settings), style = MaterialTheme.typography.titleLarge)
                     if (state.local) {
                         AssistChip(
                             onClick = openModels,
@@ -344,12 +346,14 @@ private fun ScopedChatSettings(
                             requestedVisionFallback = null
                             visionDialog = visionMode
                         }
-                    }) { Text("Bildbeschreibung · ${visionMode.visionDisplayName()}") }
+                    }) { Text(stringResource(R.string.chat_screen_image_description, visionMode.visionDisplayName())) }
+                    Text(stringResource(R.string.image_tool_separate_note),
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (chatVisionKey != null) {
                         TextButton(onClick = {
                             page = null
                             visionPolicyOpen = true
-                        }) { Text("Bildmodus für diesen Chat") }
+                        }) { Text(stringResource(R.string.chat_screen_image_mode_for_chat)) }
                     }
                     TextButton(
                         enabled = active && chatVisionScope != null,
@@ -357,7 +361,7 @@ private fun ScopedChatSettings(
                             page = null
                             if (isCurrentImageEditChat()) apiImageEditOpen = true
                         },
-                    ) { Text("Bild bearbeiten · Geräte-API") }
+                    ) { Text(stringResource(R.string.chat_screen_edit_image_device_api)) }
                     SessionBoardAction(connection, state, sessionId, pickerProject) {
                         page == ChatSettingsPage.Overview && currentPickerTarget()
                     }
@@ -397,15 +401,20 @@ private fun ScopedChatSettings(
         )
     }
     when (visionDialog) {
-        VisionDescriptionMode.Api -> ApiVisionDialog(
-            isCurrent = { visionDialog == VisionDescriptionMode.Api && currentPickerTarget() },
-            onClose = { visionDialog = null },
-            onUseLocal = {
-                requestedVisionFallback = null
-                visionDialog = VisionDescriptionMode.Local
-            },
-            fallbackInvite = requestedVisionFallback,
-        )
+        VisionDescriptionMode.Api -> {
+            // Server chats pass null: that model runs on the server and this phone has no route to it.
+            val chatModel = rememberChatVisionModel(sessionId, state.local)
+            if (chatModel != null) ApiVisionDialog(
+                isCurrent = { visionDialog == VisionDescriptionMode.Api && currentPickerTarget() },
+                onClose = { visionDialog = null },
+                onUseLocal = {
+                    requestedVisionFallback = null
+                    visionDialog = VisionDescriptionMode.Local
+                },
+                fallbackInvite = requestedVisionFallback,
+                preferred = chatModel.selection,
+            )
+        }
         VisionDescriptionMode.Local -> {
             if (deviceVision != null && localVisionReady) {
                 key(deviceVisionState?.generation) {
@@ -419,14 +428,14 @@ private fun ScopedChatSettings(
             } else {
                 AlertDialog(
                     onDismissRequest = { visionDialog = null },
-                    title = { Text("Lokale Modellanalyse nicht bereit") },
+                    title = { Text(stringResource(R.string.chat_screen_local_analysis_unavailable_title)) },
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("Der lokale Modellbetrieb ist nicht verbunden. Harw startet ihn nicht automatisch.")
+                            Text(stringResource(R.string.chat_screen_local_analysis_unavailable_body))
                             LocalVisionApiAlternative(openConfiguredVisionApi, openManualVisionApi)
                         }
                     },
-                    confirmButton = { TextButton(onClick = { visionDialog = null }) { Text("Schließen") } },
+                    confirmButton = { TextButton(onClick = { visionDialog = null }) { Text(stringResource(R.string.chat_screen_close)) } },
                 )
             }
         }
@@ -452,12 +461,12 @@ private fun LocalChatVisionPolicy(sessionId: String, canChange: () -> Boolean) {
                     .chatDirectVision(sessionId)
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
-                error = e.message ?: "Bildmodus konnte nicht gelesen werden"
+                error = e.message ?: context.getString(R.string.chat_screen_image_mode_read_failed)
                 null
             }
         }
     }
-    Text("GGUF-Bildeingabe", style = MaterialTheme.typography.titleSmall)
+    Text(stringResource(R.string.chat_screen_gguf_image_input), style = MaterialTheme.typography.titleSmall)
     TextButton(enabled = !busy && direct != null && canChange(), onClick = {
         val next = !(direct ?: return@TextButton)
         if (!canChange()) return@TextButton
@@ -472,19 +481,47 @@ private fun LocalChatVisionPolicy(sessionId: String, canChange: () -> Boolean) {
                 reload++
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
-                error = e.message ?: "Bildmodus konnte nicht gespeichert werden"
+                error = e.message ?: context.getString(R.string.chat_screen_image_mode_save_failed)
             } finally {
                 busy = false
             }
         }
     }) {
         Text(when (direct) {
-            true -> "Direkt multimodal · wechseln"
-            false -> "Lokale Bildbeschreibung · wechseln"
-            null -> "Bildmodus wird gelesen …"
+            true -> stringResource(R.string.chat_screen_direct_multimodal_switch)
+            false -> stringResource(R.string.chat_screen_local_description_switch)
+            null -> stringResource(R.string.chat_screen_image_mode_reading)
         })
     }
-    Text("Direkt: bis zu vier neue Bilder pro Nachricht im Modellprompt. Beschreibung: lokale Einzelanalyse vor der Antwort. Gilt nur für lokale GGUF-Chats.",
+    Text(stringResource(R.string.image_tool_gguf_mode_note),
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+}
+
+/** The phone chat's own API model for the description tool. No selection for a server chat or a GGUF model. */
+private class ChatVisionModel(val selection: Pair<String, String>?)
+
+/** Null while reading, so the dialog never opens with a preselection that changes afterwards. */
+@Composable
+private fun rememberChatVisionModel(sessionId: String, local: Boolean): ChatVisionModel? {
+    val context = LocalContext.current
+    val model by androidx.compose.runtime.produceState<ChatVisionModel?>(
+        if (local) null else ChatVisionModel(null), sessionId, local,
+    ) {
+        if (local) {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val (provider, id) = uniffi.harw_mobile_ffi.ProviderStore(
+                        context.filesDir.path, AndroidPlatformKeystore(context),
+                    ).use { effectiveLocalModel(it, sessionId) }
+                    ChatVisionModel(if (provider != null && id != null && provider != "local-gguf") provider to id else null)
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    // Without a readable chat model the saved default applies.
+                    ChatVisionModel(null)
+                }
+            }
+        }
+    }
+    return model
 }

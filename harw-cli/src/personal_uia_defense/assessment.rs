@@ -4,12 +4,21 @@
 use harw_ops::dod_assignment::DodIncidentObservation;
 use harw_protocol::dod::{
     AnswerReceipt, DefenseAuditState, FeedCursor, FindingBasis, LiveContainment,
-    MAX_CONTAINMENT_AGE_SECS, QuestionTicket, SensorState, TerminalDisposition,
+    MAX_CONTAINMENT_AGE_SECS, QuestionTicket, SensorState, TerminalDisposition, TriageAnswer,
+    incident::{
+        CandidateDraft, CandidateOperation, DiagnosticCheck, EvidenceRef, EvidenceSource,
+        FindingOccurrence, HypothesisKind, IncidentHypothesis, MAX_CANDIDATE_EVIDENCE,
+        SecurityActionCandidate, Uncertainty, containment_state,
+    },
+};
+use harw_runtime::dod_watch::{
+    IncidentError, IncidentFacts, IncidentOwner, OwnedIncident, append_candidate, hand_over,
+    read_incident, record_incident,
 };
 use harw_session_host::HostError;
 use harw_types::{
     ContentDigest, ImpactSeverity,
-    dod_audit::{DefenseAuditRow, DefenseOutcome, MAX_TIMED_HOLD_AGE_SECS},
+    dod_audit::{DefenseAction, DefenseAuditRow, DefenseOutcome, MAX_TIMED_HOLD_AGE_SECS},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,7 +26,7 @@ use serde_json::{Value, json};
 use crate::cli::DodDecisionUse;
 
 use super::{
-    Action, Frame, Result, commit, denied, digest,
+    Action, Frame, Result, commit, denied, digest, show_end,
     state::{Assignment, Locked, MAX_DECISIONS, now},
 };
 
@@ -43,6 +52,13 @@ impl Decision {
             && a.grant
                 .as_ref()
                 .is_some_and(|g| g.learn && g.expires_unix == self.expires_unix)
+    }
+
+    /// For display only. The stored form keeps the exact end.
+    pub fn view(&self) -> Value {
+        let mut view = json!(self);
+        show_end(&mut view, "expires_unix", self.expires_unix);
+        view
     }
 }
 
@@ -78,6 +94,9 @@ pub(super) fn adjust(
     }
     Ok(())
 }
+
+/// How long a stored proposal can wait for the owner, within the grant.
+const PROPOSAL_SECS: i64 = 900;
 
 /// A projection of one authenticated occurrence. Control-plane timestamps
 /// stay separate from the source event and from historical audit timestamps.
@@ -304,6 +323,268 @@ impl Evidence {
             Proposal::CompareWithApprovedBaseline
         }
     }
+
+    /// The typed form of a proposal. Anything unknown asks for evidence, never
+    /// for a defense action, and nothing here ends or releases a process.
+    fn operation(&self, proposal: Proposal) -> CandidateOperation {
+        let verify = CandidateOperation::Diagnostic {
+            check: DiagnosticCheck::VerifyEvidence,
+        };
+        match proposal {
+            Proposal::ReconcileOriginalReceipt => {
+                self.receipt
+                    .map_or(verify, |row| CandidateOperation::Diagnostic {
+                        check: DiagnosticCheck::ReconcileReceipt {
+                            action: row.action,
+                            issued_unix: row.issued_unix,
+                        },
+                    })
+            }
+            Proposal::VerifyEvidence => verify,
+            Proposal::ReviewOriginalQuestion => {
+                self.ticket.clone().map_or(verify, |ticket| {
+                    CandidateOperation::HumanQuestion { ticket }
+                })
+            }
+            Proposal::ReviewProtectionWithOperator => {
+                let Some(live) = self.live.as_ref().filter(|_| self.target.is_some()) else {
+                    return verify;
+                };
+                let open_network = [live.network_ingress, live.network_egress];
+                let action = match live.kernel_frozen {
+                    Some(false) => DefenseAction::Freeze,
+                    Some(true) if open_network.contains(&Some(false)) => {
+                        DefenseAction::IsolateNetwork
+                    }
+                    Some(true) | None => return verify,
+                };
+                CandidateOperation::EnforcementProposal { action }
+            }
+            Proposal::CompareWithApprovedBaseline => CandidateOperation::Classification,
+        }
+    }
+
+    fn uncertainty(&self) -> Vec<Uncertainty> {
+        [
+            (self.gap, Uncertainty::SourceGap),
+            (!self.sensor_bound, Uncertainty::SensorUnbound),
+            (self.coverage_incomplete, Uncertainty::CoverageIncomplete),
+            (
+                self.basis != Some(FindingBasis::Observed),
+                Uncertainty::IndirectBasis,
+            ),
+            (self.target.is_none(), Uncertainty::TargetUnknown),
+            (self.unresolved(), Uncertainty::ReceiptUnresolved),
+        ]
+        .into_iter()
+        .filter_map(|(present, reason)| present.then_some(reason))
+        .collect()
+    }
+
+    fn coverage(&self, as_of: i64) -> Result<EvidenceRef> {
+        Ok(EvidenceRef {
+            source: EvidenceSource::SensorCoverage,
+            digest: digest(&(
+                "harw.dod.sensor-coverage.v1",
+                self.sensor_bound,
+                self.gap,
+                self.coverage_incomplete,
+                self.basis,
+            ))?,
+            observed_unix: Some(as_of),
+            incomplete: self.gap
+                || !self.sensor_bound
+                || self.coverage_incomplete
+                || self.basis != Some(FindingBasis::Observed),
+        })
+    }
+
+    fn supporting(&self, as_of: i64) -> Result<Vec<EvidenceRef>> {
+        let whole = |source, digest, observed_unix| EvidenceRef {
+            source,
+            digest,
+            observed_unix,
+            incomplete: false,
+        };
+        let mut list = vec![
+            whole(
+                EvidenceSource::FindingRecord,
+                self.record,
+                Some(self.observed_unix),
+            ),
+            self.coverage(as_of)?,
+        ];
+        if let Some(live) = &self.live {
+            list.push(whole(
+                EvidenceSource::LiveContainment,
+                containment_state(live),
+                Some(live.observed_unix),
+            ));
+        }
+        if let Some(row) = &self.receipt {
+            list.push(whole(
+                EvidenceSource::DefenseReceipt,
+                digest(row)?,
+                Some(row.issued_unix),
+            ));
+        }
+        if let Some(
+            TerminalDisposition::Verdict { reference }
+            | TerminalDisposition::Grouped {
+                reference: Some(reference),
+                ..
+            },
+        ) = &self.terminal
+        {
+            let verdict: ContentDigest = reference
+                .verdict_digest
+                .parse()
+                .map_err(|_| denied("Der Triage-Verweis ist ungültig."))?;
+            list.push(whole(EvidenceSource::TriageVerdict, verdict, None));
+        }
+        Ok(list)
+    }
+
+    /// Answers of an operator who did not treat this exact finding as harmful.
+    fn contradicting(&self, frame: &Frame) -> Result<Vec<EvidenceRef>> {
+        let inbox = frame.inbox()?;
+        let record = self.record.to_string();
+        let mut list: Vec<EvidenceRef> = Vec::new();
+        for receipt in inbox.receipt.iter().chain(&inbox.recent_answers) {
+            let request = &receipt.request;
+            if request.ticket.finding_id != self.finding
+                || request.ticket.record_digest != record
+                || !matches!(
+                    request.answer,
+                    TriageAnswer::AllowCurrent | TriageAnswer::TreatAsLow
+                )
+            {
+                continue;
+            }
+            let item = EvidenceRef {
+                source: EvidenceSource::OperatorAnswer,
+                digest: digest(receipt)?,
+                observed_unix: Some(receipt.accepted_unix),
+                incomplete: false,
+            };
+            if !list.iter().any(|held| held.same(&item)) {
+                list.push(item);
+            }
+        }
+        Ok(list)
+    }
+
+    /// Always unconfirmed. A harmless cause stays possible without an answer.
+    fn hypotheses(
+        &self,
+        coverage: &EvidenceRef,
+        contradicting: &[EvidenceRef],
+    ) -> Vec<IncidentHypothesis> {
+        let answers: Vec<_> = contradicting.iter().map(|item| item.digest).collect();
+        let mut list = vec![
+            IncidentHypothesis {
+                kind: HypothesisKind::HarmfulActivity,
+                supporting: vec![self.record],
+                contradicting: answers.clone(),
+            },
+            IncidentHypothesis {
+                kind: HypothesisKind::LegitimateActivity,
+                supporting: answers,
+                contradicting: Vec::new(),
+            },
+        ];
+        if coverage.incomplete || self.live.is_none() {
+            list.push(IncidentHypothesis {
+                kind: HypothesisKind::IncompleteObservation,
+                supporting: vec![coverage.digest],
+                contradicting: Vec::new(),
+            });
+        }
+        list
+    }
+}
+
+fn incident_error(error: IncidentError) -> HostError {
+    match error {
+        IncidentError::Busy => HostError::Busy("Vorfallprotokoll ist belegt.".into()),
+        IncidentError::Conflict | IncidentError::Stale => HostError::Revoked,
+        IncidentError::Full => {
+            denied("Vorfallprotokoll voll. Offene Vorgänge vor weiterer Aufnahme prüfen.")
+        }
+        IncidentError::Storage | IncidentError::Refused => {
+            HostError::Storage("Ungültiges oder nicht sicher lesbares Vorfallprotokoll.".into())
+        }
+        IncidentError::Uncertain => HostError::Storage(
+            "Speicherstatus des Vorfallprotokolls unklar. Vor weiterer Aktion den Status prüfen."
+                .into(),
+        ),
+    }
+}
+
+/// The store belongs to the owner, not to one assistant, so its records
+/// outlive a change of assistant.
+fn incident_owner(locked: &Locked<'_>) -> Result<IncidentOwner> {
+    let assistant = &locked.principal.assistant;
+    IncidentOwner::open(
+        locked.remote,
+        digest(&("harw.dod.incident-owner.v1", &assistant.key.scope))?,
+        assistant.coordinator.node.clone(),
+    )
+    .map_err(incident_error)
+}
+
+/// Adds the verified evidence to its incident. The host calls this for every
+/// view of a finding, independent of what the assistant proposes.
+fn observe_incident<'a>(
+    owner: &'a IncidentOwner,
+    locked: &Locked<'_>,
+    frame: &Frame,
+    evidence: &Evidence,
+    at: i64,
+) -> Result<OwnedIncident<'a>> {
+    let occurrence = FindingOccurrence {
+        finding_id: evidence.finding.clone(),
+        position: evidence.position.clone(),
+        record_digest: evidence.record,
+        // The rule of this finding, not the leading one of the assignment.
+        rule: locked.rule.clone(),
+        severity: evidence.severity,
+        basis: evidence.basis,
+        observed_unix: evidence.observed_unix,
+        boot: None,
+        target: evidence.target,
+        process: evidence.process,
+    };
+    let mut facts = IncidentFacts::read(
+        &frame.source,
+        &frame.snapshot,
+        occurrence,
+        evidence.live.clone(),
+        at,
+    )
+    .map_err(incident_error)?;
+    let as_of = frame.snapshot.as_of_unix;
+    facts.evidence = evidence.supporting(as_of)?;
+    facts.counterevidence = evidence.contradicting(frame)?;
+    facts.hypotheses = evidence.hypotheses(&evidence.coverage(as_of)?, &facts.counterevidence);
+    record_incident(owner, facts).map_err(incident_error)
+}
+
+/// One stored record with its derived phases. Reads only.
+pub(super) fn show_incident(locked: &Locked<'_>, id: &str) -> Result<Value> {
+    let bad = || denied("Vorfall benötigt seine exakte ID.");
+    let digest: ContentDigest = id.parse().map_err(|_| bad())?;
+    if digest.to_string() != id {
+        return Err(bad());
+    }
+    let owner = incident_owner(locked)?;
+    let incident = read_incident(&owner, digest)
+        .map_err(incident_error)?
+        .ok_or(HostError::NotFound)?;
+    Ok(json!({
+        "state":"recorded", "incident":incident.record().view(now()),
+        "defense_authority":false,
+    }))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -404,7 +685,7 @@ fn remember(
         "learn_receipt",
         review,
         json!({
-            "observation":decision, "scope":"one_off_triage_decision",
+            "observation":decision.view(), "scope":"one_off_triage_decision",
             "automatic_answer":false, "general_memory":false,
         }),
     )
@@ -436,7 +717,20 @@ pub(super) fn present(
         "unknown_controls":["filesystem","ipc","devices","inherited_handles","prior_side_effects"],
         "defense_authority":false,
     });
+    // The record is additional. Only a stored recommendation depends on it.
+    let owner = incident_owner(locked).ok();
+    let observed = owner
+        .as_ref()
+        .ok_or_else(|| incident_error(IncidentError::Storage))
+        .and_then(|owner| observe_incident(owner, locked, frame, evidence, now()));
     if matches!(action, Action::Observe(_)) {
+        result["incident"] = observed.map_or_else(
+            |_| json!({"state":"unknown"}),
+            |incident| {
+                let record = incident.record();
+                json!({"id":record.id, "revision":record.revision})
+            },
+        );
         return Ok(result);
     }
     result["orientation"] = json!({
@@ -462,7 +756,42 @@ pub(super) fn present(
             "requires_current_operator_authority":true,
         });
         super::preferences::advice(&mut result, locked, action, frame, evidence)?;
-    } else if matches!(action, Action::Recover(_)) {
+        let mut incident = observed?;
+        frame.revalidate(&a.source)?;
+        a.authorize(&locked.principal, action, now())?;
+        let created_unix = now();
+        let mut supporting = evidence.supporting(frame.snapshot.as_of_unix)?;
+        supporting.truncate(MAX_CANDIDATE_EVIDENCE);
+        let mut contradicting = evidence.contradicting(frame)?;
+        contradicting.truncate(MAX_CANDIDATE_EVIDENCE);
+        let draft = CandidateDraft {
+            assistant: a.principal.assistant.key.instance_id.as_str().to_owned(),
+            record_digest: evidence.record,
+            position: evidence.position.clone(),
+            operation: evidence.operation(proposal),
+            evidence: supporting,
+            counterevidence: contradicting,
+            uncertainty: evidence.uncertainty(),
+            created_unix,
+            deadline_unix: grant
+                .expires_unix
+                .min(created_unix.saturating_add(PROPOSAL_SECS)),
+        };
+        let candidate = SecurityActionCandidate::propose(incident.record(), draft)
+            .ok_or(HostError::Revoked)?;
+        let revision = incident.record().revision;
+        let id = append_candidate(&mut incident, revision, candidate).map_err(incident_error)?;
+        let revision = incident.record().revision;
+        let candidate = hand_over(&mut incident, revision, id, now()).map_err(incident_error)?;
+        result["proposal"]["candidate"] = json!(candidate);
+        result["incident"] = json!(incident.record().view(now()));
+        return Ok(result);
+    }
+    result["incident"] = observed.map_or_else(
+        |_| json!({"state":"unknown"}),
+        |incident| json!(incident.record().view(now())),
+    );
+    if matches!(action, Action::Recover(_)) {
         result["recovery"] = json!({
             "state":"independent_verification_required", "recovered":false,
             "preserve_holds":true, "automatic_resume":false, "automatic_retry":false,
@@ -478,4 +807,137 @@ pub(super) fn present(
         });
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evidence() -> Evidence {
+        let target = ContentDigest::of(b"target");
+        Evidence {
+            position: FeedCursor {
+                instance: "0b4dac99-8300-42da-bb65-c44740a638d4".into(),
+                sequence: 7,
+            },
+            finding: "919e0f2a-e61c-4330-b937-2ff06d707dce".into(),
+            record: ContentDigest::of(b"record"),
+            observed_unix: 50,
+            severity: ImpactSeverity::High,
+            basis: Some(FindingBasis::Observed),
+            target: Some(target),
+            process: None,
+            sensor_bound: true,
+            gap: false,
+            live: Some(LiveContainment {
+                target_digest: target.to_string(),
+                observed_unix: 60,
+                freeze_requested: None,
+                kernel_frozen: None,
+                warden_marker_present: None,
+                warden_hold_checked_unix: None,
+                warden_thaw_at_unix: None,
+                network_observed_unix: None,
+                network_generation: None,
+                network_ingress: None,
+                network_egress: None,
+            }),
+            receipt: None,
+            receipt_fresh: false,
+            coverage_incomplete: false,
+            terminal: None,
+            ticket: None,
+        }
+    }
+
+    #[test]
+    fn a_defense_proposal_needs_a_known_open_control() {
+        let verify = CandidateOperation::Diagnostic {
+            check: DiagnosticCheck::VerifyEvidence,
+        };
+        let enforce = |action| CandidateOperation::EnforcementProposal { action };
+        let (frozen, running) = (Some(true), Some(false));
+        for (kernel, ingress, egress, expected) in [
+            (running, None, None, enforce(DefenseAction::Freeze)),
+            (
+                running,
+                Some(true),
+                Some(true),
+                enforce(DefenseAction::Freeze),
+            ),
+            (
+                frozen,
+                Some(false),
+                Some(true),
+                enforce(DefenseAction::IsolateNetwork),
+            ),
+            (
+                frozen,
+                None,
+                Some(false),
+                enforce(DefenseAction::IsolateNetwork),
+            ),
+            (frozen, Some(true), Some(true), verify.clone()),
+            (frozen, None, None, verify.clone()),
+            (None, Some(false), Some(false), verify.clone()),
+        ] {
+            let mut evidence = evidence();
+            if let Some(live) = &mut evidence.live {
+                live.kernel_frozen = kernel;
+                live.network_ingress = ingress;
+                live.network_egress = egress;
+            }
+            assert!(evidence.proposal() == Proposal::ReviewProtectionWithOperator);
+            assert_eq!(evidence.operation(evidence.proposal()), expected);
+        }
+        let mut lost = evidence();
+        lost.live = None;
+        assert_eq!(
+            lost.operation(Proposal::ReviewProtectionWithOperator),
+            verify
+        );
+    }
+
+    #[test]
+    fn an_unclear_receipt_is_reconciled_under_its_original_time() {
+        let mut evidence = evidence();
+        assert!(evidence.uncertainty().is_empty());
+        evidence.receipt = Some(DefenseAuditRow {
+            record_digest: evidence.record,
+            issued_unix: 55,
+            action: DefenseAction::Freeze,
+            outcome: DefenseOutcome::Unresolved,
+        });
+        assert_eq!(
+            evidence.operation(evidence.proposal()),
+            CandidateOperation::Diagnostic {
+                check: DiagnosticCheck::ReconcileReceipt {
+                    action: DefenseAction::Freeze,
+                    issued_unix: 55,
+                },
+            }
+        );
+        assert_eq!(evidence.uncertainty(), [Uncertainty::ReceiptUnresolved]);
+    }
+
+    #[test]
+    fn every_gap_is_named() {
+        let mut evidence = evidence();
+        evidence.gap = true;
+        evidence.sensor_bound = false;
+        evidence.coverage_incomplete = true;
+        evidence.basis = None;
+        evidence.target = None;
+        assert_eq!(
+            evidence.uncertainty(),
+            [
+                Uncertainty::SourceGap,
+                Uncertainty::SensorUnbound,
+                Uncertainty::CoverageIncomplete,
+                Uncertainty::IndirectBasis,
+                Uncertainty::TargetUnknown,
+            ]
+        );
+        assert!(evidence.proposal() == Proposal::VerifyEvidence);
+    }
 }

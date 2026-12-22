@@ -22,6 +22,11 @@
 //! [`HealthReport::landlock`] is `None` for a sentinel that predates the
 //! object (or writes `null`); an outcome this reader does not know reads as
 //! [`LandlockOutcome::Unknown`].
+//!
+//! A sensor row may carry an additive `detail` object ([`SensorDetail`]):
+//! family, capability, configured state, provenance, last poll, drops and a
+//! short history of health changes. Every value the sentinel does not know
+//! is absent.
 
 use std::io::Read as _;
 use std::num::NonZeroU32;
@@ -47,6 +52,12 @@ const MAX_LABEL_BYTES: usize = 128;
 /// Longest kept degrade reason, in bytes.
 const MAX_REASON_BYTES: usize = 256;
 
+/// Longest kept capability name, in bytes.
+const MAX_CAPABILITY_BYTES: usize = 64;
+
+/// Most health changes kept per sensor (the newest ones).
+pub const MAX_SENSOR_HISTORY: usize = 8;
+
 /// Health of one sentinel sensor, as written by the sentinel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +71,11 @@ pub enum SensorHealthState {
     /// Given up; the sensor is no longer polled.
     #[serde(alias = "Degraded")]
     Degraded,
+    /// The hardware does not exist on this machine. Neither a fault nor a
+    /// degradation; only thermal and GPU rows may claim it (see
+    /// [`HealthReport`] sanitizing).
+    #[serde(alias = "NotPresent")]
+    NotPresent,
     /// A state this reader does not know (newer sentinel).
     #[serde(other)]
     Unknown,
@@ -72,7 +88,9 @@ pub struct SensorHealthEntry {
     pub id: String,
     /// Current health.
     pub health: SensorHealthState,
-    /// Why the sensor degraded, if it did.
+    /// Why the sensor degraded, if it did. For
+    /// [`SensorHealthState::NotPresent`] a short explanation such as
+    /// `virtual_machine`, if the sentinel has evidence for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degrade_reason: Option<String>,
     /// Last successful reading.
@@ -84,6 +102,158 @@ pub struct SensorHealthEntry {
     /// Errors since sentinel start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub errors_total: Option<u64>,
+    /// What the sentinel knows about the sensor behind the row; `None` for
+    /// a sentinel that predates the object or wrote one this reader cannot
+    /// decode (a malformed optional object must not cost the row).
+    #[serde(
+        default,
+        deserialize_with = "detail_or_unknown",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub detail: Option<SensorDetail>,
+}
+
+/// Group a sensor is listed under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SensorFamily {
+    /// Processor load.
+    Cpu,
+    /// Main memory.
+    Memory,
+    /// Temperature zones.
+    Thermal,
+    /// Graphics devices.
+    Gpu,
+    /// Block devices.
+    BlockIo,
+    /// Processes and control groups.
+    ProcessCgroup,
+    /// Interfaces, listeners and egress.
+    Network,
+    /// Files and workspace structure.
+    Integrity,
+    /// Container scopes.
+    Container,
+    /// Dependency advisories.
+    Advisory,
+    /// A separate probe process reporting over IPC.
+    Probe,
+    /// The sentinel's own sandbox.
+    Sandbox,
+    /// A family this reader does not know (newer sentinel).
+    #[serde(other)]
+    Unknown,
+}
+
+/// Where the data a sensor observes comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SensorProvenance {
+    /// Read by the sentinel below `/proc`.
+    Procfs,
+    /// Read by the sentinel below `/sys`.
+    Sysfs,
+    /// Read by the sentinel from the cgroup v2 hierarchy.
+    Cgroupfs,
+    /// Read by the sentinel from ordinary local files.
+    LocalFiles,
+    /// Reported by an admitted probe process over IPC.
+    ProbeIpc,
+    /// A source this reader does not know (newer sentinel).
+    #[serde(other)]
+    Unknown,
+}
+
+/// One change of a sensor's health.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SensorTransition {
+    /// When the sentinel observed the change.
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    /// The state it changed to.
+    pub health: SensorHealthState,
+    /// Why the sensor degraded, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degrade_reason: Option<String>,
+}
+
+/// The additive `detail` object of a sensor row. `None` in any field means
+/// the sentinel does not know the value, never zero or "no".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SensorDetail {
+    /// Group of the sensor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<SensorFamily>,
+    /// Name of the capability its observations are collected with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability: Option<String>,
+    /// Whether the sensor is on the roster frozen before the first poll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured: Option<bool>,
+    /// Source of the observed data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<SensorProvenance>,
+    /// Latest poll, successful or not.
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_poll_at: Option<OffsetDateTime>,
+    /// Observations of this sensor lost since sentinel start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_total: Option<u64>,
+    /// Latest health changes, oldest first, at most [`MAX_SENSOR_HISTORY`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<Vec<SensorTransition>>,
+}
+
+impl SensorDetail {
+    fn sanitized(mut self) -> Self {
+        self.capability = self.capability.filter(|name| {
+            !name.is_empty()
+                && name.len() <= MAX_CAPABILITY_BYTES
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        });
+        if let Some(history) = &mut self.history {
+            history.drain(..history.len().saturating_sub(MAX_SENSOR_HISTORY));
+            for change in history {
+                change.degrade_reason = change
+                    .degrade_reason
+                    .take()
+                    .map(|reason| sanitize(&reason, MAX_REASON_BYTES, ' '));
+            }
+        }
+        self
+    }
+}
+
+/// The state a reader may show for a sensor of `family`.
+///
+/// Missing hardware is neutral, so only a hardware family may claim it. From
+/// any other row, or without a known family, the claim proves nothing.
+const fn admitted_state(
+    state: SensorHealthState,
+    family: Option<SensorFamily>,
+) -> SensorHealthState {
+    match (state, family) {
+        (SensorHealthState::NotPresent, Some(SensorFamily::Thermal | SensorFamily::Gpu)) => state,
+        (SensorHealthState::NotPresent, _) => SensorHealthState::Unknown,
+        _ => state,
+    }
+}
+
+/// Reads `sensors[].detail`, mapping `null` and an undecodable object to
+/// `None` (a missing field is handled by `#[serde(default)]`).
+fn detail_or_unknown<'de, D>(deserializer: D) -> Result<Option<SensorDetail>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
 /// Probe IPC counters of the sentinel.
@@ -321,6 +491,16 @@ impl HealthReport {
                 .degrade_reason
                 .take()
                 .map(|reason| sanitize(&reason, MAX_REASON_BYTES, ' '));
+            sensor.detail = sensor.detail.take().map(SensorDetail::sanitized);
+            let family = sensor.detail.as_ref().and_then(|detail| detail.family);
+            sensor.health = admitted_state(sensor.health, family);
+            let history = sensor
+                .detail
+                .as_mut()
+                .and_then(|detail| detail.history.as_mut());
+            for change in history.into_iter().flatten() {
+                change.health = admitted_state(change.health, family);
+            }
         }
         self
     }
@@ -505,6 +685,134 @@ mod tests {
 
         let json = serde_json::to_string(&report)?;
         let again: HealthReport = serde_json::from_str(&json)?;
+        assert_eq!(again, report);
+        Ok(())
+    }
+
+    #[test]
+    fn sensor_detail_is_bounded_and_unknown_stays_distinct_from_zero() -> TestResult {
+        let history: Vec<_> = (0..MAX_SENSOR_HISTORY + 2)
+            .map(|second| {
+                serde_json::json!({
+                    "at": format!("2026-10-28T09:59:{second:02}Z"),
+                    "health": "degraded", "degrade_reason": "gave\nup",
+                })
+            })
+            .collect();
+        let report: HealthReport = serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "written_at": "2026-10-28T10:00:00Z",
+            "sensors": [
+                {"id": "cpu-0", "health": "bound", "detail": {
+                    "family": "cpu", "capability": "read-proc-stat", "configured": true,
+                    "provenance": "procfs", "last_poll_at": "2026-10-28T09:59:59Z",
+                    "dropped_total": 0, "history": history, "later": 1,
+                }},
+                {"id": "next", "health": "bound", "detail": {
+                    "family": "quantum", "provenance": "satellite", "capability": "a b",
+                    "last_poll_at": null,
+                }},
+                {"id": "broken", "health": "bound", "detail": {"dropped_total": -1}},
+                {"id": "legacy", "health": "bound"},
+            ],
+        }))?;
+        let report = report.sanitized();
+        let [cpu, next, broken, legacy] = report.sensors.as_slice() else {
+            return Err("four rows expected".into());
+        };
+        let cpu = cpu.detail.as_ref().ok_or("detail expected")?;
+        assert_eq!(cpu.family, Some(SensorFamily::Cpu));
+        assert_eq!(cpu.capability.as_deref(), Some("read-proc-stat"));
+        assert_eq!(cpu.configured, Some(true));
+        assert_eq!(cpu.provenance, Some(SensorProvenance::Procfs));
+        assert_eq!(
+            cpu.last_poll_at,
+            Some(OffsetDateTime::parse("2026-10-28T09:59:59Z", &Rfc3339)?)
+        );
+        assert_eq!(cpu.dropped_total, Some(0));
+        let kept = cpu.history.as_ref().ok_or("history expected")?;
+        assert_eq!(kept.len(), MAX_SENSOR_HISTORY);
+        assert_eq!(
+            kept.first().map(|change| change.at),
+            Some(OffsetDateTime::parse("2026-10-28T09:59:02Z", &Rfc3339)?)
+        );
+        assert!(
+            kept.iter()
+                .all(|change| change.degrade_reason.as_deref() == Some("gave up"))
+        );
+        let next = next.detail.as_ref().ok_or("detail expected")?;
+        assert_eq!(next.family, Some(SensorFamily::Unknown));
+        assert_eq!(next.provenance, Some(SensorProvenance::Unknown));
+        assert_eq!(next.capability, None);
+        assert_eq!(next.configured, None);
+        assert_eq!(next.last_poll_at, None);
+        assert_eq!(next.dropped_total, None);
+        assert_eq!(next.history, None);
+        assert_eq!(broken.detail, None);
+        assert_eq!(legacy.detail, None);
+
+        let again: HealthReport = serde_json::from_str(&serde_json::to_string(&report)?)?;
+        assert_eq!(again, report);
+        Ok(())
+    }
+
+    /// Missing hardware is neutral for the two hardware families only. A
+    /// security sensor, or a row without a family, cannot hide behind it.
+    #[test]
+    fn only_hardware_rows_may_report_missing_hardware() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("health.json");
+        let row = |id: &str, family: Option<&str>| {
+            serde_json::json!({
+                "id": id, "health": "not_present", "readings_total": 0, "errors_total": 0,
+                "detail": {"family": family, "history": [
+                    {"at": "2026-10-28T09:59:00Z", "health": "not_present"},
+                ]},
+            })
+        };
+        let mut thermal = row("thermal-0", Some("thermal"));
+        thermal["degrade_reason"] = "virtual_machine".into();
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1, "written_at": "2026-10-28T10:00:00Z",
+                "sensors": [
+                    thermal,
+                    row("gpu-0", Some("gpu")),
+                    row("listener-0", Some("network")),
+                    row("audit-auth-ipc", Some("probe")),
+                    row("other", None),
+                    {"id": "no-detail", "health": "not_present"},
+                    {"id": "newer", "health": "hibernating"},
+                ],
+            }))?,
+        )?;
+        let report = read_health(&path)?.ok_or("report expected")?;
+        assert_eq!(report.degraded_sensors(), 0);
+        assert_eq!(
+            report.sensors[0].degrade_reason.as_deref(),
+            Some("virtual_machine")
+        );
+        assert_eq!(report.sensors[1].degrade_reason, None);
+        for (index, sensor) in report.sensors.iter().enumerate() {
+            let expected = if index < 2 {
+                SensorHealthState::NotPresent
+            } else {
+                SensorHealthState::Unknown
+            };
+            assert_eq!(sensor.health, expected, "{}", sensor.id);
+            for change in sensor
+                .detail
+                .iter()
+                .flat_map(|detail| detail.history.iter().flatten())
+            {
+                assert_eq!(change.health, expected, "{}", sensor.id);
+            }
+        }
+        assert_eq!(
+            serde_json::to_value(SensorHealthState::NotPresent)?,
+            "not_present"
+        );
+        let again: HealthReport = serde_json::from_str(&serde_json::to_string(&report)?)?;
         assert_eq!(again, report);
         Ok(())
     }

@@ -49,6 +49,18 @@ impl WriterGate {
         self.focus = None;
     }
 
+    /// Moves to the writer generation of a renewed connection. The old lease
+    /// ends. The sequence continues, so no lease number is ever used twice.
+    pub(super) fn renew(&mut self, epoch: u64, replay_through: u64) -> bool {
+        if !self.writer.is_some_and(|current| epoch > current) {
+            return false;
+        }
+        self.blur();
+        self.writer = Some(epoch);
+        self.replay_through = replay_through;
+        true
+    }
+
     pub(super) fn retire(&mut self) {
         self.blur();
         self.writer = None;

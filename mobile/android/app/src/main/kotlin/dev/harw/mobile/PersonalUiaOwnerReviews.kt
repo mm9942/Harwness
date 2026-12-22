@@ -48,9 +48,11 @@ internal fun Command.writesOwnerState(): Boolean = when (this) {
     is Command.PreviewReminder, is Command.ReminderNotes, is Command.PreviewSchedulePause,
     is Command.PreviewScheduleCancel, is Command.PreviewSnooze,
     Command.Learning, Command.Memory, Command.Planning, Command.Next,
+    Command.SharedMemory, is Command.OpenShared, is Command.PreviewSharedGrant,
     is Command.Search, is Command.Get, is Command.PreviewGoal, is Command.PreviewTask -> false
     Command.SaveSuggestion, Command.ConfirmSchedule, Command.ConfirmOutreach, Command.ConfirmPlan, is Command.Decide, is Command.Create, is Command.Update,
-    is Command.Forget, is Command.Revoke, is Command.Select -> true
+    is Command.Forget, is Command.Revoke, is Command.Select,
+    is Command.CreateShared, Command.ConfirmSharedGrant, is Command.WithdrawShared -> true
 }
 
 internal class OwnerActions(
@@ -356,6 +358,9 @@ private fun OwnerResults(result: Outcome?, actions: OwnerActions) {
         is Outcome.Sources -> MemorySources(result, actions)
         is Outcome.Records -> MemoryRecords(result, actions)
         is Outcome.Record -> MemoryRecord(result, actions)
+        is Outcome.SharedMemory -> SharedMemoryView(result, actions)
+        is Outcome.SharedSpace -> SharedMemorySpace(result, actions)
+        is Outcome.SharedPreview -> SharedMemoryPreview(result, actions)
         is Outcome.Applied -> {
             Text(stringResource(R.string.owner_applied, result.revision.toString()))
             if (result.replay) Text(stringResource(R.string.uia_notes_replay))

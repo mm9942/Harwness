@@ -67,7 +67,19 @@
 //! Richtung: `manager` ⊃ `released` (Rückgabe bzw. Verwerfen einer laufenden
 //! Session). Die Auftrags- und Fortschritts-Registries (`child_tasks`,
 //! `progress_sinks`) sind Blatt-Sperren: unter ihnen wird nie eine weitere
-//! Sperre genommen und nie ein Beobachter aufgerufen.
+//! Sperre genommen und nie ein Beobachter aufgerufen. Dasselbe gilt für die
+//! Budget-Tabellen `live_runs` und `root_orders`; sie werden höchstens unter
+//! `active` genommen, nie umgekehrt und nie beide zugleich.
+//!
+//! # Budget-Anrechnung
+//! Ein Elternteil und seine parallelen Kinder kommen zusammen nie über das
+//! Budget des Elternteils: vom Limit gehen der angerechnete Verbrauch, der
+//! laufende eigene Verbrauch und eine Reservierung je nicht beendetem Kind ab
+//! (Tokens und Werkzeugaufrufe, nicht die Wanduhrzeit). Eine Wurzel ohne
+//! Record bekommt ihr Token-Limit je Auftrag über
+//! [`ManagedAgentSpawner::begin_root_order`]; ohne Limit setzt sie keinen
+//! Deckel. [`ManagedAgentSpawner::split_remaining_budget`] teilt den Rest auf
+//! eine Welle auf.
 //!
 //! # Auftrag, Ergebnis und Live-Fortschritt
 //! - Die Admission hinterlegt `SpawnInput::instructions` (sonst einen nicht
@@ -100,7 +112,7 @@ use crate::cancel::{CancelReason, CancelToken};
 use crate::session::{AgentSession, LiveEmitter, SpawnContext};
 use crate::session_manager::SessionManager;
 use crate::state_store::StateStore;
-use crate::turn_loop::{TurnInput, TurnOutcome, run_turn, run_turn_durable};
+use crate::turn_loop::{TurnControl, TurnInput, TurnOutcome, run_turn, run_turn_durable};
 use harw_agent_dsl::executable::{
     BudgetSpec, ContextProgram, ExecutableAgentIr, ReferencedSnapshotId, SectionDetail,
 };
@@ -123,10 +135,15 @@ use jiff::{SignedDuration, Timestamp};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+// Freigabe und Eignung eines Ziels, weitergebbare Rechte und der
+// Auswahl-Datensatz (`child_controller/delegation_rights.rs`).
+mod delegation_rights;
 
 /// Meldungstext für ein Geschwisterkind, das von [`JoinSemantics::AnyTerminal`]
 /// abgebrochen wurde, weil ein anderes Kind zuerst fertig war.
@@ -575,7 +592,8 @@ struct ChildTaskState {
     /// `AgentOrchestrationEvent::detail` (`Completed`/`Failed`).
     outcome_detail: Option<String>,
     /// Warnung aus der Admission (z. B. unbekanntes Modell mit
-    /// Rückfallfenster, gekürzter Auftrag) für
+    /// Rückfallfenster, gekürzter Auftrag, nicht weitergegebene Werkzeuge)
+    /// und die Auswahl des Agenten, für
     /// `AgentOrchestrationEvent::detail` bei `Admitted`/`Running` (Teil C).
     admission_warning: Option<String>,
     /// Höchstlänge (Bytes) des Auftrags-Texts für jeden Lauf dieses Kindes;
@@ -773,7 +791,8 @@ pub struct AgentBudget {
 ///
 /// # Beschreibung
 /// W2-17. Der Variantenname ist der maschinenlesbare Teil der Fehlermeldung
-/// `budget_exceeded: <dimension> (limit=<n>, used=<m>)`, die der Controller
+/// `budget_exceeded: <dimension> (limit=<n>, used=<m>)` (eine abgelehnte
+/// Admission nennt zusätzlich `reserved=<r>`), die der Controller
 /// mangels eigener Fehlervariante über [`AgentSpawnError`] transportiert. Ein
 /// Aufrufer, der auf die Dimension reagieren will, vergleicht gegen
 /// [`Self::as_str`] statt den Fließtext zu parsen.
@@ -879,9 +898,16 @@ pub struct ChildRecord {
     /// Bei der Admission aus `SpawnInput::context` gelesene
     /// Aufgabenkomplexität (Addendum D,
     /// [`TaskComplexity::from_spawn_context`]). `None`, wenn der Aufrufer
-    /// keine Einstufung mitgegeben hat. Wird beim Kind-Start an
-    /// [`ChildRegistryFactory::model_for_task`] weitergereicht.
+    /// keine Einstufung mitgegeben hat. Wird beim Kind-Start mit
+    /// [`Self::parent_role`] an [`ChildRegistryFactory::model_for_request`]
+    /// weitergereicht.
     pub task_complexity: Option<TaskComplexity>,
+    /// Die organisatorische Rolle des Elternteils bei der Admission. Von ihr
+    /// hängen Modell und Effort eines Orchestrators ab
+    /// ([`ChildModelRequest::directly_below_user_interface`]). `None`, wenn
+    /// unbekannt. Nicht im durablen Lease: eine Wiederherstellung liest sie
+    /// neu aus dem aktuellen Elternteil.
+    pub parent_role: Option<harw_agent_dsl::roles::AgentRoleId>,
     /// Live-Zähler (Tokens, Tool-Aufrufe) für Beobachter.
     pub live: ChildLiveStats,
     /// Das Modell, das dieses Kind anspricht: das bei der Admission gepinnte
@@ -897,8 +923,8 @@ pub struct ChildRecord {
     ///
     /// Das Kind selbst trägt am Ende jedes
     /// [`ManagedAgentSpawner::run_child_with_budget`] den Verbrauch des Laufs
-    /// ein; Nachkommen werden beim Abschluss ihres Laufs bzw. bei ihrer
-    /// Freigabe (`close_child`) jeweils eine Ebene nach oben verrechnet.
+    /// ein; Nachkommen werden beim Abschluss ihres Laufs bzw. bei jeder
+    /// Freigabe jeweils eine Ebene nach oben verrechnet.
     /// Grundlage für [`ManagedAgentSpawner::remaining_budget`].
     pub consumed: ChildUsage,
     /// Der Teil von [`Self::consumed`], der dem direkten Elternteil bereits
@@ -1090,6 +1116,320 @@ fn tighten_agent_budget(left: AgentBudget, right: AgentBudget) -> AgentBudget {
     }
 }
 
+/// Kleinster Token-Anteil, mit dem ein neues Kind starten darf. Eine Rolle,
+/// die selbst weniger deklariert, startet mit ihrem eigenen Limit.
+pub const MIN_CHILD_START_TOKENS: u64 = 4_000;
+
+/// Zeit, die eine Welle vor der Frist des Wurzel-Turns übrig lässt.
+const ROOT_DEADLINE_RESERVE_MS: u64 = 60_000;
+
+/// Ab dieser Restzeit gilt [`ROOT_DEADLINE_RESERVE_MS`]; darunter bekommt die
+/// Welle die Hälfte.
+const ROOT_DEADLINE_SHORT_MS: u64 = 120_000;
+
+/// Nachfrist, nach der eine fremde abgelaufene Lease als verwaist gilt. Eine
+/// lebende Wurzel sammelt ihre eigenen alle 30 s ein; einen Tag nach Ablauf
+/// gehört eine Lease zu einer Wurzel, die niemand mehr öffnet.
+const ORPHANED_LEASE_GRACE_SECS: i64 = 24 * 60 * 60;
+
+/// Gemeinsame Grenzen aller Unteragenten eines Auftrags an die Wurzel
+/// ([`ManagedAgentSpawner::begin_root_order`]).
+///
+/// # Beschreibung
+/// Der eigene Verbrauch der Wurzel zählt nie dazu. `None` heißt „keine
+/// Grenze", nicht 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RootOrderLimits {
+    /// Neue Tokens, die alle Unteragenten zusammen verbrauchen dürfen.
+    pub max_tokens: Option<u64>,
+    /// Ende des Wurzel-Turns. Begrenzt nur Wellen, auf die der Turn wartet
+    /// ([`ManagedAgentSpawner::split_remaining_budget`]), nie eine einzelne
+    /// Admission oder einen Hintergrund-Lauf.
+    pub deadline: Option<Instant>,
+}
+
+/// Der laufende Auftrag einer Wurzel samt angerechnetem Verbrauch.
+struct RootOrder {
+    limits: RootOrderLimits,
+    used_tokens: u64,
+}
+
+/// Live-Verbrauch eines laufenden [`ManagedAgentSpawner::run_child_with_budget`].
+///
+/// Die Session eines laufenden Kindes liegt nicht im Manager; sein Verbrauch
+/// kommt deshalb aus dem geteilten Zähler des `TurnControl`.
+#[derive(Clone)]
+struct LiveRun {
+    control: TurnControl,
+    /// Tokens der Kinder dieses Kindes (gegen sein eigenes Limit). Dient
+    /// zugleich als Identität des Laufs.
+    delegated: Arc<AtomicU64>,
+    /// Stand des geteilten Zählers beim Start dieses Laufs.
+    control_tokens: u64,
+    control_tool_calls: u32,
+    /// Der für diesen Lauf durchgesetzte Deckel.
+    budget: AgentBudget,
+    /// Vom [`crate::child_backend::ChildBackend`] gemeldeter Verbrauch dieses
+    /// Laufs; leer heißt „nichts gemessen", nicht 0.
+    backend_usage: Arc<OnceLock<ChildUsage>>,
+}
+
+impl LiveRun {
+    /// Eigener Verbrauch dieses Laufs, ohne Kinder und ohne Wanduhrzeit.
+    fn own_usage(&self) -> ChildUsage {
+        if let Some(usage) = self.backend_usage.get() {
+            return ChildUsage {
+                wall_time_ms: 0,
+                ..*usage
+            };
+        }
+        ChildUsage {
+            tokens: self
+                .control
+                .usage()
+                .fresh_tokens()
+                .saturating_sub(self.control_tokens),
+            tool_calls: self
+                .control
+                .tool_calls()
+                .saturating_sub(self.control_tool_calls),
+            wall_time_ms: 0,
+        }
+    }
+}
+
+/// Hält den [`LiveRun`]-Eintrag eines Laufs und rechnet ihn genau einmal ab.
+///
+/// Wird das Lauf-Future verworfen (etwa ein Verlierer einer `any`-Welle),
+/// rechnet `Drop` den bis dahin gemessenen Verbrauch ab. Ohne Eintrag (kein
+/// Admission-Record) tut der Guard nichts.
+struct LiveRunGuard<'a> {
+    spawner: &'a ManagedAgentSpawner,
+    child: &'a SessionId,
+    run: Option<LiveRun>,
+    started: Instant,
+}
+
+impl LiveRunGuard<'_> {
+    fn own_usage(&self) -> ChildUsage {
+        self.run
+            .as_ref()
+            .map_or_else(ChildUsage::default, LiveRun::own_usage)
+    }
+
+    /// Rechnet `usage` ab und gibt die Reservierung im selben Schritt frei.
+    fn settle(mut self, usage: ChildUsage) {
+        if let Some(run) = self.run.take() {
+            self.spawner
+                .settle_live_run(self.child, &run.delegated, usage);
+        }
+    }
+}
+
+impl Drop for LiveRunGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(run) = self.run.take() {
+            let usage = ChildUsage {
+                wall_time_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                ..run.own_usage()
+            };
+            self.spawner
+                .settle_live_run(self.child, &run.delegated, usage);
+        }
+    }
+}
+
+/// Dem Elternteil noch nicht angerechneter Verbrauch eines Kindes samt
+/// Nachkommen (`spent`) und was der Elternteil dafür zurückhält (`held`).
+/// Die Wanduhrzeit ist in beiden 0.
+#[derive(Debug, Clone, Copy, Default)]
+struct OpenUsage {
+    spent: ChildUsage,
+    held: ChildUsage,
+}
+
+/// Berechnet [`OpenUsage`] für `record`. `depth` begrenzt die Rekursion, falls
+/// die Elternkette wider Erwarten einen Zyklus enthält.
+fn open_usage(
+    active: &BTreeMap<String, ChildRecord>,
+    runs: &BTreeMap<String, LiveRun>,
+    record: &ChildRecord,
+    depth: usize,
+) -> OpenUsage {
+    let run = runs.get(record.child.as_str());
+    let mut own = record.consumed.saturating_sub(record.charged_to_parent);
+    if let Some(run) = run {
+        own = own.saturating_add(run.own_usage());
+    }
+    own.wall_time_ms = 0;
+    let mut open = OpenUsage {
+        spent: own,
+        held: own,
+    };
+    if depth > 0 {
+        for child in active.values().filter(|child| child.parent == record.child) {
+            let below = open_usage(active, runs, child, depth - 1);
+            open.spent = open.spent.saturating_add(below.spent);
+            open.held = open.held.saturating_add(below.held);
+        }
+    }
+    let reserves = run.is_some()
+        || matches!(
+            record.status,
+            ChildStatus::Admitted | ChildStatus::Running | ChildStatus::Paused
+        );
+    if reserves {
+        let limit = run.map_or(record.budget, |run| {
+            tighten_agent_budget(record.budget, run.budget)
+        });
+        if let Some(max) = limit.max_tokens {
+            let reserved = max.saturating_sub(record.charged_to_parent.tokens);
+            open.held.tokens = open.held.tokens.max(reserved);
+        }
+        if let Some(max) = limit.max_tool_calls {
+            let reserved = max.saturating_sub(record.charged_to_parent.tool_calls);
+            open.held.tool_calls = open.held.tool_calls.max(reserved);
+        }
+    }
+    open
+}
+
+/// Spielraum eines Elternteils für neue Kinder.
+#[derive(Debug, Clone, Copy)]
+struct BudgetHeadroom {
+    limit: AgentBudget,
+    used: ChildUsage,
+    /// Reservierungen der nicht beendeten Kinder, nie für die Wanduhrzeit.
+    reserved: ChildUsage,
+}
+
+impl BudgetHeadroom {
+    fn remaining(&self) -> AgentBudget {
+        budget_minus_usage(self.limit, self.used.saturating_add(self.reserved))
+    }
+
+    /// `(limit, used, reserved)` einer Dimension; `None` ohne Limit.
+    fn numbers(&self, dimension: BudgetDimension) -> Option<(u64, u64, u64)> {
+        match dimension {
+            BudgetDimension::Tokens => self
+                .limit
+                .max_tokens
+                .map(|limit| (limit, self.used.tokens, self.reserved.tokens)),
+            BudgetDimension::ToolCalls => self.limit.max_tool_calls.map(|limit| {
+                (
+                    u64::from(limit),
+                    u64::from(self.used.tool_calls),
+                    u64::from(self.reserved.tool_calls),
+                )
+            }),
+            BudgetDimension::WallTime => self
+                .limit
+                .max_wall_time_ms
+                .map(|limit| (limit, self.used.wall_time_ms, self.reserved.wall_time_ms)),
+        }
+    }
+}
+
+/// Teilt `left` nach den deklarierten Limits auf: volle Limits, wenn alles
+/// passt, sonst anteilig und nie über dem eigenen Limit.
+fn split_dimension(left: u64, declared: &[Option<u64>]) -> Vec<u64> {
+    let open_ended = left / 2;
+    let wanted: Vec<u64> = declared
+        .iter()
+        .map(|own| own.unwrap_or(open_ended))
+        .collect();
+    // Ein Reserve-Anteil: die Admission gibt einem Kind ohne eigenes Limit
+    // höchstens die Hälfte des Rests. Ohne ihn läge sie bei späteren Zielen
+    // unter dem hier berechneten Anteil.
+    let spare = if declared.iter().any(Option::is_none) {
+        open_ended
+    } else {
+        0
+    };
+    let total = wanted.iter().map(|own| u128::from(*own)).sum::<u128>() + u128::from(spare);
+    if total <= u128::from(left) {
+        return wanted;
+    }
+    wanted
+        .into_iter()
+        .map(|own| u64::try_from(u128::from(own) * u128::from(left) / total).unwrap_or(u64::MAX))
+        .collect()
+}
+
+/// Teilt den Rest eines Elternteils auf `declared` auf (ein Eintrag je Kind).
+/// Ohne Limit in einer Dimension bleibt es dort beim eigenen Deckel;
+/// `wall_cap_ms` ist die Frist eines wartenden Wurzel-Turns.
+fn split_budget(
+    remaining: Option<AgentBudget>,
+    wall_cap_ms: Option<u64>,
+    declared: &[AgentBudget],
+) -> Vec<AgentBudget> {
+    let mut shares = declared.to_vec();
+    if let Some(remaining) = remaining {
+        for share in &mut shares {
+            *share = tighten_agent_budget(*share, remaining);
+        }
+        if let Some(left) = remaining.max_tokens {
+            let own: Vec<Option<u64>> = declared.iter().map(|own| own.max_tokens).collect();
+            for (share, tokens) in shares.iter_mut().zip(split_dimension(left, &own)) {
+                share.max_tokens = Some(tokens);
+            }
+        }
+        if let Some(left) = remaining.max_tool_calls {
+            let own: Vec<Option<u64>> = declared
+                .iter()
+                .map(|own| own.max_tool_calls.map(u64::from))
+                .collect();
+            for (share, calls) in shares
+                .iter_mut()
+                .zip(split_dimension(u64::from(left), &own))
+            {
+                share.max_tool_calls = Some(u32::try_from(calls).unwrap_or(u32::MAX));
+            }
+        }
+    }
+    if let Some(cap) = wall_cap_ms {
+        for share in &mut shares {
+            share.max_wall_time_ms = Some(share.max_wall_time_ms.map_or(cap, |own| own.min(cap)));
+        }
+    }
+    shares
+}
+
+/// Zeitdeckel eines Kindes, auf das ein Turn mit Frist wartet: bleibt eine
+/// Minute für den Abschluss des Turns, sonst die Hälfte der Restzeit.
+fn wall_cap_before_deadline_ms(left: Duration) -> u64 {
+    let left = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+    if left >= ROOT_DEADLINE_SHORT_MS {
+        left - ROOT_DEADLINE_RESERVE_MS
+    } else {
+        left / 2
+    }
+}
+
+/// Der kleinste Token-Anteil, mit dem ein Kind mit eigenem Limit `own`
+/// starten darf.
+fn min_start_tokens(own: Option<u64>) -> u64 {
+    own.map_or(MIN_CHILD_START_TOKENS, |own| {
+        own.min(MIN_CHILD_START_TOKENS)
+    })
+}
+
+/// Die Dimension, in der `share` für ein Kind mit Deckel `own` nicht zum
+/// Start reicht; `None`, wenn er reicht.
+fn share_shortage(own: &AgentBudget, share: &AgentBudget) -> Option<BudgetDimension> {
+    if share
+        .max_tokens
+        .is_some_and(|tokens| tokens < min_start_tokens(own.max_tokens))
+    {
+        return Some(BudgetDimension::Tokens);
+    }
+    if share.max_tool_calls == Some(0) && own.max_tool_calls != Some(0) {
+        return Some(BudgetDimension::ToolCalls);
+    }
+    (share.max_wall_time_ms == Some(0)).then_some(BudgetDimension::WallTime)
+}
+
 /// Wave 3C: maps this crate's own [`AgentBudget`] (dimension-wise remaining
 /// budget, [`ManagedAgentSpawner::remaining_budget`]) onto the DSL's
 /// [`harw_agent_dsl::ir_v2::Budget`] — the shape
@@ -1257,6 +1597,16 @@ impl ChildRecord {
             (None, Some(model)) => Some(model.to_owned()),
             (Some(provider), None) => Some(provider.to_owned()),
             (None, None) => None,
+        }
+    }
+
+    /// Die Modellanfrage dieses Kindes. Admission, Lauf und beide Übergaben
+    /// fragen damit dasselbe Modell an.
+    fn model_request(&self) -> ChildModelRequest<'_> {
+        ChildModelRequest {
+            role: &self.role,
+            complexity: self.task_complexity,
+            parent_role: self.parent_role,
         }
     }
 
@@ -1772,9 +2122,9 @@ struct ParentToken {
 /// Rein additiv: `SpawnInput` selbst trägt kein eigenes Feld dafür (siehe
 /// `harw-extension-api/src/capabilities.rs`). Der Spawner liest den Wert aus
 /// `SpawnInput::context["complexity"]` (`"simple"` oder `"complex"`) und
-/// reicht ihn an [`ChildRegistryFactory::model_for_task`] weiter, damit die
-/// Modellstelle eines Workers von der Arbeit statt allein von der Rolle
-/// abhängen kann.
+/// reicht ihn in [`ChildModelRequest`] an
+/// [`ChildRegistryFactory::model_for_request`] weiter, damit die Modellstelle
+/// eines Workers von der Arbeit statt allein von der Rolle abhängen kann.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskComplexity {
     /// Einfache Aufgabe — leichtes Modell.
@@ -1806,6 +2156,33 @@ impl TaskComplexity {
     }
 }
 
+/// Wofür eine [`ChildRegistryFactory`] Modell, Provider und Effort wählt:
+/// Rolle, Aufgabenkomplexität und die Stelle des Kindes im Baum.
+///
+/// # Beschreibung
+/// Der Controller bildet die Anfrage aus geprüften Admission-Daten, nie aus
+/// Modell-Argumenten. Für dasselbe Kind ist sie bei Admission, Lauf und
+/// Übergabe gleich.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildModelRequest<'a> {
+    /// Der exakte registrierte Rollenname.
+    pub role: &'a str,
+    /// Einstufung des Auftrags; `None`, wenn nicht angegeben.
+    pub complexity: Option<TaskComplexity>,
+    /// Die organisatorische Rolle des Elternteils; `None`, wenn unbekannt.
+    pub parent_role: Option<harw_agent_dsl::roles::AgentRoleId>,
+}
+
+impl ChildModelRequest<'_> {
+    /// Ob das Kind direkt unter der UIA steht. Ein Orchestrator an dieser
+    /// Stelle bekommt Modell und Effort eines Root-Orchestrators, tiefer die
+    /// eines Kind-Orchestrators.
+    #[must_use]
+    pub fn directly_below_user_interface(&self) -> bool {
+        self.parent_role == Some(harw_agent_dsl::roles::AgentRoleId::UserInterface)
+    }
+}
+
 /// Rollenbasierte Reasoning-Effort-Gewichte (Addendum F+G).
 ///
 /// # Beschreibung
@@ -1814,8 +2191,9 @@ impl TaskComplexity {
 /// organisatorischen Rolle des Kindes: UIA und ein Root-Orchestrator ohne
 /// eigene Sub-Orchestrator-Freigaben bekommen `High`, ein Root-Orchestrator
 /// MIT Sub-Orchestrator-Freigaben, ein Sub-Orchestrator und ein komplexer
-/// Worker `Medium`, ein einfacher Worker `Low`. [`Self::for_child`] ist die
-/// einzige Konsumstelle; [`ManagedAgentSpawner::admit`] klammert das
+/// Worker `Medium`, ein einfacher Worker `Low`. Ein Sub-Orchestrator direkt
+/// unter der UIA zählt dabei wie ein Root-Orchestrator
+/// ([`Self::for_child_below`]). [`ManagedAgentSpawner::admit`] klammert das
 /// Ergebnis zusätzlich gegen das geerbte Eltern-Level (`min`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoleEffortWeights {
@@ -1884,6 +2262,37 @@ impl RoleEffortWeights {
             harw_agent_dsl::roles::AgentRoleId::AgentSteward => self.worker_complex,
         }
     }
+
+    /// Wie [`Self::for_child`], zusätzlich nach der Stelle im Baum: ein
+    /// `ChildOrchestrator` direkt unter der UIA führt den ganzen Auftrag und
+    /// bekommt die Gewichte eines `RootOrchestrator`.
+    ///
+    /// # Arguments
+    /// - `role`: organisatorische Rolle des Kindes.
+    /// - `parent_role`: organisatorische Rolle des Elternteils; `None` zählt
+    ///   nicht als UIA.
+    /// - `has_child_orchestrator_grants`: wie bei [`Self::for_child`].
+    /// - `complexity`: wie bei [`Self::for_child`].
+    ///
+    /// # Returns
+    /// Wie [`Self::for_child`].
+    #[must_use]
+    pub fn for_child_below(
+        &self,
+        role: harw_agent_dsl::roles::AgentRoleId,
+        parent_role: Option<harw_agent_dsl::roles::AgentRoleId>,
+        has_child_orchestrator_grants: bool,
+        complexity: Option<TaskComplexity>,
+    ) -> ReasoningEffort {
+        use harw_agent_dsl::roles::AgentRoleId;
+        let role = match (role, parent_role) {
+            (AgentRoleId::ChildOrchestrator, Some(AgentRoleId::UserInterface)) => {
+                AgentRoleId::RootOrchestrator
+            }
+            _ => role,
+        };
+        self.for_child(role, has_child_orchestrator_grants, complexity)
+    }
 }
 
 /// Gemeinsame Delegations-Prüfung für [`ManagedAgentSpawner::admit`] und
@@ -1943,9 +2352,11 @@ pub(crate) fn can_delegate_to(
 /// # Felder
 /// - `role`: die organisatorische Rolle des Elternteils, `None` nur wenn sie
 ///   sich nicht auflösen ließ.
-/// - `tools`: Schnittmenge aus den von der Eltern-Registry tatsächlich
-///   bereitgestellten Werkzeugnamen und der Eltern-Aktivierung — leer, wenn
-///   keine Registry erreichbar war (fail-closed).
+/// - `tools`: was der Elternteil weitergeben darf: die von seiner Registry
+///   tatsächlich bereitgestellten Werkzeugnamen und die, die er laut
+///   `[delegation] pass_on_tools` nur weitergibt, geschnitten mit seiner
+///   weitergebbaren Menge — leer, wenn keine Registry erreichbar war
+///   (fail-closed).
 /// - `permissions`: die Sandbox-Rechte des Elternteils.
 /// - `max_depth`: verbleibende Tiefe, die der Elternteil selbst noch an
 ///   Nachkommen vergeben darf.
@@ -1953,6 +2364,10 @@ pub(crate) fn can_delegate_to(
 ///   wenn keines eingetragen ist.
 /// - `reasoning_effort`: das Effort-Label des Elternteils in Kleinschreibung
 ///   (`"low"`, `"medium"`, …), `None` wenn der Elternteil keines gesetzt hat.
+/// - `child_orchestrators`: die exakten Kind-Orchestratoren, die der
+///   Elternteil starten darf. `*` steht zusätzlich darin, wenn eine UIA oder
+///   ein Root-Orchestrator die Freigabe für alle hält; die Namen sind dann
+///   schon aufgelöst.
 #[derive(Debug, Clone)]
 pub struct ParentGrant {
     pub role: Option<harw_agent_dsl::roles::AgentRoleId>,
@@ -1961,6 +2376,7 @@ pub struct ParentGrant {
     pub max_depth: u32,
     pub budget_tokens: u64,
     pub reasoning_effort: Option<String>,
+    pub child_orchestrators: BTreeSet<String>,
 }
 
 /// Beobachter, die eine [`ChildRegistryFactory`] an die Sitzung eines
@@ -2341,6 +2757,51 @@ pub trait ChildRegistryFactory: Send + Sync {
         self.reasoning_effort_defaults_for_role(role)
     }
 
+    /// Wie [`Self::model_for_task`], zusätzlich mit der Stelle des Kindes im
+    /// Baum ([`ChildModelRequest`]). Der Controller ruft nur die
+    /// `*_for_request`-Methoden; ihr Default lässt die Stelle außer Acht und
+    /// delegiert an die jeweilige `*_for_task`-Methode. Eine Factory, die nach
+    /// der Stelle wählt, überschreibt alle sechs, damit Modell, Provider und
+    /// Effort zusammenpassen.
+    ///
+    /// # Errors
+    /// Wie [`Self::model_for`].
+    fn model_for_request(
+        &self,
+        request: ChildModelRequest<'_>,
+    ) -> Result<Arc<dyn ModelProvider>, AgentSpawnError> {
+        self.model_for_task(request.role, request.complexity)
+    }
+
+    /// [`Self::pinned_model_for_task`] für eine [`ChildModelRequest`].
+    fn pinned_model_for_request(&self, request: ChildModelRequest<'_>) -> Option<String> {
+        self.pinned_model_for_task(request.role, request.complexity)
+    }
+
+    /// [`Self::main_model_for_task`] für eine [`ChildModelRequest`].
+    fn main_model_for_request(&self, request: ChildModelRequest<'_>) -> Option<String> {
+        self.main_model_for_task(request.role, request.complexity)
+    }
+
+    /// [`Self::pinned_provider_for_task`] für eine [`ChildModelRequest`].
+    fn pinned_provider_for_request(&self, request: ChildModelRequest<'_>) -> Option<String> {
+        self.pinned_provider_for_task(request.role, request.complexity)
+    }
+
+    /// [`Self::main_provider_for_task`] für eine [`ChildModelRequest`].
+    fn main_provider_for_request(&self, request: ChildModelRequest<'_>) -> Option<String> {
+        self.main_provider_for_task(request.role, request.complexity)
+    }
+
+    /// [`Self::reasoning_effort_defaults_for_role_task`] für eine
+    /// [`ChildModelRequest`].
+    fn reasoning_effort_defaults_for_request(
+        &self,
+        request: ChildModelRequest<'_>,
+    ) -> (Option<ReasoningEffort>, Option<ReasoningEffort>) {
+        self.reasoning_effort_defaults_for_role_task(request.role, request.complexity)
+    }
+
     /// Die aufgelöste Agent-IR dieser Rolle, falls vorhanden. Der Controller
     /// wendet daraus Tool-Aktivierung, Budget und Pause-Sperre an.
     ///
@@ -2393,6 +2854,19 @@ struct ExternalRootParent {
     /// gefahrene Wurzel keine Spiegelsitzung im [`SessionManager`] hat, aus
     /// der sich die Aktivierung sonst lesen ließe.
     activation: SessionActivation,
+    /// Werkzeuge, die die Wurzel laut ihrer Definition nur weitergeben darf
+    /// ([`ManagedAgentSpawner::with_external_root_definition`]).
+    pass_on_tools: BTreeSet<String>,
+    /// Die Worker, die ihre Definition nennt; ohne bekannte Definition gilt
+    /// allein die Spawn-Matrix.
+    declared_workers: delegation_rights::DeclaredWorkers,
+}
+
+impl ExternalRootParent {
+    /// Was die Wurzel an Kinder weitergeben darf.
+    fn delegable(&self) -> SessionActivation {
+        crate::session::with_pass_on_tools(&self.activation, &self.pass_on_tools)
+    }
 }
 
 /// Runde 9, E7: Eltern-Sicht einer admittierten Kind-Sitzung, deren Session
@@ -2417,18 +2891,25 @@ struct CheckedOutParent {
     parent_session_id: Option<SessionId>,
     spawn_context: Option<SpawnContext>,
     reasoning_effort: Option<ReasoningEffort>,
+    /// Aktuelle Aktivierung, für die Verbote der Wurzelsitzung.
     activation: SessionActivation,
+    /// Was die Session weitergeben darf ([`AgentSession::delegable`]).
+    delegable: SessionActivation,
     active_model: Option<String>,
     active_provider: Option<String>,
     /// Alle Werkzeugnamen der Registry (ungefiltert; die Admission filtert
-    /// wie bei einer Manager-Session über `activation`).
+    /// wie bei einer Manager-Session über die weitergebbare Menge).
     tool_names: Vec<String>,
+    /// Werkzeuge, die die Session nur weitergeben darf.
+    pass_on_tools: BTreeSet<String>,
     /// Plan R9, E1: der Interaktionsmodus der Session bei der Entnahme
     /// (Plan-Modus-Vererbung an ihre Kinder).
     mode: crate::mode::InteractionMode,
-    /// Plan R9, E1/E6: Basis-Aktivierung und Basis-Sandbox (ohne Modus-
-    /// Schnitt) für den Eltern-Schnitt eines Kindes, das dem Live-Modus folgt.
+    /// Basis-Aktivierung, für die Verbote der Wurzelsitzung.
     base_activation: SessionActivation,
+    /// Plan R9, E1/E6: weitergebbare Basis und Basis-Sandbox (ohne Modus-
+    /// Schnitt) für den Eltern-Schnitt eines Kindes, das dem Live-Modus folgt.
+    delegable_base: SessionActivation,
     base_sandbox: Option<SandboxSpec>,
 }
 
@@ -2439,6 +2920,7 @@ impl CheckedOutParent {
             spawn_context: session.spawn_context().cloned(),
             reasoning_effort: session.reasoning_effort(),
             activation: session.activation().clone(),
+            delegable: session.delegable(),
             active_model: session
                 .active_model()
                 .map(|model| model.as_str().to_owned()),
@@ -2452,8 +2934,10 @@ impl CheckedOutParent {
                 .flat_map(|provider| provider.tools())
                 .map(|spec| spec.name().to_string())
                 .collect(),
+            pass_on_tools: session.pass_on_tools().clone(),
             mode: session.mode(),
             base_activation: session.base_activation().clone(),
+            delegable_base: session.delegable_base(),
             base_sandbox: session.base_sandbox().cloned(),
         }
     }
@@ -2474,6 +2958,12 @@ pub struct ManagedAgentSpawner {
     /// um eine Kind-Lease zu verlängern — ohne einen `Arc<Self>` zu
     /// benötigen (Addendum F+G).
     active: Arc<Mutex<BTreeMap<String, ChildRecord>>>,
+    /// Laufende budgetierte Kind-Läufe (Schlüssel: Kind-ID). Blatt-Sperre
+    /// unter [`Self::active`], nie über ein `.await` gehalten.
+    live_runs: Mutex<BTreeMap<String, LiveRun>>,
+    /// Laufender Auftrag je Wurzel ([`Self::begin_root_order`]). Blatt-Sperre
+    /// unter [`Self::active`], nie über ein `.await` gehalten.
+    root_orders: Mutex<BTreeMap<String, RootOrder>>,
     /// Lease-expired children which may still be unwinding a model/tool future.
     /// Tombstones make late completion fail closed instead of restoring an
     /// apparently healthy, untracked child session after its parent has been
@@ -2596,6 +3086,14 @@ pub struct ManagedAgentSpawner {
     /// laufendes Kind `full_access` (siehe [`Self::backend_rights`]).
     /// `None` = fail-closed: nie automatische Freigabe.
     approval_mode: Option<harw_extension_api::approval_mode::ApprovalModeCell>,
+    /// Hosted sessions share a transcript root with ordinary chats, so their
+    /// children must open as internal transcripts
+    /// ([`Self::with_internal_child_transcripts`]). `false` (the default)
+    /// keeps every existing behavior unchanged.
+    internal_child_transcripts: bool,
+    /// Wie der Turn-Loop das Ziel einer Übergabe gewählt hat, bis zu deren
+    /// Admission ([`AgentSpawner::note_selection`]). Blatt-Sperre, gedeckelt.
+    selection_notes: Mutex<VecDeque<delegation_rights::SelectionNote>>,
 }
 
 /// Ein archivierter, ungekürzter Antworttext eines abgeschlossenen
@@ -3317,6 +3815,8 @@ impl ManagedAgentSpawner {
             roles: BTreeMap::new(),
             external_root_parent: None,
             active: Arc::new(Mutex::new(BTreeMap::new())),
+            live_runs: Mutex::new(BTreeMap::new()),
+            root_orders: Mutex::new(BTreeMap::new()),
             expired: Mutex::new(BTreeMap::new()),
             cancellations: Mutex::new(BTreeMap::new()),
             parent_tokens: Mutex::new(BTreeMap::new()),
@@ -3354,6 +3854,8 @@ impl ManagedAgentSpawner {
             child_model_exports: None,
             child_project_root: None,
             approval_mode: None,
+            internal_child_transcripts: false,
+            selection_notes: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -3523,10 +4025,7 @@ impl ManagedAgentSpawner {
         target_role_name: &str,
         allowed_child_orchestrators: &[String],
     ) -> bool {
-        if caller_role == harw_agent_dsl::roles::AgentRoleId::UserInterface
-            && target_role == harw_agent_dsl::roles::AgentRoleId::Worker
-            && self.uia_spawnable_roles.contains(target_role_name)
-        {
+        if self.is_uia_seat(caller_role, target_role, target_role_name) {
             return true;
         }
         can_delegate_to(
@@ -3666,8 +4165,62 @@ impl ManagedAgentSpawner {
             spawn_context,
             reasoning_effort,
             activation: parent_activation,
+            pass_on_tools: BTreeSet::new(),
+            declared_workers: delegation_rights::DeclaredWorkers::SpawnMatrix,
         });
         Ok(self)
+    }
+
+    /// Hinterlegt die Agent-Definition der extern gefahrenen Wurzel.
+    ///
+    /// # Beschreibung
+    /// Aufzurufen nach [`Self::with_external_root_parent`]. Aus der
+    /// Definition gelten danach zwei Aussagen: welche Worker die Wurzel
+    /// starten darf (`[delegation] targets`; eine UIA ohne diese Angabe
+    /// behält die Spawn-Matrix) und welche Werkzeuge sie nur weitergibt
+    /// (`pass_on_tools`; eine UIA gibt nur weiter, was sie selbst hält). Ihre
+    /// Aktivierung, Rolle und Sandbox bleiben, wie sie registriert wurden.
+    ///
+    /// # Errors
+    /// [`AgentSpawnError`], wenn keine externe Wurzel registriert ist oder
+    /// die Definition eine andere Organisationsrolle trägt.
+    pub fn with_external_root_definition(
+        mut self,
+        definition: &ExecutableAgentIr,
+    ) -> Result<Self, AgentSpawnError> {
+        let root = self
+            .external_root_parent
+            .as_mut()
+            .ok_or_else(|| Self::reject("no external root parent is registered"))?;
+        if definition.role() != root.spawn_context.organizational_role {
+            return Err(Self::reject(
+                "the definition does not match the role of the external root parent",
+            ));
+        }
+        root.declared_workers = delegation_rights::DeclaredWorkers::of(definition);
+        root.pass_on_tools =
+            if definition.role() == harw_agent_dsl::roles::AgentRoleId::UserInterface {
+                BTreeSet::new()
+            } else {
+                definition
+                    .spawn_contract()
+                    .pass_on_tools()
+                    .iter()
+                    .cloned()
+                    .collect()
+            };
+        Ok(self)
+    }
+
+    /// The exact root session registered through
+    /// [`Self::with_external_root_parent`], or `None` without one.
+    ///
+    /// A plain identity for correlating durable records; it grants nothing.
+    #[must_use]
+    pub fn external_root_session_id(&self) -> Option<&SessionId> {
+        self.external_root_parent
+            .as_ref()
+            .map(|root| &root.session_id)
     }
 
     /// Runde 9, E6: der Live-Modus dieses Agentenbaums.
@@ -3688,6 +4241,15 @@ impl ManagedAgentSpawner {
     #[must_use]
     pub fn with_lease_store(mut self, lease_store: Arc<ChildLeaseStore>) -> Self {
         self.lease_store = Some(lease_store);
+        self
+    }
+
+    /// Opens the transcript of every child this spawner runs as an internal
+    /// session, so that catalogs do not list it as an ordinary chat. For
+    /// hosted sessions, which share their transcript root with chats.
+    #[must_use]
+    pub fn with_internal_child_transcripts(mut self) -> Self {
+        self.internal_child_transcripts = true;
         self
     }
 
@@ -3801,10 +4363,7 @@ impl ManagedAgentSpawner {
     pub fn close_child(&self, child: &SessionId) {
         let root = self.root_for(child);
         match self.release_in_memory(child) {
-            Ok(Some(record)) => {
-                self.charge_released_child(&record);
-                self.observe_release(child, root, Some(&record));
-            }
+            Ok(Some(record)) => self.observe_release(child, root, Some(&record)),
             Ok(None) => self.forget_child_state(child),
             Err(error) => {
                 tracing::warn!(child = %child, error = %error, "child_close.release_failed");
@@ -3831,9 +4390,6 @@ impl ManagedAgentSpawner {
         }
         let root = self.root_for(child);
         let released = self.release_in_memory(child)?;
-        if let Some(record) = released.as_ref() {
-            self.charge_released_child(record);
-        }
         self.observe_release(child, root, released.as_ref());
         Ok(())
     }
@@ -3843,7 +4399,8 @@ impl ManagedAgentSpawner {
     /// # Description
     /// A-CHILD (F-072, G-016). In dieser Reihenfolge, jeweils mit kurzer,
     /// einzeln genommener Sperre:
-    /// 1. Record aus `active` entfernen — der Slot ist ab hier frei;
+    /// 1. Record aus `active` entfernen und den offenen Verbrauch dem
+    ///    Elternteil anrechnen — der Slot ist ab hier frei;
     /// 2. Lease-Tombstone entfernen;
     /// 3. Kind-Token entfernen und abbrechen ([`CancelReason::Parent`]) — ein
     ///    noch laufender Turn und alle Nachkommen brechen ab;
@@ -3871,7 +4428,8 @@ impl ManagedAgentSpawner {
     ///   später vom Reconcile als abgelaufen eingesammelt.
     ///
     /// # Concurrency
-    /// Nimmt nie zwei Sperren außer `manager` ⊃ `released`; darf aus `Drop`
+    /// Nimmt nie zwei Sperren außer `manager` ⊃ `released` und, für die
+    /// Anrechnung, `active` ⊃ `live_runs` bzw. `root_orders`; darf aus `Drop`
     /// und parallel zu laufenden Turns gerufen werden.
     ///
     /// # Examples
@@ -4121,6 +4679,38 @@ impl ManagedAgentSpawner {
         Ok(ReapReport { expired, released })
     }
 
+    /// Ob ein [`Self::reap`]-Lauf derzeit etwas zu tun haben kann.
+    ///
+    /// # Description
+    /// Rein lesend, für periodische Aufrufer, die leere Läufe auslassen:
+    /// `true`, solange ein Kind admittiert ist oder die Session eines bereits
+    /// abgelaufenen Kindes noch im Manager liegt (ihr Turn lief beim Ablauf
+    /// noch; erst ein späterer Lauf gibt sie frei). Eine vergiftete Sperre
+    /// zählt als fällig, damit `reap` läuft und den Fehler meldet.
+    ///
+    /// # Concurrency
+    /// Nimmt jede Sperre einzeln und kurz, nie zwei zugleich.
+    #[must_use]
+    pub fn reap_is_due(&self) -> bool {
+        match self.active.lock() {
+            Ok(active) if active.is_empty() => {}
+            _ => return true,
+        }
+        let tombstones: Vec<SessionId> = match self.expired.lock() {
+            Ok(expired) => expired
+                .values()
+                .map(|expired| expired.child.clone())
+                .collect(),
+            Err(_) => return true,
+        };
+        if tombstones.is_empty() {
+            return false;
+        }
+        self.manager.lock().map_or(true, |manager| {
+            tombstones.iter().any(|child| manager.contains(child))
+        })
+    }
+
     /// Gibt alle Kinder frei, die ohne Ergebnisverlust freigegeben werden dürfen.
     fn release_reapable(&self) -> Result<Vec<SessionId>, AgentSpawnError> {
         let records: Vec<(SessionId, SessionId, ChildStatus)> = self
@@ -4266,11 +4856,13 @@ impl ManagedAgentSpawner {
 
     /// In-Memory-Teil von [`Self::release_child`].
     fn release_in_memory(&self, child: &SessionId) -> Result<Option<ChildRecord>, AgentSpawnError> {
-        let record = self
-            .active
-            .lock()
-            .map_err(|_| Self::reject("child registry lock is poisoned"))?
-            .remove(child.as_str());
+        let record = {
+            let mut active = self
+                .active
+                .lock()
+                .map_err(|_| Self::reject("child registry lock is poisoned"))?;
+            self.remove_and_charge(&mut active, child.as_str())
+        };
         let tombstone = self
             .expired
             .lock()
@@ -4662,7 +5254,7 @@ impl ManagedAgentSpawner {
             .sandbox
             .restrict(recovery.authority.request());
         let child = self
-            .admit_inner(&recovery.role, input, sandbox, None, Some(recovery))
+            .admit_inner(&recovery.role, input, sandbox, None, Some(recovery), None)
             .map_err(AdmitRejection::into_error)?;
 
         let mut session = {
@@ -4909,18 +5501,7 @@ impl ManagedAgentSpawner {
             let synthetic_ids: Vec<String> = (0..roles.len())
                 .map(|index| format!("pending-wave-child-{index}"))
                 .collect();
-            let mut nodes: Vec<crate::background_children::AdmittedNode<'_>> = active
-                .values()
-                .map(|record| crate::background_children::AdmittedNode {
-                    child: record.child.as_str(),
-                    parent: record.parent.as_str(),
-                    role_name: record.role.as_str(),
-                    organizational_role: self
-                        .roles
-                        .get(&record.role)
-                        .map(|definition| definition.organizational_role),
-                })
-                .collect();
+            let mut nodes = self.admitted_nodes(&active);
             for (index, role) in roles.iter().enumerate() {
                 let Some(definition) = self.roles.get(*role) else {
                     continue;
@@ -5454,7 +6035,7 @@ impl ManagedAgentSpawner {
                     .map(|(id, _)| id.clone())
                     .collect::<Vec<_>>();
                 ids.into_iter()
-                    .filter_map(|id| active.remove(&id))
+                    .filter_map(|id| self.remove_and_charge(&mut active, &id))
                     .collect::<Vec<_>>()
             }
             Err(_) => return Vec::new(),
@@ -5473,20 +6054,65 @@ impl ManagedAgentSpawner {
         expired
     }
 
-    /// Claims expired leases from durable storage, making the exact parent
-    /// handoff correlation available after a process restart. Active local
-    /// children are cancelled and terminalized just like the in-memory path.
+    /// Claims this spawner's own expired leases from durable storage, making
+    /// the exact parent handoff correlation available after a process restart.
+    /// Active local children are cancelled and terminalized just like the
+    /// in-memory path.
+    ///
+    /// Several roots may share one lease directory. A lease is owned here when
+    /// its child or its parent is admitted in this spawner, or its parent is
+    /// the external root; every other lease stays active for its own root.
     pub fn reap_expired_durable(
         &self,
         now: Timestamp,
     ) -> Result<Vec<ExpiredChild>, AgentSpawnError> {
+        self.claim_expired_durable(now, None)
+    }
+
+    /// Kern von [`Self::reap_expired_durable`]. Mit `orphaned_before` werden
+    /// zusätzlich fremde Leases geschlossen, die spätestens dann abgelaufen
+    /// sind: ohne Tombstone, Journal, Ereignis oder Rückgabewert, denn ihre
+    /// Wurzel gehört nicht zu diesem Spawner.
+    ///
+    /// # Concurrency
+    /// Nimmt kurz `active` für einen Schnappschuss, nie über den Zugriff auf
+    /// den Lease-Speicher hinweg.
+    fn claim_expired_durable(
+        &self,
+        now: Timestamp,
+        orphaned_before: Option<Timestamp>,
+    ) -> Result<Vec<ExpiredChild>, AgentSpawnError> {
         let Some(lease_store) = &self.lease_store else {
             return Ok(self.reap_expired(now));
         };
-        let records = lease_store.claim_expired(now).map_err(|error| {
-            Self::reject(format!("could not claim expired child leases: {error}"))
-        })?;
-        let expired = records
+        let admitted: BTreeSet<String> = self
+            .active
+            .lock()
+            .map_err(|_| Self::reject("child registry lock is poisoned"))?
+            .keys()
+            .cloned()
+            .collect();
+        let owns = |lease: &ChildLeaseRecord| {
+            admitted.contains(lease.child.as_str())
+                || admitted.contains(lease.parent.as_str())
+                || self.external_root_session_id() == Some(&lease.parent)
+        };
+        let records = lease_store
+            .claim_expired_where(now, |lease| {
+                owns(lease)
+                    || orphaned_before.is_some_and(|cutoff| lease.lease_expires_at <= cutoff)
+            })
+            .map_err(|error| {
+                Self::reject(format!("could not claim expired child leases: {error}"))
+            })?;
+        let (own, orphaned): (Vec<_>, Vec<_>) = records.into_iter().partition(owns);
+        if !orphaned.is_empty() {
+            tracing::info!(
+                count = orphaned.len(),
+                "child_reaper.orphaned_leases_collected"
+            );
+        }
+        let expired = own
             .into_iter()
             .map(|record| ExpiredChild {
                 child: record.child,
@@ -5498,7 +6124,7 @@ impl ManagedAgentSpawner {
             .collect::<Vec<_>>();
         if let Ok(mut active) = self.active.lock() {
             for record in &expired {
-                active.remove(record.child.as_str());
+                self.remove_and_charge(&mut active, record.child.as_str());
             }
         }
         self.mark_expired(&expired);
@@ -5508,11 +6134,19 @@ impl ManagedAgentSpawner {
     /// Startup reconciliation entrypoint. It intentionally requires no live
     /// child session: callers can feed each returned correlated failure into a
     /// rehydrated parent through `resume_after_child_durable` exactly once.
+    ///
+    /// Returns only this spawner's own leases, like
+    /// [`Self::reap_expired_durable`]. It is also the one collector for leases
+    /// of roots nobody opens any more: a foreign lease that has been expired
+    /// for a day is closed without being reported.
     pub fn reconcile_expired_leases(
         &self,
         now: Timestamp,
     ) -> Result<Vec<ExpiredChild>, AgentSpawnError> {
-        self.reap_expired_durable(now)
+        let orphaned_before = now
+            .checked_sub(SignedDuration::from_secs(ORPHANED_LEASE_GRACE_SECS))
+            .ok();
+        self.claim_expired_durable(now, orphaned_before)
     }
 
     fn mark_expired(&self, expired: &[ExpiredChild]) {
@@ -5693,6 +6327,14 @@ impl ManagedAgentSpawner {
     /// eine Übergabe-Verdichtung mit eigenem Zeitlimit
     /// ([`crate::child_comms::END_HANDOFF_TIMEOUT`]).
     ///
+    /// ## Anrechnung und Reservierung
+    /// Solange der Lauf lebt, reserviert er beim Elternteil seinen Deckel.
+    /// Auf jedem Ausgang, auch wenn dieses Future verworfen wird, wird der
+    /// tatsächliche Verbrauch genau einmal angerechnet und der Rest frei. Der
+    /// Verbrauch der eigenen Kinder zählt gegen `max_tokens`, steht aber nicht
+    /// in [`ChildRunResult::usage`]. Ein bereits beendetes Kind läuft nur mit
+    /// dem weiter, was dem Elternteil jetzt noch bleibt.
+    ///
     /// # Argumente
     /// - `child` (`&SessionId`): das admittierte Kind.
     /// - `store` (`&dyn StateStore`): Transkript-Persistenz des Kind-Turns.
@@ -5714,7 +6356,8 @@ impl ManagedAgentSpawner {
     ///   Werkzeugaufrufe verbraucht hat als erlaubt.
     /// - [`ChildRunError::Spawn`]: jeder Fehler aus dem darunterliegenden
     ///   Ausführungspfad (nicht admittiert, Lease abgelaufen, Cancellation,
-    ///   Turn-Fehler, Pause-Sperre).
+    ///   Turn-Fehler, Pause-Sperre) sowie `"budget_exceeded: tokens …"`, wenn
+    ///   dem Elternteil für einen weiteren Lauf zu wenig bleibt.
     ///
     /// # Concurrency
     /// Hält während des Turns keinen Lock; mehrere Kinder dürfen gleichzeitig
@@ -5724,7 +6367,7 @@ impl ManagedAgentSpawner {
         child: &SessionId,
         store: &dyn StateStore,
         approvals: Option<&ApprovalStore>,
-        input: TurnInput,
+        mut input: TurnInput,
         budget: AgentBudget,
     ) -> Result<ChildRunResult, ChildRunError> {
         // Budget-Anrechnung: Ausgangsstand vor dem Lauf. Solange das Kind
@@ -5732,7 +6375,22 @@ impl ManagedAgentSpawner {
         // Lauf ab 0 (der Lauf selbst scheitert dann ohnehin).
         let baseline_tokens = self.child_token_usage(child).unwrap_or(0);
         let baseline_tool_calls = self.child_tool_call_count(child).unwrap_or(0);
-        let started = std::time::Instant::now();
+        let started = Instant::now();
+        // Reservierung und Live-Zähler dieses Laufs; sie enden erst mit der
+        // Anrechnung unten (oder im `Drop` des Guards).
+        let (live, budget) = self.begin_live_run(
+            child,
+            &input.control,
+            budget,
+            baseline_tokens,
+            baseline_tool_calls,
+        )?;
+        if let Some(run) = &live.run {
+            input.control = input
+                .control
+                .clone()
+                .with_delegated_usage(Arc::clone(&run.delegated));
+        }
         let result = self
             .enforce_child_budget(child, store, approvals, input, budget, started)
             .await;
@@ -5740,38 +6398,181 @@ impl ManagedAgentSpawner {
             // Wave 3C: a backend-run child's local session never changes
             // (its turn history lives with the backend), so the
             // session-manager deltas below would always read as zero.
-            // `run.usage` already carries the backend's own accounting
-            // (`crate::child_backend::ChildRunOutcome::usage`, mapped in
-            // `Self::finish_backend_outcome`) — charge and keep it as-is.
-            if let Ok(run) = &result {
-                self.charge_run_usage(child, run.usage);
-            }
+            // `Self::finish_backend_outcome` recorded the backend's own
+            // accounting in the live run, also for a failed, cancelled or
+            // timed-out run whose result is an error — charge it as-is.
+            // Without a recorded outcome nothing ran.
+            let usage = live
+                .run
+                .as_ref()
+                .and_then(|run| run.backend_usage.get().copied())
+                .or_else(|| result.as_ref().ok().map(|run| run.usage))
+                .unwrap_or_default();
+            live.settle(usage);
             return result;
         }
         // Auch ein gescheiterter oder über das Budget gelaufener Lauf hat
-        // verbraucht — die Anrechnung erfolgt auf jedem Ausgang. Ist die
-        // Session inzwischen verworfen, gilt der Ausgangsstand (Differenz 0).
+        // verbraucht — die Anrechnung erfolgt auf jedem Ausgang.
+        // `total_usage` wächst nur bei regulärem Turn-Ende; sonst (Abbruch,
+        // Fehler, verworfene Session) zählt der Zähler des Laufs. Der
+        // Verbrauch der Kinder steht schon in `consumed` und gehört nicht in
+        // diese Zahl.
         // Runde 5, Teil J: die Übergabe-Verdichtung läuft außerhalb eines
         // Turns und steht deshalb nicht in `total_usage` der Kind-Session;
         // `enforce_child_budget` meldet ihre neuen Tokens über `run.usage`.
         let handoff_tokens = result.as_ref().map_or(0, |run| run.usage.tokens);
+        let own = live.own_usage();
         let usage = ChildUsage {
             tokens: self
                 .child_token_usage(child)
                 .unwrap_or(baseline_tokens)
                 .saturating_sub(baseline_tokens)
+                .max(own.tokens)
                 .saturating_add(handoff_tokens),
             tool_calls: self
                 .child_tool_call_count(child)
                 .unwrap_or(baseline_tool_calls)
-                .saturating_sub(baseline_tool_calls),
+                .saturating_sub(baseline_tool_calls)
+                .max(own.tool_calls),
             wall_time_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         };
-        self.charge_run_usage(child, usage);
+        live.settle(usage);
         result.map(|mut run| {
             run.usage = usage;
             run
         })
+    }
+
+    /// Die Tabelle laufender Läufe. Sie hält nur Zähler: nach einer Vergiftung
+    /// bleibt der letzte Stand gültig.
+    fn live_runs(&self) -> MutexGuard<'_, BTreeMap<String, LiveRun>> {
+        self.live_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Die laufenden Wurzel-Aufträge, wie [`Self::live_runs`].
+    fn root_orders(&self) -> MutexGuard<'_, BTreeMap<String, RootOrder>> {
+        self.root_orders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Meldet einen budgetierten Lauf an: Live-Zähler und Reservierung gelten
+    /// ab hier bis zur Abrechnung des zurückgegebenen Guards.
+    ///
+    /// # Beschreibung
+    /// Ein bereits beendetes Kind hat seine Reservierung zurückgegeben. Läuft
+    /// es noch einmal (Reparatur-Turn, Matrix-Sitz), bekommt es höchstens, was
+    /// dem Elternteil jetzt noch bleibt.
+    ///
+    /// # Returns
+    /// Den Guard und den für diesen Lauf gültigen Deckel. Ohne
+    /// Admission-Record bleiben beide wirkungslos; der Lauf scheitert dann am
+    /// bestehenden Pfad.
+    ///
+    /// # Errors
+    /// Das Kind läuft bereits, dem Elternteil bleibt zu wenig für einen
+    /// weiteren Lauf, oder die Registry-Sperre ist vergiftet.
+    ///
+    /// # Concurrency
+    /// Nimmt kurz `active`, darunter `live_runs` bzw. `root_orders`.
+    fn begin_live_run<'a>(
+        &'a self,
+        child: &'a SessionId,
+        control: &TurnControl,
+        mut budget: AgentBudget,
+        baseline_tokens: u64,
+        baseline_tool_calls: u32,
+    ) -> Result<(LiveRunGuard<'a>, AgentBudget), AgentSpawnError> {
+        let mut guard = LiveRunGuard {
+            spawner: self,
+            child,
+            run: None,
+            started: Instant::now(),
+        };
+        let active = self
+            .active
+            .lock()
+            .map_err(|_| Self::reject("child registry lock is poisoned"))?;
+        let Some(record) = active.get(child.as_str()) else {
+            return Ok((guard, budget));
+        };
+        if self.live_runs().contains_key(child.as_str()) {
+            return Err(Self::reject(format!("child {child} is already running")));
+        }
+        if record.status.is_terminal()
+            && let Some(headroom) = self.budget_headroom(&active, record.parent.as_str())
+        {
+            let remaining = headroom.remaining();
+            if let Some(left) = remaining.max_tokens {
+                let room = if budget.max_tokens.is_none() {
+                    left / 2
+                } else {
+                    left
+                };
+                let own_left = budget
+                    .max_tokens
+                    .map_or(u64::MAX, |own| own.saturating_sub(record.consumed.tokens));
+                if room < own_left.min(MIN_CHILD_START_TOKENS)
+                    && let Some(numbers) = headroom.numbers(BudgetDimension::Tokens)
+                {
+                    return Err(Self::budget_exceeded(
+                        BudgetDimension::Tokens,
+                        numbers,
+                        Some("too little is left to run this agent again."),
+                    ));
+                }
+                let cap = record.consumed.tokens.saturating_add(room);
+                budget.max_tokens = Some(budget.max_tokens.map_or(cap, |own| own.min(cap)));
+            }
+            if let Some(left) = remaining.max_tool_calls {
+                let cap = baseline_tool_calls.saturating_add(left);
+                budget.max_tool_calls = Some(budget.max_tool_calls.map_or(cap, |own| own.min(cap)));
+            }
+        }
+        let control_tokens = control.usage().fresh_tokens();
+        // Angerechnet, aber weder in der eigenen Session noch im Zähler des
+        // Laufs: der Verbrauch früherer Kinder (und Übergabe-Verdichtungen).
+        let delegated = record
+            .consumed
+            .tokens
+            .saturating_sub(baseline_tokens)
+            .saturating_sub(control_tokens);
+        let run = LiveRun {
+            control: control.clone(),
+            delegated: Arc::new(AtomicU64::new(delegated)),
+            control_tokens,
+            control_tool_calls: control.tool_calls(),
+            budget,
+            backend_usage: Arc::new(OnceLock::new()),
+        };
+        self.live_runs()
+            .insert(child.as_str().to_owned(), run.clone());
+        guard.run = Some(run);
+        Ok((guard, budget))
+    }
+
+    /// Beendet den Lauf mit dem Zähler `delegated` und rechnet `usage` an,
+    /// beides unter derselben `active`-Sperre: dazwischen sieht keine
+    /// Admission einen Moment ohne Reservierung und ohne Anrechnung. Wurde das
+    /// Kind inzwischen freigegeben, ist der Lauf schon abgerechnet.
+    fn settle_live_run(&self, child: &SessionId, delegated: &Arc<AtomicU64>, usage: ChildUsage) {
+        let Ok(mut active) = self.active.lock() else {
+            tracing::warn!(child = %child, "child_budget.charge_lock_poisoned");
+            return;
+        };
+        {
+            let mut runs = self.live_runs();
+            if !runs
+                .get(child.as_str())
+                .is_some_and(|run| Arc::ptr_eq(&run.delegated, delegated))
+            {
+                return;
+            }
+            runs.remove(child.as_str());
+        }
+        self.charge_run_usage_locked(&mut active, child, usage);
     }
 
     /// Rechnet den Verbrauch eines Laufs dem Kind an und reicht die noch
@@ -5780,8 +6581,10 @@ impl ManagedAgentSpawner {
     /// # Beschreibung
     /// Die Weitergabe geht genau **eine** Ebene nach oben: der Elternteil
     /// verrechnet seinerseits erst, wenn sein eigener Lauf endet oder er
-    /// freigegeben wird. Ein Elternteil ohne Record (Wurzel) wird nicht
-    /// belastet. Unbekannte Kinder sind ein No-op.
+    /// freigegeben wird. Ein Elternteil ohne Record (Wurzel) wird nur mit
+    /// laufendem Auftrag belastet ([`Self::begin_root_order`]). Unbekannte
+    /// Kinder sind ein No-op. Ein laufender Lauf bleibt angemeldet; ihn
+    /// beendet nur [`Self::settle_live_run`] oder die Freigabe.
     ///
     /// # Concurrency
     /// Nimmt kurz den `active`-Lock.
@@ -5790,6 +6593,16 @@ impl ManagedAgentSpawner {
             tracing::warn!(child = %child, "child_budget.charge_lock_poisoned");
             return;
         };
+        self.charge_run_usage_locked(&mut active, child, run);
+    }
+
+    /// [`Self::charge_run_usage`] unter der bereits gehaltenen Sperre.
+    fn charge_run_usage_locked(
+        &self,
+        active: &mut BTreeMap<String, ChildRecord>,
+        child: &SessionId,
+        run: ChildUsage,
+    ) {
         let Some(record) = active.get_mut(child.as_str()) else {
             return;
         };
@@ -5797,47 +6610,448 @@ impl ManagedAgentSpawner {
         let delta = record.consumed.saturating_sub(record.charged_to_parent);
         record.charged_to_parent = record.consumed;
         let parent = record.parent.as_str().to_owned();
-        if let Some(parent_record) = active.get_mut(&parent) {
-            parent_record.consumed = parent_record.consumed.saturating_add(delta);
-        }
+        self.charge_parent(active, &parent, delta);
     }
 
-    /// Rechnet einem Elternteil den noch offenen Verbrauch eines eben
-    /// freigegebenen Kindes an (Nachkommen, die erst nach dem letzten Lauf
-    /// des Kindes abgeschlossen wurden).
-    fn charge_released_child(&self, record: &ChildRecord) {
-        let delta = record.consumed.saturating_sub(record.charged_to_parent);
-        if delta == ChildUsage::default() {
+    /// Bucht `delta` beim Elternteil: auf seinen Record (samt dem Zähler
+    /// seines laufenden Turns), sonst auf den Auftrag der Wurzel. Eine Wurzel
+    /// ohne Auftrag wird nicht belastet.
+    fn charge_parent(
+        &self,
+        active: &mut BTreeMap<String, ChildRecord>,
+        parent: &str,
+        delta: ChildUsage,
+    ) {
+        if let Some(record) = active.get_mut(parent) {
+            record.consumed = record.consumed.saturating_add(delta);
+            if let Some(run) = self.live_runs().get(parent) {
+                // Geschrieben wird nur hier, unter `active`: Laden und
+                // Speichern genügen für das sättigende Addieren.
+                let tokens = run.delegated.load(Ordering::Relaxed);
+                run.delegated
+                    .store(tokens.saturating_add(delta.tokens), Ordering::Relaxed);
+            }
             return;
         }
-        match self.active.lock() {
-            Ok(mut active) => {
-                if let Some(parent) = active.get_mut(record.parent.as_str()) {
-                    parent.consumed = parent.consumed.saturating_add(delta);
-                }
-            }
-            Err(_) => tracing::warn!(child = %record.child, "child_budget.charge_lock_poisoned"),
+        if let Some(order) = self.root_orders().get_mut(parent) {
+            order.used_tokens = order.used_tokens.saturating_add(delta.tokens);
         }
     }
 
-    /// Restbudget einer admittierten Sitzung: ihr Budget-Deckel abzüglich
-    /// des bisher angerechneten Verbrauchs (eigener plus Nachkommen).
+    /// Entfernt ein Kind aus `active` und rechnet im selben Schritt seinen
+    /// noch offenen Verbrauch an.
+    fn remove_and_charge(
+        &self,
+        active: &mut BTreeMap<String, ChildRecord>,
+        child: &str,
+    ) -> Option<ChildRecord> {
+        let mut record = active.remove(child)?;
+        self.charge_released_child(active, &mut record);
+        Some(record)
+    }
+
+    /// Rechnet einem Elternteil den noch offenen Verbrauch eines eben aus
+    /// `active` entfernten Kindes an: Nachkommen, die erst nach dem letzten
+    /// Lauf des Kindes abgeschlossen wurden, und den bisherigen Verbrauch
+    /// eines noch laufenden Turns. Dessen Lauf gilt damit als abgerechnet.
+    fn charge_released_child(
+        &self,
+        active: &mut BTreeMap<String, ChildRecord>,
+        record: &mut ChildRecord,
+    ) {
+        let run = self.live_runs().remove(record.child.as_str());
+        if let Some(run) = run {
+            record.consumed = record.consumed.saturating_add(run.own_usage());
+        }
+        let delta = record.consumed.saturating_sub(record.charged_to_parent);
+        record.charged_to_parent = record.consumed;
+        self.charge_parent(active, record.parent.as_str(), delta);
+    }
+
+    /// Spielraum von `parent` für neue Kinder; `None` ohne Limit (eine Wurzel
+    /// ohne Auftrag oder ohne Token-Grenze).
+    ///
+    /// # Concurrency
+    /// Der Aufrufer hält `active`; nimmt kurz `live_runs` und danach, nicht
+    /// zugleich, `root_orders`.
+    fn budget_headroom(
+        &self,
+        active: &BTreeMap<String, ChildRecord>,
+        parent: &str,
+    ) -> Option<BudgetHeadroom> {
+        let mut reserved = ChildUsage::default();
+        {
+            let runs = self.live_runs();
+            for child in active
+                .values()
+                .filter(|child| child.parent.as_str() == parent)
+            {
+                reserved =
+                    reserved.saturating_add(open_usage(active, &runs, child, active.len()).held);
+            }
+            if let Some(record) = active.get(parent) {
+                let run = runs.get(parent);
+                return Some(BudgetHeadroom {
+                    limit: run.map_or(record.budget, |run| {
+                        tighten_agent_budget(record.budget, run.budget)
+                    }),
+                    used: run.map_or(record.consumed, |run| {
+                        record.consumed.saturating_add(run.own_usage())
+                    }),
+                    reserved,
+                });
+            }
+        }
+        let orders = self.root_orders();
+        let order = orders.get(parent)?;
+        let max_tokens = order.limits.max_tokens?;
+        Some(BudgetHeadroom {
+            limit: AgentBudget {
+                max_tokens: Some(max_tokens),
+                ..AgentBudget::default()
+            },
+            used: ChildUsage {
+                tokens: order.used_tokens,
+                ..ChildUsage::default()
+            },
+            reserved,
+        })
+    }
+
+    /// Deckelt das Budget `own` eines neuen Kindes auf den Rest von `parent`.
+    ///
+    /// # Beschreibung
+    /// Ein Kind ohne eigenes Limit bekommt unter einem begrenzten Elternteil
+    /// höchstens die Hälfte des Rests, damit es Geschwister nicht blockiert.
+    ///
+    /// # Errors
+    /// `budget_exceeded: …`, wenn eine begrenzte Dimension erschöpft ist oder
+    /// weniger als [`MIN_CHILD_START_TOKENS`] (bzw. das kleinere eigene Limit)
+    /// bleibt.
+    fn cap_admitted_budget(
+        &self,
+        active: &BTreeMap<String, ChildRecord>,
+        parent: &SessionId,
+        own: AgentBudget,
+    ) -> Result<AgentBudget, AgentSpawnError> {
+        let Some(headroom) = self.budget_headroom(active, parent.as_str()) else {
+            return Ok(own);
+        };
+        for dimension in [
+            BudgetDimension::Tokens,
+            BudgetDimension::ToolCalls,
+            BudgetDimension::WallTime,
+        ] {
+            if let Some(numbers) = headroom.numbers(dimension) {
+                let (limit, used, reserved) = numbers;
+                if used.saturating_add(reserved) >= limit {
+                    tracing::warn!(
+                        parent = %parent,
+                        dimension = dimension.as_str(),
+                        limit,
+                        used,
+                        reserved,
+                        "child_admission.parent_budget_exhausted",
+                    );
+                    return Err(Self::budget_exceeded(dimension, numbers, None));
+                }
+            }
+        }
+        let remaining = headroom.remaining();
+        let mut capped = tighten_agent_budget(own, remaining);
+        if own.max_tokens.is_none() {
+            capped.max_tokens = remaining.max_tokens.map(|left| left / 2);
+        }
+        if own.max_tool_calls.is_none() {
+            capped.max_tool_calls = remaining.max_tool_calls.map(|left| left.div_ceil(2));
+        }
+        if let Some(numbers) = headroom.numbers(BudgetDimension::Tokens)
+            && capped
+                .max_tokens
+                .is_some_and(|tokens| tokens < min_start_tokens(own.max_tokens))
+        {
+            let (limit, used, reserved) = numbers;
+            tracing::warn!(
+                parent = %parent,
+                limit,
+                used,
+                reserved,
+                "child_admission.token_share_too_small",
+            );
+            return Err(Self::budget_exceeded(
+                BudgetDimension::Tokens,
+                numbers,
+                Some(&format!(
+                    "too little is left, a new agent needs at least \
+                     {MIN_CHILD_START_TOKENS} tokens. Nothing was started."
+                )),
+            ));
+        }
+        Ok(capped)
+    }
+
+    /// Restbudget einer admittierten Sitzung für neue Kinder: ihr
+    /// Budget-Deckel abzüglich des angerechneten Verbrauchs (eigener plus
+    /// Nachkommen), des laufenden eigenen Verbrauchs und der Reservierungen
+    /// nicht beendeter Kinder.
     ///
     /// # Argumente
-    /// - `session` (`&SessionId`): ein admittiertes Kind.
+    /// - `session` (`&SessionId`): ein admittiertes Kind oder eine Wurzel.
     ///
     /// # Returns
     /// `Some(AgentBudget)` mit dimensionsweise abgezogenem Verbrauch (nicht
     /// gesetzte Dimensionen bleiben nicht gesetzt, gesetzte sättigen bei 0);
-    /// `None` für unbekannte Sitzungen (auch Wurzeln ohne Record) oder bei
+    /// die Wanduhrzeit kennt keine Reservierung. Für eine Wurzel mit
+    /// begrenztem Auftrag ([`Self::begin_root_order`]) ist nur `max_tokens`
+    /// gesetzt. `None` für unbekannte Sitzungen, für Wurzeln ohne Token-Grenze
+    /// und bei vergifteter Registry-Sperre.
+    ///
+    /// # Concurrency
+    /// Nimmt kurz `active`, darunter `live_runs` bzw. `root_orders`.
+    #[must_use]
+    pub fn remaining_budget(&self, session: &SessionId) -> Option<AgentBudget> {
+        let active = self.active.lock().ok()?;
+        self.budget_headroom(&active, session.as_str())
+            .map(|headroom| headroom.remaining())
+    }
+
+    /// Beginnt einen neuen Auftrag der Wurzel `root` mit gemeinsamen Grenzen
+    /// für alle Unteragenten.
+    ///
+    /// # Beschreibung
+    /// Ersetzt einen früheren Auftrag; der angerechnete Verbrauch beginnt bei
+    /// 0. Kinder eines früheren Auftrags, die noch laufen, behalten ihre
+    /// Reservierung und werden dem neuen Auftrag angerechnet, sobald sie
+    /// enden. Ohne `max_tokens` setzt die Wurzel keinen Token-Deckel.
+    ///
+    /// # Concurrency
+    /// Nimmt kurz `root_orders`.
+    pub fn begin_root_order(&self, root: &SessionId, limits: RootOrderLimits) {
+        self.root_orders().insert(
+            root.as_str().to_owned(),
+            RootOrder {
+                limits,
+                used_tokens: 0,
+            },
+        );
+    }
+
+    /// Neue Tokens, die die Unteragenten im laufenden Auftrag von `root`
+    /// verbraucht haben, laufende Kinder eingeschlossen.
+    ///
+    /// # Returns
+    /// `0` auch dann, wenn für `root` gar kein Auftrag begonnen wurde
+    /// ([`Self::begin_root_order`]) — dann wird nicht gezählt.
+    ///
+    /// # Concurrency
+    /// Nimmt kurz `active`, darunter `live_runs` und danach `root_orders`. Ist
+    /// `active` vergiftet, fehlt der Anteil der laufenden Kinder.
+    #[must_use]
+    pub fn root_order_tokens_used(&self, root: &SessionId) -> u64 {
+        let active = self.active.lock().ok();
+        let running = active.as_ref().map_or(0, |active| {
+            let runs = self.live_runs();
+            active
+                .values()
+                .filter(|child| &child.parent == root)
+                .map(|child| open_usage(active, &runs, child, active.len()).spent.tokens)
+                .fold(0_u64, u64::saturating_add)
+        });
+        self.root_orders()
+            .get(root.as_str())
+            .map_or(0, |order| order.used_tokens.saturating_add(running))
+    }
+
+    /// Verengt den Budget-Deckel eines admittierten, nicht laufenden Kindes.
+    ///
+    /// # Beschreibung
+    /// Je Dimension gewinnt die strengere Grenze; ein Deckel wird nie
+    /// angehoben. Der freiwerdende Teil der Reservierung steht Geschwistern
+    /// sofort zur Verfügung.
+    ///
+    /// # Returns
+    /// `true`, wenn der Deckel jetzt gilt. `false` für ein unbekanntes oder
+    /// laufendes Kind (ein laufender Turn hat feste Grenzen) und bei
     /// vergifteter Registry-Sperre.
     ///
     /// # Concurrency
-    /// Nimmt kurz den `active`-Lock.
+    /// Nimmt kurz `active`, darunter `live_runs`.
     #[must_use]
-    pub fn remaining_budget(&self, session: &SessionId) -> Option<AgentBudget> {
-        self.child_record(session)
-            .map(|record| budget_minus_usage(record.budget, record.consumed))
+    pub fn narrow_child_budget(&self, child: &SessionId, budget: AgentBudget) -> bool {
+        let Ok(mut active) = self.active.lock() else {
+            tracing::warn!(child = %child, "child_budget.narrow_lock_poisoned");
+            return false;
+        };
+        let Some(record) = active.get_mut(child.as_str()) else {
+            return false;
+        };
+        if record.status == ChildStatus::Running || self.live_runs().contains_key(child.as_str()) {
+            return false;
+        }
+        record.budget = tighten_agent_budget(record.budget, budget);
+        true
+    }
+
+    /// Der in der Agent-IR deklarierte Deckel einer Rolle. Eine unbekannte
+    /// Rolle oder ein ungültiges Effort-Label liefert „kein Limit"; beides
+    /// weist die Admission ab.
+    fn declared_budget(&self, role: &str) -> AgentBudget {
+        self.roles
+            .get(role)
+            .and_then(|definition| definition.registry_factory.executable_agent_ir(role))
+            .and_then(|ir| ir.spawn_contract().budget())
+            .and_then(|spec| Self::budget_from_spec(spec).ok())
+            .unwrap_or_default()
+    }
+
+    /// Zeitdeckel für Kinder, auf die der Turn der Wurzel `parent` wartet;
+    /// `None` für admittierte Kinder und Wurzeln ohne Frist.
+    fn root_wall_cap_ms(
+        &self,
+        active: &BTreeMap<String, ChildRecord>,
+        parent: &str,
+    ) -> Option<u64> {
+        if active.contains_key(parent) {
+            return None;
+        }
+        let deadline = self.root_orders().get(parent)?.limits.deadline?;
+        Some(wall_cap_before_deadline_ms(
+            deadline.saturating_duration_since(Instant::now()),
+        ))
+    }
+
+    /// Teilt das Restbudget von `parent` auf eine Welle neuer Kinder auf, auf
+    /// die sein Turn wartet.
+    ///
+    /// # Beschreibung
+    /// Passen alle deklarierten Budgets in den Rest, bekommt jede Rolle ihr
+    /// volles Budget, sonst einen Anteil im Verhältnis dazu, nie mehr als ihr
+    /// eigenes Limit. Unter einer Wurzel mit Frist
+    /// ([`RootOrderLimits::deadline`]) endet jeder Anteil eine Minute vorher,
+    /// bei weniger als zwei Minuten nach der Hälfte der Restzeit.
+    /// [`Self::verify_budget_split`] prüft, ob jeder Anteil zum Start reicht.
+    ///
+    /// # Argumente
+    /// - `parent` (`&SessionId`): der Elternteil der Welle.
+    /// - `roles` (`&[&str]`): eine Rolle je Kind, in Startreihenfolge.
+    ///
+    /// # Returns
+    /// Genau `roles.len()` Deckel. Ohne Limit des Elternteils die deklarierten
+    /// Budgets; bei vergifteter Registry-Sperre 0 Tokens und 0 Aufrufe.
+    ///
+    /// # Concurrency
+    /// Nimmt kurz `active`, darunter `live_runs` bzw. `root_orders`. Der Wert
+    /// ist ein Schnappschuss; verbindlich prüft die Admission.
+    #[must_use]
+    pub fn split_remaining_budget(&self, parent: &SessionId, roles: &[&str]) -> Vec<AgentBudget> {
+        let Ok(active) = self.active.lock() else {
+            tracing::warn!(parent = %parent, "child_budget.split_lock_poisoned");
+            let nothing = AgentBudget {
+                max_tokens: Some(0),
+                max_tool_calls: Some(0),
+                ..AgentBudget::default()
+            };
+            return vec![nothing; roles.len()];
+        };
+        let declared: Vec<AgentBudget> = roles
+            .iter()
+            .map(|role| self.declared_budget(role))
+            .collect();
+        split_budget(
+            self.budget_headroom(&active, parent.as_str())
+                .map(|headroom| headroom.remaining()),
+            self.root_wall_cap_ms(&active, parent.as_str()),
+            &declared,
+        )
+    }
+
+    /// Prüft, dass jeder Anteil aus [`Self::split_remaining_budget`] zum Start
+    /// reicht; sonst wird die ganze Welle abgelehnt, bevor etwas startet.
+    ///
+    /// # Argumente
+    /// - `parent` / `roles`: wie bei [`Self::split_remaining_budget`].
+    /// - `shares` (`&[AgentBudget]`): dessen Ergebnis.
+    ///
+    /// # Errors
+    /// `budget_exceeded: …` mit Limit, Verbrauch, Reservierung und der Zahl
+    /// der Kinder, die noch Platz hätten: ein Token-Anteil unter
+    /// [`MIN_CHILD_START_TOKENS`] (bzw. dem kleineren eigenen Limit), kein
+    /// Werkzeugaufruf für eine Rolle, die welche deklariert, oder keine Zeit
+    /// mehr. Ebenso bei abweichender Länge und vergifteter Registry-Sperre.
+    ///
+    /// # Concurrency
+    /// Wie [`Self::split_remaining_budget`].
+    pub fn verify_budget_split(
+        &self,
+        parent: &SessionId,
+        roles: &[&str],
+        shares: &[AgentBudget],
+    ) -> Result<(), AgentSpawnError> {
+        if roles.len() != shares.len() {
+            return Err(Self::reject(format!(
+                "the budget split covers {} of {} new agent(s). Nothing was started.",
+                shares.len(),
+                roles.len()
+            )));
+        }
+        let active = self
+            .active
+            .lock()
+            .map_err(|_| Self::reject("child registry lock is poisoned"))?;
+        let declared: Vec<AgentBudget> = roles
+            .iter()
+            .map(|role| self.declared_budget(role))
+            .collect();
+        let Some(dimension) = declared
+            .iter()
+            .zip(shares)
+            .find_map(|(own, share)| share_shortage(own, share))
+        else {
+            return Ok(());
+        };
+        let headroom = self.budget_headroom(&active, parent.as_str());
+        let wall_cap_ms = self.root_wall_cap_ms(&active, parent.as_str());
+        drop(active);
+        let remaining = headroom.map(|headroom| headroom.remaining());
+        let fits = (1..roles.len())
+            .rev()
+            .find(|count| {
+                let own = &declared[..*count];
+                own.iter()
+                    .zip(&split_budget(remaining, wall_cap_ms, own))
+                    .all(|(own, share)| share_shortage(own, share).is_none())
+            })
+            .unwrap_or(0);
+        tracing::warn!(
+            parent = %parent,
+            dimension = dimension.as_str(),
+            requested = roles.len(),
+            fits,
+            "child_budget.split_refused"
+        );
+        let numbers = headroom.and_then(|headroom| headroom.numbers(dimension));
+        let too_little = |needs: &str| {
+            format!(
+                "too little is left for {} new agent(s), each needs at least {needs}. Nothing \
+                 was started; {fits} of them would fit.",
+                roles.len()
+            )
+        };
+        let note = match dimension {
+            BudgetDimension::Tokens => too_little(&format!("{MIN_CHILD_START_TOKENS} tokens")),
+            BudgetDimension::ToolCalls => too_little("1 tool call"),
+            BudgetDimension::WallTime if numbers.is_some() => {
+                "no time is left. Nothing was started.".to_owned()
+            }
+            // Die Frist eines Wurzel-Turns hat kein Limit und keinen Verbrauch.
+            BudgetDimension::WallTime => {
+                "no time is left before the turn's deadline. Nothing was started.".to_owned()
+            }
+        };
+        Err(match numbers {
+            Some(numbers) => Self::budget_exceeded(dimension, numbers, Some(&note)),
+            None => Self::reject(format!("budget_exceeded: {}: {note}", dimension.as_str())),
+        })
     }
 
     /// Setzt `budget` für einen Lauf durch (Kern von
@@ -5998,7 +7212,11 @@ impl ManagedAgentSpawner {
             }
         }
         if let Some(limit) = budget.max_tokens {
-            let used = self.child_token_usage(child)?;
+            // Samt dem Verbrauch der Kinder: sonst gälte ein Orchestrator,
+            // den sie an sein Limit gebracht haben, nicht als budget-beendet.
+            let used = self
+                .child_token_usage(child)?
+                .max(control.fresh_tokens_used());
             let stopped_by_budget = matches!(
                 outcome.outcome,
                 TurnOutcome::Cancelled {
@@ -6419,6 +7637,19 @@ impl ManagedAgentSpawner {
         let record = self
             .child_record(child)
             .ok_or_else(|| Self::reject(format!("child {child} is not admitted")))?;
+        // Every run of a child comes through here, so this precedes its first
+        // transcript write. Repeating it on a later run is harmless: it only
+        // sets a flag and never relabels an existing transcript. A failure
+        // costs the marker, not the run.
+        if self.internal_child_transcripts
+            && let Err(error) = store.declare_internal_session(child).await
+        {
+            tracing::warn!(
+                child = %child,
+                error = %error,
+                "child_run.transcript_declaration_failed"
+            );
+        }
         // Wave 3C: a wired `ChildBackend` runs this child somewhere other
         // than in-process (`crate::child_backend`); everything below this
         // branch is the in-process path and stays untouched when no
@@ -6434,7 +7665,7 @@ impl ManagedAgentSpawner {
             .ok_or_else(|| Self::reject(format!("child role '{}' disappeared", record.role)))?
             .registry_factory
             .clone();
-        let model = factory.model_for_task(&record.role, record.task_complexity)?;
+        let model = factory.model_for_request(record.model_request())?;
         let token = self
             .child_cancel_token(child)
             .ok_or_else(|| Self::reject(format!("child {child} has no cancellation token")))?;
@@ -6867,8 +8098,8 @@ impl ManagedAgentSpawner {
         }
     }
 
-    /// Aktivierung und Sandbox von `parent`, gegen die die Admission ein Kind
-    /// schneidet: bei veröffentlichtem Live-Modus die Basis (ohne
+    /// Weitergebbare Menge und Sandbox von `parent`, gegen die die Admission
+    /// ein Kind schneidet: bei veröffentlichtem Live-Modus die Basis (ohne
     /// Modus-Schnitt), sonst der aktuelle Stand — wie in [`Self::admit`].
     /// Deckt Manager-Sitzungen, Elternteile mit laufendem Turn
     /// ([`CheckedOutParent`]) und die externe Wurzel ab; `None` für einen
@@ -6883,25 +8114,25 @@ impl ManagedAgentSpawner {
             let sandbox = session.spawn_context().map(|context| &context.sandbox)?;
             return Some(if follows_live_mode {
                 (
-                    session.base_activation().clone(),
+                    session.delegable_base(),
                     session.base_sandbox().unwrap_or(sandbox).clone(),
                 )
             } else {
-                (session.activation().clone(), sandbox.clone())
+                (session.delegable(), sandbox.clone())
             });
         }
         if let Some(view) = self.checked_out_parent(parent) {
             let sandbox = view.spawn_context.map(|context| context.sandbox)?;
             return Some(if follows_live_mode {
-                (view.base_activation, view.base_sandbox.unwrap_or(sandbox))
+                (view.delegable_base, view.base_sandbox.unwrap_or(sandbox))
             } else {
-                (view.activation, sandbox)
+                (view.delegable, sandbox)
             });
         }
         self.external_root_parent
             .as_ref()
             .filter(|root| &root.session_id == parent)
-            .map(|root| (root.activation.clone(), root.spawn_context.sandbox.clone()))
+            .map(|root| (root.delegable(), root.spawn_context.sandbox.clone()))
     }
 
     /// Wave 3C: maps a finished [`crate::child_backend::ChildRunOutcome`]
@@ -6923,6 +8154,12 @@ impl ManagedAgentSpawner {
             usage,
             continuation,
         } = outcome;
+        // Vor allem anderen und für jeden Status: abgerechnet wird einmal, von
+        // `run_child_with_budget` bzw. dem `Drop` des Laufs. Ohne budgetierten
+        // Lauf gibt es keinen Eintrag, dann wird wie in-process nichts verbucht.
+        if let Some(run) = self.live_runs().get(child.as_str()) {
+            let _ = run.backend_usage.set(usage);
+        }
         if let Some(token) = continuation {
             self.set_backend_resume(child, token);
         }
@@ -7076,7 +8313,7 @@ impl ManagedAgentSpawner {
     ///
     /// # Beschreibung
     /// Genau **ein** Aufruf über das Modell des Kindes
-    /// ([`ChildRegistryFactory::model_for_task`], Modell-/Provider-ID der
+    /// ([`ChildRegistryFactory::model_for_request`], Modell-/Provider-ID der
     /// Kind-Session): Verlaufsauszug gekappt auf die Reserve, Ausgabe
     /// gedeckelt, Zeitlimit [`crate::child_handoff::HANDOFF_TIMEOUT`], und
     /// abbrechbar über den Cancel-Token des Kindes. Die Nutzung erscheint
@@ -7107,7 +8344,7 @@ impl ManagedAgentSpawner {
         let model = match self.roles.get(&record.role) {
             Some(definition) => match definition
                 .registry_factory
-                .model_for_task(&record.role, record.task_complexity)
+                .model_for_request(record.model_request())
             {
                 Ok(model) => model,
                 Err(error) => {
@@ -7378,7 +8615,7 @@ impl ManagedAgentSpawner {
             .get(&record.role)
             .ok_or_else(|| "Rolle nicht mehr registriert".to_owned())?
             .registry_factory
-            .model_for_task(&record.role, record.task_complexity)
+            .model_for_request(record.model_request())
             .map_err(|error| format!("Modell nicht verfügbar: {error}"))?;
         let reserve = record
             .budget
@@ -7818,22 +9055,32 @@ impl ManagedAgentSpawner {
             .and_then(|ledger| ledger.get(child).cloned())
     }
 
-    /// Baut die maschinenlesbare Budget-Verletzung.
+    /// Baut die maschinenlesbare Budget-Ablehnung vor einem Start.
     ///
     /// Bis `CoreError::BudgetExceeded { dimension, limit, used }` in
     /// `harw-core/src/error.rs` existiert, ist [`AgentSpawnError`] der einzige
     /// Transport. Das Format bleibt deshalb strikt:
-    /// `budget_exceeded: <dimension> (limit=<n>, used=<m>)`.
-    fn budget_exceeded(dimension: BudgetDimension, limit: u64, used: u64) -> AgentSpawnError {
-        Self::reject(format!(
-            "budget_exceeded: {} (limit={limit}, used={used})",
+    /// `budget_exceeded: <dimension> (limit=<n>, used=<m>, reserved=<r>)`,
+    /// gefolgt von `": "` und `note`, falls vorhanden.
+    fn budget_exceeded(
+        dimension: BudgetDimension,
+        (limit, used, reserved): (u64, u64, u64),
+        note: Option<&str>,
+    ) -> AgentSpawnError {
+        let mut message = format!(
+            "budget_exceeded: {} (limit={limit}, used={used}, reserved={reserved})",
             dimension.as_str()
-        ))
+        );
+        if let Some(note) = note {
+            message.push_str(": ");
+            message.push_str(note);
+        }
+        Self::reject(message)
     }
 
     /// Typisierter Laufzeit-Befund einer erschöpften Budget-Dimension
-    /// (Teil C) — dasselbe Format wie [`Self::budget_exceeded`], aber ohne
-    /// die Spawn-Fehler-Hülle.
+    /// (Teil C) — wie [`Self::budget_exceeded`], aber ohne `reserved` und
+    /// ohne die Spawn-Fehler-Hülle.
     fn budget_exhausted(
         dimension: BudgetDimension,
         limit: u64,
@@ -8196,10 +9443,14 @@ impl ManagedAgentSpawner {
     /// `organizational_role`), die Resttiefe ist
     /// `depth_ceiling(parent) − depth(parent)` wie bei der Admission. Die
     /// Projektion leistet
-    /// [`crate::delegation_visibility::visible_delegation_targets`], danach
-    /// teilt [`crate::delegation_visibility::delegable_in_mode`] im
-    /// Plan-Modus (angefragt oder geerbt, [`Self::lineage_in_plan_mode`]) in
-    /// delegierbare und zurückgehaltene Ziele.
+    /// [`crate::delegation_visibility::visible_delegation_targets`] mit den
+    /// aufgelösten Freigaben, verengt um die Verbote der Wurzel und die
+    /// deklarierten Worker ([`Self::target_granted`], dieselbe Prüfung wie bei
+    /// der Admission). Danach teilt
+    /// [`crate::delegation_visibility::delegable_in_mode`] im Plan-Modus
+    /// (angefragt oder geerbt, [`Self::lineage_in_plan_mode`]) in delegierbare
+    /// und zurückgehaltene Ziele. Ein freigegebenes Ziel, das gerade nicht
+    /// starten kann, steht mit Grund in `unsuitable` statt in `targets`.
     ///
     /// # Errors
     /// - [`harw_extension_api::DelegationUnavailable::NoSpawnContext`]:
@@ -8267,11 +9518,23 @@ impl ManagedAgentSpawner {
             },
         };
         let plan_mode = plan_requested || self.lineage_in_plan_mode(&manager, parent_session_id);
+        let caller = self.delegation_caller(
+            &manager,
+            parent_session_id,
+            caller_role,
+            &allowed_child_orchestrators,
+        );
+        let (delegable, sandbox) = self
+            .parent_rights_ceiling(&manager, parent_session_id)
+            .ok_or_else(|| {
+                no_context("delegation caller has no trusted sandbox context".to_owned())
+            })?;
         drop(manager);
-        let inherited_depth_ceiling = self
+        let active = self
             .active
             .lock()
-            .map_err(|_| no_context("child registry lock is poisoned".to_owned()))?
+            .map_err(|_| no_context("child registry lock is poisoned".to_owned()))?;
+        let inherited_depth_ceiling = active
             .get(parent_session_id.as_str())
             .map_or(self.limits.max_depth, |record| record.depth_ceiling);
         let remaining_depth = inherited_depth_ceiling.saturating_sub(parent_depth);
@@ -8286,7 +9549,7 @@ impl ManagedAgentSpawner {
         let visible = crate::delegation_visibility::visible_delegation_targets(
             caller_role,
             &candidates,
-            &allowed_child_orchestrators,
+            &caller.child_orchestrators,
             remaining_depth,
         );
         let mut result = harw_extension_api::DelegationTargets {
@@ -8294,13 +9557,27 @@ impl ManagedAgentSpawner {
             ..harw_extension_api::DelegationTargets::default()
         };
         for target in visible {
+            if !self.target_granted(&caller, target.role, &target.name) {
+                continue;
+            }
             let info = self.delegation_target_info(&target.name, target.role);
-            if crate::delegation_visibility::delegable_in_mode(plan_mode, info.read_only) {
-                result.targets.push(info);
-            } else {
+            if !crate::delegation_visibility::delegable_in_mode(plan_mode, info.read_only) {
                 result.withheld_by_plan_mode.push(info);
+                continue;
+            }
+            match self.target_unsuitable(
+                &active,
+                &caller,
+                target.role,
+                &target.name,
+                &delegable,
+                sandbox.permissions(),
+            ) {
+                Some(unsuitable) => result.unsuitable.push(unsuitable),
+                None => result.targets.push(info),
             }
         }
+        // `visible` ist nach Name sortiert, damit auch alle drei Listen.
         Ok(result)
     }
 
@@ -8379,13 +9656,29 @@ impl ManagedAgentSpawner {
         sandbox: SandboxSpec,
         suggestions: Option<AgentSuggestions>,
     ) -> Result<SessionId, AgentSpawnError> {
+        // Der Auswahl-Datensatz dieser Übergabe wird vor jeder Prüfung
+        // entnommen: scheitert die Admission, bleibt er für keine spätere
+        // liegen.
+        let selection =
+            self.take_selection_note(&input.parent_session_id, &input.handoff_call_id, role_name);
         // Runde 5, Teil J: `continue_from` im Spawn-Kontext (Handoff
         // `transfer_to_<rolle>`, Agent-Werkzeug).
         let seed = self.requested_continuation(role_name, &mut input)?;
         let child = self
-            .admit_inner(role_name, input, sandbox, suggestions, None)
+            .admit_inner(
+                role_name,
+                input,
+                sandbox,
+                suggestions,
+                None,
+                selection.as_ref(),
+            )
             .map_err(AdmitRejection::into_error)?;
-        self.bind_requested_continuation(child, seed.as_ref())
+        let child = self.bind_requested_continuation(child, seed.as_ref())?;
+        if let Some(selection) = &selection {
+            delegation_rights::log_selection(&child, selection);
+        }
+        Ok(child)
     }
 
     /// Runde 5, Teil J: liest ein optionales `continue_from` aus dem
@@ -8479,6 +9772,7 @@ impl ManagedAgentSpawner {
         sandbox: SandboxSpec,
         suggestions: Option<AgentSuggestions>,
         recovery: Option<&ChildRecoveryView>,
+        selection: Option<&harw_extension_api::SelectionRecord>,
     ) -> Result<SessionId, AdmitRejection> {
         let definition = self
             .roles
@@ -8550,6 +9844,9 @@ impl ManagedAgentSpawner {
         // hier liefert und die bei ihrer eigenen Admission bereits gegen ihren
         // Elternteil geschnitten wurde. Der Schnitt ist damit über die ganze
         // Kette transitiv: Enkel ⊆ Kind ⊆ Wurzel.
+        // Maßgeblich ist, was der Elternteil weitergeben darf
+        // (`AgentSession::delegable`): seine Aktivierung samt den Werkzeugen,
+        // die er laut `pass_on_tools` nur weitergibt.
         // Teil C: das Modell des Elternteils (sein `active_model`; bei der
         // extern gefahrenen Wurzel `Self::root_model`) ist der Rückfall für
         // das Kind-Modell, wenn weder Pin noch Factory-Hauptmodell bekannt
@@ -8574,7 +9871,7 @@ impl ManagedAgentSpawner {
                     .cloned()
                     .ok_or_else(|| Self::reject("child parent has no trusted sandbox context"))?,
                 parent.reasoning_effort(),
-                parent.activation().clone(),
+                parent.delegable(),
                 // Runde 9, E7: die Kette darf durch Vorfahren mit laufendem
                 // Turn führen (`lineage_depth`).
                 self.lineage_depth(&manager, &input.parent_session_id)?,
@@ -8592,7 +9889,7 @@ impl ManagedAgentSpawner {
                         Self::reject("child parent has no trusted sandbox context")
                     })?,
                     view.reasoning_effort,
-                    view.activation,
+                    view.delegable,
                     self.lineage_depth(&manager, &input.parent_session_id)?,
                     view.active_model,
                 )
@@ -8608,7 +9905,7 @@ impl ManagedAgentSpawner {
                 (
                     external_root.spawn_context.clone(),
                     external_root.reasoning_effort,
-                    external_root.activation.clone(),
+                    external_root.delegable(),
                     0,
                     self.root_model.clone(),
                 )
@@ -8626,14 +9923,11 @@ impl ManagedAgentSpawner {
         let (parent_base_activation, parent_base_sandbox) = if follows_live_mode {
             match manager.get(&input.parent_session_id) {
                 Ok(parent) => (
-                    Some(parent.base_activation().clone()),
+                    Some(parent.delegable_base()),
                     parent.base_sandbox().cloned(),
                 ),
                 Err(_) => checked_out_parent.as_ref().map_or((None, None), |view| {
-                    (
-                        Some(view.base_activation.clone()),
-                        view.base_sandbox.clone(),
-                    )
+                    (Some(view.delegable_base.clone()), view.base_sandbox.clone())
                 }),
             }
         } else {
@@ -8667,25 +9961,26 @@ impl ManagedAgentSpawner {
                 _ => (sandbox, parent_context.sandbox.clone()),
             }
         };
-        // Beide Prüfungen (geschlossene Rollenmatrix inkl. `uia-worker`,
-        // Addendum J + exakte `ChildOrchestrator`-Freigabeliste) laufen über
-        // `can_delegate_to`, dieselbe Hilfsfunktion, die auch
-        // `delegation_visibility::visible_delegation_targets` verwendet —
-        // damit kann die dem Modell gezeigte Zielliste nie von der
-        // tatsächlichen Admission abweichen. Einzige Ergänzung: die enge
+        // `target_granted` prüft die geschlossene Rollenmatrix (inkl.
+        // `uia-worker`, Addendum J) samt aufgelöster Kind-Orchestrator-
+        // Freigaben, die Verbote der Wurzel und die deklarierten Worker.
+        // `delegation_targets_for` wendet dieselbe Methode an — damit kann
+        // die dem Modell gezeigte Zielliste nie von der tatsächlichen
+        // Admission abweichen. Einzige Ergänzung hier: die enge
         // UIA-Freigabeliste für nur lesende Worker-Rollen ohne Netz,
         // Schreiben oder Exec (`Self::with_uia_spawnable_roles`, z. B.
-        // `/matrix`-Sitze).
-        if !self.spawn_permitted(
+        // `/matrix`-Sitze); sie steht nicht in der Zielliste.
+        let caller = self.delegation_caller(
+            &manager,
+            &input.parent_session_id,
             parent_context.organizational_role,
-            definition.organizational_role,
-            role_name,
             &parent_context.allowed_child_orchestrators,
-        ) {
+        );
+        if !self.target_granted(&caller, definition.organizational_role, role_name) {
             // Admission errors cross the model-facing spawn boundary. Do not
-            // turn either check into an agent-catalog oracle by naming the
+            // turn any check into an agent-catalog oracle by naming the
             // caller, target category, registered definition, or which of
-            // the two predicates failed — a sibling/hidden sub-orchestrator
+            // the predicates failed — a sibling/hidden sub-orchestrator
             // must stay unobservable either way.
             return Err(AdmitRejection::Other(Self::reject(
                 "no delegation capability is available for this request",
@@ -8696,7 +9991,7 @@ impl ManagedAgentSpawner {
         // (`delegation_visibility::delegable_in_mode`). Ohne Katalog kennt der
         // Controller keine Lese-Eigenschaft und prüft nicht zusätzlich (siehe
         // `with_delegation_catalog`). Die Meldung nennt nur lesende Ziele,
-        // die der Aufrufer laut Spawn-Matrix ohnehin sieht.
+        // die der Aufrufer ohnehin sieht.
         if !self.delegation_catalog.is_empty()
             && self.lineage_in_plan_mode(&manager, &input.parent_session_id)
         {
@@ -8711,12 +10006,12 @@ impl ManagedAgentSpawner {
                     .iter()
                     .filter(|(name, role)| {
                         read_only(name.as_str())
-                            && can_delegate_to(
+                            && !self.is_uia_seat(
                                 parent_context.organizational_role,
                                 role.organizational_role,
                                 name.as_str(),
-                                &parent_context.allowed_child_orchestrators,
                             )
+                            && self.target_granted(&caller, role.organizational_role, name.as_str())
                     })
                     .map(|(name, _)| name.clone())
                     .collect();
@@ -8811,76 +10106,23 @@ impl ManagedAgentSpawner {
         }
         // Runde 5, Teil K: Orchestrierungsgrenzen (`[agents]`), fail-closed
         // und mit einer Meldung, die das Modell lesen soll.
-        {
-            let nodes: Vec<crate::background_children::AdmittedNode<'_>> = active
-                .values()
-                .map(|record| crate::background_children::AdmittedNode {
-                    child: record.child.as_str(),
-                    parent: record.parent.as_str(),
-                    role_name: record.role.as_str(),
-                    organizational_role: self
-                        .roles
-                        .get(&record.role)
-                        .map(|definition| definition.organizational_role),
-                })
-                .collect();
-            crate::background_children::check_orchestration_admission(
-                &nodes,
-                input.parent_session_id.as_str(),
-                parent_context.organizational_role,
-                definition.organizational_role,
-                self.background.limits(),
-            )
-            .map_err(AdmitRejection::Other)?;
-        }
+        crate::background_children::check_orchestration_admission(
+            &self.admitted_nodes(&active),
+            input.parent_session_id.as_str(),
+            parent_context.organizational_role,
+            definition.organizational_role,
+            self.background.limits(),
+        )
+        .map_err(AdmitRejection::Other)?;
 
         // Budget-Anrechnung: ein Kind darf nie mehr bekommen, als seinem
-        // Elternteil noch bleibt (Budget minus angerechneter Verbrauch). Ein
-        // Elternteil ohne Record (Wurzel) setzt keinen Deckel. Ist eine
-        // gesetzte Dimension erschöpft, wird fail-closed abgelehnt.
-        let child_budget = match active.get(input.parent_session_id.as_str()) {
-            Some(parent_record) => {
-                let remaining = budget_minus_usage(parent_record.budget, parent_record.consumed);
-                let exhausted = [
-                    (
-                        BudgetDimension::Tokens,
-                        parent_record.budget.max_tokens,
-                        remaining.max_tokens,
-                        parent_record.consumed.tokens,
-                    ),
-                    (
-                        BudgetDimension::ToolCalls,
-                        parent_record.budget.max_tool_calls.map(u64::from),
-                        remaining.max_tool_calls.map(u64::from),
-                        u64::from(parent_record.consumed.tool_calls),
-                    ),
-                    (
-                        BudgetDimension::WallTime,
-                        parent_record.budget.max_wall_time_ms,
-                        remaining.max_wall_time_ms,
-                        parent_record.consumed.wall_time_ms,
-                    ),
-                ]
-                .into_iter()
-                .find_map(|(dimension, limit, left, used)| match (limit, left) {
-                    (Some(limit), Some(0)) => Some((dimension, limit, used)),
-                    _ => None,
-                });
-                if let Some((dimension, limit, used)) = exhausted {
-                    tracing::warn!(
-                        parent = %input.parent_session_id,
-                        dimension = dimension.as_str(),
-                        limit = limit,
-                        used = used,
-                        "child_admission.parent_budget_exhausted",
-                    );
-                    return Err(AdmitRejection::Other(Self::budget_exceeded(
-                        dimension, limit, used,
-                    )));
-                }
-                tighten_agent_budget(child_budget, remaining)
-            }
-            None => child_budget,
+        // Elternteil samt laufender Geschwister noch bleibt. Eine
+        // Wiederherstellung gehört zu einem früheren Auftrag der externen
+        // Wurzel und wird deshalb nicht gegen den aktuellen gerechnet.
+        let child_budget = if recovery.is_some() {
+            child_budget
+        } else {
+            self.cap_admitted_budget(&active, &input.parent_session_id, child_budget)?
         };
 
         sandbox
@@ -8958,6 +10200,17 @@ impl ManagedAgentSpawner {
             }
             child_depth_ceiling = child_depth_ceiling.min(recovery.depth_ceiling);
         }
+        // Eignung: ohne ein nötiges Werkzeug oder Recht startet das Kind
+        // nicht. Der Grund darf genannt werden, das Ziel ist hier bereits
+        // freigegeben. Die Zielliste zeigt dasselbe Ziel mit demselben Grund
+        // in `unsuitable`.
+        if let Some(reason) =
+            self.missing_requirement(role_name, &parent_activation, sandbox.permissions())
+        {
+            return Err(AdmitRejection::Other(Self::reject(format!(
+                "child role '{role_name}' cannot start: {reason}"
+            ))));
+        }
 
         let mut capability_snapshot = definition
             .registry_factory
@@ -8973,7 +10226,8 @@ impl ManagedAgentSpawner {
         // Welle FANIN-K: der ParentGrant wird ausschließlich aus bereits
         // geprüften, vertrauenswürdigen Eltern-Daten gebildet — derselbe
         // `parent_context`/`parent_activation`, der oben schon den
-        // Rollenmatrix-Schnitt und den Aktivierungsschnitt trägt. Ohne
+        // Rollenmatrix-Schnitt und den Aktivierungsschnitt trägt. Dazu
+        // gehören die Werkzeuge, die der Elternteil nur weitergibt. Ohne
         // erreichbare Eltern-Registry (externe Wurzel ohne Manager-Eintrag)
         // bleibt `tools` fail-closed leer.
         let parent_tools: BTreeSet<String> = match manager.get(&input.parent_session_id) {
@@ -8982,10 +10236,11 @@ impl ManagedAgentSpawner {
                 .tool_providers()
                 .iter()
                 .flat_map(|provider| provider.tools())
-                .filter(|spec| {
-                    parent_activation.is_tool_enabled(&harw_tools::ToolName::new(spec.name()))
-                })
                 .map(|spec| spec.name().to_string())
+                .chain(parent_session.pass_on_tools().iter().cloned())
+                .filter(|name| {
+                    parent_activation.is_tool_enabled(&harw_tools::ToolName::new(name.as_str()))
+                })
                 .collect(),
             // Runde 9, E7: Elternteil mit laufendem Turn — dieselbe Filterung
             // über die Werkzeugnamen seiner Eltern-Sicht.
@@ -8994,6 +10249,7 @@ impl ManagedAgentSpawner {
                 .map(|view| {
                     view.tool_names
                         .iter()
+                        .chain(&view.pass_on_tools)
                         .filter(|name| {
                             parent_activation
                                 .is_tool_enabled(&harw_tools::ToolName::new(name.as_str()))
@@ -9003,6 +10259,19 @@ impl ManagedAgentSpawner {
                 })
                 .unwrap_or_default(),
         };
+        // Die eigenen Kind-Orchestrator-Freigaben des Elternteils, aufgelöst;
+        // `*` bleibt zusätzlich sichtbar, wo es etwas bedeutet.
+        let mut parent_child_orchestrators: BTreeSet<String> =
+            caller.child_orchestrators.iter().cloned().collect();
+        if delegation_rights::may_hold_any_child_orchestrator(parent_context.organizational_role)
+            && parent_context
+                .allowed_child_orchestrators
+                .iter()
+                .any(|name| name == harw_agent_dsl::ir_v2::ANY_CHILD_ORCHESTRATOR)
+        {
+            parent_child_orchestrators
+                .insert(harw_agent_dsl::ir_v2::ANY_CHILD_ORCHESTRATOR.to_owned());
+        }
         let parent_grant = ParentGrant {
             role: Some(parent_context.organizational_role),
             tools: parent_tools,
@@ -9013,6 +10282,7 @@ impl ManagedAgentSpawner {
                 .and_then(|record| record.budget.max_tokens)
                 .unwrap_or(0),
             reasoning_effort: parent_reasoning_effort.map(|effort| effort.to_string()),
+            child_orchestrators: parent_child_orchestrators,
         };
         // Die Kind-ID steht vor dem Registry-Bau fest (neu oder die der
         // Wiederherstellung), damit die Fabrik daraus eine über einen
@@ -9039,13 +10309,20 @@ impl ManagedAgentSpawner {
         let lease_expires_at = admitted_at
             .checked_add(SignedDuration::from_secs(self.limits.lease_seconds))
             .map_err(|error| Self::reject(format!("child lease overflow: {error}")))?;
-        // This grant belongs to the child definition, not its parent. An
-        // absent IR/list is default-deny for its future child-orchestrator
-        // delegation. Captured up front (Addendum F+G) so the effort-weight
-        // lookup below can reuse it without a second IR read.
+        // This grant belongs to the child definition, cut to what the parent
+        // may start itself. An absent IR/list is default-deny for its future
+        // child-orchestrator delegation. Only exact names are stored; `*` is
+        // resolved here. Captured up front (Addendum F+G) so the
+        // effort-weight lookup below can reuse it without a second IR read.
         let mut child_allowed_child_orchestrators: Vec<String> = executable_ir
-            .map(|ir| ir.spawn_contract().child_orchestrators().to_vec())
+            .map(|ir| {
+                self.expanded_child_orchestrators(
+                    definition.organizational_role,
+                    ir.spawn_contract().child_orchestrators(),
+                )
+            })
             .unwrap_or_default();
+        child_allowed_child_orchestrators.retain(|name| caller.child_orchestrators.contains(name));
         if let Some(recovery) = recovery {
             child_allowed_child_orchestrators
                 .retain(|name| recovery.allowed_child_orchestrators.contains(name));
@@ -9133,33 +10410,63 @@ impl ManagedAgentSpawner {
             // Baums und folgt späteren Wechseln (von seiner Basis aus).
             child_session.attach_live_mode(self.live_mode.follower());
         }
+        // Die nötigen Werkzeuge müssen beim Kind wirklich ankommen, nicht nur
+        // weitergebbar sein: die Fabrik kann sie weggelassen haben. Verluste
+        // ohne diese Bedingung verhindern den Start nicht, werden aber
+        // gemeldet.
+        let lost_tools: Option<String> = {
+            let child_session = manager.get(&child).map_err(|error| {
+                Self::reject(format!(
+                    "child session {child} disappeared before the tool check: {error}"
+                ))
+            })?;
+            if let Some(tool) = self.uncallable_required_tool(role_name, child_session) {
+                let _ = manager.remove(&child);
+                return Err(AdmitRejection::Other(Self::reject(format!(
+                    "child role '{role_name}' cannot start: {tool} is not available to it"
+                ))));
+            }
+            executable_ir.and_then(|ir| {
+                delegation_rights::tools_not_passed_on(child_session, ir, &parent_activation)
+            })
+        };
+        // Modell, Provider und Effort hängen auch von der Stelle im Baum ab;
+        // `ChildRecord::model_request` stellt später dieselbe Anfrage.
+        let model_request = ChildModelRequest {
+            role: role_name,
+            complexity: task_complexity,
+            parent_role: Some(parent_context.organizational_role),
+        };
         // Welle 3: das Modell, das der Kind-Provider fest anspricht (z. B. ein
         // `PinnedModelProvider` für Explorer/Worker). Die Factory ist die
         // einzige Stelle, die das Provider-Routing kennt. `None` blockiert
         // die Admission nicht — dann gilt das `active_model` der Session.
         let child_pinned_model: Option<String> = definition
             .registry_factory
-            .pinned_model_for_task(role_name, task_complexity);
+            .pinned_model_for_request(model_request);
         // Teil C: das Modell, das ein ungepinntes Kind ohne `active_model`
         // wirklich ruft (Hauptmodell seiner Factory).
         let child_main_model: Option<String> = definition
             .registry_factory
-            .main_model_for_task(role_name, task_complexity);
+            .main_model_for_request(model_request);
         // Anzeige `<provider>/<modell>`: der Provider, den das Kind anspricht.
         let child_pinned_provider: Option<String> = definition
             .registry_factory
-            .pinned_provider_for_task(role_name, task_complexity);
+            .pinned_provider_for_request(model_request);
         let child_main_provider: Option<String> = definition
             .registry_factory
-            .main_provider_for_task(role_name, task_complexity);
+            .main_provider_for_request(model_request);
         let child_provider: Option<String>;
         // Für `ChildRecord::model`: gepinntes Modell, sonst `active_model`;
         // gesetzt im Auto-Compact-Block unten, der die Kind-Session ohnehin liest.
         let mut child_model: Option<String> = child_pinned_model.clone();
         // Teil C: Warnungen der Admission (unbekanntes Modell, gekürzter
         // Auftrag) und die Höchstlänge des Auftrags, beide aus dem
-        // Auto-Compact-Block unten.
+        // Auto-Compact-Block unten. Davor stehen nicht weitergegebene
+        // Werkzeuge und die Auswahl des Agenten.
         let mut admission_warnings: Vec<String> = Vec::new();
+        admission_warnings.extend(lost_tools);
+        admission_warnings.extend(selection.map(harw_extension_api::SelectionRecord::summary));
         let task_max_bytes: Option<usize>;
         // Addendum D: Auto-Compact-Policy des Kindes nach organisatorischer
         // Rolle. Root-/Sub-Orchestrator-Sessions bekommen zusätzlich zur
@@ -9422,14 +10729,15 @@ impl ManagedAgentSpawner {
         // aufgelösten Standard — nie höher als eines von beiden. Die Rollen-
         // Ebene bleibt der Boden der Rangfolge, wie vor Welle 8.
         {
-            let role_weight = self.role_effort_weights.for_child(
+            let role_weight = self.role_effort_weights.for_child_below(
                 definition.organizational_role,
+                model_request.parent_role,
                 !child_allowed_child_orchestrators.is_empty(),
                 task_complexity,
             );
             let (provider_default, model_default) = definition
                 .registry_factory
-                .reasoning_effort_defaults_for_role_task(role_name, task_complexity);
+                .reasoning_effort_defaults_for_request(model_request);
             let agent_default = executable_ir
                 .and_then(harw_agent_dsl::executable::ExecutableAgentIr::reasoning_effort);
             let resolved_default = resolve_child_default_reasoning_effort(
@@ -9508,6 +10816,7 @@ impl ManagedAgentSpawner {
             trace: child_trace,
             status: ChildStatus::Admitted,
             task_complexity,
+            parent_role: model_request.parent_role,
             model: child_model,
             provider: child_provider,
             consumed: ChildUsage::default(),
@@ -9685,6 +10994,15 @@ impl AgentSpawner for ManagedAgentSpawner {
         }
     }
 
+    fn note_selection(
+        &self,
+        parent: &SessionId,
+        handoff_call_id: &ToolCallId,
+        record: harw_extension_api::SelectionRecord,
+    ) {
+        self.keep_selection_note(parent, handoff_call_id, record);
+    }
+
     // Runde 5, Teil K.
     fn child_runs_in_background(&self, child: &SessionId) -> bool {
         self.background.is_detached(child)
@@ -9768,6 +11086,14 @@ mod tests {
     // geschnitten mit der Kind-Aktivierung
     // (`child_controller/tests/skill_injector_handover.rs`).
     mod skill_injector_handover;
+
+    // Faire Kind-Budgets: Reservierung, Anrechnung, Aufteilung und das
+    // gemeinsame Limit je Auftrag (`child_controller/tests/budget_split.rs`).
+    mod budget_split;
+
+    // Freigabe und Eignung eines Ziels, weitergebbare Rechte, Stelle im Baum
+    // und Auswahl-Datensatz (`child_controller/tests/delegation_rights.rs`).
+    mod delegation_rights;
 
     // ── cap_child_return_text (Vertrag CHILD_RETURN_MAX_BYTES) ─────────────
 
@@ -10286,6 +11612,7 @@ specialization = "child-controller-test"
             trace: None,
             status: ChildStatus::Admitted,
             task_complexity: None,
+            parent_role: None,
             model: None,
             provider: None,
             consumed: ChildUsage::default(),
@@ -10361,6 +11688,173 @@ specialization = "child-controller-test"
         };
 
         assert!(error.message.contains("no assistant response text"));
+        Ok(())
+    }
+
+    fn external_root_spawner(root: &SessionId) -> TestResult<ManagedAgentSpawner> {
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let sandbox = test_sandbox(PermissionSet::from_policy([Permission::ReadWorkspace]))?;
+        worker_spawner(Arc::new(Mutex::new(SessionManager::new(events))))
+            .with_external_root_parent(
+                root.clone(),
+                external_root_context(
+                    sandbox,
+                    harw_agent_dsl::roles::AgentRoleId::RootOrchestrator,
+                ),
+                None,
+                SessionActivation::default(),
+            )
+            .map_err(ctx("trusted external root registers during construction"))
+    }
+
+    /// Eine abgelaufene Lease von `parent`, deren Kind nirgends admittiert ist.
+    fn expired_lease(parent: &SessionId, expired_at: Timestamp) -> ChildLeaseRecord {
+        ChildLeaseRecord {
+            child: SessionId::new(),
+            parent: parent.clone(),
+            handoff_call_id: ToolCallId::new(),
+            role: "worker".to_owned(),
+            depth: 1,
+            admitted_at: expired_at,
+            lease_expires_at: expired_at,
+            trace: None,
+            owner_work_id: None,
+        }
+    }
+
+    fn after(now: Timestamp, seconds: i64) -> TestResult<Timestamp> {
+        now.checked_add(SignedDuration::from_secs(seconds))
+            .map_err(ctx("test timestamp does not overflow"))
+    }
+
+    #[test]
+    fn a_root_reaps_only_its_own_leases_in_a_shared_directory() -> TestResult {
+        let directory = tempfile::tempdir().map_err(ctx("temporary lease directory"))?;
+        let leases = Arc::new(ChildLeaseStore::new(directory.path()));
+        let (first, first_child) =
+            spawner_with_admitted_child_and_lease_store(Some(leases.clone()))?;
+        let (second, second_child) =
+            spawner_with_admitted_child_and_lease_store(Some(leases.clone()))?;
+        let later = after(Timestamp::now(), 1)?;
+
+        for (spawner, child) in [(&first, &first_child), (&second, &second_child)] {
+            let expired = spawner
+                .reap_expired_durable(later)
+                .map_err(ctx("own leases are reaped"))?;
+            assert_eq!(expired.len(), 1);
+            assert_eq!(&expired[0].child, child);
+            assert!(
+                spawner
+                    .reap_expired_durable(later)
+                    .map_err(ctx("a second pass finds nothing"))?
+                    .is_empty()
+            );
+        }
+        assert!(leases.active().map_err(ctx("active leases"))?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_lease_of_the_external_root_is_claimed_without_an_admitted_child() -> TestResult {
+        let directory = tempfile::tempdir().map_err(ctx("temporary lease directory"))?;
+        let leases = Arc::new(ChildLeaseStore::new(directory.path()));
+        let root = SessionId::new();
+        let now = Timestamp::now();
+        let lease = expired_lease(&root, now);
+        leases.admit(&lease).map_err(ctx("own lease"))?;
+        leases
+            .admit(&expired_lease(&SessionId::new(), now))
+            .map_err(ctx("foreign lease"))?;
+
+        let expired = external_root_spawner(&root)?
+            .with_lease_store(leases.clone())
+            .reconcile_expired_leases(after(now, 1)?)
+            .map_err(ctx("reconciliation succeeds"))?;
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].child, lease.child);
+        assert_eq!(leases.active().map_err(ctx("active leases"))?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_foreign_lease_is_collected_silently_only_at_startup_after_the_grace() -> TestResult {
+        let directory = tempfile::tempdir().map_err(ctx("temporary lease directory"))?;
+        let leases = Arc::new(ChildLeaseStore::new(directory.path()));
+        let now = Timestamp::now();
+        leases
+            .admit(&expired_lease(&SessionId::new(), now))
+            .map_err(ctx("foreign lease"))?;
+        let spawner = external_root_spawner(&SessionId::new())?.with_lease_store(leases.clone());
+        let active =
+            || -> TestResult<usize> { Ok(leases.active().map_err(ctx("active leases"))?.len()) };
+
+        let fresh = spawner
+            .reconcile_expired_leases(after(now, 1)?)
+            .map_err(ctx("early reconciliation"))?;
+        assert!(fresh.is_empty());
+        assert_eq!(active()?, 1);
+
+        let late = after(now, 25 * 60 * 60)?;
+        let periodic = spawner
+            .reap_expired_durable(late)
+            .map_err(ctx("periodic reap"))?;
+        assert!(periodic.is_empty());
+        assert_eq!(active()?, 1, "the periodic reap leaves foreign leases");
+
+        let collected = spawner
+            .reconcile_expired_leases(late)
+            .map_err(ctx("late reconciliation"))?;
+        assert!(collected.is_empty(), "a foreign lease is never reported");
+        assert_eq!(active()?, 0);
+        assert!(
+            spawner
+                .expired
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_marked_spawner_opens_internal_child_transcripts() -> TestResult {
+        use crate::state_store::TranscriptStateStore;
+        use harw_session_store::{SessionPurpose, TranscriptStore};
+
+        for (internal, expected) in [(true, Some(SessionPurpose::Internal)), (false, None)] {
+            let directory = tempfile::tempdir().map_err(ctx("temporary transcript directory"))?;
+            let store = TranscriptStateStore::new(TranscriptStore::new(directory.path()), |sid| {
+                harw_types::ThreadRef::from_str(sid.as_str())
+            });
+            let (spawner, children) = runnable_children(
+                Arc::new(EchoChildRegistry { reply: "done" }),
+                true,
+                1,
+                empty_registry,
+            )?;
+            let spawner = if internal {
+                spawner.with_internal_child_transcripts()
+            } else {
+                spawner
+            };
+            let child = &children[0];
+            spawner
+                .run_child(child, &store, TurnInput::user("look around"))
+                .await
+                .map_err(|error| TestError::Unexpected(error.message))?;
+
+            let disk = TranscriptStore::new(directory.path());
+            assert!(
+                disk.transcript_path(child)
+                    .map_err(ctx("child transcript path"))?
+                    .is_file()
+            );
+            assert_eq!(
+                disk.session_purpose(child)
+                    .map_err(ctx("child transcript purpose"))?,
+                expected
+            );
+        }
         Ok(())
     }
 
@@ -11108,6 +12602,7 @@ specialization = "child-controller-test"
                         trace: None,
                         status: ChildStatus::Admitted,
                         task_complexity: None,
+                        parent_role: None,
                         model: None,
                         provider: None,
                         consumed: ChildUsage::default(),
@@ -11201,6 +12696,7 @@ specialization = "child-controller-test"
                         trace: None,
                         status: ChildStatus::Admitted,
                         task_complexity: None,
+                        parent_role: None,
                         model: None,
                         provider: None,
                         consumed: ChildUsage::default(),
@@ -12022,6 +13518,9 @@ max_depth = 0
             r#"
 [spawn]
 max_depth = 0
+
+[delegation]
+targets = ["worker"]
 "#,
         )?)?;
         let child = spawner
@@ -12050,6 +13549,9 @@ max_depth = 0
             r#"
 [spawn]
 max_depth = 99
+
+[delegation]
+targets = ["worker"]
 "#,
         )?)?;
         let child = spawner
@@ -12950,6 +14452,7 @@ max_trust = "instruction"
             trace: Some(trace.clone()),
             status: ChildStatus::Admitted,
             task_complexity: None,
+            parent_role: None,
             model: None,
             provider: None,
             consumed: ChildUsage::default(),
@@ -13177,8 +14680,18 @@ admitted = ["fs.read", "shell.exec"]
                     name: "middle".to_owned(),
                 },
                 harw_agent_dsl::roles::AgentRoleId::ChildOrchestrator,
+                // Dieselbe Werkzeugfläche wie `read_and_exec_ir`, dazu die
+                // Erklärung, ohne die ein Kind keine Worker starten darf.
                 Arc::new(IrChildRegistry {
-                    ir: read_and_exec_ir()?,
+                    ir: test_agent_ir(
+                        r#"
+[tools]
+admitted = ["fs.read", "shell.exec"]
+
+[delegation]
+targets = ["worker"]
+"#,
+                    )?,
                 }),
             )
             .with_role(
@@ -13478,6 +14991,7 @@ admitted = ["fs.read", "shell.exec"]
                     trace: None,
                     status: ChildStatus::Admitted,
                     task_complexity: None,
+                    parent_role: None,
                     model: None,
                     provider: None,
                     consumed: ChildUsage::default(),
@@ -13812,6 +15326,9 @@ admitted = ["fs.read", "shell.exec"]
             r#"
 [spawn]
 max_depth = 0
+
+[delegation]
+targets = ["worker"]
 "#,
         )?)?;
         let child = spawner
@@ -14683,11 +16200,11 @@ max_depth = 0
         );
         edit_record(&spawner, &child, |record| {
             record.budget = AgentBudget {
-                max_tokens: Some(100),
+                max_tokens: Some(100_000),
                 ..AgentBudget::default()
             };
             record.consumed = ChildUsage {
-                tokens: 40,
+                tokens: 40_000,
                 ..ChildUsage::default()
             };
         })?;
@@ -14698,11 +16215,15 @@ max_depth = 0
         let capped = spawner
             .child_budget(&grandchild)
             .ok_or(TestError::Missing("grandchild is tracked"))?;
-        assert_eq!(capped.max_tokens, Some(60));
+        assert_eq!(
+            capped.max_tokens,
+            Some(30_000),
+            "a role without its own limit gets half of the remaining 60000"
+        );
         assert_eq!(capped.max_tool_calls, None);
 
         edit_record(&spawner, &child, |record| {
-            record.consumed.tokens = 100;
+            record.consumed.tokens = 100_000;
         })?;
         let Err(error) = spawner.admit("worker", spawn_input(child), sandbox, None) else {
             return Err(TestError::Unexpected(
@@ -14711,7 +16232,7 @@ max_depth = 0
         };
         assert_eq!(
             error.message,
-            "budget_exceeded: tokens (limit=100, used=100)"
+            "budget_exceeded: tokens (limit=100000, used=100000, reserved=30000)"
         );
         Ok(())
     }
@@ -16176,6 +17697,28 @@ max_depth = 0
         assert!(!answered);
         assert_eq!(reply, crate::child_comms::NO_ANSWER_REPLY);
         assert!(!spawner.comms.has_pending_question(&child));
+        Ok(())
+    }
+
+    /// Wird das Warten verworfen, ist die Frage zurückgezogen: sie sperrt
+    /// weder die nächste Frage noch hält sie das Zeitbudget an.
+    #[tokio::test]
+    async fn a_dropped_parent_question_is_withdrawn() -> TestResult {
+        let (spawner, child, _model) = end_probe_child(EndProbeTurn::Finish).await?;
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(20),
+            spawner.ask_parent(&child, "Tabelle A oder B?", Duration::from_secs(10)),
+        )
+        .await;
+        assert!(dropped.is_err(), "nobody answers in time");
+        assert!(!spawner.comms.has_pending_question(&child));
+
+        let (reply, answered) = spawner
+            .ask_parent(&child, "Noch da?", Duration::from_millis(30))
+            .await
+            .map_err(|error| TestError::Unexpected(error.message))?;
+        assert!(!answered);
+        assert_eq!(reply, crate::child_comms::NO_ANSWER_REPLY);
         Ok(())
     }
 

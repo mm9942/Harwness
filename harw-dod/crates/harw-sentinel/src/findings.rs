@@ -24,7 +24,8 @@
 //! jedes Sample läuft genau einmal durch die Regeln, egal wie viele Zyklen
 //! der Ring es noch hält. Verdrängt der Ring Einträge, bevor sie ausgewertet
 //! wurden (mehr Ankünfte in einem Zyklus, als er fasst), meldet `evaluate`
-//! deren Anzahl per `tracing::warn!` (nur Zähler, keine Inhalte), statt sie
+//! deren Anzahl per `tracing::warn!` (nur Zähler, keine Inhalte, höchstens
+//! eine Zeile je Stunde, siehe [`crate::log_gate`]), statt sie
 //! still zu verlieren. Die Attribution (siehe unten) läuft über dasselbe
 //! Delta.
 //!
@@ -69,8 +70,10 @@
 //! Record noch Zeile.
 //!
 //! # Journal-Hygiene (PL-100 WP0.6, WP1.6)
-//! Auf `warn` stehen je gemeldetem Befund nur `rule_id`, `severity` und der
-//! Zähler `occurrences`. Kennungen (`finding_id`, `dedup_key`), Art, Härte,
+//! Auf `warn` stehen je Regel und Schwere der erste gemeldete Befund und
+//! danach höchstens stündlich die Anzahl ([`FindingLog`]); vollständig sind
+//! nur Export, Spool und Telemetrie. Eine Zeile trägt nur `rule_id`,
+//! `severity` und einen Zähler. Kennungen (`finding_id`, `dedup_key`), Art, Härte,
 //! `first_seen`, Meldegrund, Zusammenfassung, Scope (Pfad), `uid` und
 //! `cgroup_kid` stehen nur auf `debug`, die Zusammenfassung dort zusätzlich
 //! `Debug`-escapt: Zusammenfassungen der Pfadregeln (`exec-writable-path`,
@@ -96,9 +99,8 @@
 //! Ausgabeweg dieses Binaries: denselben `Arc<dyn
 //! harw_observe::TelemetrySink>` (im Betrieb ein
 //! [`harw_observe_file::FileSink`]), über den [`harw_dod_sentinel::metrics`]
-//! bereits Sensor-Zähler schreibt, ergänzt um eine inhaltsarme
-//! `tracing`-Meldung je gemeldetem Befund (PL-100 WP0.6: nur Kennungen,
-//! Schwere, Härte und Dedup-Schlüssel auf `warn`). Der Findings-Export und
+//! bereits Sensor-Zähler schreibt, ergänzt um eine begrenzte, inhaltsarme
+//! `tracing`-Meldung (siehe „Journal-Hygiene"). Der Findings-Export und
 //! der Spool (siehe oben, „Spool-Record und Export v3") sind die einzigen
 //! weiteren Ausgabewege.
 //!
@@ -227,6 +229,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::time::Instant;
 
 use harw_authority::{EgressTarget, NetworkScope};
 use harw_dod_config::ResolvedObservationProfile;
@@ -245,6 +248,7 @@ use crate::cgroup_resolve::CgroupKids;
 use crate::export::{DispatchOrigin, EvidenceCard, FindingsExporter, LineFields};
 use crate::health_export::RingCounters;
 use crate::listener_state::{ListenerHistoryHealth, ListenerState};
+use crate::log_gate::{LogGate, LogStep};
 use crate::rates::{RateStage, with_rates};
 use crate::spool_writer::{EscalatorSpoolWriter, SpoolWriter};
 use crate::throttle::{
@@ -404,7 +408,74 @@ impl FindingOrigin {
     }
 }
 
-/// Wohin [`report_findings`] gemeldete Befunde außer ins Journal gibt.
+/// Begrenzt die Journalzeilen gemeldeter Befunde je Regel und Schwere.
+///
+/// # Description
+/// Auch über die Entprellung hinaus kann ein Host sehr viele verschiedene
+/// Befunde melden (jedes Ziel hat seinen eigenen `dedup_key`). Je Regel und
+/// Schwere erscheint deshalb nur der erste Befund als eigene Zeile, danach
+/// höchstens stündlich die Anzahl ([`crate::log_gate`]). Regelkennungen und
+/// Schweren sind feste Mengen, die Karte bleibt klein.
+///
+/// # Concurrency
+/// Lebt im Sammelthread in [`RuleCycle`], über alle Zyklen hinweg.
+#[derive(Debug, Default)]
+pub struct FindingLog {
+    gates: BTreeMap<(&'static str, Severity), LogGate>,
+}
+
+impl FindingLog {
+    /// Meldet einen Befund im Journal, wenn eine Zeile fällig ist.
+    ///
+    /// # Arguments
+    /// - `rule_id` (`&'static str`), `severity` (`Severity`): die des
+    ///   Befundes.
+    /// - `occurrences` (`u64`): Zähler aus dem Throttle-Stempel.
+    /// - `now` (`Instant`): monotone Zeit dieses Aufrufs.
+    pub fn note(
+        &mut self,
+        rule_id: &'static str,
+        severity: Severity,
+        occurrences: u64,
+        now: Instant,
+    ) {
+        match self.gates.entry((rule_id, severity)).or_default().hit(now) {
+            LogStep::First => tracing::warn!(
+                rule_id,
+                severity = ?severity,
+                occurrences,
+                "security rule finding"
+            ),
+            LogStep::Repeat(reported) => log_finding_count(rule_id, severity, reported),
+            LogStep::Quiet => {}
+        }
+    }
+
+    /// Meldet gezählte Befunde, deren stündliche Zeile fällig ist, auch wenn
+    /// seither keiner mehr dazukam.
+    ///
+    /// # Arguments
+    /// - `now` (`Instant`): monotone Zeit dieses Aufrufs.
+    pub fn flush(&mut self, now: Instant) {
+        for ((rule_id, severity), gate) in &mut self.gates {
+            if let Some(reported) = gate.overdue(now) {
+                log_finding_count(*rule_id, *severity, reported);
+            }
+        }
+    }
+}
+
+// Die stündliche Sammelzeile einer Regel und Schwere.
+fn log_finding_count(rule_id: &'static str, severity: Severity, reported: u64) {
+    tracing::warn!(
+        rule_id,
+        severity = ?severity,
+        reported,
+        "security rule findings since the last line; details are in the findings export"
+    );
+}
+
+/// Wohin [`report_findings`] gemeldete Befunde gibt.
 ///
 /// # Description
 /// `Default` ist „nirgendwohin": kein Export, kein Spool, kein Kontext.
@@ -429,6 +500,9 @@ pub struct ReportOutputs<'a> {
     /// Die Ereignisse des Rings (älteste zuerst), aus denen der Kontext
     /// eines Records stammt; leer ohne Spool.
     pub context: &'a [&'a SecurityEvent],
+    /// Die über Zyklen gehaltene Begrenzung der Journalzeilen; ohne sie gilt
+    /// sie nur für diesen einen Aufruf.
+    pub log: Option<&'a mut FindingLog>,
 }
 
 /// Was die Auswertung eines Zyklus außer den Beobachtungen braucht (PL-100
@@ -591,6 +665,12 @@ pub struct RuleCycle {
     rule_config: Option<RuleConfig>,
     /// Der laufende Boot für den `dedup_key`; `None`, solange unbekannt.
     boot: Option<String>,
+    /// Begrenzt die Journalzeilen gemeldeter Befunde.
+    finding_log: FindingLog,
+    /// Begrenzt die Warnung über vor der Auswertung verdrängte Einträge.
+    ring_log: LogGate,
+    /// Begrenzt die Warnung über ein gescheitertes Einfrieren.
+    freeze_log: LogGate,
 }
 
 impl RuleCycle {
@@ -615,6 +695,9 @@ impl RuleCycle {
             baseline: None,
             rule_config: None,
             boot: None,
+            finding_log: FindingLog::default(),
+            ring_log: LogGate::new(),
+            freeze_log: LogGate::new(),
         }
     }
 
@@ -732,7 +815,7 @@ impl RuleCycle {
     /// und rückt die Marke auf den Zählerstand des Puffers vor.
     /// Verdrängte, nie ausgewertete Einträge werden kumuliert
     /// ([`Self::ring_counters`]) und per `tracing::warn!` gemeldet (nur
-    /// Zähler). Scheitert das Einfrieren (praktisch unerreichbar, siehe
+    /// Zähler, höchstens stündlich). Scheitert das Einfrieren (praktisch unerreichbar, siehe
     /// `harw_dod_sentinel::error`), wird das Delta mit einer Warnung
     /// übersprungen und die Marke trotzdem vorgerückt: ein dauerhaft nicht
     /// kodierbarer Eintrag soll nicht jede spätere Auswertung blockieren.
@@ -770,6 +853,9 @@ impl RuleCycle {
         self.baseline = None;
         let reported = match buffer.freeze_since(since, now) {
             Ok(delta) => {
+                if let Some(unlogged) = self.freeze_log.recovered() {
+                    tracing::info!(unlogged, "buffer deltas freeze again");
+                }
                 if delta.events_lost == 0
                     && let Some(observer) = &mut self.observer
                 {
@@ -784,10 +870,27 @@ impl RuleCycle {
                     .overflow_events_total
                     .saturating_add(delta.events_lost);
                 if delta.samples_lost > 0 || delta.events_lost > 0 {
-                    tracing::warn!(
-                        samples_lost = delta.samples_lost,
-                        events_lost = delta.events_lost,
-                        "evidence ring evicted entries before the rules evaluated them"
+                    let step = self.ring_log.hit(Instant::now());
+                    if step == LogStep::Quiet {
+                        tracing::debug!(
+                            samples_lost = delta.samples_lost,
+                            events_lost = delta.events_lost,
+                            "evidence ring still evicts entries before the rules evaluate them"
+                        );
+                    } else {
+                        tracing::warn!(
+                            samples_lost = delta.samples_lost,
+                            events_lost = delta.events_lost,
+                            overflow_samples_total = self.overflow.overflow_samples_total,
+                            overflow_events_total = self.overflow.overflow_events_total,
+                            occurrences = step.occurrences(),
+                            "evidence ring evicted entries before the rules evaluated them"
+                        );
+                    }
+                } else if let Some(unlogged) = self.ring_log.recovered() {
+                    tracing::info!(
+                        unlogged,
+                        "evidence ring keeps every entry until its evaluation again"
                     );
                 }
                 tracing::debug!(
@@ -852,6 +955,7 @@ impl RuleCycle {
                         exporter,
                         spool: self.spool.as_ref(),
                         context: &ring,
+                        log: Some(&mut self.finding_log),
                     },
                     delta.events_lost == 0,
                     self.escalator_spool.as_ref(),
@@ -864,12 +968,25 @@ impl RuleCycle {
                 reported
             }
             Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    samples_skipped = buffer.samples_since(since).count(),
-                    events_skipped = buffer.events_since(since).count(),
-                    "failed to freeze this cycle's buffer delta; skipping it"
-                );
+                let samples_skipped = buffer.samples_since(since).count();
+                let events_skipped = buffer.events_since(since).count();
+                let step = self.freeze_log.hit(Instant::now());
+                if step == LogStep::Quiet {
+                    tracing::debug!(
+                        error = %error,
+                        samples_skipped,
+                        events_skipped,
+                        "still failing to freeze buffer deltas; skipping this one"
+                    );
+                } else {
+                    tracing::warn!(
+                        error = %error,
+                        samples_skipped,
+                        events_skipped,
+                        occurrences = step.occurrences(),
+                        "failed to freeze this cycle's buffer delta; skipping it"
+                    );
+                }
                 0
             }
         };
@@ -886,6 +1003,7 @@ impl RuleCycle {
         if let Some(spool) = self.escalator_spool.as_ref() {
             spool.tick(now);
         }
+        self.finding_log.flush(Instant::now());
         reported
     }
 }
@@ -910,7 +1028,8 @@ impl RuleCycle {
 /// `throttle`, über [`FindingThrottle::observe`] entschieden, ob er
 /// gemeldet oder nur gezählt wird (siehe Moduldoku, „Entprellung
 /// wiederholter Befunde"). Ein gemeldeter Befund erscheint auf
-/// `tracing::warn!` nur mit Regel, Schwere und Zählern (siehe Moduldoku,
+/// `tracing::warn!` höchstens als Zeile seiner Regel und Schwere
+/// ([`FindingLog`]), nur mit Regel, Schwere und Zählern (siehe Moduldoku,
 /// „Journal-Hygiene"), Kennungen und Details auf `debug`; mit Spool wird er samt
 /// Beleg-Ausschnitt eingefroren und eingereiht, und er geht als Zeile
 /// (Schema v3) an den Export (siehe Moduldoku, „Spool-Record und Export
@@ -1024,6 +1143,8 @@ fn report_findings_with_coverage(
     }
     let scopes = attribute_scopes(&findings, &evidence.events, now, inputs);
     let provenance = attribute_provenance(&findings, &evidence.events, now, inputs, cgroup_kids);
+    let mut call_log = FindingLog::default();
+    let finding_log = outputs.log.take().unwrap_or(&mut call_log);
 
     let mut reported = 0_usize;
     for (
@@ -1075,12 +1196,13 @@ fn report_findings_with_coverage(
         };
         // Journal-Hygiene (WP0.6, PL-100 WP1.6): auf `warn` nur Regel,
         // Schwere und Zähler — Zusammenfassungen tragen escapte Pfade samt
-        // Kontonamen (`/home/<name>/…`), Kennungen gehören zum Detail.
-        tracing::warn!(
-            rule_id = finding.rule_id(),
-            severity = ?finding.severity(),
-            occurrences = stamp.occurrences,
-            "security rule finding"
+        // Kontonamen (`/home/<name>/…`), Kennungen gehören zum Detail. Nur die
+        // Textzeile ist begrenzt; Telemetrie, Export und Spool sind es nicht.
+        finding_log.note(
+            finding.rule_id(),
+            finding.severity(),
+            stamp.occurrences,
+            Instant::now(),
         );
         tracing::debug!(
             finding_id = finding.id().as_str(),
@@ -3082,6 +3204,39 @@ mod tests {
         ] {
             assert!(!text.contains(leaked), "{leaked} reached warn: {text}");
         }
+        Ok(())
+    }
+
+    /// Je Regel und Schwere eine Zeile, danach höchstens stündlich die
+    /// Anzahl — auch wenn nach der Stunde kein Befund mehr dazukommt.
+    #[test]
+    fn test_finding_log_writes_one_line_then_hourly_counts() -> TestResult {
+        use crate::log_gate::REPEAT_INTERVAL;
+
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .finish();
+        let start = Instant::now();
+        let mut log = FindingLog::default();
+
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..1_000 {
+                log.note("egress-flow", Severity::High, 1, start);
+            }
+            log.note("egress-flow", Severity::Low, 1, start);
+            log.flush(start);
+            log.flush(start + REPEAT_INTERVAL);
+            log.flush(start + REPEAT_INTERVAL);
+        });
+
+        let text = captured.text()?;
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert_eq!(text.matches("occurrences=1").count(), 2, "{text}");
+        assert!(text.contains("reported=999"), "{text}");
         Ok(())
     }
 }

@@ -12,4 +12,4 @@ Budget und Laufzeitgrenze (`timeout_seconds = 300`) sind hart: wenige, disjunkte
 
 ## Übergabe
 
-An den Root-Orchestrator bzw. Auftraggeber nach Return-Contract: Ausgang, knappe Zusammenfassung, Belege je Akzeptanzkriterium, Artefakte, Blocker, Warnungen, nächste Schritte.
+An den Auftraggeber (UIA oder Orchestrator) nach Return-Contract; Arbeit außerhalb des Fachgebiets als Blocker: Ausgang, knappe Zusammenfassung, Belege je Akzeptanzkriterium, Artefakte, Blocker, Warnungen, nächste Schritte.

@@ -14,13 +14,16 @@ use harw_fsutil::{OpenMode, ensure_private_regular, open_beneath, open_nofollow,
 use harw_session_host::{
     HostError,
     record::RecordStore,
-    uia_catalog::{LifecycleChange, PersonalUiaRecord, PersonalUiaState},
+    uia_catalog::{LifecycleChange, PersonalUiaRecord, PersonalUiaState, PersonalUiaWorkIntake},
 };
 use harw_session_store::TranscriptStore;
 
 mod handover;
 use handover::TransferLease;
+pub(crate) mod retirement;
 use harw_types::{ContentDigest, DeviceId, PermissionTier};
+use retirement::{OpenWork, RetirementChoices};
+use serde::Serialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -55,8 +58,13 @@ enum Operation {
     Pause(Change),
     /// Aktiviert eine pausierte Instanz am zuständigen Host.
     Resume(Change),
+    /// Nimmt keine neuen Aufträge an. Unterhaltung und laufende Arbeit bleiben unverändert.
+    PauseWork(Change),
+    /// Nimmt wieder neue Aufträge an.
+    ResumeWork(Change),
     /// Sperrt die pausierte Instanz endgültig. Gespeicherte Daten bleiben erhalten.
-    Retire(Change),
+    /// Die Vorschau zeigt, welche Freigaben, Termine und Arbeiten enden oder bleiben.
+    Retire(RetireArgs),
     /// Übergibt einen pausierten Zustand unwiderruflich an den exakten Zielhost.
     Release {
         #[command(flatten)]
@@ -86,6 +94,45 @@ struct Change {
     confirm: Option<String>,
 }
 
+#[derive(Debug, Args)]
+struct RetireArgs {
+    #[command(flatten)]
+    change: Change,
+    /// Vorgabe für offene Arbeit ohne eigene Entscheidung. Beenden macht bereits
+    /// eingetretene Wirkungen nicht rückgängig. Behalten stoppt keinen laufenden Prozess.
+    #[arg(long, value_enum)]
+    open_work: Option<OpenWork>,
+    /// Beendet diese offene Arbeit. Mehrfach möglich.
+    #[arg(long, value_name = "WORK_ID")]
+    settle_work: Vec<String>,
+    /// Lässt diese offene Arbeit unverändert. Mehrfach möglich.
+    #[arg(long, value_name = "WORK_ID")]
+    keep_work: Vec<String>,
+}
+
+impl RetireArgs {
+    fn choices(&self) -> Result<RetirementChoices, HostError> {
+        if let Some(id) = self
+            .settle_work
+            .iter()
+            .find(|id| self.keep_work.contains(id))
+        {
+            return Err(HostError::Denied(format!(
+                "Die Arbeit {id} kann nicht zugleich beendet und behalten werden."
+            )));
+        }
+        let settle = self.settle_work.iter().map(|id| (id, OpenWork::Settle));
+        let keep = self.keep_work.iter().map(|id| (id, OpenWork::Keep));
+        Ok(RetirementChoices {
+            open_work: self.open_work,
+            decisions: settle
+                .chain(keep)
+                .map(|(id, choice)| (id.clone(), choice))
+                .collect(),
+        })
+    }
+}
+
 impl Operation {
     fn selection(&self) -> Option<(&Selection, Option<&str>)> {
         match self {
@@ -93,7 +140,9 @@ impl Operation {
             Self::Status(selected) => Some((selected, None)),
             Self::Pause(change)
             | Self::Resume(change)
-            | Self::Retire(change)
+            | Self::PauseWork(change)
+            | Self::ResumeWork(change)
+            | Self::Retire(RetireArgs { change, .. })
             | Self::Release { change, .. }
             | Self::Accept(change) => Some((&change.selection, change.confirm.as_deref())),
         }
@@ -101,7 +150,7 @@ impl Operation {
 
     fn change(&self, target: &Target) -> Result<Option<LifecycleChange>, HostError> {
         Ok(Some(match self {
-            Self::Status(_) => return Ok(None),
+            Self::Status(_) | Self::PauseWork(_) | Self::ResumeWork(_) => return Ok(None),
             Self::Receiver { .. } => return Err(HostError::Revoked),
             Self::Pause(_) => LifecycleChange::Pause,
             Self::Resume(_) => LifecycleChange::Resume,
@@ -119,11 +168,26 @@ impl Operation {
             },
         }))
     }
+
+    /// The requested intake of new work, separate from every record change.
+    fn work_paused(&self) -> Option<bool> {
+        match self {
+            Self::PauseWork(_) => Some(true),
+            Self::ResumeWork(_) => Some(false),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn run(global: &GlobalArgs, args: LifecycleArgs) -> Result<(), String> {
+    let value = run_json(global, args)?;
+    let text = serde_json::to_string_pretty(&value).map_err(|_| STORAGE_ERROR)?;
+    Printer::new(global.output()).value(&text, value)
+}
+
+pub(crate) fn run_json(global: &GlobalArgs, args: LifecycleArgs) -> Result<Value, String> {
     let home = crate::home::resolve_home(global.home.clone())?;
-    let value = match args.operation {
+    Ok(match args.operation {
         Operation::Receiver { create } => {
             let id = receiver(&home, create)
                 .map_err(|_| STORAGE_ERROR)?
@@ -146,9 +210,7 @@ pub(crate) fn run(global: &GlobalArgs, args: LifecycleArgs) -> Result<(), String
             inspect_or_apply(&home, &target, &operation, confirm)
                 .map_err(|error| error.to_string())?
         }
-    };
-    let text = serde_json::to_string_pretty(&value).map_err(|_| STORAGE_ERROR)?;
-    Printer::new(global.output()).value(&text, value)
+    })
 }
 
 fn inspect_or_apply(
@@ -177,6 +239,9 @@ fn inspect_or_apply(
         }
         Ok(())
     };
+    if let Operation::Retire(args) = operation {
+        return retirement::run(target, &args.choices()?, confirm, epoch, identity);
+    }
     if transfer {
         target.with_current_catalog(|_, _| require_owner())?;
     }
@@ -211,18 +276,34 @@ fn inspect_or_apply(
         }
         records
             .with_stable_epoch(epoch.get(), || {
-                let mut value = json!({
-                    "version": 1,
-                    "state": "stored",
-                    "instance_id": record.instance.instance_id,
-                    "coordinator": record.coordinator_node,
-                    "epoch": epoch,
-                    "revision": record.config_revision,
-                    "lifecycle": record.lifecycle.state,
-                    "host": record.lifecycle.host,
-                    "minimum_epoch": record.lifecycle.minimum_epoch,
-                    "runtime_verified": false,
-                });
+                let intake = catalog.work_intake(record);
+                let mut value = stored(record, epoch, &intake);
+                if let Some(paused) = operation.work_paused() {
+                    require_local_writer(target)?;
+                    let intake = intake?;
+                    let next = intake.successor(paused)?;
+                    let review = ("work_intake", intake, paused);
+                    let exact = confirmation(target, record, review, epoch, identity)?;
+                    let action = if paused { "pause_work" } else { "resume_work" };
+                    value["change"] = json!({"action": action});
+                    value["next_work_paused"] = json!(next.paused);
+                    value["next_work_revision"] = json!(next.revision);
+                    match confirm {
+                        None => {
+                            value["state"] = json!("preview");
+                            value["confirmation"] = json!(exact);
+                        }
+                        Some(token) if token == exact.to_string() => {
+                            let stored = catalog
+                                .change_work_intake(record, intake, paused, epoch, identity)?;
+                            value["state"] = json!("applied");
+                            value["work_paused"] = json!(stored.paused);
+                            value["work_revision"] = json!(stored.revision);
+                        }
+                        Some(_) => return Err(HostError::Denied(INVALID_CONFIRMATION.into())),
+                    }
+                    return Ok(value);
+                }
                 let Some(change) = change else {
                     return Ok(value);
                 };
@@ -256,10 +337,34 @@ fn inspect_or_apply(
     })
 }
 
+/// The fields every answer about one instance has.
+fn stored(
+    record: &PersonalUiaRecord,
+    epoch: NonZeroU64,
+    intake: &Result<PersonalUiaWorkIntake, HostError>,
+) -> Value {
+    // An unknown intake stays null and never blocks the whole-instance switch.
+    let intake = intake.as_ref().ok();
+    json!({
+        "version": 1,
+        "state": "stored",
+        "instance_id": record.instance.instance_id,
+        "coordinator": record.coordinator_node,
+        "epoch": epoch,
+        "revision": record.config_revision,
+        "lifecycle": record.lifecycle.state,
+        "host": record.lifecycle.host,
+        "minimum_epoch": record.lifecycle.minimum_epoch,
+        "runtime_verified": false,
+        "work_paused": intake.map(|state| state.paused),
+        "work_revision": intake.map(|state| state.revision),
+    })
+}
+
 fn confirmation(
     target: &Target,
     record: &PersonalUiaRecord,
-    change: LifecycleChange,
+    change: impl Serialize,
     epoch: NonZeroU64,
     identity: Option<ContentDigest>,
 ) -> Result<ContentDigest, HostError> {

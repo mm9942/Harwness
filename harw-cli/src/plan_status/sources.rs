@@ -156,7 +156,16 @@ impl Roots {
         {
             return Err(PortError::Revoked);
         }
-        let project_home = harw_home::project::ProjectHome::at(&project);
+        // The plans of an isolated project are not in its folder, and its board
+        // is not the one of the profile.
+        let resolved = harw_home::ResolvedHomeContext::new(home, profile.to_owned(), project)
+            .map_err(denied)?;
+        if resolved.memory.state() != harw_home::ProjectMemoryState::Ordinary
+            || resolved.memory.write_root().is_none()
+        {
+            return Err(PortError::Revoked);
+        }
+        let project_home = resolved.project_home;
         let open =
             |path: PathBuf| Directory::open(&anchor, path.strip_prefix(workspace).map_err(denied)?);
         let goal = selection

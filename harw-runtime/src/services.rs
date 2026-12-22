@@ -27,7 +27,8 @@
 //! # Wissensfläche (L6)
 //! `Arc<harw_knowledge::KnowledgeStore>` wird aus
 //! `harw_home::knowledge_dir(profile_dir)` des gebundenen
-//! [`harw_home::ResolvedHomeContext`] gebaut ([`RuntimeServices::with_home_context`])
+//! [`harw_home::ResolvedHomeContext`] gebaut ([`RuntimeServices::with_home_context`];
+//! bei einem isolierten Projekt aus dem Verzeichnis seines Teils)
 //! und — dritte deklarierte Differenz, [`ServiceSurface::allows_knowledge_store`]
 //! — nur auf Slash und Modell-Werkzeug gelegt. Damit finden `/workbench`,
 //! `/kanban`, `/diary`, `/palace`, `/dream` und `/context-proposal` ihren Speicher.
@@ -738,18 +739,19 @@ impl RuntimeServices {
     /// Der Kontext liegt danach auf jeder Fläche; Operationen lesen den
     /// Root-Space von dort (Ausnahmen: Moduldoku, Abschnitt Root-Space), und
     /// der Verbindungstest löst `file:`-Referenzen gegen `context.home` auf.
-    /// Baut zugleich den Wissensspeicher unter
-    /// `harw_home::knowledge_dir(&context.profile_dir)`, sofern nicht schon
-    /// über [`Self::with_knowledge_store`] einer gesetzt ist. Der Speicher
-    /// legt nichts an; Verzeichnisse entstehen erst beim ersten Schreiben.
+    /// Baut zugleich den Wissensspeicher des Kontexts
+    /// ([`crate::project_memory::knowledge_store`]: der des Profils, bei einem
+    /// isolierten Projekt der seines Teils), sofern nicht schon über
+    /// [`Self::with_knowledge_store`] einer gesetzt ist, der zum Kontext passt.
+    /// Der Speicher legt nichts an; Verzeichnisse entstehen erst beim ersten
+    /// Schreiben.
+    ///
+    /// Bei einem isolierten Projekt fehlt danach auch ein `JobStore`, der nicht
+    /// das Ledger seines Teils ist.
     #[must_use]
     pub fn with_home_context(mut self, context: Arc<harw_home::ResolvedHomeContext>) -> Self {
-        if self.knowledge.is_none() {
-            self.knowledge = Some(Arc::new(KnowledgeStore::new(&harw_home::knowledge_dir(
-                &context.profile_dir,
-            ))));
-        }
         self.home_context = Some(context);
+        self.bind_knowledge_to_context();
         self
     }
 
@@ -758,10 +760,38 @@ impl RuntimeServices {
     /// # Beschreibung
     /// Überschreibt einen aus [`Self::with_home_context`] abgeleiteten
     /// Speicher; ein späteres `with_home_context` ersetzt ihn nicht mehr.
+    /// Ausnahme ist ein Speicher, der nicht zum Kontext gehört: ein isoliertes
+    /// Projekt behält in jeder Reihenfolge den Speicher seines Teils.
     #[must_use]
     pub fn with_knowledge_store(mut self, store: Arc<KnowledgeStore>) -> Self {
         self.knowledge = Some(store);
+        self.bind_knowledge_to_context();
         self
+    }
+
+    /// Ersetzt einen fehlenden oder zum gebundenen Kontext unpassenden
+    /// Wissensspeicher durch den des Kontexts. Ohne Schreibwurzel gibt es
+    /// keinen; ohne Kontext ändert sich nichts.
+    fn bind_knowledge_to_context(&mut self) {
+        let Some(context) = &self.home_context else {
+            return;
+        };
+        match &self.knowledge {
+            Some(store) if crate::project_memory::knowledge_matches(context, store) => return,
+            Some(_) => tracing::warn!("runtime.services.foreign_knowledge_store"),
+            None => {}
+        }
+        self.knowledge = crate::project_memory::knowledge_store(context).map(Arc::new);
+    }
+
+    /// Der `JobStore` der Komposition, außer er gehört nicht zum gebundenen
+    /// Kontext: ein isoliertes Projekt sieht nur das Ledger seines Teils.
+    fn job_store_for_context(&self) -> Option<&Arc<JobStore>> {
+        self.parts.job_store.as_ref().filter(|jobs| {
+            self.home_context
+                .as_ref()
+                .is_none_or(|context| crate::project_memory::ledger_matches(context, jobs))
+        })
     }
 
     /// Der Wissensspeicher dieser Komposition.
@@ -1011,7 +1041,7 @@ impl RuntimeServices {
         if let Some(memory) = &self.parts.memory {
             insert_service(&mut map, &mut names, Arc::clone(memory));
         }
-        if let Some(job_store) = &self.parts.job_store {
+        if let Some(job_store) = self.job_store_for_context() {
             insert_service(&mut map, &mut names, Arc::clone(job_store));
         }
         if matches!(surface, ServiceSurface::Slash | ServiceSurface::ModelTool)
@@ -1194,7 +1224,7 @@ impl RuntimeServices {
         if !surface.allows_knowledge_store() || self.knowledge.is_none() {
             return None;
         }
-        kanban_transitions(self.parts.job_store.as_ref(), &self.parts.principal)
+        kanban_transitions(self.job_store_for_context(), &self.parts.principal)
     }
 }
 
@@ -1230,6 +1260,7 @@ mod tests {
     use super::{
         PlanServices, RuntimeServices, RuntimeServicesParts, ServiceSurface, insert_service,
     };
+    use crate::project_memory::fixture::{Reads, World, part_root};
     use crate::test_support::{TestError, TestResult};
     use harw_config::ResolvedConfig;
     use harw_core::{
@@ -2152,6 +2183,77 @@ mod tests {
             return Err(TestError::Missing("ausdrücklicher Speicher fehlt"));
         };
         assert!(Arc::ptr_eq(kept, &explicit));
+        Ok(())
+    }
+
+    /// Ein isoliertes Projekt behält in jeder Reihenfolge den Speicher seines
+    /// Teils; ein fremdes Ledger erreicht weder Map noch Kanban.
+    #[test]
+    fn an_isolated_context_accepts_only_the_stores_of_its_part() -> TestResult {
+        let world = World::new()?;
+        let (_, context) = world.isolated("garden", Reads::default())?;
+        let part = part_root(&context)?;
+        let foreign = || {
+            Arc::new(KnowledgeStore::new(&harw_home::knowledge_dir(
+                &world.profile_dir(),
+            )))
+        };
+        let composed = |jobs: &Path| {
+            let mut parts = full_parts();
+            parts.job_store = Some(Arc::new(JobStore::new(jobs)));
+            RuntimeServices::new(parts)
+        };
+        let orders = [
+            composed(&part).with_home_context(Arc::clone(&context)),
+            composed(&part)
+                .with_knowledge_store(foreign())
+                .with_home_context(Arc::clone(&context)),
+            composed(&part)
+                .with_home_context(Arc::clone(&context))
+                .with_knowledge_store(foreign()),
+        ];
+        for services in &orders {
+            let store = services
+                .knowledge_store()
+                .ok_or(TestError::Missing("Speicher des Teils"))?;
+            assert_eq!(store.root(), part.join("knowledge"));
+            let map = services.service_map(ServiceSurface::Slash);
+            assert!(map.get::<Arc<JobStore>>().is_some());
+            assert!(map.get::<Arc<dyn JobTransitions>>().is_some());
+        }
+
+        let own = Arc::new(KnowledgeStore::new(&part.join("knowledge")));
+        let services = composed(&world.profile_dir())
+            .with_knowledge_store(Arc::clone(&own))
+            .with_home_context(context);
+        assert!(
+            services
+                .knowledge_store()
+                .is_some_and(|kept| Arc::ptr_eq(kept, &own))
+        );
+        for surface in ServiceSurface::ALL {
+            let map = services.service_map(surface);
+            assert!(map.get::<Arc<JobStore>>().is_none());
+            assert!(map.get::<Arc<dyn JobTransitions>>().is_none());
+            assert!(services.kanban_ledger(surface).is_none());
+        }
+        Ok(())
+    }
+
+    /// Mit beschädigter Registry gibt es keinen Wissensspeicher, das Ledger des
+    /// Profils aber weiterhin.
+    #[test]
+    fn without_a_write_root_no_knowledge_store_is_bound() -> TestResult {
+        let world = World::new()?;
+        let folder = world.folder("plain")?;
+        world.damage_registry()?;
+        let store = Arc::new(KnowledgeStore::new(Path::new("/nonexistent/explicit")));
+        let services = RuntimeServices::new(full_parts())
+            .with_knowledge_store(store)
+            .with_home_context(world.open(&folder)?);
+        assert!(services.knowledge_store().is_none());
+        let map = services.service_map(ServiceSurface::Slash);
+        assert!(map.get::<Arc<JobStore>>().is_some());
         Ok(())
     }
 

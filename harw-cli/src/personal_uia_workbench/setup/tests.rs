@@ -44,6 +44,8 @@ fn shared_health_requires_exact_live_source_device_and_latest_success()
         due_at: began,
         timezone: "UTC".into(),
         expires_at: expires,
+        recurrence: None,
+        quiet_hours: None,
     };
     let mut agenda = Agenda::default();
     let approval = standing_approval(scope, &binding, &plan)?;

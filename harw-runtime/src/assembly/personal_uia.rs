@@ -4,27 +4,34 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use harw_context::SectionName;
-use harw_core::cancel::CancelToken;
-use harw_core::state_store::StateStoreResult;
+use harw_core::cancel::{CancelReason, CancelToken};
+use harw_core::compaction::estimate_history_tokens;
+use harw_core::state_store::{StateStoreError, StateStoreResult};
 use harw_core::turn_loop::{PersonalTurnPurpose, TurnControl, TurnInput, TurnOutcome, run_turn};
 use harw_core::{
-    AgentSession, ConversationHistory, CoreError, CoreResult, ModelError, ModelFuture,
-    ModelProvider, ModelRequest, SessionActivation, StateStore, ToolProfile,
+    AgentSession, AutoCompactPolicy, CompactDecision, ConversationHistory, CoreError, CoreResult,
+    ModelError, ModelFuture, ModelProvider, ModelRequest, ModelStreamEvent, SessionActivation,
+    StateStore, StreamSink, ToolProfile, compact_for_budget_cancellable,
 };
 use harw_extension_api::{ExtFuture, ExtensionRegistryBuilder};
 use harw_protocol::items::{ContentPart, TurnItem};
 use harw_protocol::session_wire::Cursor;
-use harw_protocol::uia::{AssistantInstanceRef, DefinitionRef};
+use harw_protocol::uia::{AssistantInstanceRef, DefinitionRef, is_safe_display_name};
 use harw_provider_http::ExactRequestAdmission;
 use harw_session_store::SessionStoreError;
 use harw_types::{AgentRole, ContentDigest, ItemId, ModelId, ProviderId, SessionId};
 
-use super::{RuntimeAssembly, context_budget_for_window, session_model_limits};
+use super::{
+    FIXED_CONTEXT_OVERHEAD_TOKENS, RuntimeAssembly, configured_compaction_ceiling,
+    context_budget_for_window, session_model_limits,
+};
 use crate::{RuntimeError, RuntimeResult};
 
+pub mod data;
 mod interaction;
 pub mod persona;
 pub mod recall;
+use data::{PersonalDataSection, PersonalDataSendCheck, PreparedPersonalData};
 use persona::{
     DeclaredPersona, PersonalPersonaDisclosureAuthority, PersonalPersonaSendCheck,
     PreparedPersonalPersona,
@@ -130,6 +137,11 @@ pub trait PersonalTurnLease: Send + Sync {
 /// Keep each held disclosure gate paired with its final write deadline.
 type DisclosureCommit = (PersonalRecallCommitGate, jiff::Timestamp);
 
+/// Blocking check of the sender and of every disclosure of one model call.
+type SendCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+/// Opens the receiver of one provisional reply.
+type OpenReply = Arc<dyn Fn(SendCheck) -> StreamSink + Send + Sync>;
+
 /// One private driver for the canonical personal transcript.
 pub struct PersonalUiaComposer {
     session: AgentSession,
@@ -140,6 +152,38 @@ pub struct PersonalUiaComposer {
     binding: PersonalUiaBinding,
     recall_route_id: Option<String>,
     persona: Option<Arc<DeclaredPersona>>,
+    /// Also present for a definition that declares a name but no persona.
+    installed_name: Option<String>,
+    /// Consumed by the next compose call, so no name reaches a later turn.
+    next_name: Option<String>,
+    /// Consumed like the name, so no receiver reaches a later turn.
+    next_reply: Option<OpenReply>,
+    policy: AutoCompactPolicy,
+    checkpoint: Option<PersonalCheckpoint>,
+}
+
+/// Private memory of this composer, never stored, logged or exposed: the
+/// compacted form of the first `covered` items of the canonical transcript.
+struct PersonalCheckpoint {
+    covered: usize,
+    digest: ContentDigest,
+    items: Vec<TurnItem>,
+}
+
+impl PersonalCheckpoint {
+    /// The compacted items and everything after them. `None` if the covered
+    /// part of `full` is no longer the one that was compacted.
+    fn view(&self, full: &[TurnItem]) -> Option<ConversationHistory> {
+        let (covered, later) = full.split_at_checked(self.covered)?;
+        (covered_digest(covered)? == self.digest).then(|| {
+            ConversationHistory::from_items(self.items.iter().chain(later).cloned().collect())
+        })
+    }
+}
+
+/// Digest over the IDs and contents of transcript items.
+fn covered_digest(items: &[TurnItem]) -> Option<ContentDigest> {
+    Some(ContentDigest::of(&serde_json::to_vec(items).ok()?))
 }
 
 /// Explicit context projections for one personal turn. A persona disclosure
@@ -147,6 +191,15 @@ pub struct PersonalUiaComposer {
 pub struct PersonalContextDisclosure {
     pub persona: PreparedPersonalPersona,
     pub recall: Option<PreparedPersonalRecall>,
+}
+
+/// Everything one foreground turn may disclose beyond its conversation.
+/// Without any part the turn equals [`PersonalUiaComposer::compose`].
+#[derive(Default)]
+pub struct PersonalTurnDisclosure {
+    pub recall: Option<PreparedPersonalRecall>,
+    pub persona: Option<PreparedPersonalPersona>,
+    pub data: Option<PreparedPersonalData>,
 }
 
 impl RuntimeAssembly {
@@ -182,6 +235,7 @@ impl RuntimeAssembly {
             SectionName::try_new("personal.role").map_err(|_| unbound())?,
             SectionName::try_new(TurnControl::PERSONAL_RECALL_SECTION).map_err(|_| unbound())?,
             SectionName::try_new(TurnControl::PERSONAL_PERSONA_SECTION).map_err(|_| unbound())?,
+            SectionName::try_new(TurnControl::PERSONAL_DATA_SECTION).map_err(|_| unbound())?,
         ]
         .into();
         spawn.allowed_child_orchestrators.clear();
@@ -221,6 +275,10 @@ impl RuntimeAssembly {
         } else {
             None
         };
+        let policy = AutoCompactPolicy::for_context_window(limits.context_window)
+            .with_absolute_ceiling(Some(configured_compaction_ceiling(&self.config)))
+            .with_output_reserve(limits.output_reserve_tokens())
+            .with_fixed_overhead(FIXED_CONTEXT_OVERHEAD_TOKENS);
         let (events, _) = tokio::sync::mpsc::unbounded_channel();
         let mut session = AgentSession::new_with_id(
             binding.canonical_session.clone(),
@@ -240,6 +298,7 @@ impl RuntimeAssembly {
             limits.context_window,
         ))
         .with_configured_max_history_bytes(self.config.harness.compaction.max_history_bytes)
+        .with_auto_compact(Some(policy))
         .with_default_turn_limits(harw_core::turn_loop::TurnLimits {
             max_tool_calls: 0,
             ..self.turn_limits.to_core()
@@ -255,7 +314,7 @@ impl RuntimeAssembly {
             .map_err(|_| unbound())?
             .take()
             .ok_or_else(unbound)?;
-        let persona = self
+        let installed = self
             .config_agents
             .executable_agents
             .get(&binding.definition.id)
@@ -266,7 +325,13 @@ impl RuntimeAssembly {
                     .parse::<ContentDigest>()
                     .ok()
                     == Some(binding.definition.digest)
-            })
+            });
+        // The runtime view carries the name only together with a persona.
+        let installed_name = installed
+            .and_then(|_| self.config_agents.agent_irs.get(&binding.definition.id))
+            .and_then(|definition| definition.name.clone())
+            .filter(|name| is_safe_display_name(name));
+        let persona = installed
             .and_then(DeclaredPersona::from_definition)
             .map(Arc::new);
         Ok(PersonalUiaComposer {
@@ -278,6 +343,11 @@ impl RuntimeAssembly {
             binding,
             recall_route_id,
             persona,
+            installed_name,
+            next_name: None,
+            next_reply: None,
+            policy,
+            checkpoint: None,
         })
     }
 }
@@ -341,6 +411,48 @@ impl PersonalUiaComposer {
             .map_err(|_| persona_unavailable())
     }
 
+    /// Resolve the effective persona for one purpose with the owner's edits.
+    /// This local computation confers no permission to send it.
+    ///
+    /// # Errors
+    /// Rejects unavailable persona metadata and invalid effective fields.
+    pub fn persona_projection(
+        &self,
+        purpose: PersonalTurnPurpose,
+        edits: &persona::PersonalPersonaOverrides,
+    ) -> CoreResult<persona::PersonalPersonaProjection> {
+        self.persona
+            .as_ref()
+            .ok_or_else(persona_unavailable)?
+            .at(edits, purpose.into(), jiff::Timestamp::now())
+            .map_err(|_| persona_unavailable())
+    }
+
+    /// The owner's confirmed name, or else the name of the installed definition.
+    /// This local lookup needs no persona and confers no permission to send one.
+    #[must_use]
+    pub fn display_name<'a>(
+        &'a self,
+        edits: &'a persona::PersonalPersonaOverrides,
+    ) -> Option<&'a str> {
+        edits.name().or(self.installed_name.as_deref())
+    }
+
+    /// Set the approved display name for the next composed turn only. Every
+    /// call replaces the previous value, also with `None`.
+    pub fn name_next_turn(&mut self, name: Option<&str>) {
+        self.next_name = name.map(str::to_owned);
+    }
+
+    /// Show the reply text of the next composed turn while it is written.
+    /// `open` is called once per foreground model call. Its blocking check must
+    /// hold before any text of this turn is shown. The text is provisional,
+    /// only the committed message counts. Every call replaces the previous
+    /// value, also with `None`.
+    pub fn stream_next_turn(&mut self, open: Option<OpenReply>) {
+        self.next_reply = open;
+    }
+
     /// Prepare explicit Owner-approved persona data for one exact foreground
     /// request. Only the exact configured HTTP route can receive it.
     ///
@@ -390,11 +502,46 @@ impl PersonalUiaComposer {
         .map_err(|_| persona_unavailable())
     }
 
+    /// Bind further approved data sections to this exact foreground request.
+    /// Only the exact configured HTTP route can receive them.
+    ///
+    /// # Errors
+    /// Rejects an empty list, a withdrawn section, a noncanonical message or
+    /// an unsupported provider.
+    pub async fn prepare_data(
+        &mut self,
+        expected_head: Cursor,
+        purpose: PersonalTurnPurpose,
+        message: &PersonalTurnMessage,
+        sections: Vec<PersonalDataSection>,
+    ) -> CoreResult<PreparedPersonalData> {
+        if expected_head.live != 0 || message.text.trim().is_empty() {
+            return Err(data_unavailable());
+        }
+        let turn = BoundPersonalRecall {
+            binding: self.binding.clone(),
+            expected_head,
+            message_id: message.id.clone(),
+            message_digest: ContentDigest::of(message.text.as_bytes()),
+            provider: self.provider_id.clone(),
+            model: self.model_id.clone(),
+            purpose,
+            processor_route: self
+                .recall_processor_route()
+                .ok_or_else(data_unavailable)?
+                .to_owned(),
+        };
+        tokio::task::spawn_blocking(move || PreparedPersonalData::prepare(turn, sections))
+            .await
+            .map_err(|_| data_unavailable())?
+            .map_err(|_| data_unavailable())
+    }
+
     /// Compose one authorized foreground reply in the canonical transcript.
     ///
     /// The trusted coordinator supplies the authority for the authenticated
     /// caller on this request and independently admits delivery and transcript
-    /// reads. This driver sends no live provider deltas.
+    /// reads. Live reply text leaves only through [`Self::stream_next_turn`].
     /// # Errors
     /// Rejects a missing or stale grant, a changed session, or a failed turn.
     pub async fn compose(
@@ -411,7 +558,7 @@ impl PersonalUiaComposer {
             purpose,
             message,
             cancel,
-            (None, None),
+            PersonalTurnDisclosure::default(),
         )
         .await
     }
@@ -438,7 +585,10 @@ impl PersonalUiaComposer {
             purpose,
             message,
             cancel,
-            (Some(recall), None),
+            PersonalTurnDisclosure {
+                recall: Some(recall),
+                ..Default::default()
+            },
         )
         .await
     }
@@ -463,7 +613,35 @@ impl PersonalUiaComposer {
             purpose,
             message,
             cancel,
-            (disclosure.recall, Some(disclosure.persona)),
+            PersonalTurnDisclosure {
+                recall: disclosure.recall,
+                persona: Some(disclosure.persona),
+                data: None,
+            },
+        )
+        .await
+    }
+
+    /// Compose with every separately prepared disclosure of this turn.
+    ///
+    /// # Errors
+    /// Rejects a mismatched or withdrawn disclosure and any normal turn error.
+    pub async fn compose_with_disclosure(
+        &mut self,
+        authority: &dyn PersonalTurnAuthority,
+        expected_head: Cursor,
+        purpose: PersonalTurnPurpose,
+        message: PersonalTurnMessage,
+        cancel: CancelToken,
+        disclosure: PersonalTurnDisclosure,
+    ) -> CoreResult<TurnOutcome> {
+        self.compose_inner(
+            authority,
+            expected_head,
+            purpose,
+            message,
+            cancel,
+            disclosure,
         )
         .await
     }
@@ -475,11 +653,14 @@ impl PersonalUiaComposer {
         purpose: PersonalTurnPurpose,
         message: PersonalTurnMessage,
         cancel: CancelToken,
-        (recall, persona): (
-            Option<PreparedPersonalRecall>,
-            Option<PreparedPersonalPersona>,
-        ),
+        PersonalTurnDisclosure {
+            recall,
+            persona,
+            data,
+        }: PersonalTurnDisclosure,
     ) -> CoreResult<TurnOutcome> {
+        let name = self.next_name.take();
+        let live = self.next_reply.take();
         if expected_head.live != 0 || message.text.trim().is_empty() {
             return Err(CoreError::TurnRejected(
                 "personal compose requires a foreground message and durable transcript head"
@@ -487,8 +668,11 @@ impl PersonalUiaComposer {
             ));
         }
         let mut control = TurnControl::new()
-            .with_cancel(cancel)
+            .with_cancel(cancel.clone())
             .with_personal_message(&self.session, purpose, message.id.clone())?;
+        if let Some(name) = &name {
+            control = control.with_personal_name(name)?;
+        }
         let message_digest = ContentDigest::of(message.text.as_bytes());
         let check = PersonalTurnCheck {
             binding: &self.binding,
@@ -530,15 +714,27 @@ impl PersonalUiaComposer {
         } else {
             (None, recall_commit_gate)
         };
+        let (data_provider_check, disclosure_commit_gate) = if let Some(data) = data {
+            let processor = self.recall_processor_route().ok_or_else(data_unavailable)?;
+            let (fragments, current, commit) = data
+                .for_turn(&check, processor, disclosure_commit_gate)
+                .map_err(|_| data_unavailable())?;
+            let before = Arc::clone(&current);
+            if !tokio::task::spawn_blocking(move || before())
+                .await
+                .unwrap_or(false)
+            {
+                return Err(data_unavailable());
+            }
+            for fragment in fragments {
+                control = control.with_personal_data(fragment)?;
+            }
+            (Some(current), commit)
+        } else {
+            (None, disclosure_commit_gate)
+        };
         let lease = authority.acquire(check).await.map_err(|_| unavailable())?;
         lease.revalidate().await.map_err(|_| unavailable())?;
-        let state = AdmittedState {
-            session: &self.binding.canonical_session,
-            message_id: &message.id,
-            message_digest,
-            lease: lease.as_ref(),
-            disclosure_commit_gate,
-        };
         let model = AdmittedModel {
             inner: self.provider.as_ref(),
             lease: lease.as_ref(),
@@ -547,6 +743,39 @@ impl PersonalUiaComposer {
             direct_xai: self.direct_xai,
             recall_provider_check,
             persona_provider_check,
+            data_provider_check,
+            live,
+        };
+        let full = lease.load_history().await.map_err(transcript_unavailable)?;
+        // `run_turn` sees only the compacted view, so the whole transcript is
+        // checked here, before any model call.
+        if full.items().iter().any(|item| item.id() == &message.id) {
+            return Err(CoreError::TurnRejected(
+                "personal message ID already exists in this transcript".to_owned(),
+            ));
+        }
+        if let Some(reason) = compact_view(
+            &mut self.session,
+            &mut self.checkpoint,
+            self.policy,
+            &model,
+            &full,
+            &message.text,
+            &cancel,
+        )
+        .await?
+        {
+            // `run_turn` stores the user message first. A stop before it
+            // leaves the transcript as it was.
+            return Ok(TurnOutcome::Cancelled { reason });
+        }
+        let state = AdmittedState {
+            session: &self.binding.canonical_session,
+            message_id: &message.id,
+            message_digest,
+            lease: lease.as_ref(),
+            disclosure_commit_gate,
+            view: self.checkpoint.as_ref(),
         };
         run_turn(
             &mut self.session,
@@ -558,12 +787,93 @@ impl PersonalUiaComposer {
     }
 }
 
+/// Compact what the model will see of an overlong transcript. The stored
+/// transcript is never changed. Returns the reason of a stop during this step.
+///
+/// # Errors
+/// Rejects an admission that ended meanwhile. A failed summary is no error,
+/// the turn then continues with the history as it was.
+async fn compact_view(
+    session: &mut AgentSession,
+    checkpoint: &mut Option<PersonalCheckpoint>,
+    policy: AutoCompactPolicy,
+    model: &AdmittedModel<'_>,
+    full: &ConversationHistory,
+    text: &str,
+    cancel: &CancelToken,
+) -> CoreResult<Option<CancelReason>> {
+    let above_threshold = |session: &AgentSession| {
+        let tokens = estimate_history_tokens(session.history(), session.token_calibration());
+        policy.decide(tokens, false).should_compact()
+    };
+    let known = checkpoint
+        .as_ref()
+        .and_then(|saved| saved.view(full.items()));
+    let mut view = if let Some(view) = known {
+        view
+    } else {
+        *checkpoint = None;
+        full.clone()
+    };
+    session.set_auto_compact(Some(policy));
+    // Compaction never touches the current turn. The new message starts it,
+    // under a temporary ID that leaves this function with no checkpoint.
+    let temporary = view.push_user_text(text);
+    *session.history_mut() = view;
+    if !above_threshold(session) {
+        return Ok(None);
+    }
+    let outcome = compact_for_budget_cancellable(
+        session,
+        model,
+        policy.regular_target_tokens(),
+        0,
+        Some(CompactDecision::BudgetExceeded),
+        cancel,
+    )
+    .await;
+    let compacted = match outcome {
+        Err(CoreError::Model(ModelError::Cancelled)) => {
+            return Ok(Some(cancel.reason().unwrap_or(CancelReason::User)));
+        }
+        Ok(outcome) if !outcome.no_op => match session.history().items().split_last() {
+            Some((last, items)) if last.id() == &temporary => {
+                covered_digest(full.items()).map(|digest| PersonalCheckpoint {
+                    covered: full.len(),
+                    digest,
+                    items: items.to_vec(),
+                })
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    // Core turns a refused summary call into a no-op, so an admission that
+    // ended during the call has to end the turn here.
+    model.lease.revalidate().await.map_err(|_| unavailable())?;
+    if compacted.is_some() {
+        *checkpoint = compacted;
+    }
+    if let Some(reason) = cancel.reason() {
+        return Ok(Some(reason));
+    }
+    if above_threshold(session) {
+        // With a policy the turn loop refuses a request that exceeds the
+        // window by its own estimate. After a failed compaction the provider
+        // decides instead. The next message sets the policy again.
+        session.set_auto_compact(None);
+    }
+    Ok(None)
+}
+
 struct AdmittedState<'a> {
     session: &'a SessionId,
     message_id: &'a ItemId,
     message_digest: ContentDigest,
     lease: &'a dyn PersonalTurnLease,
     disclosure_commit_gate: Option<DisclosureCommit>,
+    /// Replaces the covered start of the loaded history, never the stored one.
+    view: Option<&'a PersonalCheckpoint>,
 }
 
 impl StateStore for AdmittedState<'_> {
@@ -606,7 +916,13 @@ impl StateStore for AdmittedState<'_> {
     ) -> ExtFuture<'a, StateStoreResult<ConversationHistory>> {
         Box::pin(async move {
             self.check_session(sid)?;
-            self.lease.load_history().await
+            let full = self.lease.load_history().await?;
+            match self.view {
+                Some(view) => view
+                    .view(full.items())
+                    .ok_or_else(|| denied_transcript_operation().into()),
+                None => Ok(full),
+            }
         })
     }
 
@@ -636,21 +952,36 @@ struct AdmittedModel<'a> {
     direct_xai: bool,
     recall_provider_check: Option<PersonalRecallSendCheck>,
     persona_provider_check: Option<PersonalPersonaSendCheck>,
+    data_provider_check: Option<PersonalDataSendCheck>,
+    live: Option<OpenReply>,
 }
 
-fn prepare_personal_request(request: &mut ModelRequest, direct_xai: bool) {
+/// Returns whether this is the foreground root reply. Compaction requests have
+/// no turn identity.
+fn prepare_personal_request(request: &mut ModelRequest, direct_xai: bool) -> bool {
+    let foreground = request
+        .identity
+        .as_ref()
+        .is_some_and(|id| id.agent == id.session);
     // The session keeps its context reserve. Only the foreground root reply
-    // delegates its length to xAI. Compaction requests have no turn identity.
-    if direct_xai
-        && request
-            .identity
-            .as_ref()
-            .is_some_and(|id| id.agent == id.session)
-    {
+    // delegates its length to xAI.
+    if direct_xai && foreground {
         request.max_output_tokens = None;
     }
     request.stream = None;
     request.identity = None;
+    foreground
+}
+
+/// Pass on reply text only, never reasoning, tool or usage events.
+fn text_only(sink: StreamSink) -> StreamSink {
+    StreamSink::new(move |event| {
+        if let ModelStreamEvent::TextDelta(text) = event
+            && !text.is_empty()
+        {
+            sink.emit(ModelStreamEvent::TextDelta(text));
+        }
+    })
 }
 
 impl ModelProvider for AdmittedModel<'_> {
@@ -659,12 +990,19 @@ impl ModelProvider for AdmittedModel<'_> {
             self.lease.revalidate().await.map_err(|_| model_revoked())?;
             request.provider_id = Some(self.provider.clone());
             request.model_id = Some(self.model.clone());
-            prepare_personal_request(&mut request, self.direct_xai);
+            let foreground = prepare_personal_request(&mut request, self.direct_xai);
             let check = self.lease.provider_pre_send().ok_or_else(model_revoked)?;
             let disclosures = [
                 self.recall_provider_check.clone(),
                 self.persona_provider_check.clone(),
+                self.data_provider_check.clone(),
             ];
+            if foreground && let Some(open) = &self.live {
+                let (check, shown) = (Arc::clone(&check), disclosures.clone());
+                request.stream = Some(text_only(open(Arc::new(move || {
+                    check() && shown.iter().flatten().all(|check| check())
+                }))));
+            }
             let send_disclosures = disclosures.clone();
             let response = ExactRequestAdmission::with_scope(
                 move || check() && send_disclosures.iter().flatten().all(|check| check()),
@@ -710,6 +1048,17 @@ fn recall_unavailable() -> CoreError {
 
 fn persona_unavailable() -> CoreError {
     CoreError::TurnRejected("personal persona processor admission unavailable".to_owned())
+}
+
+fn data_unavailable() -> CoreError {
+    CoreError::TurnRejected("personal data processor admission unavailable".to_owned())
+}
+
+fn transcript_unavailable(error: StateStoreError) -> CoreError {
+    match error {
+        StateStoreError::SessionStore(error) => CoreError::SessionStore(error),
+        _ => CoreError::TurnRejected("personal history load failed".to_owned()),
+    }
 }
 
 fn denied_transcript_operation() -> SessionStoreError {
@@ -762,4 +1111,562 @@ fn only_direct_xai_foreground_replies_omit_the_output_limit() {
         }
     }
     assert_eq!(prepare("anthropic", direct, Some("root")), Some(8192));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    use harw_core::ModelResponse;
+    use harw_protocol::uia::{
+        AssistantInstanceId, AssistantInstanceKey, AssistantScope, CoordinatorRef,
+    };
+    use harw_types::{NodeId, TenantId};
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::{EntryKind, ModelSource, RuntimeSpec, RuntimeStores, load_config_with_agents};
+
+    type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    const PROVIDER: &str = "fixture-provider";
+    const MODEL: &str = "fixture-model";
+    const SUMMARY: &str = "They planned the raised garden beds.";
+    const REPLY: &str = "Fixture reply.";
+    const TURNS: usize = 300;
+
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[derive(Clone, Copy)]
+    enum OnSummary {
+        Answer,
+        Fail,
+        Hold,
+    }
+
+    struct Call {
+        compaction: bool,
+        session: Option<SessionId>,
+        provider: Option<ProviderId>,
+        model: Option<ModelId>,
+        history: String,
+        streamed: bool,
+    }
+
+    struct Model {
+        calls: Mutex<Vec<Call>>,
+        on_summary: Mutex<OnSummary>,
+        started: Notify,
+        release: Notify,
+    }
+
+    impl Model {
+        /// For each call so far, whether it asked for a summary.
+        fn compactions(&self) -> Vec<bool> {
+            lock(&self.calls)
+                .iter()
+                .map(|call| call.compaction)
+                .collect()
+        }
+    }
+
+    impl ModelProvider for Model {
+        fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+            Box::pin(async move {
+                let compaction = harw_core::is_compaction_call();
+                lock(&self.calls).push(Call {
+                    compaction,
+                    session: harw_core::current_session_id(),
+                    provider: request.provider_id.clone(),
+                    model: request.model_id.clone(),
+                    history: serde_json::to_string(request.history.items())?,
+                    streamed: request.stream.is_some(),
+                });
+                if let Some(stream) = &request.stream {
+                    for event in [
+                        ModelStreamEvent::TextDelta("Fixture ".to_owned()),
+                        ModelStreamEvent::ReasoningDelta("hidden".to_owned()),
+                        ModelStreamEvent::TextDelta(String::new()),
+                        ModelStreamEvent::TextDelta("reply.".to_owned()),
+                    ] {
+                        stream.emit(event);
+                    }
+                }
+                if !compaction {
+                    return Ok(ModelResponse::text(REPLY));
+                }
+                let on_summary = *lock(&self.on_summary);
+                match on_summary {
+                    OnSummary::Answer => {}
+                    OnSummary::Fail => {
+                        return Err(ModelError::RequestFailed("fixture failure".to_owned()));
+                    }
+                    OnSummary::Hold => {
+                        self.started.notify_one();
+                        self.release.notified().await;
+                    }
+                }
+                Ok(ModelResponse::text(SUMMARY))
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct Transcript {
+        rows: Arc<Mutex<Vec<TurnItem>>>,
+        live: Arc<AtomicBool>,
+    }
+
+    impl Transcript {
+        fn long() -> Self {
+            let mut history = ConversationHistory::new();
+            for n in 0..TURNS {
+                history.push_user_text(format!(
+                    "Question number {n} about the garden and the plants that grow in it."
+                ));
+                history.push_assistant_text(
+                    format!("Answer number {n} about the garden, its soil and its raised beds."),
+                    None,
+                );
+            }
+            Self {
+                rows: Arc::new(Mutex::new(history.items().to_vec())),
+                live: Arc::new(AtomicBool::new(true)),
+            }
+        }
+
+        fn stored(&self) -> Result<Vec<String>> {
+            Ok(lock(&self.rows)
+                .iter()
+                .map(serde_json::to_string)
+                .collect::<std::result::Result<_, _>>()?)
+        }
+    }
+
+    impl PersonalTurnAuthority for Transcript {
+        fn acquire<'a>(
+            &'a self,
+            _: PersonalTurnCheck<'a>,
+        ) -> PersonalTurnFuture<'a, Box<dyn PersonalTurnLease + 'a>> {
+            Box::pin(async move {
+                let lease: Box<dyn PersonalTurnLease + 'a> = Box::new(self.clone());
+                Ok(lease)
+            })
+        }
+    }
+
+    impl PersonalTurnLease for Transcript {
+        fn revalidate(&self) -> PersonalTurnFuture<'_, ()> {
+            Box::pin(async {
+                if self.live.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(unbound())
+                }
+            })
+        }
+
+        fn provider_pre_send(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+            let live = Arc::clone(&self.live);
+            Some(Arc::new(move || live.load(Ordering::SeqCst)))
+        }
+
+        fn load_history(&self) -> ExtFuture<'_, StateStoreResult<ConversationHistory>> {
+            Box::pin(async { Ok(ConversationHistory::from_items(lock(&self.rows).clone())) })
+        }
+
+        fn append_turn<'a>(&'a self, item: &'a TurnItem) -> ExtFuture<'a, StateStoreResult<()>> {
+            Box::pin(async {
+                lock(&self.rows).push(item.clone());
+                Ok(())
+            })
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        composer: PersonalUiaComposer,
+        model: Arc<Model>,
+        transcript: Transcript,
+    }
+
+    impl Fixture {
+        /// The compaction threshold is about 9,000 tokens, or 27 KB of text.
+        fn new(on_summary: OnSummary) -> Result<Self> {
+            let dir = tempfile::tempdir()?;
+            let home = dir.path().join("home");
+            let project = dir.path().join("project");
+            let profile = home.join("profiles/default");
+            for path in [
+                project.clone(),
+                profile.join("agents/fixture-uia"),
+                profile.join("providers"),
+                profile.join("models"),
+            ] {
+                std::fs::create_dir_all(path)?;
+            }
+            std::fs::write(project.join("Cargo.toml"), "[workspace]\n")?;
+            let definition_id = "harwness.agent.fixture-uia@1";
+            std::fs::write(
+                profile.join("agents/fixture-uia/definition.toml"),
+                format!(
+                    "schema = 'harwness.agent/v1'\nid = '{definition_id}'\nversion = '1.0.0'\n\
+                     role = 'user-interface'\nspecialization = 'terminal-ui'\n"
+                ),
+            )?;
+            std::fs::write(
+                profile.join("config.toml"),
+                format!(
+                    "active_uia_definition = '{definition_id}'\n\
+                     default_provider = '{PROVIDER}'\ndefault_model = '{MODEL}'\n"
+                ),
+            )?;
+            std::fs::write(
+                profile.join(format!("providers/{PROVIDER}.toml")),
+                format!(
+                    "name = '{PROVIDER}'\napi = 'openai-chat'\n\
+                     base_url = 'http://127.0.0.1:11434/v1'\nauth_header = 'none'\n"
+                ),
+            )?;
+            std::fs::write(
+                profile.join(format!("models/{MODEL}.toml")),
+                format!(
+                    "id = '{MODEL}'\nprovider = '{PROVIDER}'\n\
+                     context_window = 16384\nmax_tokens = 1024\n"
+                ),
+            )?;
+            let spec = RuntimeSpec {
+                entry: EntryKind::OneShot,
+                home,
+                cwd: project,
+                principal: harw_types::Principal::trusted_ingress(
+                    harw_types::PrincipalKind::Human,
+                    "fixture",
+                    harw_types::IngressSurface::Tui,
+                    harw_types::PermissionTier::Owner,
+                ),
+                mode_override: None,
+                active_agent: None,
+                reasoning_effort: None,
+                approval_override: None,
+                model_override: None,
+                embedded: None,
+                child_backend: None,
+            };
+            let (_, definitions, _) = load_config_with_agents(&spec)?;
+            let snapshot = definitions
+                .executable_agents
+                .get(definition_id)
+                .ok_or("missing fixture UIA")?;
+            let node = NodeId::try_from_str("fixture-node")?;
+            let binding = PersonalUiaBinding {
+                instance: AssistantInstanceRef {
+                    key: AssistantInstanceKey {
+                        scope: AssistantScope {
+                            issuer: node.clone(),
+                            issuer_key_fingerprint: [1; 32],
+                            tenant: TenantId::from_str("fixture-tenant"),
+                            user_id: "fixture-user".to_owned(),
+                        },
+                        instance_id: AssistantInstanceId::parse("personal-fixture")?,
+                    },
+                    coordinator: CoordinatorRef {
+                        node,
+                        key_fingerprint: [2; 32],
+                        epoch: NonZeroU64::MIN,
+                    },
+                },
+                canonical_session: SessionId::new(),
+                definition: DefinitionRef {
+                    id: definition_id.to_owned(),
+                    revision: NonZeroU64::MIN,
+                    digest: snapshot
+                        .snapshot_id()
+                        .to_string()
+                        .parse::<ContentDigest>()?,
+                },
+                config_revision: NonZeroU64::MIN,
+            };
+            let model = Arc::new(Model {
+                calls: Mutex::default(),
+                on_summary: Mutex::new(on_summary),
+                started: Notify::new(),
+                release: Notify::new(),
+            });
+            let assembly = RuntimeAssembly::builder(spec)
+                .model(ModelSource::Override(model.clone()))
+                .stores(RuntimeStores {
+                    state_store: Arc::new(harw_core::InMemoryStateStore::new()),
+                    job_store: None,
+                    approval_store: None,
+                })
+                .personal_compose(
+                    binding.clone(),
+                    ProviderId::from(PROVIDER),
+                    ModelId::from(MODEL),
+                )
+                .build()?;
+            Ok(Self {
+                _dir: dir,
+                composer: assembly.new_personal_composer(binding)?,
+                model,
+                transcript: Transcript::long(),
+            })
+        }
+
+        async fn send(&mut self, text: &str) -> CoreResult<TurnOutcome> {
+            self.send_as(ItemId::new(), text, CancelToken::new()).await
+        }
+
+        async fn send_as(
+            &mut self,
+            id: ItemId,
+            text: &str,
+            cancel: CancelToken,
+        ) -> CoreResult<TurnOutcome> {
+            self.composer
+                .compose(
+                    &self.transcript,
+                    Cursor::start(1),
+                    PersonalTurnPurpose::Converse,
+                    PersonalTurnMessage {
+                        id,
+                        text: text.to_owned(),
+                    },
+                    cancel,
+                )
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_very_long_transcript_is_answered_and_stays_complete() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        let original = fixture.transcript.stored()?;
+        assert!(matches!(
+            fixture.send("First new message").await?,
+            TurnOutcome::Completed
+        ));
+        assert_eq!(fixture.model.compactions(), [true, false]);
+        {
+            let calls = lock(&fixture.model.calls);
+            for call in calls.iter() {
+                assert_eq!(
+                    call.session.as_ref(),
+                    Some(&fixture.composer.binding().canonical_session)
+                );
+                assert_eq!(
+                    call.provider.as_ref().map(ProviderId::as_str),
+                    Some(PROVIDER)
+                );
+                assert_eq!(call.model.as_ref().map(ModelId::as_str), Some(MODEL));
+            }
+            // The unsent message is never part of a summary.
+            assert!(!calls[0].history.contains("First new message"));
+            assert!(calls[1].history.contains(SUMMARY));
+            assert!(calls[1].history.contains("First new message"));
+            assert!(!calls[1].history.contains("Question number 0 "));
+        }
+        let stored = fixture.transcript.stored()?;
+        assert_eq!(stored.len(), original.len() + 2);
+        assert_eq!(stored[..original.len()], original[..]);
+        assert!(stored[original.len()].contains("First new message"));
+        assert!(stored[original.len() + 1].contains(REPLY));
+
+        // The second message reuses the checkpoint.
+        fixture.send("Second new message").await?;
+        assert_eq!(fixture.model.compactions(), [true, false, false]);
+        let calls = lock(&fixture.model.calls);
+        for expected in [SUMMARY, "First new message", REPLY, "Second new message"] {
+            assert!(calls[2].history.contains(expected), "{expected}");
+        }
+        assert!(!calls[2].history.contains("Question number 0 "));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_the_reply_text_of_the_selected_turn_is_shown_live() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let checks: Arc<Mutex<Vec<SendCheck>>> = Arc::default();
+        let (events, opened) = (Arc::clone(&seen), Arc::clone(&checks));
+        fixture
+            .composer
+            .stream_next_turn(Some(Arc::new(move |check: SendCheck| {
+                lock(&opened).push(check);
+                let events = Arc::clone(&events);
+                StreamSink::new(move |event| lock(&events).push(event))
+            })));
+        fixture.send("First new message").await?;
+        fixture.send("Second new message").await?;
+        assert_eq!(fixture.model.compactions(), [true, false, false]);
+        let streamed: Vec<_> = lock(&fixture.model.calls)
+            .iter()
+            .map(|call| call.streamed)
+            .collect();
+        assert_eq!(streamed, [false, true, false]);
+        assert_eq!(
+            *lock(&seen),
+            ["Fixture ", "reply."].map(|text| ModelStreamEvent::TextDelta(text.to_owned()))
+        );
+        let checks = lock(&checks);
+        assert_eq!(checks.len(), 1);
+        assert!(checks[0]());
+        fixture.transcript.live.store(false, Ordering::SeqCst);
+        assert!(!checks[0]());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_changed_covered_item_drops_the_checkpoint() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        fixture.send("First new message").await?;
+        if let Some(TurnItem::UserMessage(first)) = lock(&fixture.transcript.rows).first_mut() {
+            first.content = vec![ContentPart::Text {
+                text: "Another first question".to_owned(),
+            }];
+        }
+        fixture.send("Second new message").await?;
+        assert_eq!(fixture.model.compactions(), [true, false, true, false]);
+        assert!(
+            lock(&fixture.model.calls)[2]
+                .history
+                .contains("Another first question")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_id_from_the_covered_part_is_refused_without_a_call() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        let known = lock(&fixture.transcript.rows)[10].id().clone();
+        for expected in [Vec::new(), vec![true, false]] {
+            let before = fixture.transcript.stored()?;
+            let refused = fixture
+                .send_as(known.clone(), "Again", CancelToken::new())
+                .await;
+            assert!(matches!(
+                refused,
+                Err(CoreError::TurnRejected(text))
+                    if text == "personal message ID already exists in this transcript"
+            ));
+            assert_eq!(fixture.model.compactions(), expected);
+            assert_eq!(fixture.transcript.stored()?, before);
+            if expected.is_empty() {
+                fixture.send("First new message").await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_running_summary_and_stores_nothing() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Hold)?;
+        let before = fixture.transcript.stored()?;
+        let model = Arc::clone(&fixture.model);
+        let cancel = CancelToken::new();
+        let (outcome, ()) = tokio::join!(
+            fixture.send_as(ItemId::new(), "Stopped message", cancel.clone()),
+            async {
+                model.started.notified().await;
+                cancel.cancel(CancelReason::User);
+            }
+        );
+        assert!(matches!(
+            outcome?,
+            TurnOutcome::Cancelled {
+                reason: CancelReason::User
+            }
+        ));
+        assert_eq!(fixture.transcript.stored()?, before);
+        assert!(fixture.composer.checkpoint.is_none());
+
+        *lock(&model.on_summary) = OnSummary::Answer;
+        assert!(matches!(
+            fixture.send("Next message").await?,
+            TurnOutcome::Completed
+        ));
+        assert_eq!(model.compactions(), [true, true, false]);
+        assert_eq!(fixture.transcript.stored()?.len(), before.len() + 2);
+        assert!(!lock(&model.calls)[2].history.contains("Stopped message"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_revocation_during_the_summary_ends_the_turn() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Hold)?;
+        let before = fixture.transcript.stored()?;
+        let model = Arc::clone(&fixture.model);
+        let live = Arc::clone(&fixture.transcript.live);
+        let (outcome, ()) = tokio::join!(fixture.send("Revoked message"), async {
+            model.started.notified().await;
+            live.store(false, Ordering::SeqCst);
+            model.release.notify_one();
+        });
+        assert!(outcome.is_err());
+        assert_eq!(model.compactions(), [true]);
+        assert_eq!(fixture.transcript.stored()?, before);
+        assert!(fixture.composer.checkpoint.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_summary_still_gets_a_reply_and_is_tried_again() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Fail)?;
+        let before = fixture.transcript.stored()?;
+        assert!(matches!(
+            fixture.send("First new message").await?,
+            TurnOutcome::Completed
+        ));
+        assert_eq!(fixture.model.compactions(), [true, false]);
+        assert!(fixture.composer.checkpoint.is_none());
+        // The provider decides about this request, not an estimate.
+        assert!(fixture.composer.session.auto_compact().is_none());
+        let stored = fixture.transcript.stored()?;
+        assert_eq!(stored.len(), before.len() + 2);
+        assert_eq!(stored[..before.len()], before[..]);
+
+        *lock(&fixture.model.on_summary) = OnSummary::Answer;
+        fixture.send("Second new message").await?;
+        assert_eq!(fixture.model.compactions(), [true, false, true, false]);
+        assert!(fixture.composer.checkpoint.is_some());
+        assert!(fixture.composer.session.auto_compact().is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_observer_or_store_receives_the_compacted_history() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        fixture.send("First new message").await?;
+        let session = &fixture.composer.session;
+        assert!(session.compaction_observer().is_none());
+        assert!(session.tool_outcome_observer().is_none());
+        assert!(session.agent_events().is_none());
+
+        let message_id = ItemId::new();
+        let state = AdmittedState {
+            session: &fixture.composer.binding.canonical_session,
+            message_id: &message_id,
+            message_digest: ContentDigest::of(b"First new message"),
+            lease: &fixture.transcript,
+            disclosure_commit_gate: None,
+            view: fixture.composer.checkpoint.as_ref(),
+        };
+        let before = fixture.transcript.stored()?;
+        assert!(
+            state
+                .save_history(state.session, session.history())
+                .await
+                .is_err()
+        );
+        assert_eq!(fixture.transcript.stored()?, before);
+        // A changed covered part is refused instead of shown.
+        assert!(state.load_history(state.session).await.is_ok());
+        lock(&fixture.transcript.rows).remove(0);
+        assert!(state.load_history(state.session).await.is_err());
+        Ok(())
+    }
 }

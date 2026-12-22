@@ -35,8 +35,9 @@
 //!    gesamten nicht-aktuellen Teil. Eine bereits vorhandene Zusammenfassung
 //!    ([`SUMMARY_MARKER`], [`is_pinned_summary`]) wird dabei **zusammengeführt**
 //!    statt verschachtelt neu zusammengefasst. Die Eingabe ist auf das
-//!    Fenster des Zusammenfassungs-Modells gekappt, die Ausgabe auf
-//!    [`SUMMARY_MAX_OUTPUT_TOKENS`] begrenzt; ein abgeschnittenes Ergebnis
+//!    Fenster des Zusammenfassungs-Modells gekappt, die Ausgabe auf ein
+//!    Achtel dieses Fensters (512 bis [`SUMMARY_MAX_OUTPUT_TOKENS`] Tokens)
+//!    begrenzt; ein abgeschnittenes Ergebnis
 //!    (`StopReason::MaxTokens`) bleibt erhalten, wird aber markiert. Schlägt
 //!    der Modellaufruf fehl, bleibt das deterministische Ergebnis bestehen.
 //! 3. Nur [`compact_for_budget`] mit [`CompactionScope::CurrentTurn`]:
@@ -71,13 +72,20 @@
 //! [`deterministic_pass`] ist rein synchron und zustandslos.
 //! [`compact_session`] und [`compact_for_budget`] sind `async`, weil sie
 //! optional genau einen Modellaufruf über `&dyn ModelProvider` machen; sie
-//! halten dabei keine Locks.
+//! halten dabei keine Locks. Dieser Aufruf läuft im Scope der Session
+//! ([`crate::model::current_session_id`]) und ist als Verdichtung markiert
+//! ([`crate::model::is_compaction_call`]).
+//!
+//! Beide arbeiten auf einer Kopie und ersetzen die Historie erst nach dem
+//! letzten `await`. Ihr Future darf deshalb jederzeit fallen gelassen werden;
+//! [`compact_for_budget_cancellable`] nutzt das für den Abbruch.
 
 use crate::auto_compact::CompactDecision;
+use crate::cancel::CancelToken;
 use crate::context_budget::{TokenCalibration, floor_char_boundary};
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 use crate::history::ConversationHistory;
-use crate::model::{ModelProvider, ModelRequest, StopReason};
+use crate::model::{ModelError, ModelProvider, ModelRequest, StopReason};
 use crate::session::AgentSession;
 use harw_extension_api::LoadedInstructions;
 use harw_protocol::items::{AssistantMessageItem, ContentPart, ToolCallResult, TurnItem};
@@ -94,8 +102,12 @@ pub const SUMMARY_MARKER: &str = "[Verdichteter Verlauf]\n";
 /// ausgelassener Runden des aktuellen Turns einfügt.
 pub const PROGRESS_MARKER: &str = "[Fortschrittsnotiz]\n";
 
-/// Obergrenze der Ausgabe-Tokens für den Zusammenfassungs-Aufruf.
+/// Obergrenze der Ausgabe-Tokens für den Zusammenfassungs-Aufruf. Bei
+/// Fenstern unter 32 768 Tokens gilt weniger ([`summary_output_tokens`]).
 pub const SUMMARY_MAX_OUTPUT_TOKENS: u32 = 4096;
+
+/// Untergrenze der Ausgabe-Tokens für den Zusammenfassungs-Aufruf.
+const SUMMARY_MIN_OUTPUT_TOKENS: u32 = 512;
 
 /// Standardanzahl der jüngsten Tool-Runden des aktuellen Turns, die die
 /// Current-Turn-Elision nie anfasst — außer unter Notdruck
@@ -422,7 +434,9 @@ impl CompactionOutcome {
 pub trait CompactionObserver: Send + Sync {
     /// Wird am Ende jedes Laufs von [`compact_session`] bzw.
     /// [`compact_for_budget`] aufgerufen, nach dem Ersetzen der
-    /// Session-Historie — auch für einen No-op-Lauf (`outcome.no_op`).
+    /// Session-Historie — auch für einen No-op-Lauf (`outcome.no_op`). Bei
+    /// [`crate::turn_loop::compact_session_now`] erst, wenn die verdichtete
+    /// Historie gespeichert ist.
     fn on_compacted(&self, session_id: &SessionId, outcome: &CompactionOutcome);
 }
 
@@ -549,8 +563,9 @@ pub fn deterministic_pass(
 ///   (`history_mut`) und deren [`CompactionObserver`] (falls gesetzt)
 ///   benachrichtigt wird.
 /// - `model` (`&dyn ModelProvider`): für den optionalen
-///   Zusammenfassungs-Aufruf (keine Tools, deutsche Systeminstruktion,
-///   höchstens [`SUMMARY_MAX_OUTPUT_TOKENS`] Ausgabe-Tokens).
+///   Zusammenfassungs-Aufruf (keine Tools, deutsche Instruktion im
+///   System-Prompt und am Anfang der Nachricht, höchstens ein Achtel des
+///   Fensters und [`SUMMARY_MAX_OUTPUT_TOKENS`] Ausgabe-Tokens).
 /// - `plan` (`&CompactionPlan`): Zielgröße, Kopf-Kappungsgrenze,
 ///   Zusammenfassungs-Modell und -Fenster.
 /// - `reason` (`Option<CompactDecision>`): der Auslöser, ins
@@ -589,6 +604,7 @@ pub async fn compact_session(
                 .summary_window_tokens
                 .unwrap_or(DEFAULT_SUMMARY_WINDOW_TOKENS),
             bytes_per_token: calibration.bytes_per_token(),
+            session: session.id().clone(),
         };
         if let Some((summarized, result)) = summarize_older(
             &history,
@@ -616,6 +632,7 @@ pub async fn compact_session(
         Some(history),
         outcome,
         items_before,
+        Announce::Now,
     ))
 }
 
@@ -673,7 +690,8 @@ pub async fn compact_session(
 /// übersprungen.
 ///
 /// # Concurrency
-/// `async`; hält während des optionalen Modellaufrufs keine Locks.
+/// `async`; hält während des optionalen Modellaufrufs keine Locks. Mit
+/// Abbruch-Token: [`compact_for_budget_cancellable`].
 pub async fn compact_for_budget(
     session: &mut AgentSession,
     model: &dyn ModelProvider,
@@ -692,6 +710,52 @@ pub async fn compact_for_budget(
     compact_for_budget_with(session, model, &budget, reason).await
 }
 
+/// Wie [`compact_for_budget`], endet aber mit dem Abbruch von `cancel`.
+///
+/// # Description
+/// Der Zusammenfassungs-Aufruf läuft wie bei jeder Verdichtung im Scope der
+/// Session und trägt die Verdichtungs-Markierung
+/// ([`crate::model::is_compaction_call`]). Ein bereits abgebrochener Token
+/// löst keinen Modellaufruf aus. Persistieren bleibt Aufgabe des Aufrufers.
+///
+/// # Errors
+/// [`ModelError::Cancelled`] (als [`CoreError::Model`]), wenn `cancel` vor
+/// dem Ende feuert; die Historie ist dann unverändert.
+pub async fn compact_for_budget_cancellable(
+    session: &mut AgentSession,
+    model: &dyn ModelProvider,
+    target_tokens: u64,
+    overhead_tokens: u64,
+    reason: Option<CompactDecision>,
+    cancel: &CancelToken,
+) -> CoreResult<CompactionOutcome> {
+    or_cancelled(
+        cancel,
+        compact_for_budget(session, model, target_tokens, overhead_tokens, reason),
+    )
+    .await
+}
+
+/// Lässt eine Verdichtung gegen `cancel` laufen; der Abbruch hat Vorrang.
+///
+/// Das Fallenlassen von `compaction` ist sicher: `session.history` wird nur
+/// synchron in [`finish_compaction`] ersetzt, nach dem letzten `await`. Der
+/// Verbrauch eines dabei fallen gelassenen Zusammenfassungs-Aufrufs ist
+/// unbekannt und wird deshalb nicht gemeldet.
+///
+/// # Errors
+/// [`ModelError::Cancelled`] bei Abbruch, sonst der Fehler von `compaction`.
+pub(crate) async fn or_cancelled(
+    cancel: &CancelToken,
+    compaction: impl std::future::Future<Output = CoreResult<CompactionOutcome>>,
+) -> CoreResult<CompactionOutcome> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(CoreError::Model(ModelError::Cancelled)),
+        outcome = compaction => outcome,
+    }
+}
+
 /// Wie [`compact_for_budget`], aber mit vollständiger Konfiguration
 /// ([`CompactionBudget`]: Overhead, Wirkungsbereich, Zusammenfassungs-Modell
 /// und -Fenster).
@@ -703,6 +767,33 @@ pub async fn compact_for_budget_with(
     model: &dyn ModelProvider,
     budget: &CompactionBudget,
     reason: Option<CompactDecision>,
+) -> CoreResult<CompactionOutcome> {
+    compact_for_budget_inner(session, model, budget, reason, Announce::Now).await
+}
+
+/// Wie [`compact_for_budget_with`], meldet eine wirksame Verdichtung aber
+/// nicht: der Aufrufer ruft [`announce_compaction`], sobald das Ergebnis
+/// gespeichert ist.
+///
+/// # Errors
+/// Derzeit keine (siehe [`compact_for_budget`]).
+pub(crate) async fn compact_for_budget_unannounced(
+    session: &mut AgentSession,
+    model: &dyn ModelProvider,
+    budget: &CompactionBudget,
+    reason: Option<CompactDecision>,
+) -> CoreResult<CompactionOutcome> {
+    compact_for_budget_inner(session, model, budget, reason, Announce::ByCaller).await
+}
+
+/// Gemeinsamer Ablauf von [`compact_for_budget_with`] und
+/// [`compact_for_budget_unannounced`].
+async fn compact_for_budget_inner(
+    session: &mut AgentSession,
+    model: &dyn ModelProvider,
+    budget: &CompactionBudget,
+    reason: Option<CompactDecision>,
+    announce: Announce,
 ) -> CoreResult<CompactionOutcome> {
     let calibration = *session.token_calibration();
     let overhead = budget.overhead_tokens;
@@ -721,7 +812,13 @@ pub async fn compact_for_budget_with(
             reason,
             ..CompactionOutcome::default()
         };
-        return Ok(finish_compaction(session, None, outcome, items_before));
+        return Ok(finish_compaction(
+            session,
+            None,
+            outcome,
+            items_before,
+            announce,
+        ));
     }
 
     let plan = CompactionPlan {
@@ -753,11 +850,18 @@ pub async fn compact_for_budget_with(
                 .summary_window_tokens
                 .unwrap_or(DEFAULT_SUMMARY_WINDOW_TOKENS),
             bytes_per_token: calibration.bytes_per_token(),
+            session: session.id().clone(),
         };
         // Runde 5, Teil H: die jüngsten Nutzer-Turns bleiben wörtlich
         // stehen, soweit sie neben aktuellem Turn, Overhead und der
         // Zusammenfassung selbst ins Ziel passen.
-        let keep_bytes = recent_turns_budget_bytes(&history, target, overhead, &calibration);
+        let keep_bytes = recent_turns_budget_bytes(
+            &history,
+            target,
+            overhead,
+            summary_output_tokens(config.window_tokens),
+            &calibration,
+        );
         if let Some((summarized, result)) = summarize_older(
             &history,
             SummarySpan::AllOlderExceptRecentTurns {
@@ -832,6 +936,7 @@ pub async fn compact_for_budget_with(
         Some(history),
         outcome,
         items_before,
+        announce,
     ))
 }
 
@@ -840,7 +945,7 @@ pub async fn compact_for_budget_with(
 ///
 /// # Beschreibung
 /// `target − overhead − aktueller Turn − Zusammenfassung`
-/// ([`SUMMARY_MAX_OUTPUT_TOKENS`] als Obergrenze der Zusammenfassung), in
+/// (`summary_tokens`: das Ausgabelimit aus [`summary_output_tokens`]), in
 /// Tokens gerechnet und mit der kalibrierten Rate in Bytes umgerechnet
 /// (abgerundet). `0`, wenn nichts übrig bleibt — dann wird wie bisher alles
 /// Ältere zusammengefasst.
@@ -848,6 +953,7 @@ fn recent_turns_budget_bytes(
     history: &ConversationHistory,
     target_tokens: u64,
     overhead_tokens: u64,
+    summary_tokens: u32,
     calibration: &TokenCalibration,
 ) -> u64 {
     let (_, current) = split_current_turn(history);
@@ -859,7 +965,7 @@ fn recent_turns_budget_bytes(
     let available_tokens = target_tokens
         .saturating_sub(overhead_tokens)
         .saturating_sub(calibration.bytes_to_tokens(current_bytes))
-        .saturating_sub(u64::from(SUMMARY_MAX_OUTPUT_TOKENS));
+        .saturating_sub(u64::from(summary_tokens));
     let rate = calibration.bytes_per_token();
     if available_tokens == 0 || !rate.is_finite() || rate <= 0.0 {
         return 0;
@@ -868,15 +974,26 @@ fn recent_turns_budget_bytes(
     (available_tokens as f64 * rate).floor() as u64
 }
 
+/// Wer eine wirksame Verdichtung meldet ([`announce_compaction`]).
+#[derive(Clone, Copy)]
+enum Announce {
+    /// [`finish_compaction`] sofort nach dem Ersetzen der Historie.
+    Now,
+    /// Der Aufrufer, sobald das Ergebnis gespeichert ist.
+    ByCaller,
+}
+
 /// Gemeinsamer Abschluss beider Einstiegspunkte: meldet die
 /// Zusammenfassungs-Nutzung, setzt `no_op` und — nur bei einer echten
-/// Änderung — ersetzt die Historie, sendet `CompactionApplied` und
-/// benachrichtigt den Observer (dieser auch beim No-op).
+/// Änderung — ersetzt die Historie und meldet sie ([`announce_compaction`]),
+/// sofern das nicht der Aufrufer übernimmt. Den No-op erfährt der Observer
+/// immer hier.
 fn finish_compaction(
     session: &mut AgentSession,
     history: Option<ConversationHistory>,
     mut outcome: CompactionOutcome,
     items_before: usize,
+    announce: Announce,
 ) -> CompactionOutcome {
     // Kosten des Zusammenfassungs-Aufrufs immer melden — auch wenn sein
     // Ergebnis verworfen wurde, hat er Tokens verbraucht.
@@ -905,7 +1022,21 @@ fn finish_compaction(
         }
     };
     *session.history_mut() = history;
+    if matches!(announce, Announce::Now) {
+        announce_compaction(session, &outcome, items_before);
+    }
 
+    outcome
+}
+
+/// Meldet eine wirksame Verdichtung: sendet `CompactionApplied`,
+/// benachrichtigt den Observer und protokolliert die Kennzahlen. Die Session
+/// trägt dabei bereits die verdichtete Historie.
+pub(crate) fn announce_compaction(
+    session: &AgentSession,
+    outcome: &CompactionOutcome,
+    items_before: usize,
+) {
     let reason = outcome.reason;
     session
         .live_emitter()
@@ -921,7 +1052,7 @@ fn finish_compaction(
         });
 
     if let Some(observer) = session.compaction_observer() {
-        observer.on_compacted(session.id(), &outcome);
+        observer.on_compacted(session.id(), outcome);
     }
 
     tracing::info!(
@@ -938,8 +1069,6 @@ fn finish_compaction(
         summary_truncated = outcome.summary_truncated,
         "session compaction complete"
     );
-
-    outcome
 }
 
 // ---------------------------------------------------------------------
@@ -1486,13 +1615,27 @@ struct SummaryConfig {
     window_tokens: u64,
     /// Kalibrierte Rate für die Umrechnung des Fensters in Bytes.
     bytes_per_token: f64,
+    /// Session, deren Verlauf zusammengefasst wird — der Aufruf läuft in
+    /// ihrem Scope, damit ein Modell-Wrapper dieselbe Route wie für ihre
+    /// normalen Anfragen wählt.
+    session: SessionId,
+}
+
+/// Ausgabelimit einer Zusammenfassung in Tokens: ein Achtel des Fensters,
+/// mindestens [`SUMMARY_MIN_OUTPUT_TOKENS`] und höchstens
+/// [`SUMMARY_MAX_OUTPUT_TOKENS`] (ab 32 768 Tokens Fenster).
+pub(crate) fn summary_output_tokens(window_tokens: u64) -> u32 {
+    u32::try_from(window_tokens / 8)
+        .unwrap_or(SUMMARY_MAX_OUTPUT_TOKENS)
+        .clamp(SUMMARY_MIN_OUTPUT_TOKENS, SUMMARY_MAX_OUTPUT_TOKENS)
 }
 
 impl SummaryConfig {
     /// Eingabe-Budget in Bytes: 90 % von (Fenster − Ausgabe − Prompt-Rahmen),
     /// mindestens [`MIN_SUMMARY_INPUT_BYTES`].
     fn input_budget_bytes(&self) -> usize {
-        let reserved = u64::from(SUMMARY_MAX_OUTPUT_TOKENS) + SUMMARY_PROMPT_OVERHEAD_TOKENS;
+        let reserved =
+            u64::from(summary_output_tokens(self.window_tokens)) + SUMMARY_PROMPT_OVERHEAD_TOKENS;
         let tokens = self
             .window_tokens
             .saturating_sub(reserved)
@@ -1663,8 +1806,10 @@ async fn summarize_older(
 }
 
 /// Baut den (auf das Fenster des Zusammenfassungs-Modells gekappten)
-/// Prompt, ruft das Modell mit höchstens [`SUMMARY_MAX_OUTPUT_TOKENS`]
-/// Ausgabe-Tokens auf und prüft den Stop-Grund.
+/// Prompt, ruft das Modell mit höchstens [`summary_output_tokens`]
+/// Ausgabe-Tokens auf und prüft den Stop-Grund. Die Instruktion steht auch am
+/// Anfang der Nachricht: manche lokale Modelle bekommen einen gekürzten
+/// System-Prompt.
 async fn run_summary(
     prior: &[String],
     groups: &[Vec<TurnItem>],
@@ -1680,7 +1825,9 @@ async fn run_summary(
         return None;
     }
 
-    let budget = config.input_budget_bytes();
+    let budget = config
+        .input_budget_bytes()
+        .saturating_sub(SUMMARY_INSTRUCTION.len() + 2);
     let prompt = if prior.is_empty() {
         // Jüngere Anteile sind wertvoller: zwei Drittel des Budgets fürs Ende.
         elide_middle(&transcript, budget, 34)
@@ -1695,7 +1842,7 @@ async fn run_summary(
     };
 
     let mut request_history = ConversationHistory::new();
-    request_history.push_user_text(prompt);
+    request_history.push_user_text(format!("{SUMMARY_INSTRUCTION}\n\n{prompt}"));
     let instructions = LoadedInstructions {
         system_prompt: SUMMARY_INSTRUCTION.to_owned(),
         fragments: Vec::new(),
@@ -1703,9 +1850,14 @@ async fn run_summary(
     let request = ModelRequest::new(instructions, Vec::new(), request_history, Vec::new())
         .with_model_id(config.model.clone())
         .with_provider_id(config.provider.clone())
-        .with_max_output_tokens(Some(SUMMARY_MAX_OUTPUT_TOKENS));
+        .with_max_output_tokens(Some(summary_output_tokens(config.window_tokens)));
 
-    let response = match model.respond(request).await {
+    // `respond` selbst muss im Scope laufen, nicht erst sein Future.
+    let response = match crate::model::with_compaction_call(config.session.clone(), async {
+        model.respond(request).await
+    })
+    .await
+    {
         Ok(response) => response,
         Err(error) => {
             tracing::warn!(error = %error, "compaction summary model call failed; keeping deterministic result");
@@ -1934,6 +2086,17 @@ fn elide_current_turn(
 
     // Stufe (c): Runden durch eine Fortschrittsnotiz ersetzen.
     let region: Vec<Vec<TurnItem>> = groups.drain(first_current..protected_from).collect();
+    // Der Hinweis auf abgelehnte Bilder bleibt vor der Notiz stehen: ohne ihn
+    // gingen die Bilder der behaltenen Nachricht erneut an den Provider.
+    let rejected_images = region
+        .iter()
+        .flatten()
+        .take_while(|item| !matches!(item, TurnItem::AssistantMessage(_) | TurnItem::ToolCall(_)))
+        .find(|item| {
+            matches!(item, TurnItem::Error(error)
+                if error.message == crate::history::REJECTED_IMAGES_NOTICE)
+        })
+        .cloned();
     for item in region.iter().flatten() {
         if let TurnItem::ToolResult(result) = item {
             affected.insert(result.call_id.clone());
@@ -1941,6 +2104,9 @@ fn elide_current_turn(
     }
     let note = progress_note_item(&region, &original_sizes);
     groups.insert(first_current, vec![note]);
+    if let Some(item) = rejected_images {
+        groups.insert(first_current, vec![item]);
+    }
     Some(finish(groups, &affected, true))
 }
 
@@ -2830,9 +2996,12 @@ mod tests {
             provider: None,
             window_tokens: 10_000,
             bytes_per_token: session.token_calibration().bytes_per_token(),
+            session: session.id().clone(),
         };
         let prompts = model.prompts();
-        let (prompt, _) = prompts.first().ok_or(TestError::Missing("Prompt"))?;
+        let (prompt, max_output) = prompts.first().ok_or(TestError::Missing("Prompt"))?;
+        assert!(prompt.starts_with(SUMMARY_INSTRUCTION), "{prompt}");
+        assert_eq!(*max_output, Some(1_250), "ein Achtel des Fensters");
         assert!(
             prompt.len() <= config.input_budget_bytes() + 256,
             "Prompt ({} Bytes) überschreitet das Eingabe-Budget ({})",
@@ -2840,6 +3009,134 @@ mod tests {
             config.input_budget_bytes()
         );
         assert!(prompt.contains("Bytes ausgelassen"));
+
+        // Auch mit bisheriger Zusammenfassung: Instruktion vorn, im Budget.
+        let mut session = test_session();
+        session
+            .history_mut()
+            .push(summary_item(&"s".repeat(60_000)));
+        for i in 0..40 {
+            session.history_mut().push(user(&format!("frage {i}")));
+            session
+                .history_mut()
+                .push(assistant(&format!("antwort {i} {}", "z".repeat(1000))));
+        }
+        session.history_mut().push(user("aktuell"));
+        let model = RecordingSummaryModel::new("kurz", StopReason::EndTurn);
+        compact_session(&mut session, &model, &plan, None).await?;
+        let prompts = model.prompts();
+        let (prompt, _) = prompts.first().ok_or(TestError::Missing("Prompt"))?;
+        assert!(prompt.starts_with(SUMMARY_INSTRUCTION), "{prompt}");
+        assert!(prompt.contains("Bisherige Zusammenfassung:\n"));
+        assert!(
+            prompt.len() <= config.input_budget_bytes() + 256,
+            "Prompt ({} Bytes) überschreitet das Eingabe-Budget ({})",
+            prompt.len(),
+            config.input_budget_bytes()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_summary_output_limit_scales_with_small_windows() {
+        assert_eq!(summary_output_tokens(0), 512);
+        assert_eq!(summary_output_tokens(1_000), 512);
+        assert_eq!(summary_output_tokens(16_384), 2_048);
+        assert_eq!(summary_output_tokens(32_768), SUMMARY_MAX_OUTPUT_TOKENS);
+        assert_eq!(summary_output_tokens(1_000_000), SUMMARY_MAX_OUTPUT_TOKENS);
+        assert_eq!(summary_output_tokens(u64::MAX), SUMMARY_MAX_OUTPUT_TOKENS);
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_compaction_makes_no_model_call_and_keeps_the_history() -> TestResult {
+        let (mut session, _, _) = session_with_old_turns();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        session = session.with_turn_event_sink(event_tx);
+        let before = serde_json::to_string(session.history().items())?;
+        let model = RecordingSummaryModel::new("kurz", StopReason::EndTurn);
+        let cancel = CancelToken::new();
+        cancel.cancel(crate::cancel::CancelReason::User);
+
+        let result = or_cancelled(
+            &cancel,
+            compact_session(&mut session, &model, &summarizing_plan(), None),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(CoreError::Model(ModelError::Cancelled))),
+            "{result:?}"
+        );
+        let result =
+            compact_for_budget_cancellable(&mut session, &model, 1, 0, None, &cancel).await;
+        assert!(
+            matches!(result, Err(CoreError::Model(ModelError::Cancelled))),
+            "{result:?}"
+        );
+
+        assert!(model.prompts().is_empty(), "kein Modellaufruf nach Abbruch");
+        assert_eq!(serde_json::to_string(session.history().items())?, before);
+        assert!(event_rx.try_recv().is_err(), "kein CompactionApplied");
+
+        // Ohne Abbruch verdichtet derselbe Weg.
+        let outcome =
+            compact_for_budget_cancellable(&mut session, &model, 1, 0, None, &CancelToken::new())
+                .await?;
+        assert!(outcome.summarized);
+        assert_eq!(model.prompts().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_refused_images_stay_out_after_the_progress_note() -> TestResult {
+        let media = harw_protocol::MediaRef::new(
+            harw_types::ContentDigest::of(b"x"),
+            harw_protocol::ImageFormat::Png,
+            10,
+            4,
+            4,
+        )
+        .map_err(|error| TestError::Unexpected(error.to_string()))?;
+        let mut session = test_session();
+        session.history_mut().push_user_message("look", [media]);
+        session
+            .history_mut()
+            .push_error(crate::history::REJECTED_IMAGES_NOTICE, false);
+        push_worker_rounds(session.history_mut(), 0..5, 8 * 1024);
+        let model = crate::model::EchoModelProvider::default();
+
+        // Der zweite Durchlauf ersetzt auch die erste Notiz.
+        for range in [None, Some(5..8)] {
+            if let Some(range) = range {
+                push_worker_rounds(session.history_mut(), range, 8 * 1024);
+            }
+            let outcome = compact_for_budget(&mut session, &model, 1, 0, None).await?;
+            assert!(outcome.progress_note);
+            let items = session.history().items();
+            assert!(matches!(items.first(), Some(TurnItem::UserMessage(_))));
+            assert!(
+                matches!(items.get(1), Some(TurnItem::Error(error))
+                    if error.message == crate::history::REJECTED_IMAGES_NOTICE),
+                "der Hinweis folgt direkt auf die Nachricht: {items:?}"
+            );
+            assert!(
+                matches!(items.get(2), Some(TurnItem::AssistantMessage(message))
+                    if render_content(&message.content).starts_with(PROGRESS_MARKER)),
+                "die Fortschrittsnotiz folgt auf den Hinweis: {items:?}"
+            );
+            assert_eq!(progress_notes(session.history()).len(), 1);
+            assert_pairing(session.history())?;
+            assert!(
+                session
+                    .history()
+                    .to_model_messages()
+                    .iter()
+                    .all(|message| !matches!(
+                        message,
+                        crate::history::ModelMessage::User { images, .. } if !images.is_empty()
+                    )),
+                "abgelehnte Bilder dürfen nicht erneut gesendet werden"
+            );
+        }
         Ok(())
     }
 

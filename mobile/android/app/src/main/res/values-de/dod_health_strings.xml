@@ -26,4 +26,6 @@
     <string name="dod_health_journal_unavailable">Vorfallsverlauf nicht verfügbar.</string>
     <string name="dod_health_journal_incidents">Verschiedene Vorfalls-IDs auf dieser Protokollseite · %1$d</string>
     <string name="dod_health_journal_gap">Das Protokoll hat sich geändert. Diese Seite wurde zurückgesetzt.</string>
+    <string name="dod_health_family_other">Andere</string>
+    <string name="dod_health_family_unknown">Familie unbekannt</string>
 </resources>

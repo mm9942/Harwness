@@ -3,9 +3,7 @@
 use std::num::NonZeroU32;
 
 use harw_job_store::{RecordStore, StoreError};
-use harw_protocol::internal_probe::runtime::{
-    Observation, Permit, Request, Stage, WorkerOperation,
-};
+use harw_protocol::internal_probe::runtime::{Permit, Request, ResultBody, Stage, WorkerOperation};
 use harw_types::ContentDigest;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -44,7 +42,7 @@ pub(super) fn operation(
     grant: &Grant,
     command: Request,
     current: &dyn Fn() -> bool,
-) -> Option<Observation> {
+) -> Option<ResultBody> {
     let book = &channel.journal;
     let permit = book.policy.grants.first()?;
     let Permit::StartWorker {
@@ -125,13 +123,29 @@ pub(super) fn operation(
         book.lookup(&start)?
             .filter(|row| row.evidence == first.commitment() && row.stage == Stage::Consumed)
     };
+    // One grant carries many messages, so they have no journal row. They
+    // need the recorded boot and end with the first accepted handoff.
+    if let Some(op) = command.worker.filter(WorkerOperation::is_message) {
+        if !already_recorded || slot.result.is_some() || op.nonce() != slot.nonce {
+            return None;
+        }
+        accepted()?;
+        let scoped = || {
+            current()
+                && Timestamp::now() < slot.stop_at
+                && native_worker::held(&store, &key, &parent, permit, Some(&lineage)).is_some()
+        };
+        return native_worker::message(&store, &key, channel.commitment, slot.stop_at, op, &scoped);
+    }
     let worker = match (policy, command.worker) {
         // A refresh may overlap the final signed handoff. Reading this
         // original receipt never creates or reopens a start slot.
         (Permit::Reconcile { subject }, Some(WorkerOperation::Refresh { nonce, .. }))
             if *subject == NonZeroU32::MIN && nonce == slot.nonce =>
         {
-            return accepted();
+            return Some(ResultBody::Receipt {
+                observation: accepted()?,
+            });
         }
         (Permit::StartWorker { .. }, Some(op)) if op == first && slot.result.is_none() => op,
         (Permit::WorkerResult, Some(op @ WorkerOperation::Finish { nonce, .. }))
@@ -149,7 +163,7 @@ pub(super) fn operation(
     let evidence = worker.commitment()?;
     match book.lookup(&command)? {
         Some(prior) if prior.stage == Stage::Consumed && prior.evidence == Some(evidence) => {
-            return Some(prior);
+            return Some(ResultBody::Receipt { observation: prior });
         }
         Some(prior) if already_recorded && prior.stage == Stage::Admitted => {}
         Some(_) => return None,
@@ -163,6 +177,11 @@ pub(super) fn operation(
             && Timestamp::now() < slot.stop_at
             && native_worker::held(&store, &key, &parent, permit, Some(&lineage)).is_some()
     };
+    // The waiting owner reads the boot first. An inbox after it could be
+    // mistaken for a worker that takes no messages.
+    if !already_recorded && book.policy.grants.contains(&Permit::WorkerMessages) {
+        native_worker::open_inbox(&store, &key, channel.commitment, slot.nonce, &scoped)?;
+    }
     store
         .write_sidecar_checked("worker_boot", &key, &bytes, || {
             if scoped() {
@@ -174,7 +193,8 @@ pub(super) fn operation(
         .ok()?;
     let mut row = observation(&command, Stage::Consumed);
     row.evidence = Some(evidence);
-    book.record(&command, row, &scoped)
+    let observation = book.record(&command, row, &scoped)?;
+    Some(ResultBody::Receipt { observation })
 }
 
 /// Publish only a durably consumed, signed handoff to the waiting owner.

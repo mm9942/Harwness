@@ -1,6 +1,7 @@
 //! Capabilities — was eine Extension DARF.
 
-use harw_authority::SandboxSpec;
+use crate::target_offer::{SelectionRecord, TargetOrigin, UnsuitableTarget};
+use harw_authority::{Permission, SandboxSpec};
 use harw_catalog::AgentSuggestions;
 use harw_context::ContextCeiling;
 use harw_types::{SessionId, ToolCallId, WorkId};
@@ -39,6 +40,14 @@ pub trait AgentJobSubmitter: Send + Sync {
         child: &'a SessionId,
         task: Option<&'a str>,
     ) -> AgentJobFuture<'a>;
+
+    /// Opens the recovery gate of a submitter that was built closed.
+    ///
+    /// The host calls this once the session is published, so an abandoned
+    /// build never touches durable work. The default is a no-op: submitters
+    /// without a gate, including the adapter handed to children, ignore it.
+    /// Repeated calls are harmless, and the call grants no authority.
+    fn start_recovery(&self) {}
 }
 
 /// Handoff: Sub-Agent starten.
@@ -179,12 +188,14 @@ pub trait AgentSpawner: Send + Sync {
                 targets: Vec::new(),
                 plan_mode,
                 withheld_by_plan_mode: infos,
+                unsuitable: Vec::new(),
             }
         } else {
             DelegationTargets {
                 targets: infos,
                 plan_mode,
                 withheld_by_plan_mode: Vec::new(),
+                unsuitable: Vec::new(),
             }
         })
     }
@@ -194,6 +205,23 @@ pub trait AgentSpawner: Send + Sync {
     /// Kinder vererben kann, deren Elternteil sie sonst nicht beobachtet (die
     /// extern gefahrene Wurzelsitzung). Der Default ignoriert die Meldung.
     fn note_caller_mode(&self, _caller: &SessionId, _plan_mode: bool) {}
+
+    /// Der Kern meldet **vor** dem Start, wie das Ziel der Übergabe
+    /// `handoff_call_id` gewählt wurde.
+    ///
+    /// # Description
+    /// Der Datensatz stammt aus [`crate::target_offer::select_target`], nie
+    /// aus Modell-Argumenten; ein gleichnamiges Feld des Modells verwirft der
+    /// Kern. Eine Implementierung schreibt ihn an den Start des Kindes und
+    /// verwirft ihn, wenn die Admission scheitert oder eine andere Rolle
+    /// nennt. Er verleiht keine Rechte. Der Default ignoriert die Meldung.
+    fn note_selection(
+        &self,
+        _parent: &SessionId,
+        _handoff_call_id: &ToolCallId,
+        _record: SelectionRecord,
+    ) {
+    }
 }
 
 /// Katalogdaten eines sichtbaren Delegationsziels (Plan R9, Teil C).
@@ -221,6 +249,20 @@ pub struct DelegationTargetInfo {
     /// `true` für einen benutzerdefinierten Agenten, `false` für eine
     /// eingebaute Rolle.
     pub custom: bool,
+    /// Aufgabenarten, für die sich das Ziel anbietet (`[selection]`).
+    pub task_kinds: Vec<String>,
+    /// Stichwörter, die im Auftrag für dieses Ziel sprechen (`[selection]`).
+    pub keywords: Vec<String>,
+    /// `true` für die allgemeine Definition ihrer Rolle.
+    pub generic: bool,
+    /// Herkunft der Definition; unbekannt gilt als die am wenigsten
+    /// vertraute ([`TargetOrigin::Run`]).
+    pub origin: TargetOrigin,
+    /// Werkzeuge, ohne die das Ziel nicht starten darf.
+    pub required_tools: Vec<String>,
+    /// Rechte, ohne die das Ziel nicht starten darf. Eine Anforderung, keine
+    /// Gewährung.
+    pub required_permissions: BTreeSet<Permission>,
 }
 
 impl DelegationTargetInfo {
@@ -245,6 +287,10 @@ pub struct DelegationTargets {
     /// Sichtbare Ziele, die allein der Plan-Modus zurückhält (schreibend oder
     /// ausführend), nach Name sortiert. Nur für die benannte Ablehnung.
     pub withheld_by_plan_mode: Vec<DelegationTargetInfo>,
+    /// Freigegebene Ziele, die gerade nicht starten können (Grenze erreicht,
+    /// Werkzeug oder Recht fehlt), mit Grund und nach Name sortiert. Ein Ziel
+    /// ohne Freigabe steht hier nie.
+    pub unsuitable: Vec<UnsuitableTarget>,
 }
 
 impl DelegationTargets {
@@ -272,9 +318,10 @@ impl DelegationTargets {
             .any(|target| target.name == name)
     }
 
-    /// Kompakte Top-k-Empfehlung: die admittierten Ziele, deren Rolle/Skills
-    /// die gewünschten Tags treffen, höchstens `k` (≤ `MAX_TARGET_OFFERS`).
-    /// Reine Darstellungshilfe — ändert weder Sichtbarkeit noch Admission.
+    /// Kompakte Top-k-Empfehlung: die admittierten Ziele, deren Rolle, Skills,
+    /// Aufgabenarten oder Stichwörter die gewünschten Tags treffen, höchstens
+    /// `k` (≤ `MAX_TARGET_OFFERS`). Trifft kein Ziel, ist sie leer. Reine
+    /// Darstellungshilfe — ändert weder Sichtbarkeit noch Admission.
     ///
     /// # Beschreibung
     /// `targets` ist bereits die sichtbarkeitsgefilterte, admittierte Liste;
@@ -291,6 +338,8 @@ impl DelegationTargets {
                 capability_tags: target
                     .skills
                     .iter()
+                    .chain(&target.task_kinds)
+                    .chain(&target.keywords)
                     .cloned()
                     .chain(std::iter::once(target.role.clone()))
                     .map(|tag| tag.to_lowercase())
@@ -546,7 +595,7 @@ mod delegation_offer_tests {
     }
 
     #[test]
-    fn offers_prefer_tag_matches_and_never_exceed_eight() {
+    fn offers_hold_only_tag_matches_and_never_exceed_eight() {
         let mut targets = numbered_targets(10);
         for index in [7_usize, 8, 9] {
             if let Some(entry) = targets.targets.get_mut(index) {
@@ -556,10 +605,29 @@ mod delegation_offer_tests {
 
         let offers = targets.offers(&tags(&["rust-review"]), 100);
 
-        assert_eq!(offers.len(), MAX_TARGET_OFFERS);
         assert_eq!(
-            offers.iter().take(3).cloned().collect::<Vec<_>>(),
+            offers,
             vec!["t07".to_owned(), "t08".to_owned(), "t09".to_owned()]
+        );
+        assert_eq!(
+            targets.offers(&tags(&["worker"]), 100).len(),
+            MAX_TARGET_OFFERS
+        );
+    }
+
+    #[test]
+    fn offers_match_task_kinds_and_keywords() {
+        let mut targets = numbered_targets(3);
+        if let Some(entry) = targets.targets.get_mut(1) {
+            entry.task_kinds = vec!["Coding".to_owned()];
+        }
+        if let Some(entry) = targets.targets.get_mut(2) {
+            entry.keywords = vec!["Refactoring".to_owned()];
+        }
+
+        assert_eq!(
+            targets.offers(&tags(&["coding", "refactoring"]), 8),
+            vec!["t01".to_owned(), "t02".to_owned()]
         );
     }
 
@@ -593,7 +661,7 @@ mod delegation_offer_tests {
     }
 
     #[test]
-    fn offers_with_no_tags_are_deterministic() {
+    fn offers_without_a_match_are_empty() {
         let targets = DelegationTargets {
             targets: vec![
                 target("zeta", "worker", &[]),
@@ -603,9 +671,8 @@ mod delegation_offer_tests {
             ..DelegationTargets::default()
         };
 
-        let expected = vec!["alpha".to_owned(), "mid".to_owned(), "zeta".to_owned()];
-        assert_eq!(targets.offers(&BTreeSet::new(), 8), expected);
-        assert_eq!(targets.offers(&BTreeSet::new(), 8), expected);
+        assert!(targets.offers(&BTreeSet::new(), 8).is_empty());
+        assert!(targets.offers(&tags(&["unrelated"]), 8).is_empty());
     }
 }
 

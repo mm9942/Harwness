@@ -51,15 +51,24 @@ definition's tool list. A definition on `child-orchestrator-base@1` does not
 get them from its base; the compiler's rights check and the runtime's clamp
 under the base role let these three through, and only with the table.
 
-Compiling the definition (`harw agent check`) adds one more rule: a spawn
-target's own `max_depth` must stay below the orchestrator's. The base's
-`max_depth = 1` therefore admits only targets with `max_depth = 0`; the
-built-in `explorer` (1) and `analyst` (2) are rejected with `HARW-BUILD-013`.
-`executor` and the bundled `evidence-critic` have `max_depth = 0`.
+Compiling the definition (`harw agent check`) adds two more rules, both
+reported as `HARW-BUILD-013`:
+
+- The family really embedded below the orchestrator must fit its `max_depth`.
+  A target's own `max_depth` is not compared, so under the base's
+  `max_depth = 1` the built-in `explorer` (1) and `analyst` (2) are possible
+  targets too.
+- Every tool a target names in `[selection] requires` must be one the
+  orchestrator holds itself or lists in `[delegation] pass_on_tools`. The
+  `executor` requires `shell.exec`, which no orchestrator holds. Listing it
+  there makes it available for the worker only; the orchestrator still cannot
+  call it.
 
 ```toml
 [delegation]
 targets = ["executor", "evidence-critic"]
+# for the workers only; the orchestrator cannot call these itself
+pass_on_tools = ["shell.exec", "job.start", "job.suspend", "job.resume"]
 
 [work_driver]
 worker_role = "executor"          # required; must be a spawn target
@@ -462,8 +471,9 @@ is a child orchestrator on `child-orchestrator-base@1` with a
 `[work_driver]` table. `worker_role = "executor"` and
 `judge_role = "evidence-critic"` are both listed in `[delegation] targets`,
 and the base's `max_depth = 1` provides the spawn depth, so it lowers without
-`HARW-DRIVER-004`. Both targets have `max_depth = 0`, so it also compiles
-without `HARW-BUILD-013`. Run the following check from the repository root.
+`HARW-DRIVER-004`. It compiles without `HARW-BUILD-013` because
+`pass_on_tools` covers the `shell.exec` the `executor` requires. Run the
+following check from the repository root.
 It validates the agent definition. Use the tool arguments in §2 to start a run.
 
 ```sh

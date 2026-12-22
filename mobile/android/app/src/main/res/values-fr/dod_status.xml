@@ -135,6 +135,9 @@
     <string name="dod_status_bound">Associé</string>
     <string name="dod_status_retrying">Nouvelle tentative</string>
     <string name="dod_status_degraded">Dégradé</string>
+    <string name="dod_status_not_present">Absent de cet appareil</string>
+    <string name="dod_sensor_not_present">%1$s : absent de cet appareil</string>
+    <string name="dod_sensor_not_present_virtual">%1$s : absent de cet appareil (machine virtuelle)</string>
     <string name="dod_status_available">Disponible</string>
     <string name="dod_status_fresh">À jour</string>
     <string name="dod_status_not_detected">Non détecté</string>
@@ -201,4 +204,10 @@
     <string name="dod_defense_no_effect">Aucun effet enregistré</string>
     <string name="dod_defense_unresolved">Résultat indéterminé</string>
     <string name="dod_defense_retired_unresolved">Approbation retirée · Résultat indéterminé</string>
+    <string name="dod_defense_isolate">Isoler le réseau</string>
+    <string name="dod_defense_lift">Lever l’isolement</string>
+    <string name="dod_defense_kill">Arrêter les processus</string>
+    <string name="dod_defense_observed_isolated">Isolement réseau observé</string>
+    <string name="dod_defense_observed_isolation_lifted">Règles d’isolement absentes</string>
+    <string name="dod_defense_observed_processes_gone">Aucun processus observé dans la cible</string>
 </resources>

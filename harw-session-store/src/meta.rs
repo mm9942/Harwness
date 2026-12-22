@@ -6,8 +6,9 @@
 //! freier Funktionen über `<root>/<session-id>.meta.json` — bewusst analog zu
 //! [`crate::store::TranscriptStore::transcript_path`], damit dieselbe
 //! Session-ID-Validierung gilt (ein Sidecar kann nie außerhalb von `root`
-//! landen). [`SessionMeta`] trägt Titel, Zeitstempel, Projekt-Zuordnung und
-//! eine gekürzte erste Nutzernachricht — alles, was der Resume-Picker
+//! landen) und dieselbe Zuordnung zu einem isolierten Teil (siehe
+//! [`crate::session_route`]). [`SessionMeta`] trägt Titel, Zeitstempel,
+//! Projekt-Zuordnung und eine gekürzte erste Nutzernachricht — alles, was der Resume-Picker
 //! (`harw-tui/src/session_picker.rs`) und `harw -r` ohne einen vollen
 //! Transcript-Read brauchen.
 //!
@@ -22,6 +23,12 @@
 //! bleibt bewusst unabhängig von `harw-protocol`/`harw-core` und liest das
 //! Payload nur als `serde_json::Value`, wie es die Modul-Doku von
 //! [`crate::record`] vorschreibt).
+//!
+//! Abgeleitet wird nur bei **fehlendem** Sidecar. Ein vorhandener, aber
+//! unlesbarer (Symlink, nicht dekodierbar) ist ein Fehler und bleibt
+//! unverändert liegen: das Transcript kennt kein Projekt, eine neue Ableitung
+//! würde die Zuordnung der Session stillschweigend löschen. Einzige Ausnahme
+//! ist [`peek`], das nur anzeigt und nie schreibt.
 //!
 //! ## Selbstheilung eines leeren `first_user_message`
 //! Existiert bereits ein Sidecar, dessen `first_user_message` `None` ist —
@@ -80,7 +87,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use fs4::FileExt;
 use harw_fsutil::{AtomicWriteOptions, OpenMode, is_symlink_loop, open_nofollow, write_atomic};
@@ -88,15 +95,21 @@ use harw_types::SessionId;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::durability::sync_parent_directory;
 use crate::error::{SessionStoreError, SessionStoreResult};
 use crate::record::RecordKind;
-use crate::store::TranscriptStore;
+use crate::session_route::{
+    PartId, SessionRouteError, part_sessions_root, session_dir, session_part, shown_path,
+    unusable_path,
+};
+use crate::store::{TranscriptStore, safe_session_component};
+use crate::title_seed::present;
 
 /// Aktuelle Version des Sidecar-Formats (`SessionMeta::version`).
 pub const SESSION_META_VERSION: u32 = 1;
 
 /// Dateiendung des Sidecars: `<session-id>.meta.json`.
-const META_EXTENSION: &str = "meta.json";
+pub(crate) const META_EXTENSION: &str = "meta.json";
 
 /// Endung der Meta-Sperrdatei (`<id>.meta.lock`).
 const META_LOCK_EXTENSION: &str = "meta.lock";
@@ -197,7 +210,7 @@ pub enum LastOrigin {
     Tui,
     /// Gateway (Handy, Web über den Session-Host).
     Gateway,
-    /// Unbekannter Wert einer neueren Fassung (sonst würde der ganze Sidecar verworfen).
+    /// Unbekannter Wert einer neueren Fassung (sonst wäre der ganze Sidecar unlesbar).
     #[serde(other)]
     Unknown,
 }
@@ -249,24 +262,46 @@ impl SessionMeta {
     }
 }
 
-/// Leitet den Sidecar-Pfad `<root>/<id>.meta.json` her.
+/// Leitet den Sidecar-Pfad `<root>/<id>.meta.json` her, bei einer isolierten
+/// Session den in ihrem Teil.
 ///
 /// # Description
-/// Rein syntaktisch (keine I/O, kein Fehlerfall) — die Sicherheitsprüfung
-/// der Session-ID passiert in [`load`]/[`save`] über
-/// [`TranscriptStore::transcript_path`], damit dieselben Regeln wie für das
-/// Transcript selbst gelten und nirgends dupliziert werden müssen.
+/// Liest nur die Zuordnung der Session und hat keinen Fehlerfall:
+/// - Eine unsichere Session-ID ergibt den rein syntaktischen Pfad; abgelehnt
+///   wird sie erst in [`load`]/[`save`].
+/// - Eine nicht prüfbare Zuordnung ergibt einen Pfad, auf dem jeder
+///   Dateizugriff scheitert, und zwar nie mit `NotFound`.
 #[must_use]
 pub fn meta_path(root: &Path, id: &SessionId) -> PathBuf {
-    root.join(format!("{}.{META_EXTENSION}", id.as_str()))
+    infallible_path(root, id, meta_file)
 }
 
 /// Leitet den Pfad der Meta-Sperrdatei `<root>/<id>.meta.lock` her.
 ///
-/// Rein syntaktisch (keine I/O), wie [`meta_path`].
+/// Zuordnung und Fehlerfälle wie [`meta_path`].
 #[must_use]
 pub fn meta_lock_path(root: &Path, id: &SessionId) -> PathBuf {
-    root.join(format!("{}.{META_LOCK_EXTENSION}", id.as_str()))
+    infallible_path(root, id, meta_lock_file)
+}
+
+fn infallible_path(root: &Path, id: &SessionId, file: fn(&Path, &SessionId) -> PathBuf) -> PathBuf {
+    if safe_session_component(id).is_err() {
+        return file(root, id);
+    }
+    match session_dir(root, id) {
+        Ok(dir) => file(&dir, id),
+        Err(_) => unusable_path(root),
+    }
+}
+
+// Sidecar im schon aufgelösten Verzeichnis der Session.
+fn meta_file(dir: &Path, id: &SessionId) -> PathBuf {
+    dir.join(format!("{}.{META_EXTENSION}", id.as_str()))
+}
+
+// Sperrdatei im schon aufgelösten Verzeichnis der Session.
+fn meta_lock_file(dir: &Path, id: &SessionId) -> PathBuf {
+    dir.join(format!("{}.{META_LOCK_EXTENSION}", id.as_str()))
 }
 
 /// Gehaltene Meta-Sperre; gibt beim Drop frei (Absturz: das Betriebssystem).
@@ -280,9 +315,9 @@ impl MetaLock {
     /// Öffnet symlinkfest (`write+create`, `0600`); ein Symlink als
     /// Sperrdatei ergibt einen `Io`-Fehler.
     fn acquire(root: &Path, id: &SessionId) -> SessionStoreResult<Self> {
-        ensure_addressable(root, id)?;
-        std::fs::create_dir_all(root).map_err(SessionStoreError::Io)?;
-        let path = meta_lock_path(root, id);
+        let dir = session_dir(root, id)?;
+        std::fs::create_dir_all(&dir).map_err(SessionStoreError::Io)?;
+        let path = meta_lock_file(&dir, id);
         let mode = OpenMode {
             write: true,
             create: true,
@@ -302,41 +337,30 @@ impl Drop for MetaLock {
     }
 }
 
-/// Prüft, dass `id` als Transcript-Pfad unterhalb von `root` adressierbar
-/// wäre, und lehnt damit dieselben unsicheren IDs ab wie
-/// [`TranscriptStore::transcript_path`] (z. B. `../escape`).
-fn ensure_addressable(root: &Path, id: &SessionId) -> SessionStoreResult<()> {
-    TranscriptStore::new(root).transcript_path(id).map(|_| ())
+/// Stand des Sidecars auf der Platte; "fehlt" und "unlesbar" bleiben getrennt.
+enum Sidecar {
+    /// Es gibt keine Datei.
+    Missing,
+    /// Es gibt eine, aber sie nennt keine verwertbaren Metadaten. Der Text ist
+    /// fest und enthält nie gespeicherte Werte.
+    Unreadable(&'static str),
+    /// Dekodiert; Session-ID und Version sind noch nicht geprüft.
+    Stored(Box<SessionMeta>),
 }
 
-/// Liest den Sidecar einer Session, falls einer existiert und lesbar ist.
-///
-/// # Description
-/// Öffnet symlinkfest über [`harw_fsutil::open_nofollow`]: ein Sidecar, der
-/// (oder dessen letztes Pfadglied) ein Symlink ist, wird **nicht** gefolgt
-/// und wie ein fehlender Sidecar behandelt (`Ok(None)`, mit `tracing::warn!`).
-/// Ebenso wird nicht dekodierbarer Inhalt als fehlend behandelt, nie als
-/// Fehler — der Aufrufer (typischerweise [`load_or_derive`]) leitet in
-/// beiden Fällen frisch aus dem Transcript ab, statt eine ganze Session
-/// unbenutzbar zu machen.
-///
-/// # Errors
-/// - [`SessionStoreError::UnsafeTranscriptPath`]: `id` ist keine gültige
-///   Transcript-Session-ID.
-/// - [`SessionStoreError::Io`]: sonstiger Lesefehler (z. B. Rechteproblem).
-pub fn load(root: &Path, id: &SessionId) -> SessionStoreResult<Option<SessionMeta>> {
-    ensure_addressable(root, id)?;
-    let path = meta_path(root, id);
+// Liest den Sidecar symlinkfest und ohne Meta-Sperre; schreibt nie.
+fn read_sidecar(root: &Path, id: &SessionId) -> SessionStoreResult<Sidecar> {
+    let path = meta_file(&session_dir(root, id)?, id);
     let mut file = match open_nofollow(&path, OpenMode::read_only()) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Sidecar::Missing),
         Err(error) if is_symlink_loop(&error) => {
             tracing::warn!(
                 session = %id,
-                path = %path.display(),
-                "session meta sidecar is a symlink; ignored"
+                path = %shown_path(&path),
+                "session meta sidecar is a symlink; not followed and left untouched"
             );
-            return Ok(None);
+            return Ok(Sidecar::Unreadable("session metadata is a symlink"));
         }
         Err(error) => return Err(SessionStoreError::Io(error)),
     };
@@ -345,16 +369,46 @@ pub fn load(root: &Path, id: &SessionId) -> SessionStoreResult<Option<SessionMet
     file.read_to_end(&mut bytes)
         .map_err(SessionStoreError::Io)?;
     match serde_json::from_slice::<SessionMeta>(&bytes) {
-        Ok(meta) => Ok(Some(meta)),
+        Ok(meta) => Ok(Sidecar::Stored(Box::new(meta))),
         Err(error) => {
             tracing::warn!(
                 session = %id,
-                path = %path.display(),
+                path = %shown_path(&path),
                 error = %error,
-                "session meta sidecar is malformed; will be re-derived"
+                "session meta sidecar is malformed; left untouched"
             );
-            Ok(None)
+            Ok(Sidecar::Unreadable("session metadata cannot be decoded"))
         }
+    }
+}
+
+/// Liest den Sidecar einer Session, falls einer existiert.
+///
+/// # Description
+/// `Ok(None)` heißt allein, dass es keinen Sidecar gibt (ältere oder noch nie
+/// beschriebene Session). Ein vorhandener, aber unlesbarer ist ein Fehler, denn
+/// was er über Projekt und Ordner sagte, ist unbekannt. Das gilt für nicht
+/// dekodierbaren Inhalt und für einen Symlink, dem (über
+/// [`harw_fsutil::open_nofollow`]) **nicht** gefolgt wird. Die Datei bleibt in
+/// beiden Fällen unverändert.
+///
+/// Session-ID und Version prüft diese Funktion nicht; siehe
+/// [`load_for_catalog`] und [`assigned_folder`].
+///
+/// # Errors
+/// - [`SessionStoreError::UnsafeTranscriptPath`]: `id` ist keine gültige
+///   Transcript-Session-ID.
+/// - [`SessionStoreError::CorruptRecord`]: der Sidecar ist ein Symlink oder
+///   nicht dekodierbar. Der Text nennt keine gespeicherten Werte.
+/// - [`SessionStoreError::Io`]: sonstiger Lesefehler (z. B. Rechteproblem)
+///   oder eine nicht prüfbare Zuordnung der Session.
+pub fn load(root: &Path, id: &SessionId) -> SessionStoreResult<Option<SessionMeta>> {
+    match read_sidecar(root, id)? {
+        Sidecar::Missing => Ok(None),
+        Sidecar::Stored(meta) => Ok(Some(*meta)),
+        Sidecar::Unreadable(detail) => Err(SessionStoreError::CorruptRecord {
+            detail: detail.to_owned(),
+        }),
     }
 }
 
@@ -378,12 +432,9 @@ pub fn save(root: &Path, meta: &SessionMeta) -> SessionStoreResult<()> {
 
 // Wie `save`, aber ohne Meta-Sperre; der Aufrufer hält sie bereits.
 fn save_unlocked(root: &Path, meta: &SessionMeta) -> SessionStoreResult<()> {
-    ensure_addressable(root, &meta.session_id)?;
-    let path = meta_path(root, &meta.session_id);
-    let parent = path.parent().ok_or_else(|| {
-        SessionStoreError::Io(std::io::Error::other("session meta path has no parent"))
-    })?;
-    std::fs::create_dir_all(parent).map_err(SessionStoreError::Io)?;
+    let dir = session_dir(root, &meta.session_id)?;
+    let path = meta_file(&dir, &meta.session_id);
+    std::fs::create_dir_all(&dir).map_err(SessionStoreError::Io)?;
     let bytes = serde_json::to_vec(meta)?;
     write_atomic(&path, &bytes, AtomicWriteOptions::private()).map_err(SessionStoreError::Io)
 }
@@ -416,6 +467,8 @@ fn save_unlocked(root: &Path, meta: &SessionMeta) -> SessionStoreResult<()> {
 /// # Errors
 /// - [`SessionStoreError::UnsafeTranscriptPath`]: `id` ist keine gültige
 ///   Transcript-Session-ID.
+/// - [`SessionStoreError::CorruptRecord`]: ein vorhandener Sidecar ist
+///   unlesbar (siehe [`load`]); er wird weder ersetzt noch neu abgeleitet.
 /// - [`SessionStoreError::CorruptRecord`], [`SessionStoreError::Io`]: das
 ///   Transcript selbst ist nicht lesbar (defekter Datensatz, Symlink, …).
 pub fn load_or_derive(root: &Path, id: &SessionId) -> SessionStoreResult<SessionMeta> {
@@ -455,16 +508,59 @@ fn load_or_derive_unlocked(root: &Path, id: &SessionId) -> SessionStoreResult<Se
 /// A different session's metadata cannot supply ordering, previews or project roots.
 ///
 /// # Errors
-/// Returns the same path and I/O errors as [`load`].
+/// Returns the same errors as [`load`], including
+/// [`SessionStoreError::CorruptRecord`] for an unreadable sidecar.
 pub fn load_for_catalog(root: &Path, id: &SessionId) -> SessionStoreResult<Option<SessionMeta>> {
     Ok(load(root, id)?
         .filter(|meta| meta.session_id == *id && meta.version == SESSION_META_VERSION))
 }
 
+/// Ordner, den die gespeicherten Metadaten einer Session nennen.
+///
+/// # Description
+/// `Ok(None)` heißt, dass die Session nie einen Ordner genannt hat: es gibt
+/// keinen Sidecar, oder er nennt weder Projekt noch Ordner. Sonst gilt
+/// `project_root`, ersatzweise `cwd`; leere Werte zählen als nicht genannt.
+///
+/// Der Ordner selbst wird nicht angefasst. Ob er existiert und erlaubt ist,
+/// prüft der Aufrufer.
+///
+/// # Errors
+/// - [`SessionStoreError::CorruptRecord`]: der Sidecar ist unlesbar (siehe
+///   [`load`]), gehört einer anderen Session, hat eine unbekannte Version oder
+///   nennt ein Projekt ohne Ordner. Der Text nennt keine gespeicherten Werte.
+/// - Sonst wie [`load`].
+pub fn assigned_folder(root: &Path, id: &SessionId) -> SessionStoreResult<Option<PathBuf>> {
+    let Some(meta) = load(root, id)? else {
+        return Ok(None);
+    };
+    if meta.session_id != *id || meta.version != SESSION_META_VERSION {
+        return Err(SessionStoreError::CorruptRecord {
+            detail: "session metadata names another session or version".to_owned(),
+        });
+    }
+    let named = |folder: &PathBuf| !folder.as_os_str().is_empty();
+    let folder = meta
+        .project_root
+        .filter(named)
+        .or_else(|| meta.cwd.filter(named));
+    if folder.is_none() && meta.project_key.is_some_and(|key| !key.is_empty()) {
+        return Err(SessionStoreError::CorruptRecord {
+            detail: "session metadata names a project without a folder".to_owned(),
+        });
+    }
+    Ok(folder)
+}
+
 /// Wie [`load_or_derive`] (inklusive der dort dokumentierten Selbstheilung
 /// eines leeren `first_user_message`), speichert aber nie — weder den
 /// Selbstheilungs-Patch noch einen frisch abgeleiteten Sidecar.
-/// Bei fremder Session-ID oder unbekannter Version zählt nur das Transcript.
+/// Bei unlesbarem Sidecar, fremder Session-ID oder unbekannter Version zählt nur
+/// das Transcript, damit eine Liste die Session weiter zeigen kann.
+///
+/// Nur zur Anzeige: in diesen Fällen fehlt die Projekt-Zuordnung im Ergebnis,
+/// ohne dass das erkennbar wäre. Der Ordner einer Session darf daher nie hieraus
+/// bestimmt werden, sondern über [`assigned_folder`].
 ///
 /// # Description
 /// Für Aufrufer, die nur einen Anzeigewert brauchen (z. B.
@@ -476,11 +572,15 @@ pub fn load_for_catalog(root: &Path, id: &SessionId) -> SessionStoreResult<Optio
 /// die gesamte Session dauerhaft `None` (siehe Modul-Doku).
 ///
 /// # Errors
-/// Wie [`load_or_derive`], abzüglich möglicher Schreibfehler — diese Funktion
-/// schreibt nie, kann also auch keinen [`SessionStoreError`] daraus
-/// zurückgeben.
+/// Wie [`load_or_derive`], aber ohne den Fehler für einen unlesbaren Sidecar und
+/// abzüglich möglicher Schreibfehler — diese Funktion schreibt nie, kann also
+/// auch keinen [`SessionStoreError`] daraus zurückgeben.
 pub fn peek(root: &Path, id: &SessionId) -> SessionStoreResult<SessionMeta> {
-    if let Some(mut meta) = load_for_catalog(root, id)? {
+    if let Sidecar::Stored(meta) = read_sidecar(root, id)?
+        && meta.session_id == *id
+        && meta.version == SESSION_META_VERSION
+    {
+        let mut meta = *meta;
         if meta.first_user_message.is_none()
             && let Some(text) = first_user_message_from_transcript(root, id)?
         {
@@ -718,7 +818,7 @@ pub fn set_model_title_if_untitled(
     let _lock = MetaLock::acquire(root, id)?;
     let mut meta = match load(root, id)? {
         Some(meta) => meta,
-        None => match std::fs::symlink_metadata(meta_path(root, id)) {
+        None => match std::fs::symlink_metadata(meta_file(&session_dir(root, id)?, id)) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 SessionMeta::fresh(id.clone(), Timestamp::now())
             }
@@ -765,6 +865,141 @@ pub fn set_project(
     meta.project_key = project_key.map(str::to_owned);
     save_unlocked(root, &meta)?;
     Ok(meta)
+}
+
+/// Neuer Ordner eines verknüpften Projekts für [`relink_sessions`].
+#[derive(Debug, Clone, Copy)]
+pub struct ProjectRelink<'a> {
+    /// Bisherige Projekt-Wurzel; ein `cwd` darunter zieht mit um.
+    pub old_root: &'a Path,
+    /// Neue, absolute Projekt-Wurzel.
+    pub new_root: &'a Path,
+    /// Projekt-Schlüssel der neuen Wurzel.
+    pub new_key: &'a str,
+}
+
+/// Ergebnis eines vollständigen Laufs von [`relink_sessions`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RelinkReport {
+    /// Sessions, deren Sidecar umgeschrieben wurde.
+    pub updated: usize,
+    /// Sessions, die schon auf den neuen Ordner zeigten.
+    pub unchanged: usize,
+    /// Sessions ohne Sidecar und ohne Transcript; für sie wird nichts angelegt.
+    pub absent: usize,
+}
+
+/// Schreibt `cwd`, `project_root` und `project_key` der `sessions` eines Teils
+/// auf einen neuen Projektordner um.
+///
+/// # Description
+/// Vor dem ersten Schreiben wird geprüft, dass jede Session genau an `part`
+/// gebunden ist. Die Liste eines Teils nennt auch gewöhnliche Sessions, die ihn
+/// nur gelesen haben; diese darf der Aufrufer nicht übergeben, und eine davon
+/// lässt den ganzen Aufruf scheitern.
+///
+/// Je Session ersetzt ein atomarer Schreibvorgang alle drei Felder; andere
+/// Felder bleiben unverändert. Ein `cwd` unterhalb von `old_root` behält seinen
+/// relativen Rest, jedes andere (auch ein fehlendes) wird zu `new_root`.
+///
+/// Der Lauf endet beim ersten Fehler. Derselbe Aufruf setzt ihn fort, auch nach
+/// einem Absturz: fertige Sessions werden erkannt und nicht erneut umgerechnet.
+/// `Ok` heißt, dass alle Änderungen dauerhaft sind. Journal und Projektsperre
+/// führt der Aufrufer. Für eine einzelne Session bleibt [`set_project`].
+///
+/// # Errors
+/// - [`SessionStoreError::Io`] mit `InvalidInput`: `new_root` ist nicht absolut
+///   oder `new_key` ist leer.
+/// - [`SessionRouteError`] (in [`SessionStoreError::Io`]): eine Session gehört
+///   nicht zu `part`, oder ihre Zuordnung ist nicht prüfbar.
+/// - [`SessionStoreError::CorruptRecord`]: ein Sidecar ist unlesbar (siehe
+///   [`load`]), gehört einer anderen Session oder hat eine unbekannte Version;
+///   er bleibt unverändert.
+/// - Sonst wie [`load_or_derive`] und [`save`].
+pub fn relink_sessions(
+    root: &Path,
+    part: &PartId,
+    sessions: &[SessionId],
+    target: &ProjectRelink<'_>,
+) -> SessionStoreResult<RelinkReport> {
+    if !target.new_root.is_absolute() || target.new_key.trim().is_empty() {
+        return Err(SessionStoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "relink needs an absolute project root and a project key",
+        )));
+    }
+    for id in sessions {
+        if session_part(root, id)?.as_ref() != Some(part) {
+            return Err(SessionRouteError::Unverifiable {
+                detail: "the session is not bound to the requested part",
+            }
+            .into());
+        }
+    }
+    let mut report = RelinkReport::default();
+    for id in sessions {
+        let _lock = MetaLock::acquire(root, id)?;
+        let mut meta = match load(root, id)? {
+            Some(meta) if meta.session_id != *id || meta.version != SESSION_META_VERSION => {
+                return Err(SessionStoreError::CorruptRecord {
+                    detail: "session metadata names another session or version".to_owned(),
+                });
+            }
+            Some(meta) => meta,
+            None => {
+                let sidecar = meta_file(&session_dir(root, id)?, id);
+                let transcript = TranscriptStore::new(root).transcript_path(id)?;
+                if !present(&sidecar)? && !present(&transcript)? {
+                    report.absent += 1;
+                    continue;
+                }
+                derive_from_transcript(root, id)?
+            }
+        };
+        if apply_relink(&mut meta, target) {
+            save_unlocked(root, &meta)?;
+            report.updated += 1;
+        } else {
+            report.unchanged += 1;
+        }
+    }
+    // Auch ohne eigene Änderung: ein abgebrochener Lauf kann vor dem Sync des
+    // Verzeichnisses geendet haben.
+    if let Some(directory) = part_sessions_root(root, part)? {
+        sync_parent_directory(&directory)?;
+    }
+    Ok(report)
+}
+
+// Setzt die drei Projektfelder; `false`, wenn sie schon stimmen. Diese Prüfung
+// steht vor dem Umrechnen: liegt der neue Ordner im alten, würde eine
+// Wiederholung den relativen Rest sonst ein zweites Mal anhängen.
+fn apply_relink(meta: &mut SessionMeta, target: &ProjectRelink<'_>) -> bool {
+    let cwd = meta.cwd.as_deref();
+    if meta.project_root.as_deref() == Some(target.new_root)
+        && meta.project_key.as_deref() == Some(target.new_key)
+        && cwd.is_some_and(|cwd| below(target.new_root, cwd).is_some())
+    {
+        return false;
+    }
+    let rebased = match cwd.and_then(|cwd| below(target.old_root, cwd)) {
+        // `join("")` würde einen abschließenden Trenner anhängen.
+        Some(rest) if !rest.as_os_str().is_empty() => target.new_root.join(rest),
+        _ => target.new_root.to_path_buf(),
+    };
+    meta.cwd = Some(rebased);
+    meta.project_root = Some(target.new_root.to_path_buf());
+    meta.project_key = Some(target.new_key.to_owned());
+    true
+}
+
+// Rest von `path` unterhalb von `root` (leer für `root` selbst); `None`, wenn
+// er außerhalb liegt oder ein `..` enthält.
+fn below<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
+    path.strip_prefix(root).ok().filter(|rest| {
+        rest.components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    })
 }
 
 /// Zeichnet eine weitere Nutzungsrunde einer Session auf und speichert.
@@ -927,6 +1162,14 @@ mod tests {
             "id": "item-1",
             "content": [{ "type": "text", "text": text }],
         })
+    }
+
+    fn expect_corrupt<T>(what: &str, result: SessionStoreResult<T>) -> TestResult {
+        match result {
+            Err(SessionStoreError::CorruptRecord { .. }) => Ok(()),
+            Err(error) => Err(TestError::Unexpected(format!("{what}: {error}"))),
+            Ok(_) => Err(TestError::Unexpected(format!("{what}: accepted"))),
+        }
     }
 
     #[test]
@@ -1345,18 +1588,95 @@ mod tests {
     }
 
     #[test]
-    fn malformed_sidecar_is_ignored_and_rederived() -> TestResult {
+    fn malformed_sidecar_refuses_to_load_and_stays_untouched() -> TestResult {
         let temp = tempfile::tempdir()?;
+        let root = temp.path();
         let session = SessionId::from_str("session-a");
-        std::fs::write(meta_path(temp.path(), &session), b"{ not json")?;
+        TranscriptStore::new(root).append(&TranscriptRecord::new(
+            session.clone(),
+            ThreadRef::from_str("root"),
+            0,
+            Timestamp::now(),
+            RecordKind::Item,
+            user_message_payload("Hallo"),
+        ))?;
+        let path = meta_path(root, &session);
+        std::fs::write(&path, b"{ not json")?;
 
-        assert_eq!(load(temp.path(), &session)?, None);
+        expect_corrupt("load", load(root, &session))?;
+        expect_corrupt("load_or_derive", load_or_derive(root, &session))?;
+        expect_corrupt("load_for_catalog", load_for_catalog(root, &session))?;
+        expect_corrupt("assigned_folder", assigned_folder(root, &session))?;
+        expect_corrupt(
+            "touch_opened",
+            touch_opened(root, &session, Timestamp::now()),
+        )?;
+        expect_corrupt("set_project", set_project(root, &session, None, None, None))?;
+        expect_corrupt("update", update(root, &session, |meta| meta.turns += 1))?;
+        expect_corrupt(
+            "add_usage_round",
+            add_usage_round(root, &session, &harw_types::TokenUsage::default()),
+        )?;
 
-        let derived = load_or_derive(temp.path(), &session)?;
-        assert_eq!(derived.title, None);
-        assert_eq!(derived.turns, 0);
-        // `load_or_derive` must have overwritten the malformed file.
-        assert_eq!(load(temp.path(), &session)?, Some(derived));
+        // Die Liste zeigt die Session weiter, ohne etwas zu schreiben.
+        let shown = peek(root, &session)?;
+        assert_eq!(shown.first_user_message.as_deref(), Some("Hallo"));
+        assert_eq!(std::fs::read(&path)?, b"{ not json");
+        Ok(())
+    }
+
+    #[test]
+    fn assigned_folder_separates_never_named_from_unusable() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let session = SessionId::from_str("session-a");
+        assert_eq!(assigned_folder(root, &session)?, None);
+
+        let fresh = SessionMeta::fresh(session.clone(), Timestamp::now());
+        save(root, &fresh)?;
+        assert_eq!(assigned_folder(root, &session)?, None);
+
+        let project = Some(PathBuf::from("/projects/demo"));
+        let cwd = Some(PathBuf::from("/projects/demo/sub"));
+        let empty = Some(PathBuf::new());
+        let key = Some("demo".to_owned());
+        for (project_root, cwd, project_key, expected) in [
+            (project.clone(), cwd.clone(), key.clone(), project.clone()),
+            (None, cwd.clone(), None, cwd.clone()),
+            (empty.clone(), cwd.clone(), key.clone(), cwd.clone()),
+            (empty.clone(), empty.clone(), None, None),
+            (None, None, Some(String::new()), None),
+        ] {
+            let meta = SessionMeta {
+                project_root,
+                cwd,
+                project_key,
+                ..fresh.clone()
+            };
+            save(root, &meta)?;
+            assert_eq!(assigned_folder(root, &session)?, expected);
+        }
+
+        let without_folder = SessionMeta {
+            project_key: key,
+            ..fresh.clone()
+        };
+        save(root, &without_folder)?;
+        expect_corrupt("key without folder", assigned_folder(root, &session))?;
+
+        let foreign = SessionMeta {
+            session_id: SessionId::from_str("session-b"),
+            ..fresh.clone()
+        };
+        std::fs::write(meta_path(root, &session), serde_json::to_vec(&foreign)?)?;
+        expect_corrupt("foreign session", assigned_folder(root, &session))?;
+
+        let newer = SessionMeta {
+            version: SESSION_META_VERSION + 1,
+            ..fresh
+        };
+        save(root, &newer)?;
+        expect_corrupt("newer version", assigned_folder(root, &session))?;
         Ok(())
     }
 
@@ -1372,7 +1692,10 @@ mod tests {
         std::fs::write(&external, b"sentinel-should-not-be-read")?;
         symlink(&external, &path)?;
 
-        assert_eq!(load(temp.path(), &session)?, None);
+        expect_corrupt("load", load(temp.path(), &session))?;
+        expect_corrupt("load_or_derive", load_or_derive(temp.path(), &session))?;
+        assert_eq!(peek(temp.path(), &session)?.title, None);
+        assert!(std::fs::symlink_metadata(&path)?.file_type().is_symlink());
         assert_eq!(std::fs::read(&external)?, b"sentinel-should-not-be-read");
 
         let meta = SessionMeta::fresh(session.clone(), Timestamp::now());
@@ -1559,6 +1882,265 @@ mod tests {
                 .map_err(|_| TestError::Unexpected("updater thread panicked".to_owned()))??;
         }
         assert_eq!(load(temp.path(), &session)?.map(|m| m.turns), Some(100));
+        Ok(())
+    }
+
+    fn test_part(digit: &str) -> TestResult<PartId> {
+        PartId::parse(&digit.repeat(64)).map_err(ctx("part id"))
+    }
+
+    // Bindet eine Session und legt ihren Sidecar mit Projektfeldern an.
+    fn bound_session(
+        root: &Path,
+        id: &str,
+        part: &PartId,
+        project: &str,
+        cwd: Option<&str>,
+    ) -> TestResult<SessionId> {
+        let id = SessionId::from_str(id);
+        crate::session_route::bind_session(root, &id, part)?;
+        let mut meta = SessionMeta::fresh(id.clone(), Timestamp::now());
+        meta.title = Some("Titel".to_owned());
+        meta.title_source = TitleSource::Manual;
+        meta.turns = 7;
+        meta.archived = true;
+        meta.cwd = cwd.map(PathBuf::from);
+        meta.project_root = Some(PathBuf::from(project));
+        meta.project_key = Some("old-key".to_owned());
+        save(root, &meta)?;
+        Ok(id)
+    }
+
+    fn stored(root: &Path, id: &SessionId) -> TestResult<SessionMeta> {
+        load(root, id)?.ok_or(TestError::Missing("session meta"))
+    }
+
+    #[test]
+    fn relink_rewrites_only_the_project_fields_and_is_repeatable() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let part = test_part("a")?;
+        let cases = [
+            ("below", Some("/old/project/sub/dir"), "/new/place/sub/dir"),
+            ("at-root", Some("/old/project"), "/new/place"),
+            ("outside", Some("/elsewhere"), "/new/place"),
+            ("sibling", Some("/old/project-2/sub"), "/new/place"),
+            ("parent", Some("/old/project/../other"), "/new/place"),
+            ("without", None, "/new/place"),
+        ];
+        let mut sessions = Vec::new();
+        let mut before = Vec::new();
+        for (id, cwd, _) in cases {
+            let id = bound_session(root, id, &part, "/old/project", cwd)?;
+            before.push(stored(root, &id)?);
+            sessions.push(id);
+        }
+        let target = ProjectRelink {
+            old_root: Path::new("/old/project"),
+            new_root: Path::new("/new/place"),
+            new_key: "new-key",
+        };
+
+        // Teilweise fertig, wie nach einem Absturz.
+        relink_sessions(root, &part, &sessions[..2], &target)?;
+        assert_eq!(
+            relink_sessions(root, &part, &sessions, &target)?,
+            RelinkReport {
+                updated: 4,
+                unchanged: 2,
+                absent: 0,
+            }
+        );
+        for ((id, before), (_, _, cwd)) in sessions.iter().zip(before).zip(cases) {
+            let expected = SessionMeta {
+                cwd: Some(PathBuf::from(cwd)),
+                project_root: Some(PathBuf::from("/new/place")),
+                project_key: Some("new-key".to_owned()),
+                ..before
+            };
+            let after = stored(root, id)?;
+            assert_eq!(after, expected);
+            // `PathBuf` vergleicht Komponenten; ein Trenner am Ende fiele nicht auf.
+            assert_eq!(
+                after.cwd.as_deref().map(Path::as_os_str),
+                Some(std::ffi::OsStr::new(cwd))
+            );
+        }
+        assert_eq!(
+            relink_sessions(root, &part, &sessions, &target)?,
+            RelinkReport {
+                unchanged: 6,
+                ..RelinkReport::default()
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn relink_into_a_folder_below_the_old_one_rebases_only_once() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let part = test_part("a")?;
+        let id = bound_session(root, "session-a", &part, "/old", Some("/old/sub"))?;
+        let target = ProjectRelink {
+            old_root: Path::new("/old"),
+            new_root: Path::new("/old/moved"),
+            new_key: "new-key",
+        };
+        for _ in 0..2 {
+            relink_sessions(root, &part, std::slice::from_ref(&id), &target)?;
+            assert_eq!(
+                stored(root, &id)?.cwd,
+                Some(PathBuf::from("/old/moved/sub"))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn relink_refuses_foreign_sessions_and_bad_targets_before_any_write() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let part = test_part("a")?;
+        let own = bound_session(root, "own", &part, "/old", Some("/old"))?;
+        let other = bound_session(root, "other", &test_part("b")?, "/old", Some("/old"))?;
+        let reader = SessionId::from_str("reader");
+        set_project(
+            root,
+            &reader,
+            Some(Path::new("/old")),
+            Some(Path::new("/old")),
+            Some("reader-key"),
+        )?;
+        let before = [
+            stored(root, &own)?,
+            stored(root, &other)?,
+            stored(root, &reader)?,
+        ];
+        let target = ProjectRelink {
+            old_root: Path::new("/old"),
+            new_root: Path::new("/new"),
+            new_key: "new-key",
+        };
+        for foreign in [&reader, &other] {
+            assert!(
+                relink_sessions(root, &part, &[own.clone(), foreign.clone()], &target).is_err()
+            );
+        }
+        for bad in [
+            ProjectRelink {
+                new_root: Path::new("relative"),
+                ..target
+            },
+            ProjectRelink {
+                new_key: " ",
+                ..target
+            },
+        ] {
+            assert!(relink_sessions(root, &part, std::slice::from_ref(&own), &bad).is_err());
+        }
+        assert_eq!(
+            [
+                stored(root, &own)?,
+                stored(root, &other)?,
+                stored(root, &reader)?,
+            ],
+            before
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn relink_derives_a_missing_sidecar_but_creates_none_for_an_absent_session() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let part = test_part("a")?;
+        let absent = SessionId::from_str("absent");
+        let recorded = SessionId::from_str("recorded");
+        for id in [&absent, &recorded] {
+            crate::session_route::bind_session(root, id, &part)?;
+        }
+        TranscriptStore::new(root).append(&TranscriptRecord::new(
+            recorded.clone(),
+            ThreadRef::from_str("root"),
+            0,
+            Timestamp::now(),
+            RecordKind::Item,
+            user_message_payload("Hallo"),
+        ))?;
+        let report = relink_sessions(
+            root,
+            &part,
+            &[absent.clone(), recorded.clone()],
+            &ProjectRelink {
+                old_root: Path::new("/old"),
+                new_root: Path::new("/new"),
+                new_key: "new-key",
+            },
+        )?;
+        assert_eq!(
+            report,
+            RelinkReport {
+                updated: 1,
+                unchanged: 0,
+                absent: 1,
+            }
+        );
+        assert_eq!(load(root, &absent)?, None);
+        let meta = stored(root, &recorded)?;
+        assert_eq!(meta.first_user_message.as_deref(), Some("Hallo"));
+        assert_eq!(meta.project_key.as_deref(), Some("new-key"));
+        Ok(())
+    }
+
+    #[test]
+    fn relink_leaves_a_foreign_or_newer_sidecar_untouched() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let part = test_part("a")?;
+        let id = bound_session(root, "session-a", &part, "/old", Some("/old"))?;
+        let mut newer = stored(root, &id)?;
+        newer.version = SESSION_META_VERSION + 1;
+        save(root, &newer)?;
+        assert!(matches!(
+            relink_sessions(
+                root,
+                &part,
+                std::slice::from_ref(&id),
+                &ProjectRelink {
+                    old_root: Path::new("/old"),
+                    new_root: Path::new("/new"),
+                    new_key: "new-key",
+                },
+            ),
+            Err(SessionStoreError::CorruptRecord { .. })
+        ));
+        assert_eq!(stored(root, &id)?, newer);
+        Ok(())
+    }
+
+    #[test]
+    fn relink_leaves_an_undecodable_sidecar_untouched() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let part = test_part("a")?;
+        let id = bound_session(root, "session-a", &part, "/old", Some("/old"))?;
+        let path = meta_path(root, &id);
+        std::fs::write(&path, b"{ not json")?;
+        expect_corrupt(
+            "relink",
+            relink_sessions(
+                root,
+                &part,
+                std::slice::from_ref(&id),
+                &ProjectRelink {
+                    old_root: Path::new("/old"),
+                    new_root: Path::new("/new"),
+                    new_key: "new-key",
+                },
+            ),
+        )?;
+        assert_eq!(std::fs::read(&path)?, b"{ not json");
         Ok(())
     }
 }

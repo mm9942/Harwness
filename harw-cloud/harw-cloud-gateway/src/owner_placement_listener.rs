@@ -78,6 +78,17 @@ pub trait OwnerPlacementProofLink: Send {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, HubIngressError>> + Send + 'a>> {
         Box::pin(async { Err(HubIngressError::Forbidden) })
     }
+
+    /// Separate lane before the first signed Commit.
+    #[cfg(feature = "hub-owner-onion")]
+    fn sign_genesis_observe<'a>(
+        &'a mut self,
+        _transcript: &'a [u8],
+        _reservation: [u8; 32],
+        _presign: [u8; 32],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, HubIngressError>> + Send + 'a>> {
+        Box::pin(async { Err(HubIngressError::Forbidden) })
+    }
 }
 
 #[derive(Deserialize)]
@@ -213,10 +224,30 @@ where
         }
     };
     let mut shutdown = std::pin::pin!(shutdown);
+    let (cancel, cancelled) = tokio::sync::watch::channel(false);
+    let mut launch = std::pin::pin!(OnionServer::launch_verified_until(
+        config.clone(),
+        |_| {},
+        accept.clone(),
+        cancelled,
+    ));
     let server = tokio::select! {
         biased;
-        () = shutdown.as_mut() => return Ok(()),
-        started = OnionServer::launch_verified(config.clone(), |_| {}, accept.clone()) => started?,
+        () = shutdown.as_mut() => {
+            // Report the end only after the partial launch is joined: the
+            // caller may start a new publisher on the same state at once.
+            cancel.send_replace(true);
+            return match launch.as_mut().await {
+                Ok(server) => {
+                    OnionSupervisor::start_verified(server, config, |_| {}, accept)
+                        .stop_and_confirm()
+                        .await
+                }
+                Err(OnionError::TeardownUnconfirmed) => Err(OnionError::TeardownUnconfirmed),
+                Err(_) => Ok(()),
+            };
+        }
+        started = launch.as_mut() => started?,
     };
     live.store(true, Ordering::Release);
     let mut supervisor = OnionSupervisor::start_verified(server, config, |_| {}, accept);
@@ -329,6 +360,15 @@ where
                 crate::owner_placement::MANAGED_OWNER_PLACEMENT_PATH if managed_onion => ingress.managed_owner_placement_response(request).await,
                 #[cfg(feature = "hub-owner-onion")]
                 crate::owner_proof_exchange::MANAGED_OWNER_PRESIGN_PATH if managed_onion => ingress.managed_owner_presign_response(request).await,
+                #[cfg(feature = "hub-owner-onion")]
+                harw_protocol::onion_rollover::hub_observer::genesis_status::GENESIS_OWNER_STATUS_PAIR_PATH if managed_onion => match exchange {
+                    Some(exchange) => ingress.genesis_owner_placement_pair_response(request, exchange.as_ref()).await,
+                    None => refusal(),
+                },
+                #[cfg(feature = "hub-owner-onion")]
+                crate::owner_placement::GENESIS_OWNER_PLACEMENT_PATH if managed_onion => ingress.genesis_owner_placement_response(request).await,
+                #[cfg(feature = "hub-owner-onion")]
+                crate::owner_proof_exchange::GENESIS_OWNER_PRESIGN_PATH if managed_onion => ingress.genesis_owner_presign_response(request).await,
                 OWNER_PLACEMENT_PATH => ingress.owner_placement_response(request).await,
                 crate::owner_proof_exchange::OWNER_PRESIGN_PATH => ingress.owner_presign_response(request).await,
                 DIRECT_OWNER_PAIR_PATH => match exchange {

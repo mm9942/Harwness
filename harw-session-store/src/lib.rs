@@ -15,6 +15,11 @@
 //! rename for full-file rewrites. Time is `jiff::Timestamp`. IDs are reused
 //! from `harw-types` (`SessionId`, `ThreadRef`) — never redefined here.
 //!
+//! A session bound to an isolated part keeps all its files under
+//! `<root>/.isolated/<PartId>/`. Path functions still take (root, session id)
+//! and resolve that binding themselves ([`session_route`]); listings return
+//! ordinary sessions unless a part is requested.
+//!
 //! Status: record codec, path derivation, replay reader, locked append and
 //! atomic rewrite are implemented.
 
@@ -39,6 +44,7 @@ pub mod meta;
 pub mod reader;
 pub mod record;
 pub mod retention;
+pub mod session_route;
 pub mod store;
 pub mod title_seed;
 pub mod trigger;
@@ -62,9 +68,15 @@ pub use lease::{
     HolderKind, LEASE_EXT, LEASE_RETRY_WINDOW, LeaseHolder, SessionLease, TranscriptHead, head,
     lease_path, peek_holder,
 };
-pub use meta::{LastOrigin, SESSION_META_VERSION, SessionMeta, TitleSource};
+pub use meta::{
+    LastOrigin, ProjectRelink, RelinkReport, SESSION_META_VERSION, SessionMeta, TitleSource,
+    relink_sessions,
+};
 pub use reader::TranscriptReader;
 pub use record::{RecordKind, SessionPurpose, TranscriptRecord};
+pub use session_route::{
+    PartId, SessionRouteError, bind_session, list_sessions, part_sessions_root, session_part,
+};
 pub use store::TranscriptStore;
 pub use trigger::{
     TriggerAdmissionClaim, TriggerAdmissionStore, TriggerFence, TriggerKey, TriggerOccurrence,

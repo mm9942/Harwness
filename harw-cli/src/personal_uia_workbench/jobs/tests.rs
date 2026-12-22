@@ -1,6 +1,10 @@
 use super::*;
+use harw_knowledge::workbench::assistant::NoteRef;
+use harw_ops::workbench::agenda::{
+    Binding, Plan, Recurrence, RecurrenceEnd, RecurrenceRule, Status,
+};
 use harw_session_store::TriggerKey;
-use harw_types::TenantId;
+use harw_types::{DeviceId, TenantId};
 use std::{fs, os::unix::fs::PermissionsExt as _};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -143,5 +147,97 @@ fn reissue_only_an_unadmitted_old_epoch_and_reject_payload_collision() -> TestRe
     conflicting.draft.input = json!({"effect": "wider"});
     assert!(conflicting.admit(now).is_err());
     assert_eq!(second.jobs.get(&job.job.id)?, job);
+    Ok(())
+}
+
+fn reserved_entry(now: Timestamp) -> TestResult<Entry> {
+    Ok(Entry {
+        plan: Plan {
+            id: WorkId::try_from_str("water")?,
+            source: NoteRef {
+                id: WorkId::try_from_str("note")?,
+                revision: 1,
+                receipt: ContentDigest::of(b"note"),
+            },
+            action: Action::Reminder,
+            due_at: now,
+            timezone: "UTC".into(),
+            expires_at: now.checked_add(SignedDuration::from_hours(240))?,
+            recurrence: None,
+            quiet_hours: None,
+        },
+        binding: Binding {
+            device: DeviceId::try_from_str("device-a")?,
+            enrollment: 1,
+            grant_revision: NonZeroU64::MIN,
+            digest: ContentDigest::of(b"credential"),
+        },
+        approval: ContentDigest::of(b"review"),
+        approved_at: now,
+        revision: 1,
+        status: Status::Scheduled,
+        next_due: Some(now),
+        reservation: Some(Reservation {
+            due_at: now,
+            reserved_at: now,
+            revision: 1,
+        }),
+        runs: Vec::new(),
+        anchor: None,
+    })
+}
+
+#[test]
+fn a_recurring_occurrence_is_its_anchor_and_a_single_one_keeps_its_old_key() -> TestResult {
+    let now = Timestamp::now();
+    let scope = ContentDigest::of(b"scope");
+    let key = |row: &Entry| -> TestResult<ContentDigest> {
+        let reserved = row.reservation.ok_or("missing reservation")?;
+        Ok(occurrence_digest(scope, row, reserved)?)
+    };
+    let single = reserved_entry(now)?;
+    let legacy = serde_json::to_vec(&(
+        "harw.personal-uia.notebook.occurrence/v1",
+        scope,
+        "water",
+        1_u64,
+        now,
+    ))?;
+    assert_eq!(key(&single)?, ContentDigest::of(&legacy));
+
+    let mut recurring = single.clone();
+    recurring.plan.recurrence = Some(Recurrence {
+        rule: RecurrenceRule::Daily {},
+        wall_time: "09:00".parse()?,
+        timezone: "UTC".into(),
+        end: RecurrenceEnd::Count { runs: 3 },
+        jitter_seconds: 0,
+    });
+    // A rule without its anchor has no provable occurrence.
+    assert!(key(&recurring).is_err());
+    recurring.anchor = Some(now);
+    let first = key(&recurring)?;
+    assert_ne!(first, key(&single)?);
+
+    let mut moved = recurring.clone();
+    let later = now.checked_add(SignedDuration::from_secs(600))?;
+    moved.revision = 4;
+    moved.next_due = Some(later);
+    moved.reservation = Some(Reservation {
+        due_at: later,
+        reserved_at: later,
+        revision: 4,
+    });
+    assert_eq!(key(&moved)?, first);
+
+    let mut next = recurring.clone();
+    next.anchor = Some(now.checked_add(SignedDuration::from_hours(24))?);
+    assert_ne!(key(&next)?, first);
+    let mut renewed = recurring.clone();
+    renewed.approval = ContentDigest::of(b"another review");
+    assert_ne!(key(&renewed)?, first);
+    let mut inconsistent = single;
+    inconsistent.anchor = Some(now);
+    assert!(key(&inconsistent).is_err());
     Ok(())
 }

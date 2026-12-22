@@ -70,7 +70,7 @@ class HarwConnectionManageTest {
     fun disconnectDropsChallengesAndRunningCommandsButKeepsAnUnresolvedConfirmationNotice() {
         val old = ManageState(stepUp = challenge(), running = "/models set uia p/m", catalogError = "old")
         assertEquals(ManageState(), old.disconnected())
-        assertEquals(UIA_MODEL_UNCONFIRMED, old.copy(stepUpError = UIA_MODEL_UNCONFIRMED).disconnected().stepUpError)
+        assertEquals(UIA_MODEL_UNCONFIRMED, old.copy(uiaModelUnconfirmed = true).disconnected().stepUpError)
     }
 
     @Test

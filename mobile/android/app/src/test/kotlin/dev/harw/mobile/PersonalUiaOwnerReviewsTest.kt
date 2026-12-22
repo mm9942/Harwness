@@ -11,6 +11,8 @@ import uniffi.harw_mobile_ffi.MobileLearningValue
 import uniffi.harw_mobile_ffi.MobileMemoryRight
 import uniffi.harw_mobile_ffi.MobileMemorySource
 import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerCommand as Command
+import uniffi.harw_mobile_ffi.MobileSharedMemoryPurpose
+import uniffi.harw_mobile_ffi.MobileSharedMemoryRight
 
 class PersonalUiaOwnerReviewsTest {
     @Test
@@ -22,6 +24,8 @@ class PersonalUiaOwnerReviewsTest {
             Command.PreviewWithdraw(0u), Command.PreviewQuiet(0u, 1320u, 480u), Command.PreviewPause(1u),
             Command.ReminderNotes(""), Command.PreviewReminder(0u, "id", "future", "UTC", "later"),
             Command.PreviewSchedulePause(0u), Command.PreviewScheduleCancel(0u), Command.PreviewSnooze(0u, "later"),
+            Command.SharedMemory, Command.OpenShared(0u),
+            Command.PreviewSharedGrant(0u, 0u, MobileSharedMemoryRight.READ, MobileSharedMemoryPurpose.CONVERSATION, null),
         )
         reads.forEach { assertFalse(it.writesOwnerState()) }
         val writes = listOf(
@@ -29,6 +33,7 @@ class PersonalUiaOwnerReviewsTest {
             Command.ConfirmOutreach, Command.Create(0u, "name", "body"), Command.Update(0u, "text"),
             Command.Forget(0u), Command.Revoke(0u, MobileMemoryRight.OUTREACH),
             Command.Select(emptyList(), null),
+            Command.CreateShared("house"), Command.ConfirmSharedGrant, Command.WithdrawShared(0u),
         )
         writes.forEach { assertTrue(it.writesOwnerState()) }
     }

@@ -25,15 +25,18 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::authority::{
     ConsumedApproval, CurrentApproval, Identities, Peer, PendingApproval, parse_frozen,
-    proof_expiry,
+    parse_populated, proof_expiry,
 };
+use crate::journal::log_gate::{LogGate, LogStep};
 use crate::journal::{Authentication, Entry, Journal, JournalKey};
 use crate::wire::{
-    self, Action, Confirmation, OriginalFreeze, Outcome, Proposal, Review, ReviewResponse,
+    self, Action, Confirmation, OriginalFreeze, OriginalIsolation, Outcome, Proposal, Review,
+    ReviewResponse,
 };
 
 mod maintenance;
 mod polkit;
+mod readback;
 
 const POLICY: &str = "/etc/harw-dod/escalator.toml";
 const ENABLED: &str = "/etc/harw-dod/escalator.enable";
@@ -59,6 +62,19 @@ struct PolicyFile {
     cgroup: String,
     #[serde(default)]
     allow_early_thaw: bool,
+    #[serde(default)]
+    allow_network_isolation: bool,
+    #[serde(default)]
+    allow_isolation_lift: bool,
+    #[serde(default)]
+    allow_process_tree_kill: bool,
+}
+
+impl PolicyFile {
+    /// Mirrors the Warden's rule. An isolation nobody may lift has no way back.
+    fn isolation_can_be_lifted(&self) -> bool {
+        !self.allow_network_isolation || self.allow_isolation_lift
+    }
 }
 
 struct Policy {
@@ -100,6 +116,7 @@ impl Policy {
             || file.cgroup.len() > 126
             || !file.cgroup.contains('/')
             || !file.cgroup.split('/').all(valid_segment)
+            || !file.isolation_can_be_lifted()
         {
             return Err(denied().into());
         }
@@ -110,6 +127,18 @@ impl Policy {
             digest: ContentDigest::of(&bytes),
             cgroup,
         })
+    }
+
+    /// Root's opt-in per action. Everything beyond the timed Freeze is off
+    /// unless the policy names it.
+    fn permits(&self, action: Action) -> bool {
+        match action {
+            Action::Freeze => true,
+            Action::Thaw => self.file.allow_early_thaw,
+            Action::IsolateNetwork => self.file.allow_network_isolation,
+            Action::LiftIsolation => self.file.allow_isolation_lift,
+            Action::KillProcessTree => self.file.allow_process_tree_kill,
+        }
     }
 }
 
@@ -201,10 +230,16 @@ pub fn run() -> Result<()> {
     socket.set_nonblocking(true)?;
     let mut schedule = maintenance::Schedule::new(Instant::now());
     let mut cursor = None;
+    // Limits only the lines; every unresolved outcome stays in the ledger.
+    let mut unresolved_log = LogGate::new();
     loop {
         if let Some(republish) = schedule.due(Instant::now()) {
             journal.maintain_audit(&mut audit, &mut cursor, republish)?;
             schedule.completed(Instant::now(), republish);
+            // The last counted reviews may not be followed by another one.
+            if let Some(count) = unresolved_log.overdue(Instant::now()) {
+                report_more_unresolved(count);
+            }
         }
         if !schedule.ready(&socket)? {
             continue;
@@ -229,7 +264,13 @@ pub fn run() -> Result<()> {
         }
         match serve(&stream, effective, &key, &journal) {
             Ok(Outcome::Unresolved) => {
-                eprintln!("harw-escalator: outcome unresolved in its private ledger");
+                match unresolved_log.hit(Instant::now()) {
+                    LogStep::First => {
+                        eprintln!("harw-escalator: outcome unresolved in its private ledger");
+                    }
+                    LogStep::Repeat(count) => report_more_unresolved(count),
+                    LogStep::Quiet => {}
+                }
                 schedule.expedite(Instant::now());
             }
             Ok(Outcome::ObservedFrozen | Outcome::RecordedExecution) => {
@@ -239,6 +280,12 @@ pub fn run() -> Result<()> {
         }
         journal.publish_audit(&mut audit);
     }
+}
+
+fn report_more_unresolved(count: u64) {
+    eprintln!(
+        "harw-escalator: outcome unresolved in its private ledger ({count} since the last line)"
+    );
 }
 
 fn journal_directory() -> io::Result<File> {
@@ -316,13 +363,21 @@ fn serve(
         action: review.action,
     };
     if let Some(entry) = journal.get(journal_key)? {
-        let outcome = if entry.requester_uid == peer.uid && entry.spool_id == review.spool_id {
+        let own = entry.requester_uid == peer.uid && entry.spool_id == review.spool_id;
+        let outcome = if own {
             reconcile(journal, journal_key, &entry, &policy)
         } else {
             Outcome::Denied
         };
-        wire::write_frame(&mut &*stream, &ReviewResponse::Receipt { outcome })?;
-        return Ok(outcome);
+        // A lift that proved to have done nothing may start over with a fresh
+        // proposal and authorization. Every other request stays one-shot.
+        let restart = own
+            && review.action == Action::LiftIsolation
+            && matches!(outcome, Outcome::Denied | Outcome::NoEffect);
+        if !restart {
+            wire::write_frame(&mut &*stream, &ReviewResponse::Receipt { outcome })?;
+            return Ok(outcome);
+        }
     }
     if journal.retired_unresolved(&review.spool_id, peer.uid, review.action)? {
         let outcome = Outcome::RetiredUnresolved;
@@ -331,16 +386,24 @@ fn serve(
     }
     require_enabled()?;
     let prepare_source = || -> Result<(ReviewSource, Observation)> {
+        if !policy.permits(review.action) {
+            return Err(denied().into());
+        }
         let source = match review.action {
-            Action::Freeze => {
-                settle_old_holds(journal, &policy)?;
-                ReviewSource::Freeze(VerifiedSpoolReader::open(
-                    Path::new(SPOOL),
-                    policy.ids.sentinel,
-                    policy.file.spool_gid,
-                )?)
+            Action::Freeze | Action::IsolateNetwork | Action::KillProcessTree => {
+                if review.action.is_freeze() {
+                    settle_old_holds(journal, &policy)?;
+                }
+                ReviewSource::Finding(
+                    review.action,
+                    VerifiedSpoolReader::open(
+                        Path::new(SPOOL),
+                        policy.ids.sentinel,
+                        policy.file.spool_gid,
+                    )?,
+                )
             }
-            Action::Thaw if policy.file.allow_early_thaw => {
+            Action::Thaw => {
                 let freeze = JournalKey {
                     digest: spool_id.digest(),
                     action: Action::Freeze,
@@ -358,16 +421,39 @@ fn serve(
                     .ok_or_else(denied)?;
                 ReviewSource::Thaw(Box::new(entry))
             }
-            Action::Thaw => return Err(denied().into()),
+            Action::LiftIsolation => {
+                let isolate = JournalKey {
+                    digest: spool_id.digest(),
+                    action: Action::IsolateNetwork,
+                };
+                let original = journal
+                    .get(isolate)?
+                    .filter(|entry| {
+                        entry.requester_uid == peer.uid && entry.spool_id == review.spool_id
+                    })
+                    .ok_or_else(denied)?;
+                reconcile(journal, isolate, &original, &policy);
+                let entry = journal
+                    .get(isolate)?
+                    .filter(Entry::may_have_isolated)
+                    .ok_or_else(denied)?;
+                ReviewSource::Lift(Box::new(entry))
+            }
         };
         let observation = admitted.observe_current(effective, &policy, || {
             source.observe(&spool_id, &policy, journal)
         })?;
+        // Two isolations of one cgroup would need two lifts with one effect.
+        if review.action == Action::IsolateNetwork
+            && journal.isolation_outstanding(&observation.target)?
+        {
+            return Err(denied().into());
+        }
         Ok((source, observation))
     };
     let (source, observation) = match prepare_source() {
         Ok(result) => result,
-        Err(_) if review.action == Action::Thaw => {
+        Err(_) if !review.action.is_freeze() => {
             let outcome = Outcome::Denied;
             wire::write_frame(&mut &*stream, &ReviewResponse::Receipt { outcome })?;
             return Ok(outcome);
@@ -419,10 +505,17 @@ fn serve(
         wire::write_frame(&mut &*stream, &Outcome::Denied)?;
         return Ok(Outcome::Denied);
     }
+    // The second typed phrase must match this exact proposal. An unexpected
+    // phrase for an action that needs none is refused as well.
+    if confirm.irreversible_ack != proposal.acknowledgement() {
+        wire::write_frame(&mut &*stream, &Outcome::Denied)?;
+        return Ok(Outcome::Denied);
+    }
+    let acknowledged = confirm.irreversible_ack.is_some();
     let authorized = polkit::authorize(&admitted, &proposal, stream, deadline)?;
     let outcome = match request.current() {
         Ok((current, observation, policy)) => {
-            if let Some(grant) = pending.confirm(current, authorized) {
+            if let Some(grant) = pending.confirm(current, authorized, acknowledged) {
                 dispatch(
                     key,
                     &request,
@@ -444,31 +537,76 @@ fn serve(
 }
 
 enum ReviewSource {
-    Freeze(VerifiedSpoolReader),
+    /// A fresh finding for a Freeze, an isolation or a process tree stop.
+    Finding(Action, VerifiedSpoolReader),
     Thaw(Box<Entry>),
+    Lift(Box<Entry>),
 }
 
 struct Observation {
     target: CgroupTarget,
     record: Option<FindingRecord>,
     original: Option<OriginalFreeze>,
+    isolation: Option<OriginalIsolation>,
 }
 
 impl ReviewSource {
-    fn observe(&self, id: &SpoolId, policy: &Policy, journal: &Journal) -> Result<Observation> {
+    fn action(&self) -> Action {
         match self {
-            Self::Freeze(spool) => {
+            Self::Finding(action, _) => *action,
+            Self::Thaw(_) => Action::Thaw,
+            Self::Lift(_) => Action::LiftIsolation,
+        }
+    }
+
+    /// Runs before the prompt, before signing and directly before sending. A
+    /// withdrawn opt-in is therefore seen at each of these points.
+    fn observe(&self, id: &SpoolId, policy: &Policy, journal: &Journal) -> Result<Observation> {
+        let action = self.action();
+        if !policy.permits(action) {
+            return Err(denied().into());
+        }
+        match self {
+            Self::Finding(_, spool) => {
                 let record = spool.get(id)?.ok_or_else(denied)?;
                 let target = record_target(&record, policy, Timestamp::now())?;
+                // Refuse before anyone is prompted. The Ladder decides again
+                // in dispatch, from the same record.
+                if !action.is_freeze()
+                    && (record.severity() != Severity::Critical
+                        || journal.conflicting_hold(&target)?)
+                {
+                    return Err(denied().into());
+                }
                 Ok(Observation {
                     target,
                     record: Some(record),
                     original: None,
+                    isolation: None,
+                })
+            }
+            Self::Lift(entry) => {
+                let target = entry.authorization.target.clone();
+                if target.path != policy.cgroup || journal.conflicting_hold(&target)? {
+                    return Err(denied().into());
+                }
+                let isolation = OriginalIsolation {
+                    approval_digest: entry.proposal.digest.clone(),
+                    nonce: thaw_binding::nonce_hex(&entry.authorization.nonce),
+                    issued_at: entry.authorization.issued_at,
+                    receipt: entry.outcome,
+                    target_present: live_cgroup(&target)?.is_some(),
+                };
+                Ok(Observation {
+                    target,
+                    record: None,
+                    original: None,
+                    isolation: Some(isolation),
                 })
             }
             Self::Thaw(entry) => {
                 let target = entry.authorization.target.clone();
-                if !policy.file.allow_early_thaw || target.path != policy.cgroup {
+                if target.path != policy.cgroup {
                     return Err(denied().into());
                 }
                 match timed_freeze_status(entry, policy)? {
@@ -484,6 +622,7 @@ impl ReviewSource {
                             target,
                             record: None,
                             original: Some(original),
+                            isolation: None,
                         })
                     }
                     status => {
@@ -502,11 +641,16 @@ impl ReviewSource {
         peer: Peer,
         deadline: Instant,
     ) -> Result<Proposal> {
-        let mut view = match (self, &observed.record, &observed.original) {
-            (Self::Freeze(_), Some(record), None) => {
-                return proposal(record, &observed.target, policy, peer, deadline);
+        let mut view = match (
+            self,
+            &observed.record,
+            &observed.original,
+            &observed.isolation,
+        ) {
+            (Self::Finding(action, _), Some(record), None, None) => {
+                return proposal(*action, record, &observed.target, policy, peer, deadline);
             }
-            (Self::Thaw(prior), None, Some(original)) => {
+            (Self::Thaw(prior), None, Some(original), None) => {
                 let expiry = displayed_deadline(deadline)?.min(original.thaw_at.as_second());
                 if expiry <= Timestamp::now().as_second() {
                     return Err(denied().into());
@@ -516,6 +660,19 @@ impl ReviewSource {
                 view.hold_secs = 0;
                 view.action = Action::Thaw;
                 view.original = Some(original.clone());
+                view
+            }
+            (Self::Lift(prior), None, None, Some(isolation)) => {
+                let expiry = displayed_deadline(deadline)?;
+                if expiry <= Timestamp::now().as_second() {
+                    return Err(denied().into());
+                }
+                let mut view = prior.proposal.clone();
+                view.expires_at = expiry;
+                view.hold_secs = 0;
+                view.action = Action::LiftIsolation;
+                view.original = None;
+                view.original_isolation = Some(isolation.clone());
                 view
             }
             _ => return Err(denied().into()),
@@ -582,9 +739,14 @@ impl AdmittedPeer {
         self.current(effective, policy)?;
         observe_then_check(observe, |observation| {
             let target = &observation.target;
-            if target.path != policy.cgroup
-                || cgroup_dir(&target.path)?.metadata()?.ino() != target.kernel_id.get()
-            {
+            // The Warden also lifts the rules of a cgroup that is gone, never
+            // those of a replaced one. Every other action needs the live target.
+            let present = live_cgroup(target)?.is_some();
+            let expected = observation
+                .isolation
+                .as_ref()
+                .is_none_or(|isolation| isolation.target_present);
+            if target.path != policy.cgroup || present != expected {
                 return Err(denied().into());
             }
             // Warden status and freezer readback can block. Read the authority
@@ -771,14 +933,40 @@ fn record_target(record: &FindingRecord, policy: &Policy, now: Timestamp) -> Res
 fn cgroup_dir(id: &CgroupId) -> io::Result<File> {
     let root = open_dir_nofollow(Path::new(CGROUP_ROOT))?;
     let file = open_beneath(root.as_fd(), Path::new(id.as_str()), OpenMode::read_only())?;
-    let fs_type = rustix::fs::fstatfs(&file)?.f_type;
-    if !file.metadata()?.is_dir() || fs_type != 0x6367_7270 {
+    if !file.metadata()?.is_dir() || !is_cgroup2(file.as_fd())? {
         return Err(denied());
     }
     Ok(file)
 }
 
+fn is_cgroup2(directory: std::os::fd::BorrowedFd<'_>) -> io::Result<bool> {
+    Ok(rustix::fs::fstatfs(directory)?.f_type == 0x6367_7270)
+}
+
+/// The exact target while it lives, `None` when nothing exists at its path.
+/// Another cgroup at the same path or an unreadable state is an error.
+fn live_cgroup(target: &CgroupTarget) -> io::Result<Option<File>> {
+    match cgroup_dir(&target.path) {
+        Ok(directory) => {
+            if directory.metadata()?.ino() != target.kernel_id.get() {
+                return Err(denied());
+            }
+            Ok(Some(directory))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // A missing cgroup mount is not evidence of a vanished target.
+            let root = open_dir_nofollow(Path::new(CGROUP_ROOT)).map_err(|_| denied())?;
+            if !is_cgroup2(root.as_fd())? {
+                return Err(denied());
+            }
+            Ok(None)
+        }
+        Err(_) => Err(denied()),
+    }
+}
+
 fn proposal(
+    action: Action,
     record: &FindingRecord,
     target: &CgroupTarget,
     policy: &Policy,
@@ -804,10 +992,11 @@ fn proposal(
         severity: severity.to_owned(),
         cgroup: target.path.to_string(),
         kernel_id: target.kernel_id.get(),
-        hold_secs: HOLD_SECS,
+        hold_secs: if action.is_freeze() { HOLD_SECS } else { 0 },
         expires_at,
-        action: Action::Freeze,
+        action,
         original: None,
+        original_isolation: None,
     };
     view.digest = proposal_digest(&view, policy.digest, peer)?.to_string();
     Ok(view)
@@ -831,6 +1020,9 @@ fn proposal_digest(
         match view.action {
             Action::Freeze => "harw:dod:freeze-proposal:v1",
             Action::Thaw => "harw:dod:early-thaw-proposal:v1",
+            Action::IsolateNetwork => "harw:dod:isolate-network-proposal:v1",
+            Action::LiftIsolation => "harw:dod:lift-isolation-proposal:v1",
+            Action::KillProcessTree => "harw:dod:kill-process-tree-proposal:v1",
         },
         &view,
         policy,
@@ -839,6 +1031,16 @@ fn proposal_digest(
         peer.start_ticks,
     ))?;
     Ok(ContentDigest::of(&material))
+}
+
+fn warden_action(action: Action, cgroup: CgroupId) -> WardenAction {
+    match action {
+        Action::Freeze => WardenAction::FreezeCgroup { cgroup },
+        Action::Thaw => WardenAction::ThawCgroup { cgroup },
+        Action::IsolateNetwork => WardenAction::IsolateNetwork { cgroup },
+        Action::LiftIsolation => WardenAction::LiftIsolation { cgroup },
+        Action::KillProcessTree => WardenAction::KillProcessTree { cgroup },
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -856,13 +1058,16 @@ fn dispatch(
     let Some(expires_sec) = proof_expiry(issued_at.as_second(), proposal.expires_at) else {
         return Ok(Outcome::Denied);
     };
-    if proposal.original != observation.original || proposal.action != journal_key.action {
+    if proposal.original != observation.original
+        || proposal.original_isolation != observation.isolation
+        || proposal.action != journal_key.action
+        || proposal.action != request.source.action()
+    {
         return Ok(Outcome::Denied);
     }
     let target = observation.target;
-    let (finding_id, stage, actor, action, hold_secs) = match (&request.source, observation.record)
-    {
-        (ReviewSource::Freeze(_), Some(record)) => {
+    let (finding_id, stage, actor) = match (&request.source, observation.record) {
+        (ReviewSource::Finding(..), Some(record)) => {
             // pkcheck identifies the requester. It does not disclose the administrator's UID.
             let actor = format!(
                 "polkit-requester:uid:{}:proposal:{}",
@@ -875,10 +1080,6 @@ fn dispatch(
                 record.finding_id().clone(),
                 Ladder::stage_for_or_reject(&checked)?,
                 actor,
-                WardenAction::FreezeCgroup {
-                    cgroup: target.path.clone(),
-                },
-                Some(HOLD_SECS),
             )
         }
         (ReviewSource::Thaw(prior), None) => {
@@ -889,15 +1090,24 @@ fn dispatch(
                 prior.authorization.finding_id.clone(),
                 prior.authorization.stage,
                 actor,
-                WardenAction::ThawCgroup {
-                    cgroup: target.path.clone(),
-                },
-                None,
+            )
+        }
+        (ReviewSource::Lift(prior), None) => {
+            let isolation = proposal.original_isolation.as_ref().ok_or_else(denied)?;
+            let actor = format!("lift:{}:{}:{}", peer.uid, isolation.nonce, proposal.digest);
+            (
+                prior.authorization.finding_id.clone(),
+                prior.authorization.stage,
+                actor,
             )
         }
         _ => return Ok(Outcome::Denied),
     };
-    if !Ladder::admissible(&action, stage) {
+    let action = warden_action(proposal.action, target.path.clone());
+    let hold_secs = proposal.action.is_freeze().then_some(HOLD_SECS);
+    if !Ladder::admissible(&action, stage)
+        || action.requires_irreversible_ack() != grant.irreversible_ack()
+    {
         return Ok(Outcome::Denied);
     }
     let mut nonce = [0; 16];
@@ -913,7 +1123,7 @@ fn dispatch(
         stage,
         target,
         hold_secs,
-        irreversible_ack: false,
+        irreversible_ack: grant.irreversible_ack(),
         nonce,
         issued_at,
         expires_at: Timestamp::new(expires_sec, 0)?,
@@ -937,7 +1147,7 @@ fn dispatch(
     let outcome = if let Ok(warden) = connect_warden(policy.file.warden_uid) {
         journal.mark_submission(journal_key)?;
         entry.submission_started = true;
-        send_approved(key, request, grant, &entry, &warden)?
+        send_approved(key, request, grant, &entry, policy, &warden)?
     } else {
         Outcome::Denied
     };
@@ -952,6 +1162,7 @@ fn send_approved(
     request: &LiveReview<'_>,
     grant: &ConsumedApproval,
     entry: &Entry,
+    policy: &Policy,
     warden: &OwnedFd,
 ) -> Result<Outcome> {
     let bound_proposal = proposal_digest(
@@ -967,6 +1178,8 @@ fn send_approved(
                 .action
                 .is_freeze()
                 .then_some(entry.proposal.hold_secs)
+        || entry.authorization.irreversible_ack
+            != entry.authorization.action.requires_irreversible_ack()
         || entry.authorization.expires_at.as_second() > entry.proposal.expires_at
     {
         return Ok(Outcome::Denied);
@@ -976,6 +1189,7 @@ fn send_approved(
             grant.check(current)
                 && observation.target == entry.authorization.target
                 && observation.original == entry.proposal.original
+                && observation.isolation == entry.proposal.original_isolation
                 && Timestamp::now() < entry.authorization.expires_at
         })
     };
@@ -996,13 +1210,35 @@ fn send_approved(
     // intent unresolved until the exact Warden receipt proves its outcome.
     Ok(reply.map_or(Outcome::Unresolved, |reply| {
         classify_reply(reply, action, || {
-            observed_frozen(
-                &entry.authorization.target,
-                entry.proposal.action.is_freeze(),
-            )
-            .unwrap_or(false)
+            effect_observed(entry, policy.file.warden_uid).unwrap_or(false)
         })
     }))
+}
+
+/// Whether the host shows the requested effect right after the Warden's reply.
+fn effect_observed(entry: &Entry, warden_uid: u32) -> Result<bool> {
+    let target = &entry.authorization.target;
+    match entry.proposal.action {
+        Action::Freeze => observed_frozen(target, true),
+        Action::Thaw => observed_frozen(target, false),
+        Action::KillProcessTree => observed_processes_gone(target),
+        Action::IsolateNetwork | Action::LiftIsolation => {
+            Ok(observed_network(entry, warden_uid).is_some())
+        }
+    }
+}
+
+/// The outcome proven by the Warden's own rule readback since this request was
+/// issued. `None` means unknown, never that the opposite state holds.
+fn observed_network(entry: &Entry, warden_uid: u32) -> Option<Outcome> {
+    let (expected, outcome) = match entry.proposal.action {
+        Action::IsolateNetwork => (true, Outcome::ObservedIsolated),
+        Action::LiftIsolation => (false, Outcome::ObservedIsolationLifted),
+        Action::Freeze | Action::Thaw | Action::KillProcessTree => return None,
+    };
+    let since = entry.authorization.issued_at;
+    let state = readback::network_state(&entry.authorization.target, warden_uid, since).ok()?;
+    (state == Some(expected)).then_some(outcome)
 }
 
 fn classify_reply(
@@ -1015,13 +1251,22 @@ fn classify_reply(
     }
     match reply.outcome {
         WardenResponse::Executed { audit }
-            if audit.action == *action
-                && audit.audit_name == action.audit_name()
-                && confirmed_state() =>
+            if audit.action == *action && audit.audit_name == action.audit_name() =>
         {
-            match action {
-                WardenAction::FreezeCgroup { .. } => Outcome::ObservedFrozen,
-                WardenAction::ThawCgroup { .. } => Outcome::ObservedThawed,
+            match (action, confirmed_state()) {
+                (WardenAction::FreezeCgroup { .. }, true) => Outcome::ObservedFrozen,
+                (WardenAction::ThawCgroup { .. }, true) => Outcome::ObservedThawed,
+                (WardenAction::IsolateNetwork { .. }, true) => Outcome::ObservedIsolated,
+                (WardenAction::LiftIsolation { .. }, true) => Outcome::ObservedIsolationLifted,
+                (WardenAction::KillProcessTree { .. }, true) => Outcome::ObservedProcessesGone,
+                // The Warden answers only after its durable ledger entry, so an
+                // effect not observed here is still a recorded execution.
+                (
+                    WardenAction::IsolateNetwork { .. }
+                    | WardenAction::LiftIsolation { .. }
+                    | WardenAction::KillProcessTree { .. },
+                    false,
+                ) => Outcome::RecordedExecution,
                 _ => Outcome::Unresolved,
             }
         }
@@ -1043,8 +1288,13 @@ fn reconcile(journal: &Journal, key: JournalKey, entry: &Entry, policy: &Policy)
         return record_outcome(journal, key, entry.outcome);
     }
     let lookup = || -> Result<FreezeReceipt> {
-        let peer = connect_warden(policy.file.warden_uid)?;
         let lookup = FreezeReceiptQuery::new(entry.authorization.clone());
+        // Every action has its own receipt kind. A body outside that exact
+        // scope is refused here, before any connection.
+        if lookup.expected().is_none() {
+            return Err(denied().into());
+        }
+        let peer = connect_warden(policy.file.warden_uid)?;
         match FreezeReceipt::decode_reply(&warden_exchange_bytes(
             &peer,
             &serde_json::to_vec(&lookup)?,
@@ -1057,7 +1307,12 @@ fn reconcile(journal: &Journal, key: JournalKey, entry: &Entry, policy: &Policy)
         match lookup() {
             Ok(FreezeReceipt::Executed) => Outcome::RecordedExecution,
             Ok(FreezeReceipt::Failed) => Outcome::RecordedFailure,
-            _ => return Outcome::Unresolved,
+            // A later natural exit must never look like the effect of a kill,
+            // so only the network rules can settle an unknown outcome here.
+            _ => match observed_network(entry, policy.file.warden_uid) {
+                Some(outcome) => outcome,
+                None => return Outcome::Unresolved,
+            },
         }
     } else {
         // The atomic submission marker did not reach disk. This request
@@ -1212,8 +1467,37 @@ fn observed_frozen(target: &CgroupTarget, expected: bool) -> Result<bool> {
     }
 }
 
+/// Whether no process remains in the exact cgroup or below it. A vanished
+/// cgroup holds none, a replaced or unreadable one proves nothing.
+fn observed_processes_gone(target: &CgroupTarget) -> Result<bool> {
+    let start = Instant::now();
+    loop {
+        let Some(directory) = live_cgroup(target)? else {
+            return Ok(true);
+        };
+        let state = open_beneath(
+            directory.as_fd(),
+            Path::new("cgroup.events"),
+            OpenMode::read_only(),
+        )
+        .and_then(|file| read_bounded_file(file, 4096))
+        .ok();
+        match state.as_deref().and_then(parse_populated) {
+            Some(false) => return Ok(true),
+            Some(true) if start.elapsed() < Duration::from_secs(2) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Some(true) => return Ok(false),
+            // The cgroup may have been removed between both reads.
+            None => return Ok(live_cgroup(target)?.is_none()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use harw_dod_warden_proto::WardenActionAudit;
+
     use super::*;
 
     #[test]
@@ -1311,6 +1595,7 @@ cgroup = "harw.slice/job"
             expires_at: 20,
             action: Action::Freeze,
             original: None,
+            original_isolation: None,
         };
         let freeze = proposal_digest(&proposal, policy, peer)?;
         proposal.action = Action::Thaw;
@@ -1327,6 +1612,221 @@ cgroup = "harw.slice/job"
         assert_ne!(proposal_digest(&wrong_nonce, policy, peer)?, thaw);
         proposal.original.as_mut().ok_or_else(denied)?.thaw_at = Timestamp::from_second(31)?;
         assert_ne!(proposal_digest(&proposal, policy, peer)?, thaw);
+        Ok(())
+    }
+
+    const ACTIONS: [Action; 5] = [
+        Action::Freeze,
+        Action::Thaw,
+        Action::IsolateNetwork,
+        Action::LiftIsolation,
+        Action::KillProcessTree,
+    ];
+
+    fn policy(extra: &str) -> Result<Policy> {
+        let fields = format!(
+            "schema_version = 1\nescalator_uid = 10\nsentinel_uid = 11\ngateway_uid = 12\n\
+             approver_uid = 13\nwarden_uid = 14\nspool_gid = 15\n\
+             cgroup = \"harw.slice/job\"\n{extra}"
+        );
+        let file: PolicyFile = toml::from_str(&fields)?;
+        Ok(Policy {
+            ids: Identities {
+                escalator: file.escalator_uid,
+                sentinel: file.sentinel_uid,
+                gateway: file.gateway_uid,
+                approver: file.approver_uid,
+            },
+            digest: ContentDigest::of(fields.as_bytes()),
+            cgroup: CgroupId::try_from_str(&file.cgroup)?,
+            file,
+        })
+    }
+
+    fn reviewed(action: Action) -> Proposal {
+        Proposal {
+            digest: String::new(),
+            finding: "finding-1".to_owned(),
+            record_digest: ContentDigest::of(b"finding").to_string(),
+            rule: "rule".to_owned(),
+            severity: "critical".to_owned(),
+            cgroup: "harw.slice/job".to_owned(),
+            kernel_id: 3,
+            hold_secs: 0,
+            expires_at: 20,
+            action,
+            original: None,
+            original_isolation: (action == Action::LiftIsolation).then(|| OriginalIsolation {
+                approval_digest: ContentDigest::of(b"isolation").to_string(),
+                nonce: "42".repeat(16),
+                issued_at: Timestamp::UNIX_EPOCH,
+                receipt: Outcome::ObservedIsolated,
+                target_present: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn test_every_action_beyond_the_timed_freeze_needs_its_own_opt_in() -> Result<()> {
+        let shipped: PolicyFile =
+            toml::from_str(include_str!("../../../packaging/escalator.example.toml"))?;
+        assert!(shipped.isolation_can_be_lifted());
+        for file in [shipped, policy("")?.file] {
+            assert!(!file.allow_early_thaw);
+            assert!(!file.allow_network_isolation);
+            assert!(!file.allow_isolation_lift);
+            assert!(!file.allow_process_tree_kill);
+        }
+        for (key, opted) in [
+            ("", None),
+            ("allow_early_thaw = true", Some(Action::Thaw)),
+            (
+                "allow_network_isolation = true",
+                Some(Action::IsolateNetwork),
+            ),
+            ("allow_isolation_lift = true", Some(Action::LiftIsolation)),
+            (
+                "allow_process_tree_kill = true",
+                Some(Action::KillProcessTree),
+            ),
+        ] {
+            let policy = policy(key)?;
+            for action in ACTIONS {
+                assert_eq!(
+                    policy.permits(action),
+                    action.is_freeze() || opted == Some(action)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_isolation_without_a_permitted_lift_is_refused() -> Result<()> {
+        let alone = policy("allow_network_isolation = true")?;
+        assert!(!alone.file.isolation_can_be_lifted());
+        let pair = policy("allow_network_isolation = true\nallow_isolation_lift = true")?;
+        assert!(pair.file.isolation_can_be_lifted());
+        let lift = policy("allow_isolation_lift = true")?;
+        assert!(lift.file.isolation_can_be_lifted());
+        Ok(())
+    }
+
+    #[test]
+    fn test_requests_name_an_exact_action_and_never_a_target() -> Result<()> {
+        for (name, action) in [
+            ("isolate_network", Action::IsolateNetwork),
+            ("lift_isolation", Action::LiftIsolation),
+            ("kill_process_tree", Action::KillProcessTree),
+        ] {
+            let request = format!(r#"{{"spool_id":"id","action":"{name}"}}"#);
+            assert_eq!(serde_json::from_str::<Review>(&request)?.action, action);
+            for extra in [
+                r#""cgroup":"/""#,
+                r#""irreversible_ack":"end 3 permanently""#,
+            ] {
+                let request = format!(r#"{{"spool_id":"id","action":"{name}",{extra}}}"#);
+                assert!(serde_json::from_str::<Review>(&request).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_acknowledgement_is_required_exactly_where_the_warden_requires_it() -> Result<()> {
+        for action in ACTIONS {
+            let required = warden_action(action, CgroupId::try_from_str("harw.slice/job")?)
+                .requires_irreversible_ack();
+            let phrase = reviewed(action).acknowledgement();
+            assert_eq!(phrase.is_some(), required);
+            let mut other = reviewed(action);
+            other.kernel_id = 4;
+            assert_eq!(other.acknowledgement() != phrase, required);
+        }
+        assert_ne!(
+            reviewed(Action::IsolateNetwork).acknowledgement(),
+            reviewed(Action::KillProcessTree).acknowledgement()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_every_action_and_original_isolation_field_changes_the_digest() -> Result<()> {
+        let policy = ContentDigest::of(b"policy");
+        let peer = Peer {
+            uid: 1002,
+            pid: 3,
+            start_ticks: 27,
+        };
+        let mut digests = std::collections::BTreeSet::new();
+        for action in ACTIONS {
+            digests.insert(proposal_digest(&reviewed(action), policy, peer)?.to_string());
+        }
+        assert_eq!(digests.len(), ACTIONS.len());
+
+        let changes: [fn(&mut OriginalIsolation); 3] = [
+            |original| original.nonce = "43".repeat(16),
+            |original| original.receipt = Outcome::Unresolved,
+            |original| original.target_present = false,
+        ];
+        for change in changes {
+            let mut proposal = reviewed(Action::LiftIsolation);
+            change(proposal.original_isolation.as_mut().ok_or_else(denied)?);
+            assert!(digests.insert(proposal_digest(&proposal, policy, peer)?.to_string()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_an_unobserved_execution_is_recorded_and_a_changed_target_stays_unknown() -> Result<()> {
+        for (action, observed, unobserved) in [
+            (Action::Freeze, Outcome::ObservedFrozen, Outcome::Unresolved),
+            (Action::Thaw, Outcome::ObservedThawed, Outcome::Unresolved),
+            (
+                Action::IsolateNetwork,
+                Outcome::ObservedIsolated,
+                Outcome::RecordedExecution,
+            ),
+            (
+                Action::LiftIsolation,
+                Outcome::ObservedIsolationLifted,
+                Outcome::RecordedExecution,
+            ),
+            (
+                Action::KillProcessTree,
+                Outcome::ObservedProcessesGone,
+                Outcome::RecordedExecution,
+            ),
+        ] {
+            let action = warden_action(action, CgroupId::try_from_str("harw.slice/job")?);
+            let executed = |action: &WardenAction| {
+                WardenReply::new(WardenResponse::Executed {
+                    audit: WardenActionAudit::for_action(action.clone()),
+                })
+            };
+            assert_eq!(
+                classify_reply(executed(&action), &action, || true),
+                observed
+            );
+            assert_eq!(
+                classify_reply(executed(&action), &action, || false),
+                unobserved
+            );
+            let cgroup = CgroupId::try_from_str("harw.slice/other")?;
+            let other = warden_action(Action::Freeze, cgroup);
+            assert_eq!(
+                classify_reply(executed(&other), &action, || true),
+                Outcome::Unresolved
+            );
+            for (reason, outcome) in [
+                (Denial::PolicyDenied, Outcome::NoEffect),
+                (Denial::TargetChanged, Outcome::Unresolved),
+                (Denial::ExecutionFailed, Outcome::Unresolved),
+            ] {
+                let reply = WardenReply::new(WardenResponse::Denied { reason });
+                assert_eq!(classify_reply(reply, &action, || true), outcome);
+            }
+        }
         Ok(())
     }
 

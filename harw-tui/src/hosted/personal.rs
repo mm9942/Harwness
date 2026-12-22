@@ -11,14 +11,16 @@ use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use harw_protocol::uia::MAX_ASSISTANT_SUBMIT_TEXT_BYTES;
+use ratatui::layout::Rect;
 use tokio::sync::mpsc::{Receiver, Sender, error::TryRecvError};
 use unicode_segmentation::UnicodeSegmentation;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 mod documents;
 pub use documents::{DocumentKind, DocumentReader};
 mod notebook;
 mod owner;
+pub mod slots;
 mod timing;
 pub use owner::OwnerEditor;
 pub use timing::{ReminderSource, TimingEditor, clock_minutes};
@@ -108,6 +110,36 @@ pub enum Command {
     WithdrawSelection {
         review: String,
     },
+    /// Lists the configured servers. Only offered by a driver that manages
+    /// several servers.
+    Servers,
+    /// Opens one server from exactly the reviewed list. Only offered by a
+    /// driver that manages several servers.
+    Server {
+        alias: String,
+        review: String,
+    },
+    /// One separately mounted function with its own typed inputs. The driver
+    /// offers and accepts it only while the host provides the function.
+    Domain(slots::Domain),
+}
+
+/// Supplies the driver for the Assistant pane. The TUI has no route of its own.
+pub trait AssistantConnector: Send + Sync {
+    /// Starts one independent driver. It ends when either channel closes.
+    ///
+    /// # Errors
+    /// Returns display text if no driver could be started.
+    fn open(
+        &self,
+        commands: Receiver<Command>,
+        views: Sender<Result<View, String>>,
+    ) -> Result<(), String>;
+
+    /// Local document selection for the composer, if this client offers it.
+    fn reader(&self) -> Option<DocumentReader> {
+        None
+    }
 }
 
 /// One visible, selectable row.
@@ -134,6 +166,9 @@ pub enum ActivityUpdate {
 pub struct View {
     pub title: String,
     pub subtitle: String,
+    /// Confirmed display name of the selected assistant. `None` in a chooser
+    /// or after an error.
+    pub assistant: Option<String>,
     pub rows: Vec<String>,
     pub options: Vec<OptionRow>,
     /// Complete visible conversation items only. No notebook request occurs
@@ -184,7 +219,23 @@ impl View {
     }
 }
 
-fn clean(value: &str) -> String {
+/// Overwrite a retired projection. `View` itself has no `Drop`, because its
+/// fields are moved out in several places.
+fn wipe(view: &mut View) {
+    view.title.zeroize();
+    view.subtitle.zeroize();
+    view.assistant.zeroize();
+    view.status.zeroize();
+    view.rows.zeroize();
+    for row in view.options.iter_mut().chain(&mut view.note_choices) {
+        row.label.zeroize();
+        row.confirmation.zeroize();
+    }
+    view.options.clear();
+    view.note_choices.clear();
+}
+
+pub(crate) fn clean(value: &str) -> String {
     value.chars().map(display_char).collect()
 }
 
@@ -205,6 +256,11 @@ fn display_char(ch: char) -> char {
 #[derive(Default)]
 struct Screen {
     view: View,
+    /// Cleaned, single-line name for the pane header. It also survives the
+    /// wait for the next view of the same assistant.
+    assistant: Option<String>,
+    /// The view is the one built here for an error.
+    failed: bool,
     waiting: bool,
     selected: usize,
     focus_changed: bool,
@@ -225,18 +281,33 @@ struct Screen {
 
 impl Screen {
     fn request(&mut self, command: Command, sender: &Sender<Command>) -> Result<(), String> {
+        // These requests may lead to another assistant.
+        let leaves = matches!(
+            &command,
+            Command::Directory
+                | Command::Servers
+                | Command::Server { .. }
+                | Command::Select { .. }
+                | Command::WithdrawSelection { .. }
+        );
         sender
             .try_send(command)
             .map_err(|_| tr("personal.disconnected", "The connection closed."))?;
+        wipe(&mut self.view);
+        if leaves {
+            self.assistant.zeroize();
+        }
         *self = Self {
             waiting: true,
             reader: self.reader,
+            assistant: self.assistant.take(),
             ..Self::default()
         };
         Ok(())
     }
 
     fn show(&mut self, result: Result<View, String>) {
+        let failed = result.is_err();
         let view = result.unwrap_or_else(|error| View {
             title: tr("personal.closed", "Personal UIA · View closed").into(),
             rows: vec![error],
@@ -248,8 +319,16 @@ impl Screen {
             ..View::default()
         });
         let scroll = if view.latest { usize::MAX } else { 0 };
+        let assistant = view
+            .assistant
+            .as_deref()
+            .map(|name| clean(name).replace('\n', " "));
+        wipe(&mut self.view);
+        self.assistant.zeroize();
         *self = Self {
             view,
+            assistant,
+            failed,
             scroll,
             reader: self.reader,
             ..Self::default()
@@ -573,7 +652,7 @@ pub fn run_with_documents(
 
 fn run_terminal(
     sender: Sender<Command>,
-    mut replies: Receiver<Result<View, String>>,
+    replies: Receiver<Result<View, String>>,
     reader: Option<DocumentReader>,
 ) -> Result<(), String> {
     let terminal_error = tr(
@@ -585,18 +664,117 @@ fn run_terminal(
     }
     let mut guard = crate::setup::TerminalGuard::enter().map_err(|_| terminal_error)?;
     let terminal = guard.terminal();
-    let mut screen = Screen {
-        reader,
-        ..Screen::default()
-    };
-    screen.request(Command::Open, &sender)?;
-    let mut loaded = Instant::now();
+    let mut pane = PersonalPane::open(sender, replies, reader)?;
     let mut dirty = true;
     loop {
-        match replies.try_recv() {
+        dirty |= pane.tick()?;
+        if dirty {
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    pane.render(frame, area, false);
+                })
+                .map_err(|_| terminal_error)?;
+            dirty = false;
+        }
+        if !event::poll(Duration::from_millis(100)).map_err(|_| terminal_error)? {
+            continue;
+        }
+        dirty = match event::read().map_err(|_| terminal_error)? {
+            Event::Key(key)
+                if key.kind != KeyEventKind::Release
+                    && key.modifiers == KeyModifiers::CONTROL
+                    && matches!(key.code, KeyCode::Char('c' | 'q')) =>
+            {
+                return Ok(());
+            }
+            Event::Key(key) => {
+                // The window may have changed since the last frame.
+                let size = terminal.size().map_err(|_| terminal_error)?;
+                pane.usable = usable(size.width, size.height);
+                pane.handle_event(PaneEvent::Key(key))?
+            }
+            Event::Paste(value) => pane.handle_event(PaneEvent::Paste(value))?,
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => pane.handle_event(PaneEvent::Wheel { up: true })?,
+                MouseEventKind::ScrollDown => pane.handle_event(PaneEvent::Wheel { up: false })?,
+                _ => false,
+            },
+            Event::Resize(_, _) => true,
+            _ => false,
+        };
+    }
+}
+
+/// Smallest area in which a prompt can be reviewed at all.
+fn usable(width: u16, height: u16) -> bool {
+    width >= 18 && height >= 10
+}
+
+/// One input for the pane, independent of the surrounding event loop.
+pub(crate) enum PaneEvent {
+    Key(KeyEvent),
+    Paste(String),
+    Wheel { up: bool },
+}
+
+/// What the pane currently shows, for its header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PaneMode {
+    Waiting,
+    Choose,
+    Conversation,
+    ReadOnly,
+    View,
+    Closed,
+}
+
+/// The complete personal view without a terminal of its own. `harw uia chat`
+/// and the Assistant pane of the chat TUI drive the same state.
+pub(crate) struct PersonalPane {
+    screen: Screen,
+    sender: Sender<Command>,
+    replies: Receiver<Result<View, String>>,
+    loaded: Instant,
+    usable: bool,
+}
+
+impl PersonalPane {
+    /// Requests the first view.
+    ///
+    /// # Errors
+    /// Returns display text if the driver is already gone.
+    pub(crate) fn open(
+        sender: Sender<Command>,
+        replies: Receiver<Result<View, String>>,
+        reader: Option<DocumentReader>,
+    ) -> Result<Self, String> {
+        let mut screen = Screen {
+            reader,
+            ..Screen::default()
+        };
+        screen.request(Command::Open, &sender)?;
+        Ok(Self {
+            screen,
+            sender,
+            replies,
+            loaded: Instant::now(),
+            usable: false,
+        })
+    }
+
+    /// Takes over a reply, the job status and all deadlines. Returns whether
+    /// the pane has to be drawn again.
+    ///
+    /// # Errors
+    /// Returns display text once the driver is gone.
+    pub(crate) fn tick(&mut self) -> Result<bool, String> {
+        let screen = &mut self.screen;
+        let mut dirty = false;
+        match self.replies.try_recv() {
             Ok(view) => {
                 screen.show(view);
-                loaded = Instant::now();
+                self.loaded = Instant::now();
                 dirty = true;
             }
             Err(TryRecvError::Disconnected) => {
@@ -611,63 +789,240 @@ fn run_terminal(
             screen.show(Err(
                 tr("personal.expired", "View expired. Open it again.").into()
             ));
-            loaded = Instant::now();
+            self.loaded = Instant::now();
             dirty = true;
         }
-        if !screen.waiting && loaded.elapsed() >= Duration::from_secs(60) {
+        if !screen.waiting && self.loaded.elapsed() >= Duration::from_secs(60) {
             if screen.view.latest
                 && screen.draft.is_empty()
                 && screen.confirmation.is_none()
                 && screen.picker.is_none()
             {
-                screen.request(Command::Latest, &sender)?;
+                screen.request(Command::Latest, &self.sender)?;
                 dirty = true;
-            } else if loaded.elapsed() >= Duration::from_secs(5 * 60) {
+            } else if self.loaded.elapsed() >= Duration::from_secs(5 * 60) {
                 screen.show(Err(
                     tr("personal.expired", "View expired. Open it again.").into()
                 ));
-                loaded = Instant::now();
+                self.loaded = Instant::now();
                 dirty = true;
             }
         }
-        if dirty {
-            terminal
-                .draw(|frame| render::draw(frame, &mut screen))
-                .map_err(|_| terminal_error)?;
-            dirty = false;
-        }
-        if !event::poll(Duration::from_millis(100)).map_err(|_| terminal_error)? {
-            continue;
-        }
-        match event::read().map_err(|_| terminal_error)? {
-            Event::Key(key)
-                if key.kind != KeyEventKind::Release
-                    && key.modifiers == KeyModifiers::CONTROL
-                    && matches!(key.code, KeyCode::Char('c' | 'q')) =>
-            {
-                return Ok(());
-            }
-            Event::Key(key) => {
-                let size = terminal.size().map_err(|_| terminal_error)?;
-                if size.width < 18 || size.height < 10 {
-                    continue;
-                }
+        Ok(dirty)
+    }
+
+    /// Applies one input. Returns whether the pane has to be drawn again.
+    ///
+    /// # Errors
+    /// Returns display text once the driver is gone.
+    pub(crate) fn handle_event(&mut self, event: PaneEvent) -> Result<bool, String> {
+        let screen = &mut self.screen;
+        match event {
+            PaneEvent::Key(_) if !self.usable => return Ok(false),
+            PaneEvent::Key(key) => {
                 if let Some(command) = screen.key(key) {
-                    screen.request(command, &sender)?;
+                    screen.request(command, &self.sender)?;
                 }
             }
-            Event::Paste(value) if !screen.waiting => screen.insert(&value),
-            Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollUp => screen.scroll = screen.scroll.saturating_sub(3),
-                MouseEventKind::ScrollDown => {
-                    screen.scroll = screen.scroll.saturating_add(3).min(screen.maximum)
+            PaneEvent::Paste(value) => {
+                let value = Zeroizing::new(value);
+                if screen.waiting {
+                    return Ok(false);
                 }
-                _ => continue,
-            },
-            Event::Resize(_, _) => {}
-            _ => continue,
+                screen.insert(&value);
+            }
+            PaneEvent::Wheel { up: true } => screen.scroll = screen.scroll.saturating_sub(3),
+            PaneEvent::Wheel { up: false } => {
+                screen.scroll = screen.scroll.saturating_add(3).min(screen.maximum);
+            }
         }
-        dirty = true;
+        Ok(true)
+    }
+
+    /// Draws into `area`. `embedded` selects the texts for the chat TUI.
+    pub(crate) fn render(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect, embedded: bool) {
+        self.usable = usable(area.width, area.height);
+        render::draw_in(frame, area, &mut self.screen, embedded);
+    }
+
+    /// Confirmed assistant name, if any, and the kind of the current view.
+    pub(crate) fn header(&self) -> (Option<&str>, PaneMode) {
+        let name = self.screen.assistant.as_deref();
+        let view = &self.screen.view;
+        let mode = if self.screen.waiting {
+            PaneMode::Waiting
+        } else if name.is_none() && !view.options.is_empty() {
+            PaneMode::Choose
+        } else if name.is_none() {
+            PaneMode::Closed
+        } else if view.submit_review.is_some() {
+            PaneMode::Conversation
+        } else if view.latest {
+            PaneMode::ReadOnly
+        } else {
+            PaneMode::View
+        };
+        (name, mode)
+    }
+}
+
+impl Drop for PersonalPane {
+    fn drop(&mut self) {
+        wipe(&mut self.screen.view);
+        self.screen.assistant.zeroize();
+        self.screen.hint.zeroize();
+        if let Some((prompt, _)) = &mut self.screen.confirmation {
+            prompt.zeroize();
+        }
+        if let Some(ActivityUpdate::Status { line, .. }) = &mut self.screen.activity {
+            line.zeroize();
+        }
+        // A reply that arrived after the last tick was never shown.
+        self.replies.close();
+        while let Ok(reply) = self.replies.try_recv() {
+            if let Ok(mut view) = reply {
+                wipe(&mut view);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pane_tests {
+    use super::*;
+    use crate::test_support::{TestError, TestResult, ctx, display_buffer_text};
+    use tokio::sync::mpsc;
+
+    type Driver = (Receiver<Command>, Sender<Result<View, String>>);
+
+    fn opened() -> TestResult<(PersonalPane, Driver)> {
+        let (sender, commands) = mpsc::channel(1);
+        let (views, replies) = mpsc::channel(1);
+        let pane = PersonalPane::open(sender, replies, None)
+            .map_err(|_| TestError::Missing("open pane"))?;
+        Ok((pane, (commands, views)))
+    }
+
+    fn chat(status: &str) -> View {
+        View {
+            title: "Mara · Conversation".into(),
+            assistant: Some("Mara\nSpoofed".into()),
+            rows: vec!["Hello".into()],
+            status: status.into(),
+            submit_review: Some("page".into()),
+            latest: true,
+            ..View::default()
+        }
+    }
+
+    fn drawn(pane: &mut PersonalPane, area: Rect) -> TestResult<String> {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
+            .map_err(ctx("test terminal"))?;
+        terminal
+            .draw(|frame| pane.render(frame, area, true))
+            .map_err(ctx("draw"))?;
+        Ok(display_buffer_text(terminal.backend().buffer()))
+    }
+
+    fn press(code: KeyCode) -> PaneEvent {
+        PaneEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn the_header_keeps_the_name_until_the_assistant_may_change() -> TestResult {
+        let (mut pane, (mut commands, views)) = opened()?;
+        assert_eq!(pane.header(), (None, PaneMode::Waiting));
+        assert!(matches!(commands.try_recv(), Ok(Command::Open)));
+        views
+            .try_send(Ok(chat("")))
+            .map_err(|_| TestError::Missing("first view"))?;
+        assert_eq!(pane.tick(), Ok(true));
+        assert_eq!(
+            pane.header(),
+            (Some("Mara Spoofed"), PaneMode::Conversation)
+        );
+        // An area too small to review anything accepts no key.
+        assert_eq!(pane.handle_event(press(KeyCode::F(3))), Ok(false));
+        drawn(&mut pane, Rect::new(40, 0, 60, 30))?;
+        assert_eq!(pane.handle_event(press(KeyCode::F(3))), Ok(true));
+        assert_eq!(pane.header(), (Some("Mara Spoofed"), PaneMode::Waiting));
+        assert!(matches!(commands.try_recv(), Ok(Command::Settings)));
+        views
+            .try_send(Ok(chat("")))
+            .map_err(|_| TestError::Missing("second view"))?;
+        assert_eq!(pane.tick(), Ok(true));
+        assert_eq!(pane.handle_event(press(KeyCode::F(2))), Ok(true));
+        assert_eq!(pane.header(), (None, PaneMode::Waiting));
+        assert!(pane.screen.view.rows.is_empty());
+        drop(views);
+        assert!(pane.tick().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_embedded_view_stays_in_its_area_and_names_the_followed_job() -> TestResult {
+        let (mut pane, (_commands, views)) = opened()?;
+        let area = Rect::new(4, 0, 96, 30);
+        let (job, updates) = tokio::sync::watch::channel(ActivityUpdate::Checking);
+        views
+            .try_send(Ok(View {
+                activity: Some(updates),
+                ..chat("Pending delivery")
+            }))
+            .map_err(|_| TestError::Missing("view with job"))?;
+        assert_eq!(pane.tick(), Ok(true));
+        let text = drawn(&mut pane, area)?;
+        assert!(text.contains("Checking job status"), "{text}");
+        assert!(text.contains("Pending delivery"), "{text}");
+        assert!(text.contains("Ctrl+Q Close pane"), "{text}");
+        assert!(text.lines().all(|line| line.starts_with("    ")), "{text}");
+        // An expired status is reported as unavailable, not repeated.
+        job.send(ActivityUpdate::Status {
+            line: "Stale-Job".into(),
+            valid_until: Instant::now(),
+        })
+        .map_err(|_| TestError::Missing("job stream"))?;
+        assert_eq!(pane.tick(), Ok(true));
+        let text = drawn(&mut pane, area)?;
+        assert!(text.contains("Job status unavailable"), "{text}");
+        assert!(!text.contains("Stale-Job"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_embedded_error_never_offers_to_quit_the_program() -> TestResult {
+        let (mut pane, (_commands, views)) = opened()?;
+        views
+            .try_send(Err("Access lost".into()))
+            .map_err(|_| TestError::Missing("error view"))?;
+        assert_eq!(pane.tick(), Ok(true));
+        // A high pane repeats the short list, a low one has it as its footer.
+        for (height, lists) in [(30, 2), (14, 1)] {
+            let text = drawn(&mut pane, Rect::new(0, 0, 100, height))?;
+            assert!(text.contains("Access lost"), "{text}");
+            assert!(!text.contains("Ctrl+Q Quit"), "{text}");
+            assert_eq!(text.matches("F1 Inbox").count(), lists, "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_retired_view_is_overwritten() {
+        let row = || OptionRow {
+            label: "label".into(),
+            command: Command::Open,
+            confirmation: Some("prompt".into()),
+        };
+        let mut view = View {
+            subtitle: "subtitle".into(),
+            options: vec![row()],
+            note_choices: vec![row()],
+            ..chat("status")
+        };
+        wipe(&mut view);
+        assert!(view.text().is_empty());
+        assert!(view.assistant.is_none());
+        assert!(view.note_choices.is_empty());
     }
 }
 

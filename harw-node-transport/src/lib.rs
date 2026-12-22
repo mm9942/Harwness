@@ -19,6 +19,9 @@
 //!    extension; [`NodeTransportClient::connect`] dials one node.
 //! 4. **DoD uplink** ([`uplink`]) — read-only JSON-lines event stream.
 //!
+//! A [`LocalNode`] can require a minimum [`TransportClass`]; both sides check it
+//! against the authenticated connection before any application byte.
+//!
 //! The remote node's IP address is never identity (H11 exit criterion).
 //! See `README.md` for the security model.
 
@@ -30,6 +33,7 @@ pub mod identity;
 mod owner_process_channel;
 pub mod server;
 pub mod tls;
+mod transport_class;
 pub mod upgrade;
 pub mod uplink;
 mod wire;
@@ -58,6 +62,7 @@ pub use identity::{
 pub use owner_process_channel::{OwnerProcessChannelBinding, owner_process_channel_binding_of};
 pub use server::{NodeTransportServer, ServerOptions, ServerTlsStream};
 pub use tls::TLS_EXPORTER_LABEL;
+pub use transport_class::{ObservedTransport, TransportClass};
 pub use upgrade::{
     UpgradeError, UpgradedClientIo, UpgradedIo, UpgradedServerIo, accept_upgrade, peer_of,
 };

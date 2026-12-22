@@ -4,8 +4,13 @@ mod activity;
 mod assigned;
 mod events;
 mod follow;
+mod live;
+#[cfg(test)]
+mod permanent_owner_tests;
 mod profile;
+mod providers;
 mod submission;
+mod turn;
 mod work_driver_activity;
 pub(super) use assigned::AssignedRead;
 
@@ -28,7 +33,7 @@ use harw_fsutil::{
     open_dir_nofollow,
 };
 use harw_local_host::CatalogPersonalUiaPresentation;
-use harw_node_listener::PersonalUiaSubmitPort;
+use harw_node_listener::{DeviceRegistry, PersonalUiaSubmitPort};
 use harw_node_transport::node_key_fingerprint;
 use harw_protocol::{
     PortError, PortFuture,
@@ -47,12 +52,13 @@ use harw_session_host::{
     uia_grants::PersonalUiaGrantStore,
 };
 use harw_session_store::TranscriptStore;
-use harw_types::NodeId;
+use harw_types::{NodeId, cancel::CancelToken};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     admin::membership::Registry,
+    personal_uia_grant::require_permanent_owner,
     personal_uia_provision::{STORE, lock_current_remote, private_child},
 };
 
@@ -202,7 +208,10 @@ pub(super) fn mount_services(
             Ok(None)
         };
     }
-    let grants: Arc<dyn AssistantGrantAuthority> = Arc::new(FleetGrants(grants));
+    let grants: Arc<dyn AssistantGrantAuthority> = Arc::new(FleetGrants {
+        stores: grants,
+        remote: remote_dir.to_owned(),
+    });
     host.install_persistent_uia_admission(
         AssistantTrust {
             issuer: node.clone(),
@@ -220,19 +229,28 @@ pub(super) fn mount_services(
         tracing::warn!("Personal UIA history could not be mounted");
     }
     drop(policy);
-    if history_available && activity::install(host, &instances, &profile).is_err() {
+    let mount = providers::Mount {
+        host,
+        home,
+        profile: &profile,
+        profile_name: &profile_name,
+        remote_dir,
+        remote: &remote,
+        catalog: &catalog,
+        membership: &membership,
+        instances: &instances,
+    };
+    if history_available && activity::install(mount.host, mount.instances, mount.profile).is_err() {
         tracing::warn!("Personal UIA activity could not be mounted");
     }
     if history_available
         && crate::personal_uia_workbench::setup::install(
-            host,
-            home,
-            remote_dir,
-            &remote,
-            &profile_name,
-            instances
-                .iter()
-                .map(|mount| (mount.instance.clone(), Arc::clone(&mount.instance_state))),
+            mount.host,
+            mount.home,
+            mount.remote_dir,
+            mount.remote,
+            mount.profile_name,
+            mount.sources(),
         )
         .is_err()
     {
@@ -240,14 +258,12 @@ pub(super) fn mount_services(
     }
     if history_available
         && crate::personal_uia_memory::install_memory(
-            host,
-            home,
-            remote_dir,
-            &remote,
-            &profile_name,
-            instances
-                .iter()
-                .map(|mount| (mount.instance.clone(), Arc::clone(&mount.instance_state))),
+            mount.host,
+            mount.home,
+            mount.remote_dir,
+            mount.remote,
+            mount.profile_name,
+            mount.sources(),
         )
         .is_err()
     {
@@ -256,17 +272,17 @@ pub(super) fn mount_services(
 
     if history_available
         && crate::personal_uia_persona::learning::remote::install(
-            host,
-            home,
-            remote_dir,
-            &remote,
-            &profile_name,
-            &catalog,
-            instances.iter().map(|mount| {
+            mount.host,
+            mount.home,
+            mount.remote_dir,
+            mount.remote,
+            mount.profile_name,
+            mount.catalog,
+            mount.instances.iter().map(|mounted| {
                 (
-                    mount.instance.clone(),
-                    Arc::clone(&mount.instance_state),
-                    mount.directory.clone(),
+                    mounted.instance.clone(),
+                    Arc::clone(&mounted.instance_state),
+                    mounted.directory.clone(),
                 )
             }),
         )
@@ -277,14 +293,12 @@ pub(super) fn mount_services(
 
     if history_available
         && crate::personal_uia_outreach::install(
-            host,
-            home,
-            remote_dir,
-            &remote,
-            &profile_name,
-            instances
-                .iter()
-                .map(|mount| (mount.instance.clone(), Arc::clone(&mount.instance_state))),
+            mount.host,
+            mount.home,
+            mount.remote_dir,
+            mount.remote,
+            mount.profile_name,
+            mount.sources(),
         )
         .is_err()
     {
@@ -292,9 +306,18 @@ pub(super) fn mount_services(
     }
 
     if history_available
-        && work_driver_activity::install(host, &instances, &profile, membership).is_err()
+        && work_driver_activity::install(
+            mount.host,
+            mount.instances,
+            mount.profile,
+            Arc::clone(mount.membership),
+        )
+        .is_err()
     {
         tracing::warn!("Personal UIA WorkDriver activity could not be mounted");
+    }
+    if history_available {
+        providers::install(&mount);
     }
 
     let submissions = Arc::new(FleetSubmissions::new(
@@ -302,7 +325,27 @@ pub(super) fn mount_services(
         history_available,
         home,
         remote_dir,
-    ));
+    )?);
+    if history_available {
+        let conversation = Arc::new(live::Provider {
+            routes: Arc::clone(&submissions),
+        });
+        if host
+            .install_persistent_uia_turn_live(conversation.clone())
+            .is_err()
+        {
+            tracing::warn!("Personal UIA live view could not be mounted");
+        }
+        if host
+            .install_persistent_uia_history_v2(conversation.clone())
+            .is_err()
+        {
+            tracing::warn!("Personal UIA second history version could not be mounted");
+        }
+        if host.install_persistent_uia_submit_v2(conversation).is_err() {
+            tracing::warn!("Personal UIA second submit version could not be mounted");
+        }
+    }
     let follow = if history_available {
         let routes = Arc::downgrade(&submissions);
         catalog.install_profile_route_guard(move |record| {
@@ -402,15 +445,43 @@ pub(super) fn mount_services(
     }))
 }
 
-struct FleetGrants(HashMap<AssistantInstanceRef, PersonalUiaGrantStore>);
+struct FleetGrants {
+    stores: HashMap<AssistantInstanceRef, PersonalUiaGrantStore>,
+    remote: PathBuf,
+}
+
+impl FleetGrants {
+    /// A grant until revocation works only while its device is an Owner
+    /// device. This takes no lock, so it can run inside the membership and
+    /// grant guards. An unreadable registry is an error, not a missing grant.
+    fn check_permanent_owner(
+        &self,
+        member: &VerifiedUserMembership,
+        expires_at: Timestamp,
+    ) -> Result<(), HostError> {
+        match require_permanent_owner(&self.remote, member, expires_at) {
+            Err(HostError::Revoked) if !self.registry_readable() => Err(HostError::Storage(
+                "personal UIA device registry is unavailable".into(),
+            )),
+            result => result,
+        }
+    }
+
+    /// Read only after a refusal, to name its cause. It never admits anything.
+    fn registry_readable(&self) -> bool {
+        DeviceRegistry::new(&self.remote)
+            .scan_bounded(1024 * 1024)
+            .is_ok_and(|scan| scan.rejected.is_empty())
+    }
+}
 
 impl AssistantGrantAuthority for FleetGrants {
     fn mounted_instances(&self) -> Option<Vec<AssistantInstanceRef>> {
         // Only the already opened profile slots. Never scan the store or
         // accept a client-supplied path, owner scope or coordinator.
         (1..=harw_protocol::uia::MAX_PROFILE_ASSISTANTS)
-            .contains(&self.0.len())
-            .then(|| self.0.keys().cloned().collect())
+            .contains(&self.stores.len())
+            .then(|| self.stores.keys().cloned().collect())
     }
 
     fn current_grant(
@@ -418,9 +489,17 @@ impl AssistantGrantAuthority for FleetGrants {
         instance: &AssistantInstanceRef,
         member: &VerifiedUserMembership,
     ) -> Result<Option<AssistantDeviceGrant>, HostError> {
-        match self.0.get(instance) {
-            Some(store) => store.current_grant(instance, member),
-            None => Ok(None),
+        let Some(store) = self.stores.get(instance) else {
+            return Ok(None);
+        };
+        let Some(grant) = store.current_grant(instance, member)? else {
+            return Ok(None);
+        };
+        // A downgraded device has no grant. Every delivery checks again.
+        match self.check_permanent_owner(member, grant.expires_at) {
+            Ok(()) => Ok(Some(grant)),
+            Err(HostError::Revoked) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
@@ -432,10 +511,13 @@ impl AssistantGrantAuthority for FleetGrants {
         expires_at: Timestamp,
         commit: &mut dyn FnMut() -> Result<(), HostError>,
     ) -> Result<(), HostError> {
-        self.0
+        self.stores
             .get(instance)
             .ok_or(HostError::Revoked)?
-            .with_current_send(instance, member, revision, expires_at, commit)
+            .with_current_send(instance, member, revision, expires_at, &mut || {
+                self.check_permanent_owner(member, expires_at)?;
+                commit()
+            })
     }
 
     fn with_current_delivery(
@@ -447,10 +529,20 @@ impl AssistantGrantAuthority for FleetGrants {
         capability: AssistantCapability,
         deliver: &mut dyn FnMut() -> Result<(), HostError>,
     ) -> Result<(), HostError> {
-        self.0
+        self.stores
             .get(instance)
             .ok_or(HostError::Revoked)?
-            .with_current_delivery(instance, member, revision, expires_at, capability, deliver)
+            .with_current_delivery(
+                instance,
+                member,
+                revision,
+                expires_at,
+                capability,
+                &mut || {
+                    self.check_permanent_owner(member, expires_at)?;
+                    deliver()
+                },
+            )
     }
 
     fn with_current_notebook_delivery(
@@ -461,10 +553,13 @@ impl AssistantGrantAuthority for FleetGrants {
         expires_at: Timestamp,
         deliver: &mut dyn FnMut() -> Result<(), HostError>,
     ) -> Result<(), HostError> {
-        self.0
+        self.stores
             .get(instance)
             .ok_or(HostError::Revoked)?
-            .with_current_notebook_delivery(instance, member, revision, expires_at, deliver)
+            .with_current_notebook_delivery(instance, member, revision, expires_at, &mut || {
+                self.check_permanent_owner(member, expires_at)?;
+                deliver()
+            })
     }
 }
 
@@ -489,6 +584,8 @@ impl MountedInstance {
 struct Slot {
     publication: std::sync::RwLock<Option<Arc<submission::Submission>>>,
     instance_state: Arc<File>,
+    // Kept when a model route is replaced, so queued messages stay in order.
+    live: Arc<live::Conversation>,
 }
 
 struct FleetSubmissions {
@@ -498,25 +595,33 @@ struct FleetSubmissions {
 }
 
 impl FleetSubmissions {
-    fn new(instances: &[MountedInstance], history: bool, home: &Path, remote_dir: &Path) -> Self {
+    fn new(
+        instances: &[MountedInstance],
+        history: bool,
+        home: &Path,
+        remote_dir: &Path,
+    ) -> Result<Self, HostError> {
         let slots = instances
             .iter()
             .filter(|_| history)
             .map(|entry| {
-                (
-                    entry.instance.clone(),
-                    Arc::new(Slot {
-                        publication: std::sync::RwLock::default(),
-                        instance_state: Arc::clone(&entry.instance_state),
-                    }),
-                )
+                let slot = Slot {
+                    publication: std::sync::RwLock::default(),
+                    instance_state: Arc::clone(&entry.instance_state),
+                    live: Arc::new(live::Conversation::new()?),
+                };
+                Ok((entry.instance.clone(), Arc::new(slot)))
             })
-            .collect();
-        Self {
+            .collect::<Result<_, HostError>>()?;
+        Ok(Self {
             slots,
             home: home.to_owned(),
             remote_dir: remote_dir.to_owned(),
-        }
+        })
+    }
+
+    fn conversation(&self, instance: &AssistantInstanceRef) -> Option<Arc<live::Conversation>> {
+        Some(Arc::clone(&self.slots.get(instance)?.live))
     }
 
     fn cycle_mount(
@@ -610,15 +715,67 @@ impl PersonalUiaSubmitPort for FleetSubmissions {
         horizon: AssistantSubmitHorizon,
         request: AssistantSubmitRequest,
     ) -> PortFuture<'_, AssistantSubmitOutcome> {
+        self.submit_with_cancel(connection, horizon, request, CancelToken::new())
+    }
+
+    fn submit_with_cancel(
+        &self,
+        connection: Arc<HostConnection>,
+        horizon: AssistantSubmitHorizon,
+        request: AssistantSubmitRequest,
+        cancel: CancelToken,
+    ) -> PortFuture<'_, AssistantSubmitOutcome> {
         if horizon.instance().key.instance_id != request.instance_id {
             return Box::pin(async { Err(PortError::Revoked) });
         }
         let slot = self.get(horizon.instance());
+        let conversation = self.conversation(horizon.instance());
         Box::pin(async move {
-            let Some(submission) = slot else {
+            let (Some(submission), Some(conversation)) = (slot, conversation) else {
                 return Ok(AssistantSubmitOutcome::RefreshRequired);
             };
-            submission.submit(connection, horizon, request).await
+            let admission = connection
+                .admit_persistent_uia(request.instance_id, AssistantCapability::SendMessage)
+                .await?;
+            if admission.instance() != horizon.instance() {
+                return Err(PortError::Revoked);
+            }
+            let purpose = crate::personal_uia_persona::checked_purpose(&request.text)
+                .ok_or_else(|| PortError::Protocol("invalid personal UIA purpose".into()))?;
+            let owner =
+                live::Owner::new(&horizon.instance().key, &connection, &request.request_id)?;
+            // This version never waits behind another message.
+            let turn = conversation
+                .begin(owner, &cancel)
+                .ok_or_else(|| PortError::Busy("personal UIA already composing".into()))?;
+            let message = submission::Message {
+                request_id: request.request_id,
+                text: request.text,
+                config_revision: request.config_revision,
+                purpose,
+                learn: true,
+            };
+            let end = submission
+                .compose(connection, admission, horizon, turn, message, cancel.clone())
+                .await?;
+            // After a stop, `RefreshRequired` promises that no reply was
+            // committed. An uncertain end must not confirm it.
+            match end {
+                live::TurnEnd::Committed {
+                    user_message,
+                    assistant_message,
+                } => Ok(AssistantSubmitOutcome::Completed {
+                    user_message,
+                    assistant_message,
+                }),
+                live::TurnEnd::Stopped { .. } | live::TurnEnd::Failed { .. } => {
+                    Ok(AssistantSubmitOutcome::RefreshRequired)
+                }
+                live::TurnEnd::RefreshRequired if cancel.is_cancelled() => Err(
+                    PortError::Transport("personal UIA turn outcome is uncertain".into()),
+                ),
+                live::TurnEnd::RefreshRequired => Ok(AssistantSubmitOutcome::RefreshRequired),
+            }
         })
     }
 }

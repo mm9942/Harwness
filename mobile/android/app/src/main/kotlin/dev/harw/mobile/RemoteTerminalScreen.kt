@@ -145,7 +145,7 @@ internal fun RemoteTerminalScreen(
                 visit.plan?.let { plan -> TerminalOpenDialog(visit, current, plan, openingGrid) }
             }
         } else {
-            key(tab.key) {
+            key(tab) {
                 TerminalWindow(visit, current, tab, volumeAction, onVolumeHandler, onBack, targetBand, Modifier.weight(1f))
             }
         }
@@ -365,7 +365,7 @@ private fun TerminalTabButtons(visit: RemoteTerminalVisit, current: () -> Boolea
     TerminalControl(stringResource(R.string.remote_terminal_sources), selected = visit.active == null, onClick = {
         if (current()) visit.showSources()
     })
-    for (tab in visit.tabs) key(tab.key) {
+    for (tab in visit.tabs) key(tab) {
         TerminalControl("${tab.number} · ${tab.key.node}", selected = visit.active === tab) {
             if (current() && visit.active !== tab) visit.focus(tab)
         }
@@ -424,6 +424,15 @@ private fun TerminalWindow(
     val density = LocalDensity.current
     val keyboardVisible by remember(keyboardInsets, density) {
         derivedStateOf(structuralEqualityPolicy()) { keyboardInsets.getBottom(density) > 0 }
+    }
+    // A planned renewal binds a new writer. The keyboard stays open across it.
+    val keyboardAtBind = remember(ticket) { keyboardVisible }
+    var boundEpoch by remember { mutableStateOf<ULong?>(null) }
+    LaunchedEffect(ticket) {
+        if (ticket != null) {
+            if (boundEpoch?.let { ticket.epoch > it } == true && keyboardAtBind) pendingKeyboard = true
+            boundEpoch = ticket.epoch
+        }
     }
     var ime by remember(ticket) { mutableStateOf<TerminalImeView?>(null) }
     var modifiers by remember(ticket) { mutableStateOf(TerminalModifiers()) }

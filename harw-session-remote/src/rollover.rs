@@ -361,6 +361,9 @@ pub struct PinSnapshot {
     recovering: bool,
     #[cfg(feature = "onion")]
     pub(crate) committed: Option<harw_protocol::onion_rollover::CommittedAck>,
+    /// End of the drain that the last committed decision granted the old address.
+    #[cfg(feature = "onion")]
+    pub(crate) committed_drain_until_ms: Option<u64>,
     checkpoint: PinCheckpoint,
 }
 

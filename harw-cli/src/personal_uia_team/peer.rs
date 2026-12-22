@@ -79,6 +79,7 @@ enum Operation {
         side: Side,
     },
     /// Obtain the actual recipient WorkId and lease. Does not read the file.
+    /// Refused while new work is paused for the local assistant.
     Request,
     /// Perform the one approved review on the already placed attempt.
     Execute,
@@ -317,6 +318,7 @@ impl Local<'_> {
                 Operation::Reconcile => Action::Inspect,
                 _ => return Err(TeamError::Denied),
             };
+            owner.check_new_work(row, operation)?;
             journal.prepare(index, operation, &current)?;
             Ok(Command {
                 ticket: self.grant.ticket()?,
@@ -326,8 +328,12 @@ impl Local<'_> {
     }
 
     fn check_dispatch(&self, command: &Command) -> bool {
-        self.authorized(|_, journal, index| {
+        self.authorized(|owner, journal, index| {
             let entry = journal.entry(index)?;
+            // A pause set during the dial sends nothing. One set before the
+            // reply leaves the outcome unconfirmed. Reconcile recovers either
+            // case without repeating the request.
+            owner.check_new_work(entry, command.operation)?;
             Ok(entry.ticket == command.ticket
                 && (command.operation == Action::Inspect
                     || entry.awaiting_receipt == Some(command.operation))

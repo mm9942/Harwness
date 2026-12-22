@@ -29,6 +29,7 @@ struct Gateway {
     closed: AtomicBool,
     newer_grant: AtomicBool,
     stalled: AtomicBool,
+    drops_call: AtomicBool,
 }
 
 #[derive(Default)]
@@ -50,6 +51,7 @@ impl Gateway {
             closed: AtomicBool::new(false),
             newer_grant: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
+            drops_call: AtomicBool::new(false),
         }
     }
 }
@@ -93,6 +95,10 @@ impl AgentToolPort for Gateway {
                 return Err(PortError::Denied("replayed wire call ID".into()));
             }
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.drops_call.load(Ordering::Acquire) {
+                self.closed.store(true, Ordering::Release);
+                return Err(PortError::Transport("fixture channel ended".into()));
+            }
             if self.stalled.load(Ordering::Acquire) {
                 std::future::pending::<()>().await;
             }
@@ -338,6 +344,36 @@ async fn expired_or_changed_scope_disappears_and_cannot_be_remounted() -> TestRe
     let provider = RemoteToolProvider::from_scoped_client(client, "private")?;
     wire.closed.store(true, Ordering::Release);
     assert!(provider.tools().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_call_cut_off_by_the_channel_reports_transport_and_retires_the_scope() -> TestResult {
+    let (target, catalog) = catalog()?;
+    let wire = Arc::new(Gateway::new(catalog, ResultTrust::Untrusted));
+    let client = ScopedToolClient::connect(wire.clone(), &target).await?;
+    let call = || ToolCallParams {
+        session_id: target.session.clone(),
+        turn_id: TurnId::new(),
+        call_id: ToolCallId::new(),
+        tool_name: "fs.read".into(),
+        arguments: json!({"path":"README"}),
+        parent_call_id: None,
+    };
+    wire.drops_call.store(true, Ordering::Release);
+    assert!(matches!(
+        client.call_tool(call()).await,
+        Err(PortError::Transport(_))
+    ));
+    // The scope stays retired even if the fixture answered again.
+    wire.drops_call.store(false, Ordering::Release);
+    wire.closed.store(false, Ordering::Release);
+    assert!(matches!(client.catalog(), Err(PortError::Revoked)));
+    assert!(matches!(
+        client.call_tool(call()).await,
+        Err(PortError::Revoked)
+    ));
+    assert_eq!(wire.calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
 

@@ -17,6 +17,17 @@ class SettingsHubTest {
         assertEquals(SettingsRoute.Hub, settingsParent(SettingsRoute.Connection))
         assertEquals(SettingsRoute.Hub, settingsParent(SettingsRoute.Models))
         assertEquals(SettingsRoute.Hub, settingsParent(SettingsRoute.Commands))
+        assertEquals(SettingsRoute.Hub, settingsParent(SettingsRoute.AssistantLocal))
+        assertEquals(SettingsRoute.Hub, settingsParent(SettingsRoute.AssistantCloud))
+        assertEquals(SettingsRoute.AssistantLocal, settingsParent(SettingsRoute.Uias))
+        assertNull(settingsParent(SettingsRoute.PersonalUia))
+    }
+
+    @Test
+    fun onlyKnownConfigScopesHaveALabel() {
+        assertEquals(R.string.settings_hub_config_now, configApplyLabel("now"))
+        assertEquals(R.string.settings_hub_config_next_session, configApplyLabel("next_session"))
+        assertNull(configApplyLabel("restart"))
     }
 
     @Test
@@ -41,14 +52,15 @@ class SettingsHubTest {
                 ),
             ),
         )
-        val report = diagnosticReport(state, "1.0")
+        val report = diagnosticReport(state, "1.0") { "r$it" }
         assertFalse(report.contains("example.test"))
+        assertFalse(report.contains("node-a"))
         assertFalse(report.contains("Mein Testprofil"))
         assertFalse(report.contains("private-chat"))
         assertFalse(report.contains("private-hub"))
         assertFalse(report.contains("private-status"))
-        assertTrue(report.contains("app: 1.0"))
-        assertTrue(report.contains("verwalten: manage="))
+        assertTrue(report.contains("r${R.string.settings_hub_report_app}: 1.0"))
+        assertTrue(report.contains("r${R.string.settings_hub_report_manage}: manage="))
     }
 
     @Test

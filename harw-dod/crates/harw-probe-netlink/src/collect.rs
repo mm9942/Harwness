@@ -135,6 +135,7 @@ use harw_types::SensorId;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::error::ProbeError;
+use crate::log_gate::{LogGate, LogStep};
 use crate::sink::EventSink;
 
 /// Wartezeit je Lesevorgang auf der Audit-Quelle.
@@ -144,8 +145,9 @@ use crate::sink::EventSink;
 /// keine Last erzeugt.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Abstand, in dem [`run_forever`] die kumulierten Zähler auf `info` loggt.
-pub const STATS_LOG_INTERVAL: Duration = Duration::from_secs(60);
+/// Abstand, in dem [`run_forever`] die kumulierten Zähler auf `info` loggt:
+/// **eine Stunde**, damit eine ruhige Sonde das Systemlog nicht füllt.
+pub const STATS_LOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Mindestabstand zweier `SensorDegraded`-Meldungen derselben Drossel:
 /// **60 Sekunden**, gemessen an der injizierten Zeit.
@@ -153,8 +155,7 @@ pub const STATS_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// # Description
 /// Einmal je Minute reicht, damit der Sentinel weiß, dass die Quelle Lücken
 /// hat; mehr Meldungen würden seinen Ereignisring nur mit Wiederholungen
-/// füllen. Gleich [`STATS_LOG_INTERVAL`], damit Meldung und Statistik im
-/// selben Takt stehen.
+/// füllen.
 pub const DEGRADED_REPORT_INTERVAL: SignedDuration = SignedDuration::from_secs(60);
 
 /// Länge eines Fensters des Anmeldebudgets ([`AuthBudget`]): **5 Sekunden**.
@@ -617,10 +618,11 @@ pub fn run_once(
 /// # Description
 /// `now` für Budget, Drosseln und eine `SensorDegraded`-Meldung kommt hier,
 /// an der Binary-Kante, von `jiff::Timestamp::now`. Die kumulierten Zähler
-/// gehen alle [`STATS_LOG_INTERVAL`] auf `info` ins Log (nur Anzahlen); eine
-/// gesendete `SensorDegraded`-Meldung zusätzlich sofort auf `warn` (nur
-/// Anzahlen, also höchstens einmal je Drosselabstand), jede gedrosselte
-/// Störung auf `debug`.
+/// gehen alle [`STATS_LOG_INTERVAL`] auf `info` ins Log (nur Anzahlen). Die
+/// erste gesendete `SensorDegraded`-Meldung wegen Verlust steht sofort auf
+/// `warn`, weitere höchstens stündlich mit ihrer Anzahl, das Ende auf `info`;
+/// alles dazwischen steht auf `debug`. Die Begrenzung betrifft nur die Zeilen
+/// ([`CycleLog`]), nie eine Meldung.
 ///
 /// # Arguments
 /// - `source` (`&dyn harw_dod_netlink::AuditSource`): die Audit-Quelle.
@@ -637,6 +639,7 @@ pub fn run_forever(
     let mut state = LoopState::default();
     let mut total = CycleStats::default();
     let mut last_log = Instant::now();
+    let mut cycle_log = CycleLog::default();
 
     loop {
         let stats = match run_once(source, sensor, sink, &mut state, Timestamp::now()) {
@@ -647,7 +650,7 @@ pub fn run_forever(
             }
         };
         total.absorb(stats);
-        log_cycle(&stats, &total);
+        log_cycle(&stats, &total, &mut cycle_log, Instant::now());
         if last_log.elapsed() >= STATS_LOG_INTERVAL {
             log_totals(&total);
             last_log = Instant::now();
@@ -655,16 +658,50 @@ pub fn run_forever(
     }
 }
 
+/// Begrenzt die Störungszeilen von [`log_cycle`] über alle Durchläufe.
+#[derive(Debug, Default)]
+struct CycleLog {
+    /// Abgeschaltetes Audit. Ohne Zeile zum Ende: dass Auditing wieder an
+    /// ist, belegt kein Record.
+    audit_off: LogGate,
+    /// Verlorene, gedrosselte oder fehlerhafte Records.
+    loss: LogGate,
+}
+
 /// Loggt die Störungen eines Durchlaufs (nur Anzahlen).
 ///
 /// # Arguments
 /// - `stats` (`&CycleStats`): die Zähler dieses Durchlaufs.
 /// - `total` (`&CycleStats`): die kumulierten Zähler.
-fn log_cycle(stats: &CycleStats, total: &CycleStats) {
+/// - `log` (`&mut CycleLog`): begrenzt die wiederholten Zeilen.
+/// - `now` (`Instant`): injizierte monotone Zeit für diese Begrenzung.
+fn log_cycle(stats: &CycleStats, total: &CycleStats, log: &mut CycleLog, now: Instant) {
     if stats.audit_disabled > 0 {
-        tracing::warn!(
-            audit_disabled = total.audit_disabled,
-            "kernel auditing was switched off; login records stop"
+        let step = log.audit_off.hit(now);
+        if step == LogStep::Quiet {
+            tracing::debug!(
+                audit_disabled = total.audit_disabled,
+                "kernel auditing was switched off again"
+            );
+        } else {
+            tracing::warn!(
+                audit_disabled = total.audit_disabled,
+                occurrences = step.occurrences(),
+                "kernel auditing was switched off; login records stop"
+            );
+        }
+    }
+    if stats.records > 0
+        && !stats.has_loss()
+        && let Some(unlogged) = log.loss.recovered()
+    {
+        tracing::info!(
+            unlogged,
+            overruns = total.overruns,
+            truncated = total.truncated,
+            rate_limited = total.rate_limited,
+            malformed = total.malformed,
+            "audit netlink probe reads records without loss again"
         );
     }
     if stats.silence_reports > 0 {
@@ -673,14 +710,27 @@ fn log_cycle(stats: &CycleStats, total: &CycleStats) {
             "no audit record for the silence interval; kernel auditing may be off; reported as sensor degraded"
         );
     } else if stats.degraded_reports > 0 {
-        tracing::warn!(
-            overruns = total.overruns,
-            truncated = total.truncated,
-            rate_limited = total.rate_limited,
-            malformed = total.malformed,
-            degraded_reports = total.degraded_reports,
-            "audit netlink probe lost, limited or rejected records; reported as sensor degraded"
-        );
+        let step = log.loss.hit(now);
+        if step == LogStep::Quiet {
+            tracing::debug!(
+                overruns = total.overruns,
+                truncated = total.truncated,
+                rate_limited = total.rate_limited,
+                malformed = total.malformed,
+                degraded_reports = total.degraded_reports,
+                "audit netlink probe still loses, limits or rejects records; reported as sensor degraded"
+            );
+        } else {
+            tracing::warn!(
+                overruns = total.overruns,
+                truncated = total.truncated,
+                rate_limited = total.rate_limited,
+                malformed = total.malformed,
+                degraded_reports = total.degraded_reports,
+                occurrences = step.occurrences(),
+                "audit netlink probe lost, limited or rejected records; reported as sensor degraded"
+            );
+        }
     } else if stats.has_loss() {
         tracing::debug!(
             overruns = total.overruns,
@@ -713,7 +763,7 @@ fn log_totals(total: &CycleStats) {
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use harw_dod_cap::SensorError;
     use harw_dod_netlink::{AuditSource, NetlinkError, RawRecord};
@@ -722,11 +772,13 @@ mod tests {
     use jiff::{SignedDuration, Timestamp};
 
     use super::{
-        AUDIT_SILENCE_INTERVAL, AUTH_WINDOW, AuthBudget, CycleStats, DEGRADED_REPORT_INTERVAL,
-        LoopState, MAX_AUTH_FAILURES_PER_WINDOW, MAX_AUTH_SUCCESSES_PER_WINDOW, OverrunState,
-        SilenceWatch, convert_records, run_once,
+        AUDIT_SILENCE_INTERVAL, AUTH_WINDOW, AuthBudget, CycleLog, CycleStats,
+        DEGRADED_REPORT_INTERVAL, LoopState, MAX_AUTH_FAILURES_PER_WINDOW,
+        MAX_AUTH_SUCCESSES_PER_WINDOW, OverrunState, SilenceWatch, convert_records, log_cycle,
+        run_once,
     };
     use crate::error::ProbeError;
+    use crate::log_gate::LogStep;
     use crate::sink::EventSink;
     use crate::test_support::{TestError, TestResult, ctx, missing};
 
@@ -1485,5 +1537,42 @@ mod tests {
         assert_eq!(total.rate_limited, 4);
         assert_eq!(total.audit_disabled, 5);
         assert_eq!(total.silence_reports, 6);
+    }
+
+    #[test]
+    fn test_repeated_cycle_lines_stay_quiet_within_the_interval() {
+        let now = Instant::now();
+        let mut log = CycleLog::default();
+        let mut total = CycleStats::default();
+        let audit_off = CycleStats {
+            audit_disabled: 1,
+            ..CycleStats::default()
+        };
+        let lossy = CycleStats {
+            overruns: 1,
+            degraded_reports: 1,
+            ..CycleStats::default()
+        };
+        for _ in 0..1000 {
+            for stats in [audit_off, lossy] {
+                total.absorb(stats);
+                log_cycle(&stats, &total, &mut log, now);
+            }
+        }
+        assert_eq!((total.audit_disabled, total.overruns), (1000, 1000));
+        assert_eq!(log.audit_off.clone().hit(now), LogStep::Quiet);
+        assert_eq!(log.loss.clone().hit(now), LogStep::Quiet);
+
+        // Ein leerer Durchlauf belegt nichts; erst gelesene Records ohne
+        // Verlust beenden die Störung.
+        log_cycle(&CycleStats::default(), &total, &mut log, now);
+        assert_eq!(log.loss.clone().recovered(), Some(999));
+        let clean = CycleStats {
+            records: 1,
+            skipped: 1,
+            ..CycleStats::default()
+        };
+        log_cycle(&clean, &total, &mut log, now);
+        assert_eq!(log.loss.recovered(), None);
     }
 }

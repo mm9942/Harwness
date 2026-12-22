@@ -1989,7 +1989,8 @@ pub struct OpenAiResponsesProvider {
     /// `[capabilities] tool_calling = false` — ihnen werden keine Werkzeuge
     /// angeboten (siehe [`strip_tools_for_toolless_model`]).
     toolless_models: BTreeSet<String>,
-    /// Modelle mit `image_input = false`: Bilder werden durch einen Hinweis ersetzt.
+    /// Modelle mit `image_input = false`: Eine neue Nachricht mit Bildern wird
+    /// abgelehnt; ältere Bilder und Werkzeugbilder werden durch einen Hinweis ersetzt.
     imageless_models: BTreeSet<String>,
 }
 
@@ -3968,9 +3969,28 @@ fn imageless_models(provider_name: &str, config: &harw_config::ResolvedConfig) -
     models
 }
 
-/// Ersetzt in `request` jedes Bild durch einen Hinweistext, wenn `model` keine
-/// Bilder versteht. Das Bild verschwindet nicht still: der Verlauf nennt es
-/// mit Maßen. Liefert `true`, wenn etwas ersetzt wurde.
+/// Lehnt eine neue Nachricht mit Bildern ab, wenn `model` keine Bilder
+/// versteht, statt die Bilder still durch Text zu ersetzen. Bilder schon
+/// beantworteter Nachrichten und Werkzeugbilder sind nicht betroffen (siehe
+/// [`replace_images_for_imageless_model`]).
+fn reject_new_images_for_imageless_model(
+    request: &ModelRequest,
+    model: &str,
+    imageless: &BTreeSet<String>,
+) -> Result<(), ModelError> {
+    if !imageless.contains(model) || request.history.unanswered_user_images() == 0 {
+        return Ok(());
+    }
+    Err(ModelError::RequestFailed(format!(
+        "Model {model} does not accept images (image_input = false in its model file). Nothing was sent to the provider. Choose a model with image input or remove the images."
+    )))
+}
+
+/// Ersetzt in `request` jedes Bild einer älteren Nachricht und jedes
+/// Werkzeugbild durch einen Hinweistext, wenn `model` keine Bilder versteht.
+/// Neue Bilder hat [`reject_new_images_for_imageless_model`] vorher abgelehnt.
+/// Das Bild verschwindet nicht still: der Verlauf nennt es mit Maßen. Liefert
+/// `true`, wenn etwas ersetzt wurde.
 fn replace_images_for_imageless_model(
     request: &mut ModelRequest,
     model: &str,
@@ -4638,6 +4658,8 @@ impl OpenAiResponsesProvider {
         let mut request = request;
         let model = self.selected_model(&request)?.to_owned();
         let model = model.as_str();
+        // Vor Drosselung, Budget, Token-Erneuerung und jedem HTTP-Zugriff.
+        reject_new_images_for_imageless_model(&request, model, &self.imageless_models)?;
         self.apply_chat_output_limit(&mut request, base_url, model);
         // Runde 7, Teil L7: Modelle ohne Werkzeugaufrufe bekommen keine
         // Werkzeuge angeboten (plus Hinweis in den Instruktionen).
@@ -5306,7 +5328,9 @@ impl ModelProvider for OpenAiResponsesProvider {
     /// # Errors
     /// - [`ModelError::RequestFailed`]: das Nebenläufigkeits-Semaphore wurde
     ///   geschlossen (interner Fehler), der HTTP-Request selbst schlug fehl,
-    ///   oder die Antwort konnte nicht dekodiert werden.
+    ///   die Antwort konnte nicht dekodiert werden, oder die neue Nachricht
+    ///   trägt Bilder und das Modell hat `image_input = false` (dann ging
+    ///   nichts an den Provider).
     /// - [`ModelError::RateLimited`]: der Provider antwortete mit HTTP 429.
     /// - [`ModelError::EmptyResponse`]: der Provider lieferte keine nutzbare
     ///   Antwort.

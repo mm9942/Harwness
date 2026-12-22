@@ -26,7 +26,7 @@
 //! lease changes every [`HostConfig::profile_head_poll`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -72,7 +72,8 @@ use harw_session_store::{
     peek_holder,
 };
 use harw_types::{
-    APPROVAL_TIMEOUT_REASON, ApprovalId, DeviceId, ReviewDecision, SessionId, TenantId,
+    APPROVAL_TIMEOUT_REASON, ApprovalId, DeviceId, ReviewDecision, SessionId, TenantId, ThreadId,
+    TurnId,
 };
 use tokio::sync::{oneshot, watch};
 
@@ -91,8 +92,8 @@ use crate::identity::{
     tenant_admits,
 };
 use crate::index::{
-    DENIED_NOT_SHARED, DENIED_READ_ONLY, ProfileRow, ProfileShare, ResolvedProject, ShareMode,
-    busy_reason, decode_cursor, encode_cursor, wire_holder, wire_last_origin,
+    DENIED_NOT_SHARED, DENIED_READ_ONLY, ProfileRow, ProfileShare, ShareMode, busy_reason,
+    decode_cursor, encode_cursor, wire_holder, wire_last_origin,
 };
 use crate::live_ring::LiveRing;
 use crate::ops::{OpsCaller, OpsPort, OpsRun, OpsSession, SessionAction, tier_for_caps};
@@ -122,12 +123,56 @@ pub struct HostConfig {
     pub profile_head_poll: Duration,
     /// Defer the empty local chat's inference runtime until it is needed.
     pub defer_empty_local_chat_runtime: bool,
+    /// Most bytes of all images of one message (`HARW_PROMPT_IMAGE_MAX_BYTES`):
+    /// raw bytes of uploaded images, base64 bytes of inline ones.
+    pub max_prompt_image_bytes: u64,
+    /// Most bytes of session files kept per tenant
+    /// (`HARW_SESSION_FILE_QUOTA_BYTES`).
+    pub session_file_quota_bytes: u64,
+    /// Most session files kept per tenant (`HARW_SESSION_FILE_QUOTA_COUNT`).
+    pub session_file_quota_count: usize,
+}
+
+const PROMPT_IMAGE_MAX_BYTES_ENV: &str = "HARW_PROMPT_IMAGE_MAX_BYTES";
+const SESSION_FILE_QUOTA_BYTES_ENV: &str = "HARW_SESSION_FILE_QUOTA_BYTES";
+const SESSION_FILE_QUOTA_COUNT_ENV: &str = "HARW_SESSION_FILE_QUOTA_COUNT";
+const DEFAULT_PROMPT_IMAGE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+const DEFAULT_SESSION_FILE_QUOTA_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const DEFAULT_SESSION_FILE_QUOTA_COUNT: usize = 4096;
+
+/// The operator's value of `name`, or `default` when it is unset or unusable.
+/// The log names only the variable, never what it was set to.
+fn configured_limit(name: &str, raw: Option<&str>, default: u64) -> u64 {
+    let Some(raw) = raw else {
+        return default;
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(limit) if limit > 0 => limit,
+        _ => {
+            tracing::warn!(
+                variable = name,
+                "session host: limit is not a positive number; the default applies"
+            );
+            default
+        }
+    }
+}
+
+fn limit_from_env(name: &str, default: u64) -> u64 {
+    // A value that is not Unicode becomes unparsable, not unset.
+    let raw = std::env::var_os(name).map(|raw| raw.to_string_lossy().into_owned());
+    configured_limit(name, raw.as_deref(), default)
 }
 
 impl HostConfig {
-    /// Defaults from PL-65 for `state_dir`.
+    /// Defaults from PL-65 for `state_dir`. The image and session file limits
+    /// can be set through the environment.
     #[must_use]
     pub fn new(state_dir: PathBuf) -> Self {
+        let quota_count = limit_from_env(
+            SESSION_FILE_QUOTA_COUNT_ENV,
+            DEFAULT_SESSION_FILE_QUOTA_COUNT as u64,
+        );
         Self {
             state_dir,
             queue: QueueLimits::default(),
@@ -136,6 +181,21 @@ impl HostConfig {
             heartbeat: Duration::from_secs(15),
             profile_head_poll: Duration::from_secs(2),
             defer_empty_local_chat_runtime: false,
+            max_prompt_image_bytes: limit_from_env(
+                PROMPT_IMAGE_MAX_BYTES_ENV,
+                DEFAULT_PROMPT_IMAGE_MAX_BYTES,
+            ),
+            session_file_quota_bytes: limit_from_env(
+                SESSION_FILE_QUOTA_BYTES_ENV,
+                DEFAULT_SESSION_FILE_QUOTA_BYTES,
+            ),
+            session_file_quota_count: usize::try_from(quota_count).unwrap_or_else(|_| {
+                tracing::warn!(
+                    variable = SESSION_FILE_QUOTA_COUNT_ENV,
+                    "session host: limit is too large; the default applies"
+                );
+                DEFAULT_SESSION_FILE_QUOTA_COUNT
+            }),
         }
     }
 }
@@ -144,10 +204,12 @@ impl HostConfig {
 const HOST_FEATURES: &[&str] = &[
     harw_protocol::fleet_turn::FEATURE,
     harw_protocol::onion_rollover::hub_observer::managed_status::MANAGED_OWNER_STATUS_FEATURE,
+    harw_protocol::onion_rollover::hub_observer::genesis_status::GENESIS_OWNER_STATUS_FEATURE,
     features::CLOUD_ASSISTANT_V1,
     features::CLOUD_ASSISTANT_RECALL_V1,
     features::CLOUD_ASSISTANT_MODELS_V1,
     features::CLOUD_ASSISTANT_SHARED_V1,
+    features::CLOUD_ASSISTANT_CANCEL_V1,
     features::AUTO_TITLE_CAS_V1,
     features::AUTO_TITLE_SEED_V1,
     features::SESSION_DREAM_ROWS_V1,
@@ -169,6 +231,7 @@ const HOST_FEATURES: &[&str] = &[
     features::MEDIA,
     features::SESSION_MEDIA_PREVIEW_V1,
     features::SESSION_FILES_V1,
+    features::STAGED_IMAGES_V1,
     features::OVERVIEW,
     features::PLAN_STATUS_V1,
     features::ARCHIVE_CHECKPOINT_V1,
@@ -191,6 +254,7 @@ const HOST_FEATURES: &[&str] = &[
     features::MANUAL_CLOUD_WORK_V1,
     features::DIRECT_OWNER_STATUS_V1,
     features::DIRECT_OWNER_STATUS_FENCED_V1,
+    harw_protocol::device_access::FEATURE,
 ];
 
 /// Features that exist only from [`TOOL_GATEWAY_WIRE_MINOR`] on.
@@ -220,6 +284,19 @@ const DENIED_UNKNOWN_PROJECT: &str = "unbekanntes Projekt";
 const DENIED_FOREIGN_ORIGIN: &str = "Session stammt nicht aus der TUI";
 /// Denied: the session has no valid working directory.
 const DENIED_NO_WORKDIR: &str = "Session hat keinen gültigen Arbeitsordner";
+/// Busy: the loaded core of the session is in use, so it cannot change folder.
+const BUSY_PROJECT_CHANGE: &str =
+    "the project cannot be changed while a turn runs or an approval waits";
+/// Denied: the metadata of a fork source is unreadable.
+const DENIED_FORK_PROJECT_UNKNOWN: &str =
+    "the project of the source chat cannot be read; nothing was copied";
+/// Denied: the folder a fork source names is gone or not admitted here.
+const DENIED_FORK_FOLDER_MISSING: &str =
+    "the folder of the source chat is missing or not available; nothing was copied";
+/// Denied: the stored project root of a fork source is not its admitted folder.
+const DENIED_FORK_PROJECT_UNVERIFIED: &str = "The displayed chat project could not be verified";
+/// Denied: the fork would be written to another store than its source.
+const DENIED_FORK_FOREIGN_STORE: &str = "Fork destination is outside the source profile";
 
 /// One live connection as `gateway.connections.list` shows it.
 struct ConnEntry {
@@ -243,10 +320,24 @@ struct AttachEntry {
     projects: bool,
 }
 
+/// Folder and project a fork takes over from its source.
+#[derive(Clone)]
+struct ForkFolder {
+    cwd: PathBuf,
+    project_root: Option<PathBuf>,
+    project_key: Option<String>,
+}
+
 struct SlotState {
     record: HostedSessionRecord,
     arbiter: Arbiter,
     ring: LiveRing,
+    /// Last turn that ended here; its late events never reopen it.
+    ended_turn: Option<TurnId>,
+    /// Terminal frame of the last finished turn. The ring drops it at
+    /// settlement, but a client that lost its connection just before still
+    /// needs it on re-attach.
+    last_terminal: Option<FrameEnvelope>,
     /// Transcript sequence of the next durable record (cached head).
     durable_head: u64,
     attachments: Vec<AttachEntry>,
@@ -269,6 +360,13 @@ struct SlotState {
     driver_head: Option<u64>,
     /// Lease holder last announced to `projects` attachments.
     seen_holder: Option<HolderInfo>,
+    /// Principal and `client_msg_id` of the last compaction that was started;
+    /// a repeated request does not start a second one.
+    last_compact: Option<(String, String)>,
+    /// The user removed their limits since the host started. The driver may
+    /// still know them, so it gets the defaults with every turn, as it would
+    /// get stored limits.
+    limits_reset: bool,
 }
 
 impl SlotState {
@@ -277,6 +375,8 @@ impl SlotState {
             record,
             arbiter: Arbiter::new(limits),
             ring: LiveRing::default(),
+            ended_turn: None,
+            last_terminal: None,
             durable_head: head,
             attachments: Vec::new(),
             cancel: None,
@@ -288,6 +388,8 @@ impl SlotState {
             lease: None,
             driver_head: None,
             seen_holder: None,
+            last_compact: None,
+            limits_reset: false,
         }
     }
 }
@@ -344,6 +446,7 @@ struct HostInner {
     /// until [`SessionHost::install_overview`].
     overview: std::sync::OnceLock<Arc<crate::overview::Overview>>,
     plan_status: std::sync::OnceLock<Arc<dyn plan_status::PlanStatusSource>>,
+    device_access: std::sync::OnceLock<device_access::Installed>,
     cloud_assistant: std::sync::OnceLock<Arc<crate::cloud_assistant::CloudAssistant>>,
     user_memberships: std::sync::OnceLock<Arc<dyn crate::membership::UserMembershipResolver>>,
     owner_process: std::sync::OnceLock<owner_relay::ProcessCoordinates>,
@@ -470,6 +573,7 @@ impl SessionHost {
                 ops: std::sync::OnceLock::new(),
                 overview: std::sync::OnceLock::new(),
                 plan_status: std::sync::OnceLock::new(),
+                device_access: std::sync::OnceLock::new(),
                 cloud_assistant: std::sync::OnceLock::new(),
                 user_memberships: std::sync::OnceLock::new(),
                 owner_process: std::sync::OnceLock::new(),
@@ -813,6 +917,7 @@ impl SessionHost {
             identity,
             ordinary_presence,
             transport_admission: None,
+            hello_observer: None,
             client_domain: None,
             granted: Mutex::new(None),
             #[cfg(feature = "read-only-workspace-tools")]
@@ -824,12 +929,14 @@ impl SessionHost {
             uia_stepup: AtomicBool::new(false),
             overview: AtomicBool::new(false),
             plan_status: AtomicBool::new(false),
+            device_access: AtomicBool::new(false),
             local_plan_bind: Mutex::new(None),
             plan_status_carrier: std::sync::OnceLock::new(),
             cloud_assistant: AtomicBool::new(false),
             cloud_assistant_recall: AtomicBool::new(false),
             cloud_assistant_models: AtomicBool::new(false),
             cloud_assistant_shared: AtomicBool::new(false),
+            cloud_assistant_cancel: AtomicBool::new(false),
             auto_title: AtomicBool::new(false),
             auto_title_seed: AtomicBool::new(false),
             dream_session_rows: AtomicBool::new(false),
@@ -838,6 +945,7 @@ impl SessionHost {
             archive_checkpoints: AtomicBool::new(false),
             media_preview: media_preview::PreviewState::new(),
             session_files: AtomicBool::new(false),
+            staged_images: AtomicBool::new(false),
             file_read_cache: Mutex::new(None),
             archive_retained_rewrites: AtomicBool::new(false),
             exact_rewind: AtomicBool::new(false),
@@ -1120,14 +1228,7 @@ impl SessionHost {
     pub fn heartbeat(&self) {
         for slot in self.inner.all_slots() {
             if let Ok(state) = slot.lock() {
-                let cursor = state.head_cursor();
-                for entry in &state.attachments {
-                    entry.queue.push(FrameEnvelope {
-                        session_id: slot.id.clone(),
-                        cursor,
-                        frame: SessionFrame::Heartbeat,
-                    });
-                }
+                state.publish_heartbeat(&slot.id);
             }
         }
     }
@@ -1560,7 +1661,7 @@ impl HostInner {
             session_id: record.session_id.clone(),
             title: stored_title.or_else(|| record.title.clone()),
             tenant: state.record.tenant.clone(),
-            state: state.record.state.clone(),
+            state: state.displayed_state(),
             attached: u32::try_from(state.attachments.len()).unwrap_or(u32::MAX),
             updated_at: state.record.updated_at,
             model: self.driver.model_name(&state.record.session_id),
@@ -1820,8 +1921,50 @@ impl SlotState {
         }
     }
 
+    /// Open the live turn. `false`: it is already open, or it already ended.
+    fn begin_turn(&mut self, turn_id: &TurnId) -> bool {
+        if self.ring.active_turn() == Some(turn_id) || self.ended_turn.as_ref() == Some(turn_id) {
+            return false;
+        }
+        self.ring.begin_turn(turn_id.clone());
+        true
+    }
+
+    /// Open the live turn and announce its start once.
+    fn open_turn(&mut self, session_id: &SessionId, turn_id: &TurnId) {
+        if self.begin_turn(turn_id) {
+            // The driver does not report a thread id and no client reads it:
+            // the session id stands in.
+            self.publish(
+                session_id,
+                SessionFrame::Turn(TurnEvent::TurnStarted {
+                    turn_id: turn_id.clone(),
+                    thread_id: ThreadId::from_str(session_id.as_str()),
+                }),
+            );
+        }
+    }
+
+    /// State shown to clients. A turn that is finished on the wire no longer
+    /// counts as running, while settlement still owns the real state, queue
+    /// and lease. An idle session that is compacted shows as running; its
+    /// record stays idle, because a restart loses nothing there.
+    fn displayed_state(&self) -> HostedState {
+        if self.arbiter.is_maintaining() && self.record.state == HostedState::Idle {
+            return HostedState::Running;
+        }
+        if self.record.state != HostedState::Running || !self.ring.is_finished() {
+            return self.record.state.clone();
+        }
+        match self.arbiter.depth() {
+            0 => HostedState::Idle,
+            depth => HostedState::Queued { depth },
+        }
+    }
+
     /// Record a frame of the running turn and fan it out.
     fn publish(&mut self, session_id: &SessionId, frame: SessionFrame) {
+        let finished = self.ring.is_finished();
         let live = if frame.is_disposable()
             || matches!(frame, SessionFrame::Turn(_) | SessionFrame::Child { .. })
         {
@@ -1838,10 +1981,26 @@ impl SlotState {
             },
             frame,
         };
+        if !finished && self.ring.is_finished() {
+            self.last_terminal = Some(envelope.clone());
+        }
         self.attachments.retain(|entry| !entry.queue.is_closed());
         for entry in &self.attachments {
             entry.queue.push(envelope.clone());
         }
+    }
+
+    /// End of the last finished turn for a client that resumes at `from`,
+    /// unless its cursor is already past it. An equal cursor is not: the
+    /// error before the terminal frame carries the same one.
+    fn missed_terminal(&self, from: Cursor) -> Option<&FrameEnvelope> {
+        self.last_terminal.as_ref().filter(|terminal| {
+            let end = terminal.cursor;
+            // Clients record control frames, such as the settled heartbeat,
+            // with `live: 0`; there only the durable part says how far they are.
+            let past = from.live > end.live || (from.live == 0 && from.durable > end.durable);
+            end.generation == self.record.generation && from.generation == end.generation && !past
+        })
     }
 
     fn broadcast_presence(&mut self, session_id: &SessionId) {
@@ -1863,6 +2022,19 @@ impl SlotState {
 
     fn set_state(&mut self, state: HostedState) {
         self.record.state = state;
+    }
+
+    /// Send a heartbeat at the current head to every attachment. Every wire
+    /// minor decodes it, so its cursor is a durable checkpoint for all clients.
+    fn publish_heartbeat(&self, session_id: &SessionId) {
+        let cursor = self.head_cursor();
+        for entry in &self.attachments {
+            entry.queue.push(FrameEnvelope {
+                session_id: session_id.clone(),
+                cursor,
+                frame: SessionFrame::Heartbeat,
+            });
+        }
     }
 
     /// Announce a lease change to the attachments that negotiated
@@ -1923,6 +2095,33 @@ impl ToolEvents for SlotEvents {
     }
 }
 
+/// The turn that `event` opens when none is active: turn events can overtake
+/// the session event that announces the start.
+///
+/// Child events never open a turn: a background child reports on the root's
+/// channel with the id of the turn that spawned it, which may have ended.
+fn opening_turn(event: &TurnEvent) -> Option<&TurnId> {
+    match event {
+        TurnEvent::TurnStarted { turn_id, .. }
+        | TurnEvent::ItemAdded { turn_id, .. }
+        | TurnEvent::ToolCallRequested { turn_id, .. }
+        | TurnEvent::ToolCallCompleted { turn_id, .. }
+        | TurnEvent::TurnCompleted { turn_id, .. }
+        | TurnEvent::TurnFailed { turn_id, .. }
+        | TurnEvent::TurnAborted { turn_id }
+        | TurnEvent::AssistantDelta { turn_id, .. }
+        | TurnEvent::ReasoningDelta { turn_id, .. }
+        | TurnEvent::UsageUpdated { turn_id, .. }
+        | TurnEvent::ContextUpdated { turn_id, .. } => Some(turn_id),
+        TurnEvent::CompactionApplied { turn_id, .. } => turn_id.as_ref(),
+        TurnEvent::ChildSpawned { .. }
+        | TurnEvent::ChildProgress { .. }
+        | TurnEvent::ChildCompleted { .. }
+        | TurnEvent::PlanUpdated { .. }
+        | TurnEvent::ModeChanged { .. } => None,
+    }
+}
+
 /// Event sink of one session: maps driver events to frames without waiting.
 struct SlotSink {
     host: Weak<HostInner>,
@@ -1976,6 +2175,8 @@ impl EventSink for SlotSink {
                         }
                     }
                     state.durable_head = head;
+                    let turn = state.ring.active_turn().cloned();
+                    let finished = state.ring.is_finished();
                     state.ring.end_turn();
                     let cursor = state.head_cursor();
                     state.publish_side(
@@ -1985,6 +2186,13 @@ impl EventSink for SlotSink {
                             head: cursor,
                         },
                     );
+                    match turn {
+                        Some(turn) if finished => state.ended_turn = Some(turn),
+                        // Resync told the clients to drop their view, so the
+                        // start of the running turn is announced again.
+                        Some(turn) => state.open_turn(id, &turn),
+                        None => {}
+                    }
                 }
             }
             DriverEvent::DurableAdvanced => {
@@ -1996,11 +2204,26 @@ impl EventSink for SlotSink {
             }
             DriverEvent::Turn(event) => {
                 if let TurnEvent::TurnStarted { turn_id, .. } = &event {
-                    state.ring.begin_turn(turn_id.clone());
+                    // The driver's own frame is the single start; a late or
+                    // repeated one is dropped.
+                    if !state.begin_turn(turn_id) {
+                        return;
+                    }
+                } else if state.ring.active_turn().is_none()
+                    && let Some(turn_id) = opening_turn(&event)
+                {
+                    state.open_turn(id, turn_id);
                 }
                 state.publish(id, SessionFrame::Turn(event));
             }
-            DriverEvent::Session(event) => state.publish(id, SessionFrame::Session(event)),
+            DriverEvent::Session(event) => {
+                // The runtime announces a turn only here. Another id takes
+                // over even while a turn is open.
+                if let SessionEvent::TurnStarted { turn_id, .. } = &event {
+                    state.open_turn(id, turn_id);
+                }
+                state.publish(id, SessionFrame::Session(event));
+            }
             DriverEvent::Child {
                 agent,
                 parent,
@@ -2015,6 +2238,9 @@ impl EventSink for SlotSink {
                     event,
                 },
             ),
+            DriverEvent::RateLimit { retry_after_ms } => {
+                state.publish_side(id, SessionFrame::RateLimit { retry_after_ms });
+            }
             DriverEvent::Job {
                 work_id,
                 kind,
@@ -2090,6 +2316,7 @@ fn pump(host: Arc<HostInner>, slot: Arc<Slot>) {
                     tracing::warn!(%error, "session host: setting failed");
                 }
             }
+            limits::push_stored_limits(&host, &slot).await;
             let sink: Arc<dyn EventSink> = Arc::new(SlotSink {
                 host: Arc::downgrade(&host),
                 slot: Arc::clone(&slot),
@@ -2116,6 +2343,12 @@ const INTERRUPTED_NOTICE: &str = "session was interrupted by a host restart; the
 
 /// Reason of a submit refused because the session is `Interrupted`.
 const INTERRUPTED_DENIED: &str = "session interrupted by a host restart; session.resume first";
+
+/// Reason of an exact interrupt whose turn is already over.
+const TURN_FINISHED_DENIED: &str = "The displayed turn has already finished";
+
+/// Reason of an exact interrupt that names some other turn.
+const TURN_NOT_ACTIVE_DENIED: &str = "The displayed turn is not the active turn";
 
 /// Informational only. No request or decision can be recovered from IDs alone.
 const UNBOUND_APPROVAL_NOTICE: &str = "An earlier approval record has no request details. It remains unchanged and cannot be answered here.";
@@ -2161,13 +2394,11 @@ fn settle(host: &Arc<HostInner>, slot: &Arc<Slot>, outcome: &TurnOutcome) -> boo
             // `SessionError` frame with its cause, and the session returns
             // to `Idle` below so the next submit works. `HostedState::Failed`
             // is intentionally never produced (see `FailureCause`).
+            let mut notice = String::new();
             if let Some((cause, reason)) = outcome.failure() {
                 tracing::warn!(session = %slot.id.as_str(), %reason, "session host: turn failed");
-                let message = format!(
-                    "turn failed ({}): {}",
-                    cause.label(),
-                    sanitize_notice(reason, MAX_NOTICE_CHARS)
-                );
+                notice = sanitize_notice(reason, MAX_NOTICE_CHARS);
+                let message = format!("turn failed ({}): {notice}", cause.label());
                 state.publish(
                     &slot.id,
                     SessionFrame::Session(SessionEvent::SessionError {
@@ -2176,6 +2407,32 @@ fn settle(host: &Arc<HostInner>, slot: &Arc<Slot>, outcome: &TurnOutcome) -> boo
                         retryable: true,
                     }),
                 );
+            }
+            // Every opened turn ends with exactly one terminal event, also when
+            // the driver sent none. It follows the error above: a client
+            // re-attaches on it and would miss a later frame.
+            if let Some(turn_id) = state.ring.active_turn().cloned() {
+                if !state.ring.is_finished() {
+                    let turn_id = turn_id.clone();
+                    let event = match outcome {
+                        TurnOutcome::Completed => TurnEvent::TurnCompleted {
+                            turn_id,
+                            usage: None,
+                        },
+                        TurnOutcome::Interrupted | TurnOutcome::AwaitingApproval => {
+                            TurnEvent::TurnAborted { turn_id }
+                        }
+                        TurnOutcome::Failed(_) | TurnOutcome::FailedWith { .. } => {
+                            TurnEvent::TurnFailed {
+                                turn_id,
+                                reason: notice,
+                                retryable: true,
+                            }
+                        }
+                    };
+                    state.publish(&slot.id, SessionFrame::Turn(event));
+                }
+                state.ended_turn = Some(turn_id);
             }
             state.parked = false;
             state.driver_approval = None;
@@ -2191,6 +2448,13 @@ fn settle(host: &Arc<HostInner>, slot: &Arc<Slot>, outcome: &TurnOutcome) -> boo
                 });
             }
             host.save(&mut state);
+            // The last turn frame is sent before the turn's final records are
+            // counted, and only `projects` clients get a `holder` frame. Give
+            // everyone the settled head, or their next submit is `Stale`.
+            // Without the lease the head may include another writer's records.
+            if !closed && (state.lease.is_some() || host.share().is_none()) {
+                state.publish_heartbeat(&slot.id);
+            }
             // Final outcome: keep the lease only for a queued next turn.
             if closed || state.arbiter.depth() == 0 {
                 host.release_lease(&slot.id, &mut state, true);
@@ -2426,6 +2690,7 @@ pub struct HostConnection {
     ordinary_presence: bool,
     identity: ClientIdentity,
     transport_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    hello_observer: Option<Arc<dyn Fn(&[String]) + Send + Sync>>,
     client_domain: Option<Arc<client_domains::Visit>>,
     granted: Mutex<Option<ClientCaps>>,
     #[cfg(feature = "read-only-workspace-tools")]
@@ -2443,12 +2708,15 @@ pub struct HostConnection {
     /// Feature `overview` was granted at hello.
     overview: AtomicBool,
     plan_status: AtomicBool,
+    /// Feature `device_access_v1` was granted at hello.
+    device_access: AtomicBool,
     local_plan_bind: Mutex<Option<Box<harw_protocol::plan_status::PlanStatusReply>>>,
     plan_status_carrier: std::sync::OnceLock<plan_status::PlanStatusGate>,
     cloud_assistant: AtomicBool,
     cloud_assistant_recall: AtomicBool,
     cloud_assistant_models: AtomicBool,
     cloud_assistant_shared: AtomicBool,
+    cloud_assistant_cancel: AtomicBool,
     auto_title: AtomicBool,
     auto_title_seed: AtomicBool,
     dream_session_rows: AtomicBool,
@@ -2458,6 +2726,8 @@ pub struct HostConnection {
     archive_checkpoints: AtomicBool,
     media_preview: media_preview::PreviewState,
     session_files: AtomicBool,
+    /// Prompt images may name finished uploads (feature `staged_images_v1`).
+    staged_images: AtomicBool,
     file_read_cache: Mutex<Option<session_files::CachedRead>>,
     archive_retained_rewrites: AtomicBool,
     exact_rewind: AtomicBool,
@@ -2571,6 +2841,13 @@ impl HostConnection {
     #[doc(hidden)]
     pub fn bind_transport_admission(&mut self, current: Arc<dyn Fn() -> bool + Send + Sync>) {
         self.transport_admission = Some(current);
+    }
+
+    /// Report the features a client offered, once, after its hello succeeded.
+    /// The names are unverified client text and grant nothing.
+    #[doc(hidden)]
+    pub fn bind_hello_observer(&mut self, observer: Arc<dyn Fn(&[String]) + Send + Sync>) {
+        self.hello_observer = Some(observer);
     }
 
     fn require_transport_admission(&self) -> Result<(), HostError> {
@@ -2687,6 +2964,47 @@ impl HostConnection {
             }
             Ok(())
         })?;
+        Ok((store, grant))
+    }
+
+    /// The shared room of this device connection and its current membership.
+    /// Commands and stop both use it, so their checks are identical.
+    async fn cloud_assistant_shared_owner(
+        &self,
+    ) -> Result<
+        (
+            &Arc<crate::cloud_assistant::CloudAssistant>,
+            crate::cloud_assistant::CloudAssistantGrant,
+        ),
+        HostError,
+    > {
+        let (store, device_grant) = self.cloud_assistant_owner()?;
+        if !self.cloud_assistant_shared.load(Ordering::SeqCst) {
+            return Err(HostError::Denied(
+                "Shared Cloud Assistant not negotiated".into(),
+            ));
+        }
+        let member = self.authenticated_membership().await?.ok_or_else(|| {
+            HostError::Denied("Shared Cloud Assistant requires current user membership".into())
+        })?;
+        let resolver = self
+            .host
+            .user_memberships
+            .get()
+            .cloned()
+            .ok_or_else(|| HostError::Denied("Current user membership unavailable".into()))?;
+        let identity = self.identity.clone();
+        let expected = member.clone();
+        let pending_resolver = resolver.clone();
+        let grant = store.shared_grant(
+            device_grant,
+            &member,
+            move || match resolver.resolve_current(&identity)? {
+                Some(current) if current == expected => Ok(()),
+                _ => Err(HostError::Revoked),
+            },
+            move |pending| pending_resolver.binding_is_current(pending),
+        )?;
         Ok((store, grant))
     }
 
@@ -3046,13 +3364,17 @@ impl HostConnection {
                 "session.hello already completed".into(),
             ));
         }
-        use harw_protocol::onion_rollover::hub_observer::managed_status::MANAGED_OWNER_STATUS_FEATURE;
+        use harw_protocol::onion_rollover::hub_observer::{
+            genesis_status::GENESIS_OWNER_STATUS_FEATURE,
+            managed_status::MANAGED_OWNER_STATUS_FEATURE,
+        };
 
-        let managed_status = self
+        let signed_lane = self
             .direct_owner_status
             .as_ref()
-            .is_some_and(|binding| binding.managed_stamp().is_some());
-        let ceiling = if managed_status {
+            .and_then(owner_relay::DirectOwnerStatus::managed_stamp)
+            .map(owner_relay::SignedStatusStamp::feature);
+        let ceiling = if signed_lane.is_some() {
             self.identity.caps.intersect(ClientCaps::OBSERVE)
         } else {
             self.identity.caps
@@ -3094,7 +3416,7 @@ impl HostConnection {
             .features
             .iter()
             .filter(|feature| HOST_FEATURES.contains(&feature.as_str()))
-            .filter(|feature| !managed_status || feature.as_str() == MANAGED_OWNER_STATUS_FEATURE)
+            .filter(|feature| signed_lane.is_none_or(|lane| feature.as_str() == lane))
             .filter(|feature| match feature.as_str() {
                 features::PLAN_STATUS_V1 => {
                     caps.observe
@@ -3168,7 +3490,7 @@ impl HostConnection {
                         && self.host.cloud_assistant.get().is_some()
                         && crate::cloud_assistant::CloudAssistant::admits(&self.identity, caps)
                 }
-                features::CLOUD_ASSISTANT_RECALL_V1 => {
+                features::CLOUD_ASSISTANT_RECALL_V1 | features::CLOUD_ASSISTANT_CANCEL_V1 => {
                     wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
                         && self.host.cloud_assistant.get().is_some()
                         && crate::cloud_assistant::CloudAssistant::admits(&self.identity, caps)
@@ -3202,6 +3524,14 @@ impl HostConnection {
                 }
                 features::BACKGROUND_RESULTS_V1 => caps.observe,
                 features::SESSION_FILES_V1 => caps.observe && self.identity.agent.is_none(),
+                features::STAGED_IMAGES_V1 => {
+                    caps.observe
+                        && self.identity.agent.is_none()
+                        && self.host.driver.archive_media_store().is_some()
+                        && [features::SESSION_FILES_V1, features::IMAGES]
+                            .iter()
+                            .all(|needed| params.features.iter().any(|name| name == needed))
+                }
                 features::SESSION_MEDIA_PREVIEW_V1 => {
                     wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
                         && caps.observe
@@ -3239,8 +3569,23 @@ impl HostConnection {
                             .share_for(self.identity.tenant.as_ref())
                             .is_some_and(|share| share.settings.mode == ShareMode::Continue)
                 }
+                GENESIS_OWNER_STATUS_FEATURE => {
+                    signed_lane == Some(GENESIS_OWNER_STATUS_FEATURE)
+                        && wire_minor >= harw_protocol::session_wire::DIRECT_OWNER_STATUS_WIRE_MINOR
+                        && caps.observe
+                        && self
+                            .host
+                            .direct_owner_placement
+                            .get()
+                            .is_some_and(|authority| authority.supports_genesis_status())
+                        && self
+                            .direct_owner_status
+                            .as_ref()
+                            .is_some_and(owner_relay::DirectOwnerStatus::reservable)
+                        && self.host.user_memberships.get().is_some()
+                }
                 MANAGED_OWNER_STATUS_FEATURE => {
-                    managed_status
+                    signed_lane == Some(MANAGED_OWNER_STATUS_FEATURE)
                         && wire_minor >= harw_protocol::session_wire::DIRECT_OWNER_STATUS_WIRE_MINOR
                         && caps.observe
                         && self
@@ -3310,6 +3655,7 @@ impl HostConnection {
                         && cloud_library::authorised(&self.identity)
                         && self.host.cloud_library.get().is_some()
                 }
+                harw_protocol::device_access::FEATURE => self.device_access_available(caps),
                 _ => true,
             })
             .filter(|feature| {
@@ -3370,6 +3716,12 @@ impl HostConnection {
                 .any(|name| name == features::PLAN_STATUS_V1),
             Ordering::Release,
         );
+        self.device_access.store(
+            granted_features
+                .iter()
+                .any(|name| name == harw_protocol::device_access::FEATURE),
+            Ordering::Release,
+        );
         self.existing_project_assignment.store(
             granted_features
                 .iter()
@@ -3424,10 +3776,22 @@ impl HostConnection {
                 .any(|feature| feature == features::CLOUD_ASSISTANT_SHARED_V1),
             Ordering::SeqCst,
         );
+        self.cloud_assistant_cancel.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::CLOUD_ASSISTANT_CANCEL_V1),
+            Ordering::SeqCst,
+        );
         self.session_files.store(
             granted_features
                 .iter()
                 .any(|f| f == features::SESSION_FILES_V1),
+            Ordering::Release,
+        );
+        self.staged_images.store(
+            granted_features
+                .iter()
+                .any(|f| f == features::STAGED_IMAGES_V1),
             Ordering::Release,
         );
         self.media_preview.set_negotiated(
@@ -3535,6 +3899,7 @@ impl HostConnection {
             granted_features.iter().any(|feature| {
                 feature == features::DIRECT_OWNER_STATUS_FENCED_V1
                     || feature == MANAGED_OWNER_STATUS_FEATURE
+                    || feature == GENESIS_OWNER_STATUS_FEATURE
             }),
             Ordering::Release,
         );
@@ -3560,6 +3925,11 @@ impl HostConnection {
                 .any(|feature| feature.as_str() == features::PROJECTS),
             Ordering::SeqCst,
         );
+        // The observer is foreign code and never runs under this lock.
+        drop(granted);
+        if let Some(observer) = &self.hello_observer {
+            observer(&params.features);
+        }
         Ok(HelloAck {
             wire_minor,
             features: granted_features,
@@ -3828,6 +4198,20 @@ impl HostConnection {
                 .from
                 .filter(|c| c.generation == generation)
                 .map(|c| c.live);
+            // A settled turn left the ring, so its end is replayed from the
+            // slot, before the frames of a turn that runs by now. An end still
+            // in the ring is replayed below, except for a closed session.
+            if (!state.ring.is_finished() || state.record.state.is_terminal())
+                && let Some(terminal) = params.from.and_then(|from| state.missed_terminal(from))
+            {
+                let _ = queue.try_attach([FrameEnvelope {
+                    cursor: Cursor {
+                        durable: head,
+                        ..terminal.cursor
+                    },
+                    ..terminal.clone()
+                }]);
+            }
             if !state.record.state.is_terminal() && state.ring.active_turn().is_some() {
                 let resumed = live_from
                     .and_then(|live| state.ring.since(live))
@@ -3886,11 +4270,13 @@ impl HostConnection {
             }
             if projects && let Some(share) = self.host.share() {
                 match peek_holder(share.index.sessions_root(), &slot.id) {
-                    Ok(Some(holder)) => trailing.push(control(SessionFrame::Holder {
+                    // Also when free: a release announced while the client was
+                    // detached is repaired here.
+                    Ok(holder) => trailing.push(control(SessionFrame::Holder {
                         session_id: slot.id.clone(),
-                        holder: Some(wire_holder(&holder)),
+                        holder: holder.as_ref().map(wire_holder),
                     })),
-                    Ok(None) => {}
+                    // An unreadable lease is not reported as free.
                     Err(error) => {
                         tracing::debug!(%error, session = %slot.id.as_str(), "session host: lease peek failed");
                     }
@@ -3947,12 +4333,7 @@ impl HostConnection {
         } else {
             state.broadcast_presence(&slot.id);
         }
-        let mut session = self.host.summary(&state);
-        if session.state == HostedState::Running && state.ring.is_finished() {
-            // The turn is already finished on the wire. Settlement still owns
-            // the actual session state, queue and lease until the driver returns.
-            session.state = HostedState::Idle;
-        }
+        let session = self.host.summary(&state);
         let ack = AttachAck {
             session,
             granted,
@@ -4084,6 +4465,16 @@ impl HostConnection {
         &self,
         params: SubmitParams,
     ) -> Result<(SubmitResult, Option<Arc<Slot>>), HostError> {
+        self.submit_resolved(params, Vec::new())
+    }
+
+    /// Admit and queue one submission. `images` are the stored references
+    /// that `resolve_prompt_images` took out of `params`.
+    fn submit_resolved(
+        &self,
+        params: SubmitParams,
+        images: Vec<harw_protocol::MediaRef>,
+    ) -> Result<(SubmitResult, Option<Arc<Slot>>), HostError> {
         let slot = self.admitted_slot(&params.session_id, Need::Steer)?;
         if self.host.is_draining() {
             return Ok((
@@ -4101,8 +4492,14 @@ impl HostConnection {
                 None,
             ));
         }
-        if let Some(reason) = refuse_images(&params.images) {
-            return Ok((SubmitResult::Denied { reason }, None));
+        if !params.images.is_empty() {
+            // Never drop an image silently.
+            return Ok((
+                SubmitResult::Denied {
+                    reason: "images were not resolved".into(),
+                },
+                None,
+            ));
         }
         let (files, file_context) = self.submitted_files(&params)?;
         let mut state = slot.lock()?;
@@ -4110,7 +4507,7 @@ impl HostConnection {
         let input = TurnInput {
             session_id: params.session_id.clone(),
             text: params.text,
-            images: params.images,
+            images,
             files,
             file_context,
             client_msg_id: client_msg_id.clone(),
@@ -4316,17 +4713,24 @@ impl HostConnection {
         if let Some(expected) = params.turn_id.as_ref() {
             // Do not let a delayed mobile Stop hit a different turn in
             // the same session. Hold the same slot lock as TurnStarted.
-            if state.ring.active_turn() != Some(expected) {
-                return Err(HostError::Denied(
-                    "The displayed turn is no longer active".into(),
-                ));
+            let active = state.ring.active_turn() == Some(expected);
+            let finished = if active {
+                state.ring.is_finished()
+            } else {
+                state.ended_turn.as_ref() == Some(expected)
+            };
+            if finished {
+                return Err(HostError::Denied(TURN_FINISHED_DENIED.into()));
+            }
+            if !active {
+                return Err(HostError::Denied(TURN_NOT_ACTIVE_DENIED.into()));
             }
             let cancel = state.cancel.as_ref().ok_or_else(|| {
                 HostError::Denied("The displayed turn cannot currently be interrupted".into())
             })?;
             return cancel
                 .send(true)
-                .map_err(|_| HostError::Denied("The displayed turn has already finished".into()));
+                .map_err(|_| HostError::Denied(TURN_FINISHED_DENIED.into()));
         }
         // Older session-wide callers retain the legacy semantics.
         if let Some(cancel) = &state.cancel {
@@ -4367,6 +4771,11 @@ impl HostConnection {
         }
         state.set_state(HostedState::Closed);
         self.host.save(&mut state);
+        // A running leg gives the lease back when it settles. Without one
+        // (parked, or an input the pump has not taken) nothing else would.
+        if state.cancel.is_none() {
+            self.host.release_lease(id, &mut state, false);
+        }
         let cursor = state.head_cursor();
         for entry in state.attachments.drain(..) {
             entry.queue.close(Some(FrameEnvelope {
@@ -4533,6 +4942,17 @@ fn page_limit(limit: Option<u32>) -> usize {
         .unwrap_or(DEFAULT_PAGE_LIMIT)
         .min(MAX_PAGE_LIMIT);
     usize::try_from(limit).unwrap_or(usize::MAX)
+}
+
+/// Whether every turn of a hosted session would be refused because the folder
+/// it names is gone or its metadata is unreadable. A session that never named
+/// a folder runs in the default workspace and is fine.
+fn folder_lost(share: &ProfileShare, id: &SessionId) -> bool {
+    match meta::assigned_folder(share.index.sessions_root(), id) {
+        Err(_) => true,
+        Ok(Some(folder)) => !folder.is_dir(),
+        Ok(None) => false,
+    }
 }
 
 /// Why a hosted row cannot be continued (`None`: it can).
@@ -4748,6 +5168,7 @@ impl HostConnection {
                 holder: None,
                 last_origin: None,
                 first_message: None,
+                memory: None,
             });
         }
         let id = row.session_id.clone();
@@ -4761,7 +5182,7 @@ impl HostConnection {
                     .count();
                 let hosted = !slot_state.ephemeral;
                 (
-                    slot_state.record.state.clone(),
+                    slot_state.displayed_state(),
                     count(attached),
                     hosted.then(|| self.host.driver.model_name(&id)).flatten(),
                     hosted,
@@ -4774,6 +5195,7 @@ impl HostConnection {
         };
         let reason = if hosted {
             hosted_reason(granted, &state)
+                .or_else(|| folder_lost(share, &id).then_some(ReadOnlyReason::NoWorkdir))
         } else if share.settings.mode != ShareMode::Continue {
             Some(ReadOnlyReason::ShareReadOnly)
         } else if !granted.steer {
@@ -4814,6 +5236,7 @@ impl HostConnection {
             holder,
             last_origin: row.last_origin.map(wire_last_origin),
             first_message: row.first_message,
+            memory: None,
         })
     }
 
@@ -4836,6 +5259,7 @@ impl HostConnection {
             holder: None,
             last_origin: None,
             first_message: None,
+            memory: None,
         }
     }
 
@@ -4961,6 +5385,8 @@ impl HostConnection {
                 state.record.state,
                 HostedState::Idle | HostedState::Interrupted
             )
+            // A compaction replaces the history under an idle state.
+            || state.arbiter.is_running()
         {
             return Err(HostError::Busy(
                 "Displayed chat changed or is still running; refresh it and try Fork again".into(),
@@ -4969,13 +5395,63 @@ impl HostConnection {
         Ok(())
     }
 
+    /// The folder a fork of `source` must run in, `None` when the source
+    /// never named one. The caller was already admitted to `source`.
+    ///
+    /// # Errors
+    /// [`HostError::Denied`] when the folder is unknown, missing or not
+    /// admitted here: the fork must not run elsewhere unnoticed.
+    fn fork_folder(
+        &self,
+        share: &ProfileShare,
+        root: &Path,
+        source: &SessionId,
+    ) -> Result<Option<ForkFolder>, HostError> {
+        let unreadable = |error: SessionStoreError| {
+            tracing::warn!(
+                %error,
+                session = %source.as_str(),
+                "session host: fork source metadata unreadable"
+            );
+            HostError::Denied(DENIED_FORK_PROJECT_UNKNOWN.into())
+        };
+        if meta::assigned_folder(root, source)
+            .map_err(unreadable)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let workdir = share
+            .index
+            .workdir(source)?
+            .ok_or_else(|| HostError::Denied(DENIED_FORK_FOLDER_MISSING.into()))?;
+        let stored = meta::load(root, source)
+            .map_err(unreadable)?
+            .ok_or_else(|| HostError::Denied(DENIED_FORK_PROJECT_UNKNOWN.into()))?;
+        if stored
+            .project_root
+            .as_ref()
+            .is_some_and(|project_root| *project_root != workdir)
+        {
+            return Err(HostError::Denied(DENIED_FORK_PROJECT_UNVERIFIED.into()));
+        }
+        Ok(Some(ForkFolder {
+            cwd: stored
+                .cwd
+                .filter(|cwd| cwd.starts_with(&workdir))
+                .unwrap_or(workdir),
+            project_root: stored.project_root,
+            project_key: stored.project_key.filter(|key| !key.is_empty()),
+        }))
+    }
+
     async fn prepare_displayed_fork(
         &self,
         fork: &harw_protocol::session_wire::ForkFrom,
     ) -> Result<
         (
             Vec<harw_protocol::items::TurnItem>,
-            Option<ResolvedProject>,
+            Option<ForkFolder>,
             std::path::PathBuf,
         ),
         HostError,
@@ -5012,29 +5488,7 @@ impl HostConnection {
                 "The displayed chat belongs to a different profile".into(),
             ));
         }
-        let project = match meta::load(&root, &fork.session_id)? {
-            Some(source) if source.project_key.is_some() => {
-                let key = source
-                    .project_key
-                    .filter(|key| !key.is_empty())
-                    .ok_or(HostError::NotFound)?;
-                let workdir = share
-                    .index
-                    .workdir(&fork.session_id)?
-                    .ok_or(HostError::NotFound)?;
-                if source.project_root.as_deref() != Some(workdir.as_path()) {
-                    return Err(HostError::Denied(
-                        "The displayed chat project could not be verified".into(),
-                    ));
-                }
-                Some(ResolvedProject {
-                    project_key: key.clone(),
-                    project_root: workdir,
-                    label: key,
-                })
-            }
-            _ => None,
-        };
+        let folder = self.fork_folder(share, &root, &fork.session_id)?;
         let source = fork.session_id.clone();
         let selection = picked.clone();
         let source_root = root.clone();
@@ -5072,7 +5526,7 @@ impl HostConnection {
         }).await.map_err(|_| HostError::Storage("Displayed fork source reader stopped".into()))??;
         self.profile_target(&fork.session_id)?;
         self.check_displayed_fork_source(&slot, picked.head)?;
-        Ok((items, project, root))
+        Ok((items, folder, root))
     }
 
     /// Publish only the supplied fresh destination. Displayed callers reserve
@@ -5083,7 +5537,7 @@ impl HostConnection {
         destination: SessionId,
         displayed: Option<(
             Vec<harw_protocol::items::TurnItem>,
-            Option<ResolvedProject>,
+            Option<ForkFolder>,
             std::path::PathBuf,
         )>,
     ) -> Result<SessionSummary, HostError> {
@@ -5138,24 +5592,46 @@ impl HostConnection {
                 .await?;
         }
         self.granted()?;
-        if let Some((_, project, root)) = &displayed {
-            let target = self
-                .host
-                .driver
-                .archive_journal_binding(&record.session_id)?;
-            if std::fs::canonicalize(&target.root)? != *root {
-                return Err(HostError::Denied(
-                    "Fork destination is outside the source profile".into(),
-                ));
+        // The core is built in its folder by `create_session` below, so a fork
+        // gets the folder of its source before that.
+        let journal_root = |id: &SessionId| -> Result<PathBuf, HostError> {
+            let binding = self.host.driver.archive_journal_binding(id)?;
+            Ok(std::fs::canonicalize(binding.root)?)
+        };
+        let folder = match (&displayed, &params.fork_from) {
+            (Some((_, folder, root)), _) => {
+                if journal_root(&record.session_id)? != *root {
+                    return Err(HostError::Denied(DENIED_FORK_FOREIGN_STORE.into()));
+                }
+                folder.clone().map(|folder| (folder, root.clone()))
             }
-            if let Some(project) = project {
-                meta::update(root, &record.session_id, |meta| {
-                    meta.cwd = Some(project.project_root.clone());
-                    meta.project_root = Some(project.project_root.clone());
-                    meta.project_key = Some(project.project_key.clone());
-                    meta.last_origin = Some(LastOrigin::Gateway);
-                })?;
+            (None, Some(fork)) => {
+                let share = self.profile_target(&fork.session_id)?;
+                let sessions_root = share.index.sessions_root();
+                match self.fork_folder(share, sessions_root, &fork.session_id)? {
+                    Some(folder) => {
+                        // Asked for only here: a driver without a binding still
+                        // forks chats that never named a folder.
+                        let root = std::fs::canonicalize(sessions_root)?;
+                        if journal_root(&record.session_id)? != root
+                            || journal_root(&fork.session_id)? != root
+                        {
+                            return Err(HostError::Denied(DENIED_FORK_FOREIGN_STORE.into()));
+                        }
+                        Some((folder, root))
+                    }
+                    None => None,
+                }
             }
+            (None, None) => None,
+        };
+        if let Some((folder, root)) = folder {
+            meta::update(&root, &record.session_id, |meta| {
+                meta.cwd = Some(folder.cwd);
+                meta.project_root = folder.project_root;
+                meta.project_key = folder.project_key;
+                meta.last_origin = Some(LastOrigin::Gateway);
+            })?;
         }
         self.granted()?;
         // The embedded phone host already has everything needed to publish an
@@ -5332,29 +5808,94 @@ impl HostConnection {
         Ok(summary)
     }
 
+    /// Write a project change and drop the loaded core, so the next turn runs
+    /// in the new folder. `write` gets the sessions root and whether the
+    /// session is hosted here. It runs under the slot lock and must not lock
+    /// a slot itself.
+    ///
+    /// # Errors
+    /// [`HostError::Busy`] while a turn runs, waits or is parked here, or
+    /// while another process holds the session; nothing is written then.
+    fn change_project(
+        &self,
+        share: &ProfileShare,
+        id: &SessionId,
+        write: impl FnOnce(&Path, bool) -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        let root = share.index.sessions_root();
+        let slot = match self.host.loaded_slot(id) {
+            Some(slot) => Some(slot),
+            None if self.host.records.load(id)?.is_some() => Some(self.host.slot(id)?),
+            None => None,
+        };
+        let Some(slot) = slot else {
+            return write(root, false);
+        };
+        let mut state = slot.lock()?;
+        if state.ephemeral {
+            return write(root, false);
+        }
+        if state.cancel.is_some()
+            || state.parked
+            || state.arbiter.is_running()
+            || state.arbiter.depth() > 0
+            || state.lease.is_some()
+            || matches!(
+                state.record.state,
+                HostedState::Running
+                    | HostedState::Queued { .. }
+                    | HostedState::WaitingForApproval
+                    | HostedState::WaitingForChild
+            )
+        {
+            return Err(HostError::Busy(BUSY_PROJECT_CHANGE.into()));
+        }
+        // Local, not the slot's turn lease: that one would announce a holder
+        // and skip records another writer appended.
+        let _lease = SessionLease::acquire(root, id, HolderKind::Gateway)?;
+        let written = write(root, true);
+        // After the write, so a core that loads right now cannot keep the old
+        // folder; also when it failed, because it may have reached the disk.
+        let forgotten = self.host.forget_driver_state(id);
+        state.driver_head = None;
+        written?;
+        forgotten
+    }
+
     fn set_project_sync(&self, params: &SetProjectParams) -> Result<SessionRow, HostError> {
         let id = &params.session_id;
         let share = self.profile_target(id)?;
-        let root = share.index.sessions_root();
         if params.project_key == NO_PROJECT_KEY {
-            // "Ohne Projekt": drop the assignment, keep the working directory.
-            meta::update(root, id, |meta| {
-                meta.project_root = None;
-                meta.project_key = None;
+            // "Ohne Projekt": drop the assignment, keep the working directory
+            // while this host still admits it. A hosted session that names any
+            // other folder could never run again.
+            self.change_project(share, id, |root, hosted| {
+                meta::update(root, id, |meta| {
+                    meta.project_root = None;
+                    meta.project_key = None;
+                })?;
+                if hosted && share.index.workdir(id)?.is_none() {
+                    meta::update(root, id, |meta| meta.cwd = None)?;
+                }
+                Ok(())
             })?;
         } else {
             let project = share
                 .index
                 .resolve_project(&params.project_key)?
                 .ok_or_else(|| HostError::Denied(DENIED_UNKNOWN_PROJECT.into()))?;
-            meta::set_project(
-                root,
-                id,
-                Some(project.project_root.as_path()),
-                Some(project.project_root.as_path()),
-                Some(project.project_key.as_str()),
-            )?;
+            self.change_project(share, id, |root, _| {
+                meta::set_project(
+                    root,
+                    id,
+                    Some(project.project_root.as_path()),
+                    Some(project.project_root.as_path()),
+                    Some(project.project_key.as_str()),
+                )?;
+                Ok(())
+            })?;
         }
+        // The slot is unlocked again; the row locks it once more.
         self.row_for(share, id)
     }
 
@@ -5372,20 +5913,22 @@ impl HostConnection {
             .index
             .resolve_existing_project(&params.project_key)?
             .ok_or_else(|| HostError::Denied(DENIED_UNKNOWN_PROJECT.into()))?;
-        self.granted()?;
-        if self.host.is_draining() {
-            return Err(HostError::Denied(
-                "Existing project assignment unavailable".into(),
-            ));
-        }
-        meta::set_project(
-            share.index.sessions_root(),
-            &params.session_id,
-            Some(project.project_root.as_path()),
-            Some(project.project_root.as_path()),
-            Some(project.project_key.as_str()),
-        )?;
-        Ok(())
+        self.change_project(share, &params.session_id, |root, _| {
+            self.granted()?;
+            if self.host.is_draining() {
+                return Err(HostError::Denied(
+                    "Existing project assignment unavailable".into(),
+                ));
+            }
+            meta::set_project(
+                root,
+                &params.session_id,
+                Some(project.project_root.as_path()),
+                Some(project.project_root.as_path()),
+                Some(project.project_key.as_str()),
+            )?;
+            Ok(())
+        })
     }
 
     fn rename_sync(&self, params: &RenameParams) -> Result<SessionRow, HostError> {
@@ -5844,31 +6387,6 @@ const NEED_OBSERVE: &[Need] = &[Need::Observe];
 /// Caps of the mutating `overview` methods.
 const NEED_STEER: &[Need] = &[Need::Steer];
 
-/// Why the attached images of a `turn.submit` are refused, `None` when fine.
-fn refuse_images(images: &[harw_protocol::session_wire::SubmitImage]) -> Option<String> {
-    use harw_protocol::session_wire::{MAX_SUBMIT_IMAGE_B64_BYTES, MAX_SUBMIT_IMAGES};
-    if images.is_empty() {
-        return None;
-    }
-    if images.len() > MAX_SUBMIT_IMAGES {
-        return Some(format!("at most {MAX_SUBMIT_IMAGES} images per message"));
-    }
-    let mut total = 0usize;
-    for image in images {
-        if !matches!(
-            image.mime.as_str(),
-            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-        ) {
-            return Some("unsupported image type".into());
-        }
-        if image.data_b64.is_empty() {
-            return Some("empty image".into());
-        }
-        total = total.saturating_add(image.data_b64.len());
-    }
-    (total > MAX_SUBMIT_IMAGE_B64_BYTES).then(|| "images too large".to_owned())
-}
-
 /// A refused `command.run` answer with a gateway refusal code.
 fn refused_run(code: &str, text: &str) -> CommandRunResult {
     CommandRunResult {
@@ -6015,12 +6533,15 @@ impl HostConnection {
     }
 
     /// Step 8: run the typed session way an `OpsRun::Session` asks for,
-    /// with the host's own admission (`steer` for interrupt, `control` for
-    /// settings). Success answers `result`; a host error is the answer.
+    /// with the host's own admission (`steer` for interrupt and compaction,
+    /// `control` for settings and limits, `observe` for showing limits).
+    /// Success answers `result`, or the action's own answer for compaction
+    /// and limits; a host error is the answer.
     async fn run_session_action(
         &self,
         session: Option<OpsSession>,
         action: SessionAction,
+        client_msg_id: &str,
         result: CommandRunResult,
     ) -> Result<CommandRunResult, HostError> {
         let Some(session) = session else {
@@ -6044,6 +6565,10 @@ impl HostConnection {
             SessionAction::SetModel(model) => self.set(id, Setting::Model(model)).await?,
             SessionAction::SetMode(mode) => self.set(id, Setting::Mode(mode)).await?,
             SessionAction::SetEffort(effort) => self.set(id, Setting::Effort(effort)).await?,
+            SessionAction::Compact => return self.compact_action(&id, client_msg_id),
+            SessionAction::ShowBudget => return self.budget_show(&id),
+            SessionAction::SetBudget(patch) => return self.budget_set(&id, &patch).await,
+            SessionAction::ResetBudget => return self.budget_reset(&id).await,
         }
         Ok(result)
     }
@@ -6199,10 +6724,12 @@ impl HostConnection {
         let (ops, caller) =
             self.manage_admit(METHOD_COMMAND_RUN, ManageFeature::Manage, NEED_OBSERVE)?;
         let session = self.ops_session(params.session_id.clone())?;
+        let client_msg_id = params.client_msg_id.clone();
         match ops.command_run(caller, session.clone(), params).await? {
             OpsRun::Done(result) => Ok(result),
             OpsRun::Session { action, result } => {
-                self.run_session_action(session, action, result).await
+                self.run_session_action(session, action, &client_msg_id, result)
+                    .await
             }
         }
     }
@@ -6723,34 +7250,31 @@ impl SessionPort for HostConnection {
         input: harw_protocol::session_wire::CloudAssistantSharedCommandV1,
     ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSharedSnapshotV1> {
         Box::pin(async move {
-            let (store, device_grant) = self.cloud_assistant_owner()?;
-            if !self.cloud_assistant_shared.load(Ordering::SeqCst) {
-                return Err(
-                    HostError::Denied("Shared Cloud Assistant not negotiated".into()).into(),
-                );
-            }
-            let member = self.authenticated_membership().await?.ok_or_else(|| {
-                HostError::Denied("Shared Cloud Assistant requires current user membership".into())
-            })?;
-            let resolver =
-                self.host.user_memberships.get().cloned().ok_or_else(|| {
-                    HostError::Denied("Current user membership unavailable".into())
-                })?;
-            let identity = self.identity.clone();
-            let expected = member.clone();
-            let pending_resolver = resolver.clone();
-            let grant = store.shared_grant(
-                device_grant,
-                &member,
-                move || match resolver.resolve_current(&identity)? {
-                    Some(current) if current == expected => Ok(()),
-                    _ => Err(HostError::Revoked),
-                },
-                move |pending| pending_resolver.binding_is_current(pending),
-            )?;
+            let (store, grant) = self.cloud_assistant_shared_owner().await?;
             store
                 .shared_command(grant, input)
                 .await
+                .map_err(PortError::from)
+        })
+    }
+
+    fn cloud_assistant_cancel(
+        &self,
+        params: harw_protocol::session_wire::CloudAssistantCancelV1,
+    ) -> PortFuture<'_, bool> {
+        Box::pin(async move {
+            if !self.cloud_assistant_cancel.load(Ordering::SeqCst) {
+                return Err(
+                    HostError::Denied("Cloud Assistant cancel not negotiated".into()).into(),
+                );
+            }
+            let (store, grant) = if params.shared {
+                self.cloud_assistant_shared_owner().await?
+            } else {
+                self.cloud_assistant_owner()?
+            };
+            store
+                .cancel_turn(&grant, &params.client_message_id)
                 .map_err(PortError::from)
         })
     }
@@ -6906,7 +7430,7 @@ impl SessionPort for HostConnection {
         port(result)
     }
 
-    fn submit(&self, params: SubmitParams) -> PortFuture<'_, SubmitResult> {
+    fn submit(&self, mut params: SubmitParams) -> PortFuture<'_, SubmitResult> {
         Box::pin(
             async move {
                 // A denied edit must not adopt or otherwise mutate a source.
@@ -6921,9 +7445,20 @@ impl SessionPort for HostConnection {
                 if self.needs_adoption(&params.session_id)? {
                     self.adopt_inner(&params.session_id).await?;
                 }
-                let (result, run) = self.submit_sync(params)?;
+                // Images are checked and stored before anything is queued.
+                let resolved = match self.resolve_prompt_images(&mut params).await? {
+                    Ok(resolved) => resolved,
+                    Err(reason) => return Ok(SubmitResult::Denied { reason }),
+                };
+                let (result, run) = self.submit_resolved(params, resolved.media)?;
                 if let Some(slot) = run {
                     pump(Arc::clone(&self.host), slot);
+                }
+                // After any other answer the next send needs the uploads again.
+                if matches!(result, SubmitResult::Accepted { .. })
+                    && let Some(used) = resolved.used
+                {
+                    used.expire_soon();
                 }
                 Ok(result)
             }
@@ -7171,6 +7706,13 @@ impl SessionPort for HostConnection {
         self.publish_plan_status(request, reply, transmit)
     }
 
+    fn device_access(
+        &self,
+        command: harw_protocol::device_access::Command,
+    ) -> PortFuture<'_, harw_protocol::device_access::Reply> {
+        Box::pin(self.run_device_access(command))
+    }
+
     fn jobs_list(&self, params: JobsListParams) -> PortFuture<'_, JobsListResult> {
         Box::pin(self.jobs_list_inner(params).map_err_port())
     }
@@ -7301,11 +7843,13 @@ where
 }
 
 mod client_domains;
+pub mod device_access;
 mod dod_overview;
 mod dod_wake;
 mod endpoint_diagnostics;
 mod endpoint_sample;
 mod fleet_turn;
+mod limits;
 #[allow(
     dead_code,
     reason = "archived fork is an internal host capability, not negotiated by wire"
@@ -7329,6 +7873,19 @@ pub use fleet_turn::{
 pub use owner_relay::{
     ClaimedOwnerObservation, CurrentOwnerPlacement, DirectOwnerPlacementAuthority,
     ManagedOwnerStatusPublication, OwnerObservationScope, OwnerObservationStatus, OwnerProcessPin,
+};
+pub use persistent_uia::{
+    AssistantApprovalsProvider, AssistantAttachmentCapabilityProvider,
+    AssistantAttachmentPutProvider, AssistantAttachmentReadProvider, AssistantAutomationProvider,
+    AssistantCapabilitiesProvider, AssistantChatSettingsProvider, AssistantContactProvider,
+    AssistantConversationVisit, AssistantCooperationProvider, AssistantDefenseProvider,
+    AssistantDevicesProvider, AssistantHistoryV2Details, AssistantHistoryV2Provider,
+    AssistantHistoryV2Query, AssistantHistoryV2Read, AssistantIntentsProvider,
+    AssistantLearningControlProvider, AssistantNotebook2Provider, AssistantNoticesProvider,
+    AssistantPersonaEditorProvider, AssistantPolicyProvider, AssistantProvisioningProvider,
+    AssistantResultDecisionProvider, AssistantSessionControlProvider, AssistantSubmitV2Provider,
+    AssistantThreadsProvider, AssistantTopicsProvider, AssistantTurnLiveProvider,
+    AssistantWatchesProvider, AssistantWorkControlProvider, AssistantWorkListProvider,
 };
 pub use persistent_uia::{
     AssistantAdmission, AssistantDeliveryGuard, AssistantDeliveryScope, AssistantDeviceGrant,
@@ -7430,21 +7987,33 @@ mod share_tests {
     use std::collections::HashMap;
     use std::io::Write as _;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
 
+    use harw_protocol::approvals::ApprovalKind;
     use harw_protocol::session_wire::{
-        AttachParams, CreateInParams, HelloParams, HistoryParams, HolderKind as WireHolderKind,
-        PageParams, ProjectsParams, ReadOnlyReason, SubmitParams, SubmitResult, features,
+        ApprovalRespondParams, AttachParams, CreateInParams, CreateParams, ForkFrom, HelloParams,
+        HistoryParams, HolderKind as WireHolderKind, NO_PROJECT_KEY, PageParams, ProjectsParams,
+        ReadOnlyReason, RespondResult, SessionRow, SetProjectParams, SubmitParams, SubmitResult,
+        features,
     };
-    use harw_protocol::{Cursor, FrameSource, PortError, SessionFrame, SessionPort, StreamProfile};
-    use harw_types::{PermissionTier, SessionId, TenantId};
+    use harw_protocol::{
+        ApprovalRequest, Cursor, FrameSource, HostedState, PortError, SessionEvent, SessionFrame,
+        SessionPort, StreamProfile, TurnEvent,
+    };
+    use harw_session_store::meta::{self, SessionMeta};
+    use harw_session_store::{RecordKind, TranscriptRecord};
+    use harw_types::{
+        ApprovalId, PermissionTier, ReviewDecision, RiskLevel, SessionId, TenantId, ThreadRef,
+        TurnId, WorkId,
+    };
 
-    use super::{HostConfig, HostConnection, SessionHost};
+    use super::{HostConfig, HostConnection, SessionHost, Slot, SlotState};
     use crate::approvals::MemoryApprovals;
     use crate::driver::{
-        CancelSignal, DriverFuture, EventSink, ExecutionAdmission, Setting, TurnDriver, TurnInput,
-        TurnOutcome,
+        ArchiveJournalBinding, CancelSignal, DriverEvent, DriverFuture, EventSink,
+        ExecutionAdmission, Setting, TurnDriver, TurnInput, TurnOutcome,
     };
     use crate::error::HostError;
     use crate::identity::ClientIdentity;
@@ -7454,7 +8023,7 @@ mod share_tests {
         ResolvedProject, ShareMode, ShareSettings, SystemSessionCategory, ThreadOrigin,
     };
     use crate::record::CreateOutcome;
-    use crate::replay::MemoryTranscripts;
+    use crate::replay::{MemoryTranscripts, TranscriptSource as _};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -7497,12 +8066,81 @@ mod share_tests {
         }
     }
 
+    /// Append one hidden durable record at the current head.
+    fn append_record(transcripts: &MemoryTranscripts, id: &SessionId) -> Result<(), HostError> {
+        let head = transcripts.head(id)?;
+        transcripts.append(TranscriptRecord::new(
+            id.clone(),
+            ThreadRef::from_str("root"),
+            head,
+            jiff::Timestamp::now(),
+            RecordKind::Turn,
+            serde_json::Value::Null,
+        ));
+        Ok(())
+    }
+
+    /// Like the runtime bridge: the terminal frame is sent first, the head
+    /// moves afterwards.
+    struct WritingDriver {
+        transcripts: Arc<MemoryTranscripts>,
+    }
+
+    impl TurnDriver for WritingDriver {
+        fn prepare_execution(&self, _: &SessionId, _: ExecutionAdmission) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn create_session(&self, _: &SessionId, _: Option<&str>) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn run_turn(
+            &self,
+            input: TurnInput,
+            _: CancelSignal,
+            sink: Arc<dyn EventSink>,
+        ) -> DriverFuture<'_, TurnOutcome> {
+            Box::pin(async move {
+                let turn_id = TurnId::new();
+                sink.emit(DriverEvent::Session(SessionEvent::TurnStarted {
+                    session_id: input.session_id.clone(),
+                    turn_id: turn_id.clone(),
+                }));
+                append_record(&self.transcripts, &input.session_id)?;
+                sink.emit(DriverEvent::Turn(TurnEvent::TurnCompleted {
+                    turn_id,
+                    usage: None,
+                }));
+                sink.emit(DriverEvent::DurableAdvanced);
+                Ok(TurnOutcome::Completed)
+            })
+        }
+
+        fn resume_after_approval(
+            &self,
+            _: &SessionId,
+            _: CancelSignal,
+            _: Arc<dyn EventSink>,
+        ) -> DriverFuture<'_, TurnOutcome> {
+            Box::pin(async { Ok(TurnOutcome::Completed) })
+        }
+
+        fn apply_setting(&self, _: &SessionId, _: Setting) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn model_name(&self, _: &SessionId) -> Option<String> {
+            None
+        }
+    }
+
     /// Scripted profile index over a temp profile store.
     struct FakeIndex {
         root: PathBuf,
         rows: Mutex<Vec<ProfileRow>>,
         workdirs: Mutex<HashMap<SessionId, PathBuf>>,
-        projects: HashMap<String, ResolvedProject>,
+        projects: Mutex<HashMap<String, ResolvedProject>>,
     }
 
     impl ProfileIndex for FakeIndex {
@@ -7557,7 +8195,19 @@ mod share_tests {
         }
 
         fn resolve_project(&self, key: &str) -> Result<Option<ResolvedProject>, HostError> {
-            Ok(self.projects.get(key).cloned())
+            Ok(self
+                .projects
+                .lock()
+                .map_err(|_| HostError::Storage("projects poisoned".into()))?
+                .get(key)
+                .cloned())
+        }
+
+        fn resolve_existing_project(
+            &self,
+            key: &str,
+        ) -> Result<Option<ResolvedProject>, HostError> {
+            self.resolve_project(key)
         }
 
         fn workdir(&self, id: &SessionId) -> Result<Option<PathBuf>, HostError> {
@@ -7583,6 +8233,31 @@ mod share_tests {
     }
 
     fn share_fixture(mode: ShareMode, legacy_rows: usize) -> TestResult<Share> {
+        share_fixture_with(
+            mode,
+            legacy_rows,
+            Arc::new(QuietDriver),
+            Arc::new(MemoryTranscripts::new()),
+        )
+    }
+
+    fn share_fixture_with(
+        mode: ShareMode,
+        legacy_rows: usize,
+        driver: Arc<dyn TurnDriver>,
+        transcripts: Arc<MemoryTranscripts>,
+    ) -> TestResult<Share> {
+        let approvals = Arc::new(MemoryApprovals::new());
+        share_fixture_over(mode, legacy_rows, driver, transcripts, approvals)
+    }
+
+    fn share_fixture_over(
+        mode: ShareMode,
+        legacy_rows: usize,
+        driver: Arc<dyn TurnDriver>,
+        transcripts: Arc<MemoryTranscripts>,
+        approvals: Arc<MemoryApprovals>,
+    ) -> TestResult<Share> {
         let state = tempfile::tempdir()?;
         let profile = tempfile::tempdir()?;
         let tenant = tenant()?;
@@ -7590,13 +8265,13 @@ mod share_tests {
             root: profile.path().to_path_buf(),
             rows: Mutex::new(Vec::new()),
             workdirs: Mutex::new(HashMap::new()),
-            projects: HashMap::new(),
+            projects: Mutex::new(HashMap::new()),
         });
         let host = SessionHost::open_with_profile(
             HostConfig::new(state.path().to_path_buf()),
-            Arc::new(QuietDriver) as Arc<dyn TurnDriver>,
-            Arc::new(MemoryTranscripts::new()),
-            Arc::new(MemoryApprovals::new()),
+            driver,
+            transcripts,
+            approvals,
             crate::tool_host::ToolHost::disabled(),
             ProfileShare {
                 settings: ShareSettings {
@@ -7693,7 +8368,6 @@ mod share_tests {
         use harw_session_store::JobStore;
         use harw_types::ContentDigest;
 
-        use crate::driver::DriverEvent;
         use crate::overview::{Overview, tests::fixture_job};
 
         for mode in [ShareMode::Read, ShareMode::Continue] {
@@ -8408,6 +9082,253 @@ mod share_tests {
         Ok(())
     }
 
+    /// The `holder` frames a fresh attachment gets.
+    async fn attached_holders(
+        connection: &HostConnection,
+        id: &SessionId,
+    ) -> TestResult<Vec<Option<WireHolderKind>>> {
+        let (_, mut stream) = connection.attach(attach(id)).await?;
+        Ok(drain(&mut stream)
+            .await?
+            .into_iter()
+            .filter_map(|frame| match frame {
+                SessionFrame::Holder { holder, .. } => Some(holder.map(|info| info.kind)),
+                _ => None,
+            })
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn attach_reports_a_free_session_only_to_projects_connections() -> TestResult {
+        let fx = share_fixture(ShareMode::Continue, 100)?;
+        let id = fx.add_row(ThreadOrigin::Cli, Some("proj"), "titel")?;
+        let modern = connect(
+            &fx.host,
+            scoped(1, PermissionTier::Operator, &fx.tenant),
+            3,
+            true,
+        )
+        .await?;
+        let legacy = connect(
+            &fx.host,
+            scoped(2, PermissionTier::Operator, &fx.tenant),
+            2,
+            false,
+        )
+        .await?;
+        assert_eq!(attached_holders(&modern, &id).await?, vec![None]);
+        assert!(attached_holders(&legacy, &id).await?.is_empty());
+
+        let tui = hold_lease_as_tui(fx.profile.path(), &id)?;
+        assert_eq!(
+            attached_holders(&modern, &id).await?,
+            vec![Some(WireHolderKind::Tui)]
+        );
+        drop(tui);
+        assert_eq!(attached_holders(&modern, &id).await?, vec![None]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attach_never_reports_an_unreadable_lease_as_free() -> TestResult {
+        let fx = share_fixture(ShareMode::Continue, 100)?;
+        let id = fx.add_row(ThreadOrigin::Cli, Some("proj"), "titel")?;
+        // The lease is opened without following links, so the lookup fails.
+        std::os::unix::fs::symlink(
+            fx.profile.path().join("elsewhere"),
+            harw_session_store::lease_path(fx.profile.path(), &id)?,
+        )?;
+        let modern = connect(
+            &fx.host,
+            scoped(1, PermissionTier::Operator, &fx.tenant),
+            3,
+            true,
+        )
+        .await?;
+        assert!(attached_holders(&modern, &id).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn page_shows_a_turn_finished_on_the_wire_as_idle() -> TestResult {
+        let fx = share_fixture(ShareMode::Continue, 100)?;
+        let id = fx.add_row(ThreadOrigin::Cli, Some("proj"), "titel")?;
+        let caller = connect(
+            &fx.host,
+            scoped(1, PermissionTier::Operator, &fx.tenant),
+            3,
+            true,
+        )
+        .await?;
+        let (_, _frames) = caller.attach(attach(&id)).await?;
+        let slot = fx.host.inner.loaded_slot(&id).ok_or("slot missing")?;
+        let turn_id = TurnId::new();
+        {
+            let mut state = slot.lock()?;
+            state.set_state(HostedState::Running);
+            state.open_turn(&id, &turn_id);
+        }
+        let page = caller.page(PageParams::default()).await?;
+        assert_eq!(page.sessions[0].state, HostedState::Running);
+
+        slot.lock()?.publish(
+            &id,
+            SessionFrame::Turn(TurnEvent::TurnCompleted {
+                turn_id,
+                usage: None,
+            }),
+        );
+        let page = caller.page(PageParams::default()).await?;
+        assert_eq!(page.sessions[0].state, HostedState::Idle);
+        assert_eq!(slot.lock()?.record.state, HostedState::Running);
+        Ok(())
+    }
+
+    fn submit_at(session: &SessionId, msg: &str, expect_head: Cursor) -> SubmitParams {
+        SubmitParams {
+            expect_head,
+            client_msg_id: msg.into(),
+            force: false,
+            ..submit(session)
+        }
+    }
+
+    /// Follow one turn to its settled head, as a client that knows neither
+    /// `holder` nor `projects` does. Also returns the terminal frame's cursor.
+    async fn settled_head(source: &mut Box<dyn FrameSource>) -> TestResult<(Cursor, Cursor)> {
+        let mut terminal = None;
+        for _ in 0..64 {
+            let envelope = tokio::time::timeout(Duration::from_secs(5), source.next())
+                .await??
+                .ok_or("stream ended")?;
+            match envelope.frame {
+                SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => {
+                    terminal = Some(envelope.cursor);
+                }
+                SessionFrame::Heartbeat => {
+                    let terminal = terminal.ok_or("settled head before the terminal frame")?;
+                    return Ok((terminal, envelope.cursor));
+                }
+                _ => {}
+            }
+        }
+        Err("no settled head".into())
+    }
+
+    #[tokio::test]
+    async fn legacy_client_learns_the_settled_head_and_real_changes_stay_stale() -> TestResult {
+        let transcripts = Arc::new(MemoryTranscripts::new());
+        let driver = Arc::new(WritingDriver {
+            transcripts: Arc::clone(&transcripts),
+        });
+        let fx = share_fixture_with(ShareMode::Continue, 100, driver, Arc::clone(&transcripts))?;
+        let id = fx.add_row(ThreadOrigin::Cli, Some("proj"), "titel")?;
+        let legacy = connect(
+            &fx.host,
+            scoped(1, PermissionTier::Operator, &fx.tenant),
+            2,
+            false,
+        )
+        .await?;
+        let (ack, mut frames) = legacy.attach(attach(&id)).await?;
+
+        let first = legacy.submit(submit_at(&id, "m1", ack.head)).await?;
+        assert!(matches!(first, SubmitResult::Accepted { .. }), "{first:?}");
+        let (terminal, head) = settled_head(&mut frames).await?;
+        assert!(head.is_durably_ahead_of(&terminal));
+        assert_eq!(head.durable, transcripts.head(&id)?);
+
+        // One Enter is enough for the follow-up.
+        let second = legacy.submit(submit_at(&id, "m2", head)).await?;
+        assert!(
+            matches!(second, SubmitResult::Accepted { .. }),
+            "{second:?}"
+        );
+        let (_, head) = settled_head(&mut frames).await?;
+
+        // Another writer appends: the same client must still be refused.
+        append_record(&transcripts, &id)?;
+        let stale = legacy.submit(submit_at(&id, "m3", head)).await?;
+        assert!(
+            matches!(stale, SubmitResult::Stale { head: now } if now.is_durably_ahead_of(&head)),
+            "{stale:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn settled_head_reaches_every_client_without_sharing() -> TestResult {
+        // No sharing means no lease and so no `holder` frame for anyone.
+        for (minor, projects) in [(2, false), (3, true)] {
+            let state = tempfile::tempdir()?;
+            let transcripts = Arc::new(MemoryTranscripts::new());
+            let host = SessionHost::open(
+                HostConfig::new(state.path().to_path_buf()),
+                Arc::new(WritingDriver {
+                    transcripts: Arc::clone(&transcripts),
+                }),
+                transcripts,
+                Arc::new(MemoryApprovals::new()),
+            )?;
+            let caller = connect(
+                &host,
+                scoped(1, PermissionTier::Operator, &tenant()?),
+                minor,
+                projects,
+            )
+            .await?;
+            let id = caller.create(CreateParams::default()).await?.session_id;
+            let (ack, mut frames) = caller.attach(attach(&id)).await?;
+            caller.submit(submit_at(&id, "m1", ack.head)).await?;
+            let (_, head) = settled_head(&mut frames).await?;
+            let next = caller.submit(submit_at(&id, "m2", head)).await?;
+            assert!(
+                matches!(next, SubmitResult::Accepted { .. }),
+                "minor {minor}: {next:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_turn_without_the_lease_announces_no_settled_head() -> TestResult {
+        let transcripts = Arc::new(MemoryTranscripts::new());
+        let fx = share_fixture_with(
+            ShareMode::Continue,
+            100,
+            Arc::new(QuietDriver),
+            Arc::clone(&transcripts),
+        )?;
+        let id = fx.add_row(ThreadOrigin::Cli, Some("proj"), "titel")?;
+        let legacy = connect(
+            &fx.host,
+            scoped(1, PermissionTier::Operator, &fx.tenant),
+            2,
+            false,
+        )
+        .await?;
+        let (_, mut frames) = legacy.attach(attach(&id)).await?;
+        drain(&mut frames).await?;
+
+        // A queued turn failed to take the lease while the TUI was writing.
+        append_record(&transcripts, &id)?;
+        let slot = fx.host.inner.loaded_slot(&id).ok_or("slot missing")?;
+        super::settle(
+            &fx.host.inner,
+            &slot,
+            &TurnOutcome::Failed("lease held elsewhere".into()),
+        );
+        let seen = drain(&mut frames).await?;
+        assert!(
+            !seen
+                .iter()
+                .any(|frame| matches!(frame, SessionFrame::Heartbeat)),
+            "{seen:?}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn web_origin_row_is_not_continuable() -> TestResult {
         let fx = share_fixture(ShareMode::Continue, 100)?;
@@ -8454,6 +9375,614 @@ mod share_tests {
         }
         assert_eq!(files_below(fx.state.path())?, before);
         assert!(files_below(fx.profile.path())?.is_empty());
+        Ok(())
+    }
+
+    /// What a turn of [`FolderDriver`] does.
+    #[derive(Clone, Copy, Debug)]
+    enum Leg {
+        Complete,
+        /// Runs until released, also after a cancellation.
+        Hold,
+        /// Parks on an approval.
+        Park,
+    }
+
+    /// Records what the host does with the core of a session: which cores it
+    /// drops, and which metadata a new one finds when it is built.
+    struct FolderDriver {
+        approvals: Arc<MemoryApprovals>,
+        leg: Leg,
+        release: tokio::sync::Notify,
+        /// Journal root. Unset, the driver offers no binding, like the default.
+        root: OnceLock<PathBuf>,
+        built: Mutex<Vec<Option<SessionMeta>>>,
+        forgotten: Mutex<Vec<SessionId>>,
+    }
+
+    impl TurnDriver for FolderDriver {
+        fn archive_journal_binding(
+            &self,
+            _: &SessionId,
+        ) -> Result<ArchiveJournalBinding, HostError> {
+            let root = self
+                .root
+                .get()
+                .ok_or(HostError::NotImplemented("archive journal binding"))?;
+            Ok(ArchiveJournalBinding {
+                root: root.clone(),
+                thread: ThreadRef::from_str("root"),
+            })
+        }
+
+        fn prepare_execution(&self, _: &SessionId, _: ExecutionAdmission) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn forget_session(&self, id: &SessionId) -> Result<(), HostError> {
+            self.forgotten
+                .lock()
+                .map_err(|_| HostError::Driver("poisoned".into()))?
+                .push(id.clone());
+            Ok(())
+        }
+
+        fn create_session(&self, id: &SessionId, _: Option<&str>) -> DriverFuture<'_, ()> {
+            let found = match self.root.get() {
+                Some(root) => meta::load(root, id).map_err(HostError::from),
+                None => Ok(None),
+            };
+            Box::pin(async move {
+                self.built
+                    .lock()
+                    .map_err(|_| HostError::Driver("poisoned".into()))?
+                    .push(found?);
+                Ok(())
+            })
+        }
+
+        fn run_turn(
+            &self,
+            input: TurnInput,
+            _: CancelSignal,
+            sink: Arc<dyn EventSink>,
+        ) -> DriverFuture<'_, TurnOutcome> {
+            Box::pin(async move {
+                match self.leg {
+                    Leg::Complete => Ok(TurnOutcome::Completed),
+                    Leg::Hold => {
+                        self.release.notified().await;
+                        Ok(TurnOutcome::Completed)
+                    }
+                    Leg::Park => {
+                        let now = jiff::Timestamp::now();
+                        let request = ApprovalRequest {
+                            id: ApprovalId::new(),
+                            work_id: WorkId::new(),
+                            kind: ApprovalKind::Exec {
+                                turn_id: TurnId::new(),
+                                command: vec!["true".into()],
+                                cwd: "/".into(),
+                                reasoning: None,
+                            },
+                            summary: "run true".into(),
+                            risk: RiskLevel::Low,
+                            requested_at: now,
+                            timeout_at: ApprovalRequest::default_timeout_at(now),
+                            decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
+                        };
+                        self.approvals.issue(&input.session_id, request.clone())?;
+                        sink.emit(DriverEvent::ApprovalRequested(request));
+                        Ok(TurnOutcome::AwaitingApproval)
+                    }
+                }
+            })
+        }
+
+        fn resume_after_approval(
+            &self,
+            _: &SessionId,
+            _: CancelSignal,
+            _: Arc<dyn EventSink>,
+        ) -> DriverFuture<'_, TurnOutcome> {
+            Box::pin(async { Ok(TurnOutcome::Completed) })
+        }
+
+        fn apply_setting(&self, _: &SessionId, _: Setting) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn model_name(&self, _: &SessionId) -> Option<String> {
+            None
+        }
+    }
+
+    /// Sessions with real folders and metadata, and one operator.
+    struct Folders {
+        fx: Share,
+        driver: Arc<FolderDriver>,
+        caller: Arc<HostConnection>,
+    }
+
+    impl Folders {
+        async fn open(leg: Leg) -> TestResult<Self> {
+            let approvals = Arc::new(MemoryApprovals::new());
+            let driver = Arc::new(FolderDriver {
+                approvals: Arc::clone(&approvals),
+                leg,
+                release: tokio::sync::Notify::new(),
+                root: OnceLock::new(),
+                built: Mutex::new(Vec::new()),
+                forgotten: Mutex::new(Vec::new()),
+            });
+            let fx = share_fixture_over(
+                ShareMode::Continue,
+                100,
+                Arc::clone(&driver) as Arc<dyn TurnDriver>,
+                Arc::new(MemoryTranscripts::new()),
+                approvals,
+            )?;
+            let caller = connect(
+                &fx.host,
+                scoped(1, PermissionTier::Operator, &fx.tenant),
+                3,
+                true,
+            )
+            .await?;
+            caller
+                .existing_project_assignment
+                .store(true, Ordering::SeqCst);
+            Ok(Self {
+                fx,
+                driver,
+                caller: Arc::new(caller),
+            })
+        }
+
+        fn root(&self) -> &Path {
+            self.fx.profile.path()
+        }
+
+        /// Let the driver write into the profile store.
+        fn bind_journal(&self) -> TestResult {
+            self.driver
+                .root
+                .set(self.root().to_path_buf())
+                .map_err(|_| "journal root already set".into())
+        }
+
+        fn folder(&self, name: &str) -> TestResult<PathBuf> {
+            let folder = self.fx.state.path().join(name);
+            std::fs::create_dir_all(&folder)?;
+            Ok(std::fs::canonicalize(folder)?)
+        }
+
+        /// The folder the index admits for `id`.
+        fn admit_folder(&self, id: &SessionId, folder: Option<&Path>) -> TestResult {
+            let mut workdirs = self.fx.index.workdirs.lock().map_err(|_| "poisoned")?;
+            match folder {
+                Some(folder) => workdirs.insert(id.clone(), folder.to_path_buf()),
+                None => workdirs.remove(id),
+            };
+            Ok(())
+        }
+
+        /// A visible session in `project` (folder and key) with `cwd`.
+        fn session_in(&self, cwd: &Path, project: Option<(&Path, &str)>) -> TestResult<SessionId> {
+            let id = self.fx.add_row(ThreadOrigin::Cli, None, "titel")?;
+            meta::set_project(
+                self.root(),
+                &id,
+                Some(cwd),
+                project.map(|(root, _)| root),
+                project.map(|(_, key)| key),
+            )?;
+            self.admit_folder(&id, Some(project.map_or(cwd, |(root, _)| root)))?;
+            Ok(id)
+        }
+
+        /// The index offers `root` as project `key`.
+        fn offer(&self, key: &str, root: &Path) -> TestResult {
+            self.fx
+                .index
+                .projects
+                .lock()
+                .map_err(|_| "poisoned")?
+                .insert(
+                    key.to_owned(),
+                    ResolvedProject {
+                        project_key: key.to_owned(),
+                        project_root: root.to_path_buf(),
+                        label: key.to_owned(),
+                    },
+                );
+            Ok(())
+        }
+
+        /// Change the project on a thread of its own: a self-deadlock then
+        /// fails the test instead of hanging it.
+        fn change(
+            &self,
+            id: &SessionId,
+            key: &str,
+            existing: bool,
+        ) -> TestResult<Result<(), PortError>> {
+            let params = SetProjectParams {
+                session_id: id.clone(),
+                project_key: key.to_owned(),
+            };
+            let caller = Arc::clone(&self.caller);
+            let (done, changed) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let result = if existing {
+                    caller.set_existing_project_sync(&params)
+                } else {
+                    caller.set_project_sync(&params).map(drop)
+                };
+                drop(caller);
+                let _ = done.send(result.map_err(PortError::from));
+            });
+            changed
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| "the project change never returned".into())
+        }
+
+        fn slot(&self, id: &SessionId) -> TestResult<Arc<Slot>> {
+            Ok(self.fx.host.inner.loaded_slot(id).ok_or("slot missing")?)
+        }
+
+        async fn until(&self, id: &SessionId, reached: impl Fn(&SlotState) -> bool) -> TestResult {
+            let slot = self.slot(id)?;
+            for _ in 0..200 {
+                if reached(&*slot.lock()?) {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err("the session never got there".into())
+        }
+
+        /// Whether another writer can take the session now.
+        fn is_free(&self, id: &SessionId) -> bool {
+            hold_lease_as_tui(self.root(), id).is_ok()
+        }
+
+        fn stored(&self, id: &SessionId) -> TestResult<SessionMeta> {
+            Ok(meta::load(self.root(), id)?.ok_or("metadata missing")?)
+        }
+
+        fn forgotten(&self) -> TestResult<Vec<SessionId>> {
+            Ok(self
+                .driver
+                .forgotten
+                .lock()
+                .map_err(|_| "poisoned")?
+                .clone())
+        }
+
+        fn built(&self) -> TestResult<Vec<Option<SessionMeta>>> {
+            Ok(self.driver.built.lock().map_err(|_| "poisoned")?.clone())
+        }
+
+        async fn row(&self, id: &SessionId) -> TestResult<SessionRow> {
+            Ok(self
+                .caller
+                .page(PageParams::default())
+                .await?
+                .sessions
+                .into_iter()
+                .find(|row| &row.session_id == id)
+                .ok_or("row missing")?)
+        }
+
+        /// Fork `source` without a displayed selection.
+        async fn fork(&self, source: &SessionId) -> TestResult<String> {
+            match self.caller.create(fork_of(source)).await {
+                Err(PortError::Denied(reason)) => Ok(reason),
+                other => Err(format!("expected a refusal, got {other:?}").into()),
+            }
+        }
+    }
+
+    fn fork_of(source: &SessionId) -> CreateParams {
+        CreateParams {
+            fork_from: Some(ForkFrom {
+                session_id: source.clone(),
+                before_item: "item-1".into(),
+                displayed: None,
+            }),
+            ..CreateParams::default()
+        }
+    }
+
+    /// Answer of a fork whose source has no write in this process. The driver
+    /// has none, so every admitted plain fork ends here, after the new core
+    /// was built.
+    const NOTHING_TO_FORK: &str = "fork source has no verified completed write in this host";
+
+    #[tokio::test]
+    async fn a_project_change_drops_the_idle_core_and_leaves_the_session_free() -> TestResult {
+        for existing in [false, true] {
+            let t = Folders::open(Leg::Complete).await?;
+            let (old, new) = (t.folder("old")?, t.folder("new")?);
+            t.offer("new-key", &new)?;
+            let id = t.session_in(&old, Some((&old, "old-key")))?;
+            t.caller.adopt(id.clone()).await?;
+            t.slot(&id)?.lock()?.driver_head = Some(0);
+
+            t.change(&id, "new-key", existing)??;
+            let stored = t.stored(&id)?;
+            assert_eq!(stored.cwd.as_deref(), Some(new.as_path()));
+            assert_eq!(stored.project_root.as_deref(), Some(new.as_path()));
+            assert_eq!(stored.project_key.as_deref(), Some("new-key"));
+            assert_eq!(t.forgotten()?, [id.clone()]);
+            assert_eq!(t.slot(&id)?.lock()?.driver_head, None);
+            assert!(t.is_free(&id));
+        }
+        Ok(())
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum InUse {
+        Running,
+        Queued,
+        Parked,
+        HeldByTui,
+    }
+
+    #[tokio::test]
+    async fn a_session_in_use_keeps_its_project() -> TestResult {
+        for use_of in [
+            InUse::Running,
+            InUse::Queued,
+            InUse::Parked,
+            InUse::HeldByTui,
+        ] {
+            let t = Folders::open(match use_of {
+                InUse::Running => Leg::Hold,
+                InUse::Parked => Leg::Park,
+                InUse::Queued | InUse::HeldByTui => Leg::Complete,
+            })
+            .await?;
+            let (old, new) = (t.folder("old")?, t.folder("new")?);
+            t.offer("new-key", &new)?;
+            let id = t.session_in(&old, Some((&old, "old-key")))?;
+            t.caller.adopt(id.clone()).await?;
+            let mut tui = None;
+            match use_of {
+                InUse::Running => {
+                    t.caller.submit(submit(&id)).await?;
+                    t.until(&id, |state| state.cancel.is_some()).await?;
+                }
+                InUse::Parked => {
+                    t.caller.submit(submit(&id)).await?;
+                    t.until(&id, |state| state.parked).await?;
+                }
+                // Accepted, but no pump has taken it yet.
+                InUse::Queued => {
+                    let (result, _) = t.caller.submit_sync(submit(&id))?;
+                    assert!(matches!(result, SubmitResult::Accepted { .. }));
+                }
+                InUse::HeldByTui => tui = Some(hold_lease_as_tui(t.root(), &id)?),
+            }
+            let sidecar = meta::meta_path(t.root(), &id);
+            let before = std::fs::read(&sidecar)?;
+            for (key, existing) in [
+                ("new-key", false),
+                (NO_PROJECT_KEY, false),
+                ("new-key", true),
+            ] {
+                let changed = t.change(&id, key, existing)?;
+                assert!(
+                    matches!(changed, Err(PortError::Busy(_))),
+                    "{use_of:?} {key:?} {existing}: {changed:?}"
+                );
+            }
+            assert_eq!(std::fs::read(&sidecar)?, before, "{use_of:?}");
+            assert!(t.forgotten()?.is_empty(), "{use_of:?}");
+            drop(tui);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_project_keeps_only_a_folder_this_host_admits() -> TestResult {
+        for (hosted, admitted) in [(true, false), (true, true), (false, false)] {
+            let t = Folders::open(Leg::Complete).await?;
+            let old = t.folder("old")?;
+            let id = t.session_in(&old, Some((&old, "old-key")))?;
+            if hosted {
+                t.caller.adopt(id.clone()).await?;
+            }
+            if !admitted {
+                t.admit_folder(&id, None)?;
+            }
+            t.change(&id, NO_PROJECT_KEY, false)??;
+            let stored = t.stored(&id)?;
+            assert_eq!(stored.project_root, None);
+            assert_eq!(stored.project_key, None);
+            // An unhosted session loses nothing: it cannot run here anyway.
+            let kept = admitted || !hosted;
+            assert_eq!(stored.cwd, kept.then_some(old), "{hosted} {admitted}");
+            assert_eq!(t.forgotten()?.len(), usize::from(hosted));
+            assert_eq!(t.row(&id).await?.continuable, hosted);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_fork_knows_the_folder_of_its_source_before_its_core_is_built() -> TestResult {
+        let t = Folders::open(Leg::Complete).await?;
+        t.bind_journal()?;
+        let project = t.folder("project")?;
+        let sub = t.folder("project/sub")?;
+        let elsewhere = t.folder("elsewhere")?;
+
+        let inside = t.session_in(&sub, Some((&project, "key")))?;
+        assert_eq!(t.fork(&inside).await?, NOTHING_TO_FORK);
+        // A working directory outside the project is not taken over.
+        let outside = t.session_in(&elsewhere, Some((&project, "key")))?;
+        assert_eq!(t.fork(&outside).await?, NOTHING_TO_FORK);
+        let bare = t.session_in(&sub, None)?;
+        assert_eq!(t.fork(&bare).await?, NOTHING_TO_FORK);
+
+        // The displayed fork prepares the same folder and writes it as early.
+        let share = t.caller.profile_target(&bare)?;
+        let folder = t.caller.fork_folder(share, t.root(), &bare)?;
+        let prepared = (Vec::new(), folder, std::fs::canonicalize(t.root())?);
+        let displayed = t
+            .caller
+            .create_prepared(fork_of(&bare), SessionId::new(), Some(prepared))
+            .await;
+        assert!(displayed.is_err(), "the fixture selects no displayed rows");
+
+        let built = t.built()?;
+        let found: Vec<_> = built
+            .iter()
+            .flatten()
+            .map(|meta| {
+                (
+                    meta.cwd.as_deref(),
+                    meta.project_root.as_deref(),
+                    meta.project_key.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (Some(&*sub), Some(&*project), Some("key")),
+                (Some(&*project), Some(&*project), Some("key")),
+                (Some(&*sub), None, None),
+                (Some(&*sub), None, None),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_fork_never_leaves_an_unusable_source_folder_unnoticed() -> TestResult {
+        let t = Folders::open(Leg::Complete).await?;
+        t.bind_journal()?;
+        let project = t.folder("project")?;
+        let deleted = t.session_in(&project, Some((&project, "key")))?;
+        t.admit_folder(&deleted, None)?;
+        assert_eq!(t.fork(&deleted).await?, super::DENIED_FORK_FOLDER_MISSING);
+
+        let corrupt = t.session_in(&project, Some((&project, "key")))?;
+        let sidecar = meta::meta_path(t.root(), &corrupt);
+        std::fs::write(&sidecar, b"{ not json")?;
+        assert_eq!(t.fork(&corrupt).await?, super::DENIED_FORK_PROJECT_UNKNOWN);
+        assert_eq!(std::fs::read(&sidecar)?, b"{ not json");
+
+        let moved = t.session_in(&project, Some((&project, "key")))?;
+        t.admit_folder(&moved, Some(&t.folder("other")?))?;
+        assert_eq!(t.fork(&moved).await?, super::DENIED_FORK_PROJECT_UNVERIFIED);
+        assert!(
+            t.built()?.is_empty(),
+            "no core was built for a refused fork"
+        );
+
+        // The new session would be written to another store.
+        let t = Folders::open(Leg::Complete).await?;
+        let project = t.folder("project")?;
+        t.driver
+            .root
+            .set(project.clone())
+            .map_err(|_| "journal root already set")?;
+        let source = t.session_in(&project, Some((&project, "key")))?;
+        assert_eq!(t.fork(&source).await?, super::DENIED_FORK_FOREIGN_STORE);
+        assert!(t.built()?.is_empty());
+
+        // Without a folder the driver needs no journal binding, as before.
+        let t = Folders::open(Leg::Complete).await?;
+        let plain = t.fx.add_row(ThreadOrigin::Cli, None, "titel")?;
+        assert_eq!(t.fork(&plain).await?, NOTHING_TO_FORK);
+        assert_eq!(t.built()?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn closing_a_parked_session_frees_it_and_keeps_the_approval() -> TestResult {
+        let t = Folders::open(Leg::Park).await?;
+        let folder = t.folder("project")?;
+        let id = t.session_in(&folder, None)?;
+        t.caller.submit(submit(&id)).await?;
+        t.until(&id, |state| state.parked).await?;
+        assert!(!t.is_free(&id), "the lease stays through the pause");
+
+        t.caller.close(id.clone()).await?;
+        assert!(t.is_free(&id));
+        let pending = t.fx.host.inner.approvals.pending(&id)?;
+        let [request] = pending.as_slice() else {
+            return Err(format!("expected one pending approval, got {pending:?}").into());
+        };
+        let answer = t
+            .caller
+            .respond(ApprovalRespondParams {
+                request_id: request.id.clone(),
+                decision: ReviewDecision::Approved,
+                reason: None,
+            })
+            .await?;
+        assert_eq!(answer, RespondResult::Expired);
+        assert_eq!(t.fx.host.inner.approvals.pending(&id)?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn closing_frees_the_session_once_no_leg_runs() -> TestResult {
+        let t = Folders::open(Leg::Hold).await?;
+        let folder = t.folder("project")?;
+
+        // Accepted, but closed before a pump took it.
+        let waiting = t.session_in(&folder, None)?;
+        t.caller.adopt(waiting.clone()).await?;
+        let (_, run) = t.caller.submit_sync(submit(&waiting))?;
+        assert!(run.is_some() && !t.is_free(&waiting));
+        t.caller.close(waiting.clone()).await?;
+        assert!(t.is_free(&waiting));
+
+        // The running leg may still write, so it keeps the lease to its end.
+        let running = t.session_in(&folder, None)?;
+        t.caller.submit(submit(&running)).await?;
+        t.until(&running, |state| state.cancel.is_some()).await?;
+        t.caller.close(running.clone()).await?;
+        assert!(!t.is_free(&running));
+        t.driver.release.notify_one();
+        t.until(&running, |state| state.lease.is_none()).await?;
+        assert!(t.is_free(&running));
+        assert_eq!(t.slot(&running)?.lock()?.record.state, HostedState::Closed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_hosted_row_says_when_its_folder_is_lost() -> TestResult {
+        let t = Folders::open(Leg::Complete).await?;
+        let project = t.folder("project")?;
+        let gone = t.folder("gone")?;
+        let healthy = t.session_in(&project, Some((&project, "key")))?;
+        let deleted = t.session_in(&gone, Some((&gone, "gone-key")))?;
+        let corrupt = t.session_in(&project, Some((&project, "key")))?;
+        let unnamed = t.fx.add_row(ThreadOrigin::Cli, None, "titel")?;
+        for id in [&healthy, &deleted, &corrupt, &unnamed] {
+            t.caller.adopt(id.clone()).await?;
+        }
+        std::fs::remove_dir(&gone)?;
+        std::fs::write(meta::meta_path(t.root(), &corrupt), b"{ not json")?;
+        // The index knows no folder for a session that never named one.
+        t.admit_folder(&unnamed, None)?;
+
+        for (id, reason) in [
+            (&healthy, None),
+            (&deleted, Some(ReadOnlyReason::NoWorkdir)),
+            (&corrupt, Some(ReadOnlyReason::NoWorkdir)),
+            (&unnamed, None),
+        ] {
+            let row = t.row(id).await?;
+            assert_eq!(row.reason, reason);
+            assert_eq!(row.continuable, reason.is_none());
+        }
         Ok(())
     }
 }

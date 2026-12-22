@@ -1,4 +1,4 @@
-use super::super::tests::{approved, timing};
+use super::super::tests::{approved, standing, timing};
 use super::*;
 use crate::personal_uia_grant::Target;
 use harw_types::DeviceId;
@@ -192,6 +192,41 @@ fn quiet_only_expands_and_a_device_cannot_spend_another_review_or_handle() -> Te
         }
     ));
     assert!(review(&mut store, 0, Change::Withdraw { id }, now).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_standing_contact_is_shown_one_day_ahead_with_a_stable_handle() -> TestResult {
+    let now = Timestamp::UNIX_EPOCH;
+    let mut store = store(now)?;
+    store.events.clear();
+    let (authorization, rule) = standing("example", now)?;
+    store.issue(authorization, rule, now)?;
+    let mut handles = Vec::new();
+    for hours in [0, 48] {
+        let checked = now.checked_add(SignedDuration::from_hours(hours))?;
+        let Outcome::View { contacts, .. } = evaluate(&mut store, 0, &Action::Inspect, checked)?
+        else {
+            return Err("missing standing contact".into());
+        };
+        let [contact] = contacts.as_slice() else {
+            return Err("exactly one standing contact required".into());
+        };
+        assert_eq!(
+            contact.expires_at,
+            checked.checked_add(SignedDuration::from_hours(24))?
+        );
+        handles.push(contact.id.clone());
+    }
+    assert_eq!(handles[0], handles[1]);
+    assert_eq!(store.events[0].timing.expires_at, Timestamp::MAX);
+    let later = now.checked_add(SignedDuration::from_hours(48))?;
+    let id = handles.remove(0);
+    let remove = review(&mut store, 0, Change::Withdraw { id }, later)?;
+    assert!(matches!(
+        evaluate(&mut store, 0, &remove, later)?,
+        Outcome::Applied { .. }
+    ));
     Ok(())
 }
 

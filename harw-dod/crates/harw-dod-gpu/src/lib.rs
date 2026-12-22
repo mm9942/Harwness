@@ -7,8 +7,9 @@
 //! `harw_dod_signals::HostSample`. Genau eine Quelle, genau eine Fähigkeit —
 //! siehe `harw_dod_signals::sensor`-Moduldoku für das, was ein Sensor NICHT
 //! darf. Diese Crate kennt keine andere Sensor-Crate (Contract-Master §G,
-//! Regel C7) und ruft nirgends `std::fs` direkt auf — jeder Zugriff läuft
-//! über `harw-dod-readfs` (siehe `sensor`-Moduldoku für die Details).
+//! Regel C7) und liest jede Datei über `harw-dod-readfs`. Die einzige
+//! direkte `std::fs`-Stelle listet die Namen der Bereichswurzel auf (siehe
+//! `sensor`-Moduldoku für die Begründung).
 //!
 //! # sysfs-Format
 //! Jede Karte ist ein eigenes Verzeichnis unterhalb der Bereichswurzel
@@ -27,27 +28,21 @@
 //! Metriken, deren Datei tatsächlich lesbar war, und lässt den Abruf nicht
 //! scheitern, nur weil eine oder mehrere dieser Dateien fehlen.
 //!
-//! # Ein Host ohne GPU ist der Normalfall — nicht `SourceUnavailable`
+//! # Ein Host ohne GPU ist der Normalfall — und wird als solcher gemeldet
 //! Die meisten Hosts, auf denen der Harness läuft (Server, CI-Läufer,
 //! Container), haben **keine** GPU. [`GpuSensor::poll`] meldet das als
-//! **leeres, erfolgreiches** `SensorReading` (`Ok(SensorReading { samples:
-//! vec![], events: vec![] })`), **nicht** als
-//! [`harw_dod_cap::SensorError::SourceUnavailable`] und erst recht nicht als
-//! Abbruch. Das ist die zentrale Entscheidung dieser Crate, und sie
-//! widerspricht bewusst der Konvention jeder anderen Sensor-Crate in diesem
-//! Ausbauprogramm: `harw-dod-thermal` und `harw-dod-cpu` melden eine leere
-//! Quelle (keine Thermalzone, kein `cpu`-Zeileneintrag) als
-//! `SourceUnavailable` — dort ist eine leere Quelle tatsächlich ein
-//! Anzeichen für einen kaputten oder falsch konfigurierten Bereich, weil
-//! *jeder* Linux-Host Thermalzonen und `/proc/stat` hat. Für eine GPU gilt
-//! das nicht: die Abwesenheit ist die häufigste, gesündeste Beobachtung.
+//! [`harw_dod_cap::SensorError::NotPresent`], sobald die Bereichswurzel
+//! vollständig aufgelistet wurde und keine Karte enthält. Eine leere Messung
+//! wäre hier falsch: sie sähe aus wie eine vorhandene, stumme Karte.
 //!
-//! **Ein Sensor, der auf jedem GPU-losen Host mit einem Fehler scheitert,
-//! wird vom Sentinel nach [`harw_dod_cap::Permanence::Permanent`] abgemeldet
-//! — und dann fehlen mit ihm auch alle anderen zehn Sensoren, die
-//! unabhängig von ihm hätten weiterlaufen können, sobald ein einzelner
-//! fehlschlagender Pflicht-Sensor die gesamte Sentinel-Instanz als degradiert
-//! markiert.** Das ist der Fehler, den diese Crate vermeidet.
+//! Das ist kein Defekt. Der Sentinel führt einen solchen Sensor als „nicht
+//! vorhanden": weder degradiert noch als Fehler gezählt, ohne Ereignis, und
+//! er prüft selten erneut, damit später ergänzte Hardware gefunden wird.
+//! `harw-dod-thermal` meldet ein Gerät ohne Thermalzone genauso.
+//!
+//! Fehlt die Bereichswurzel oder ist sie nicht auflistbar, ist nichts
+//! belegt: das bleibt [`harw_dod_cap::SensorError::SourceUnavailable`],
+//! ebenso eine Karte, die nur außerhalb des Lesebereichs erreichbar ist.
 //!
 //! **Aber:** eine Karte, die gefunden wurde (das Verzeichnis existiert), bei
 //! der aber ein einzelner Lesevorgang mit einem anderen Fehler als „Datei
@@ -160,11 +155,10 @@
 //! Beleg dafür, dass ein Sensor nicht am `ReadScope` vorbei den echten Host
 //! liest.
 //!
-//! Für diese Crate ist das falsch: ein leeres Verzeichnis ist von „keine
-//! `card*`-Verzeichnisse gefunden" **nicht unterscheidbar**, und ein Host ohne
-//! GPU liefert nach dem Zuschnitt dieses Knotens legitim
-//! `Ok(SensorReading::default())`. Dieser Knoten hat den Widerspruch beim Bauen
-//! gemeldet statt ihn durch ein falsches `Err` zu übertünchen.
+//! Für diese Crate ist das falsch: ein lesbares leeres Verzeichnis belegt,
+//! dass es keine Karte gibt, und das ist kein Fehler der Quelle. Dieser
+//! Knoten hat den Widerspruch beim Bauen gemeldet statt ihn durch ein
+//! falsches `SourceUnavailable` zu übertünchen.
 //!
 //! **Die Meldung wurde aufgegriffen.** `harw-dod-fixtures` trennt die beiden
 //! Behauptungen inzwischen: *Bereichsdichtheit* („liest der Sensor außerhalb
@@ -176,7 +170,10 @@
 //! `EmptyScopeExpectation::EmptySourceIsNormal` an, und der Harness prüft
 //! daraufhin, dass tatsächlich `Ok(leer)` herauskommt — weder ein Fehler noch
 //! erfundene Werte. **In beiden Ausprägungen wird geprüft; es gibt keinen Weg,
-//! die Prüfung abzuschalten.**
+//! die Prüfung abzuschalten.** Den Fall
+//! [`harw_dod_cap::SensorError::NotPresent`] kennt der Harness nicht: eine
+//! Hülle nur im Testmodul bildet ihn dort auf die leere Messung ab, eigene
+//! Tests prüfen ihn direkt.
 //!
 //! # Nebenläufigkeit
 //! [`GpuSensor`] hält ausschließlich einen unveränderlichen
@@ -188,7 +185,7 @@
 //! `harw_dod_cap::SensorError` — inhaltsfrei, kein Feldwert, kein Pfad,
 //! keine gelesene Zeile erscheint in einer Fehlermeldung. Siehe
 //! `harw_dod_signals::Sensor::poll` für die vollständige Fehlerbedeutung und
-//! [`GpuSensor::poll`] für die drei hier tatsächlich auftretenden Varianten.
+//! [`GpuSensor::poll`] für die hier tatsächlich auftretenden Varianten.
 //!
 //! # Examples
 //! ```rust,no_run

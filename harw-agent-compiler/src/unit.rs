@@ -7,7 +7,7 @@ use std::sync::Arc;
 use harw_agent_dsl::diagnostics::{
     Diagnostic, DiagnosticCode, SourceFile, SourceIndex, SourceSpan,
 };
-use harw_agent_dsl::ir_v2::AgentIr;
+use harw_agent_dsl::ir_v2::{ANY_CHILD_ORCHESTRATOR, AgentIr};
 use harw_agent_dsl::roles::AgentRoleId;
 use serde::Serialize;
 
@@ -226,6 +226,10 @@ impl CompileUnit {
 
     /// Delegation targets and child orchestrators (declaration order,
     /// deduplicated) with how they are reached.
+    ///
+    /// [`ANY_CHILD_ORCHESTRATOR`] is left out: it names no agent. The runtime
+    /// expands it to the child orchestrators of its roster, so there is
+    /// nothing to embed at build time.
     #[must_use]
     pub fn child_names(&self) -> Vec<(String, &'static str)> {
         let mut out: Vec<(String, &'static str)> = Vec::new();
@@ -235,10 +239,44 @@ impl CompileUnit {
             }
         }
         for target in &self.ir.spawn.child_orchestrators {
-            if !out.iter().any(|(name, _)| name == target) {
+            if target != ANY_CHILD_ORCHESTRATOR && !out.iter().any(|(name, _)| name == target) {
                 out.push((target.clone(), "child-orchestrator"));
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use harw_agent_dsl::ids::DefinitionId;
+    use harw_agent_dsl::layers::DefinitionLayer;
+    use harw_agent_dsl::{LowerSources, compile_agent};
+
+    use super::*;
+
+    #[test]
+    fn test_child_names_skips_the_wildcard_and_keeps_named_children()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let files = [SourceFile::new(
+            DefinitionLayer::UserGlobal,
+            "agents/t/definition.toml",
+            "schema = \"harwness.agent/v1\"\nid = \"acme.agent.t@1\"\nversion = \"1.0.0\"\nrole = \"root-orchestrator\"\nspecialization = \"t\"\n\n[delegation]\ntargets = [\"explorer\"]\n\n[spawn]\nchild_orchestrators = [\"*\", \"coding-orchestrator\"]\n",
+        )];
+        let ir = compile_agent(
+            &DefinitionId::parse("acme.agent.t@1")?,
+            &LowerSources::new(&files),
+            time::OffsetDateTime::UNIX_EPOCH,
+        )
+        .map_err(|diagnostics| diagnostics.to_string())?;
+        let unit = CompileUnit::new("t".to_owned(), ir, None, Arc::new(Vec::new()));
+        assert_eq!(
+            unit.child_names(),
+            [
+                ("explorer".to_owned(), "delegation"),
+                ("coding-orchestrator".to_owned(), "child-orchestrator"),
+            ]
+        );
+        Ok(())
     }
 }

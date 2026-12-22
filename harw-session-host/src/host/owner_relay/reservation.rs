@@ -8,7 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use harw_protocol::onion_rollover::hub_observer::managed_status::ManagedStatusStamp;
+use harw_protocol::onion_rollover::hub_observer::{
+    genesis_status::GenesisStatusStamp, managed_status::ManagedStatusStamp,
+};
 use harw_protocol::owner_placement::{
     OwnerObservationReservationId, OwnerObservationReservationReceipt,
 };
@@ -16,7 +18,7 @@ use harw_types::{DeviceId, NodeId, SessionId, TenantId};
 
 use super::{
     HostConnection, HostError, ManagedOwnerStatusPublication, OwnerObservationScope,
-    OwnerProcessPin, SessionHost, require_status_stamp, unavailable,
+    OwnerProcessPin, SessionHost, SignedStatusStamp, require_status_stamp, unavailable,
 };
 
 const MAX_RESERVATIONS: usize = 128;
@@ -63,7 +65,7 @@ struct Reservation {
     scope: ReservedScope,
     expires_at: Instant,
     phase: Phase,
-    managed_stamp: Option<ManagedStatusStamp>,
+    managed_stamp: Option<SignedStatusStamp>,
 }
 
 #[derive(Default)]
@@ -213,7 +215,7 @@ pub struct ClaimedOwnerObservation {
     scope: ReservedScope,
     expires_at: Instant,
     signed: bool,
-    managed_stamp: Option<ManagedStatusStamp>,
+    managed_stamp: Option<SignedStatusStamp>,
 }
 
 impl ClaimedOwnerObservation {
@@ -264,7 +266,13 @@ impl ClaimedOwnerObservation {
 
     /// Revalidate only a claim issued for the exact managed stamp.
     pub async fn revalidate_managed(&self, stamp: ManagedStatusStamp) -> Result<(), HostError> {
-        require_status_stamp(self.managed_stamp, Some(stamp))?;
+        require_status_stamp(self.managed_stamp, Some(SignedStatusStamp::Managed(stamp)))?;
+        self.revalidate().await
+    }
+
+    /// Revalidate only a claim issued for the exact genesis stamp.
+    pub async fn revalidate_genesis(&self, stamp: GenesisStatusStamp) -> Result<(), HostError> {
+        require_status_stamp(self.managed_stamp, Some(SignedStatusStamp::Genesis(stamp)))?;
         self.revalidate().await
     }
 
@@ -281,7 +289,17 @@ impl ClaimedOwnerObservation {
         stamp: ManagedStatusStamp,
         proof_current: impl FnOnce() -> bool,
     ) -> Result<(), HostError> {
-        require_status_stamp(self.managed_stamp, Some(stamp))?;
+        require_status_stamp(self.managed_stamp, Some(SignedStatusStamp::Managed(stamp)))?;
+        self.mark_signed_if(proof_current)
+    }
+
+    /// Genesis signing checks the proof carrier again under the claim lock.
+    pub fn mark_genesis_signed(
+        self,
+        stamp: GenesisStatusStamp,
+        proof_current: impl FnOnce() -> bool,
+    ) -> Result<(), HostError> {
+        require_status_stamp(self.managed_stamp, Some(SignedStatusStamp::Genesis(stamp)))?;
         self.mark_signed_if(proof_current)
     }
 
@@ -349,6 +367,20 @@ impl SessionHost {
         publication: &Arc<dyn ManagedOwnerStatusPublication>,
     ) -> Result<ClaimedOwnerObservation, HostError> {
         stamp.canonical_bytes().map_err(|_| unavailable())?;
+        let stamp = SignedStatusStamp::Managed(stamp);
+        self.claim_reservation(id, expected, Some((stamp, publication)))
+    }
+
+    /// Genesis signing never claims a managed or static reservation.
+    pub fn claim_genesis_owner_observation_reservation(
+        &self,
+        id: &OwnerObservationReservationId,
+        expected: OwnerObservationScope<'_>,
+        stamp: GenesisStatusStamp,
+        publication: &Arc<dyn ManagedOwnerStatusPublication>,
+    ) -> Result<ClaimedOwnerObservation, HostError> {
+        stamp.canonical_bytes().map_err(|_| unavailable())?;
+        let stamp = SignedStatusStamp::Genesis(stamp);
         self.claim_reservation(id, expected, Some((stamp, publication)))
     }
 
@@ -356,7 +388,7 @@ impl SessionHost {
         &self,
         id: &OwnerObservationReservationId,
         expected: OwnerObservationScope<'_>,
-        managed: Option<(ManagedStatusStamp, &Arc<dyn ManagedOwnerStatusPublication>)>,
+        managed: Option<(SignedStatusStamp, &Arc<dyn ManagedOwnerStatusPublication>)>,
     ) -> Result<ClaimedOwnerObservation, HostError> {
         let stamp = managed.map(|(stamp, _)| stamp);
         let key = *id.as_bytes();

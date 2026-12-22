@@ -19,9 +19,12 @@
 //! | `HARW_OAUTH_REDIRECT_URI`    | `https://console.anthropic.com/oauth/code/callback` |
 //! | `HARW_OAUTH_SCOPES`          | `org:create_api_key user:profile user:inference` |
 
+use std::time::Duration;
+
 use secrecy::SecretString;
 use serde::Deserialize;
 
+use crate::endpoint::credential_client;
 use crate::error::{OAuthError, OAuthResult};
 
 /// Öffentliche Claude-Code-Client-ID (überschreibbar per Env).
@@ -30,6 +33,8 @@ const DEFAULT_AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
 const DEFAULT_TOKEN_URL: &str = "https://console.anthropic.com/v1/oauth/token";
 const DEFAULT_REDIRECT_URI: &str = "https://console.anthropic.com/oauth/code/callback";
 const DEFAULT_SCOPES: &str = "org:create_api_key user:profile user:inference";
+/// Obergrenze für den Token-Exchange (Netzwerk + Body lesen).
+const EXCHANGE_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Liest eine Env-Variable oder liefert den Default (leere Werte zählen als
 /// nicht gesetzt).
@@ -142,7 +147,8 @@ fn validate_callback_state(supplied_state: &str, expected_state: &str) -> OAuthR
 /// Tauscht einen Authorization-Code gegen den Setup-Token (Bearer/OAuth).
 ///
 /// # Arguments
-/// - `client` (`&reqwest::Client`): geteilter HTTP-Client.
+/// - `_client` (`&reqwest::Client`): unbenutzt. Seine Redirect-Policy ist nicht
+///   prüfbar, daher sendet ein eigener Client ohne Redirects.
 /// - `code` (`&str`): der vom Nutzer eingefügte Authorization-Code.
 /// - `supplied_state` (`&str`): das aus `code#state` eingefügte `state`.
 /// - `expected_state` (`&str`): das für diesen Flow erzeugte `state`.
@@ -153,6 +159,8 @@ fn validate_callback_state(supplied_state: &str, expected_state: &str) -> OAuthR
 ///
 /// # Errors
 /// - [`OAuthError::MalformedInput`][]: fehlender oder nicht passender State.
+/// - [`OAuthError::InsecureEndpoint`][]: `HARW_OAUTH_TOKEN_URL` ist weder
+///   `https` noch `http` zu einem Loopback-Host; es wird nichts gesendet.
 /// - [`OAuthError::TokenExchange`][]: nicht-erfolgreiche HTTP-Antwort; der
 ///   Antwort-Body wird aus Sicherheitsgründen nicht in den Fehler übernommen.
 /// - [`OAuthError::Http`][]: Transportfehler.
@@ -161,25 +169,40 @@ fn validate_callback_state(supplied_state: &str, expected_state: &str) -> OAuthR
 /// # Concurrency
 /// `async`; treibt genau eine HTTP-Anfrage.
 pub async fn exchange_code(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     code: &str,
     supplied_state: &str,
     expected_state: &str,
     verifier: &str,
 ) -> OAuthResult<SecretString> {
     validate_callback_state(supplied_state, expected_state)?;
+    let endpoint = env_or("HARW_OAUTH_TOKEN_URL", DEFAULT_TOKEN_URL);
+    exchange_code_at(&endpoint, code, supplied_state, verifier).await
+}
+
+/// Kern von [`exchange_code`] gegen einen expliziten Token-Endpoint, damit
+/// Tests keine Umgebungsvariablen mutieren.
+async fn exchange_code_at(
+    endpoint: &str,
+    code: &str,
+    state: &str,
+    verifier: &str,
+) -> OAuthResult<SecretString> {
+    let client = credential_client(endpoint)?
+        .timeout(EXCHANGE_HTTP_TIMEOUT)
+        .build()?;
 
     let payload = serde_json::json!({
         "grant_type": "authorization_code",
         "code": code,
-        "state": supplied_state,
+        "state": state,
         "client_id": client_id(),
         "redirect_uri": redirect_uri(),
         "code_verifier": verifier,
     });
 
     let response = client
-        .post(env_or("HARW_OAUTH_TOKEN_URL", DEFAULT_TOKEN_URL))
+        .post(endpoint)
         .header("content-type", "application/json")
         .json(&payload)
         .send()
@@ -205,7 +228,7 @@ pub async fn exchange_code(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{TestError, TestResult};
+    use crate::test_support::{TestError, TestResult, ctx, spawn_plaintext_redirect_stub};
 
     #[test]
     fn test_authorize_url_contains_pkce_and_state() {
@@ -299,6 +322,29 @@ mod tests {
         assert!(display.contains("HTTP 400"));
         assert!(!display.contains(secret_body));
         assert!(!format!("{error:?}").contains(secret_body));
+    }
+
+    #[tokio::test]
+    async fn test_exchange_rejects_remote_plaintext_endpoint() {
+        let outcome = exchange_code_at("http://192.0.2.1/token", "code", "state", "verifier").await;
+        assert!(matches!(outcome, Err(OAuthError::InsecureEndpoint)));
+    }
+
+    #[tokio::test]
+    async fn test_exchange_does_not_follow_redirect_to_plaintext() -> TestResult {
+        let (endpoint, stub) = spawn_plaintext_redirect_stub()?;
+        let outcome = exchange_code_at(&endpoint, "code-1", "state", "verifier").await;
+        assert!(matches!(
+            outcome,
+            Err(OAuthError::TokenExchange { status: 307, .. })
+        ));
+        let body = stub
+            .join()
+            .map_err(|_| TestError::Unexpected("redirect stub panicked".to_owned()))??;
+        let sent: serde_json::Value =
+            serde_json::from_str(&body).map_err(ctx("Exchange-Body parsen"))?;
+        assert_eq!(sent["code"], "code-1");
+        Ok(())
     }
 
     #[test]

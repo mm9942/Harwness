@@ -17,6 +17,11 @@
 //! - When the connection ends, hello, frame streams and later requests keep
 //!   the typed [`PortError`]. Established requests still waiting for a reply
 //!   report unconfirmed delivery.
+//! - A node connection has a [`RenewalLimits`] policy. At its soft limit it
+//!   reports that a successor is due, at its hard limit it ends with a
+//!   transport error. The successor is an ordinary, freshly authenticated
+//!   connection; only resume cursors are carried over, never a request,
+//!   subscription or approval.
 //!
 //! Slow consumers (R6): each attachment has a bounded frame queue. When a
 //! consumer lets it fill up, the queue ends with a [`SessionFrame::Lagged`]
@@ -59,6 +64,7 @@ use harw_session_ws::codec::{
     Inbound, decode, decode_frame_notification, encode_request, peer_close_error,
     websocket_port_error,
 };
+use harw_session_ws::limits::{RenewalLimits, application_bytes};
 use harw_session_ws::{Role, WebSocketStream, WsLimits, upgrade};
 use harw_types::{NodeId, SessionId};
 use hyper_util::rt::TokioIo;
@@ -73,6 +79,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::RemoteError;
+use crate::channel_manager::renewal::Renewal;
 
 mod plan_status;
 pub(crate) mod wake;
@@ -187,6 +194,9 @@ struct State {
     /// Newest seen frame cursor per session (h19: attach/resume path). The
     /// client presents it as `AttachParams::from` on a re-attach.
     resume_cursors: crate::reconnect::ResumeCursors,
+    /// Set with the first cursor recorded or taken over. From then on
+    /// `resume_cursors` is only merged into, never replaced as a whole.
+    cursors_known: bool,
     /// Set once; after that no request is accepted.
     end: Option<PortError>,
 }
@@ -196,6 +206,10 @@ struct Shared {
     last_inbound: Mutex<tokio::time::Instant>,
     next_id: AtomicU64,
     peer_revoked: CancellationToken,
+    /// Lifetime budget; `None` without a policy (local sockets).
+    renewal: Option<Renewal>,
+    /// The channel manager put a successor in this connection's place.
+    superseded: CancellationToken,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -203,12 +217,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    fn new() -> Self {
+    fn new(renewal: Option<Renewal>) -> Self {
         Self {
             state: Mutex::new(State::default()),
             last_inbound: Mutex::new(tokio::time::Instant::now()),
             next_id: AtomicU64::new(1),
             peer_revoked: CancellationToken::new(),
+            renewal,
+            superseded: CancellationToken::new(),
+        }
+    }
+
+    fn record_traffic(&self, message: &harw_session_ws::Message) {
+        if let Some(renewal) = &self.renewal {
+            renewal.record(application_bytes(message));
         }
     }
 
@@ -216,6 +238,7 @@ impl Shared {
     /// used by `RemoteConnection::resume_cursor` on a re-attach).
     fn record_resume_cursor(&self, session: &SessionId, cursor: Cursor) {
         let mut state = lock(&self.state);
+        state.cursors_known = true;
         state
             .resume_cursors
             .record(session, cursor)
@@ -787,6 +810,96 @@ impl RemoteConnection {
             .is_some_and(ChannelLiveness::is_retired)
     }
 
+    /// Whether this live connection reached its soft limit and no successor
+    /// took its place yet. False while a failed attempt backs off.
+    #[must_use]
+    pub fn renewal_due(&self) -> bool {
+        self.shared.renewal.as_ref().is_some_and(Renewal::is_due)
+            && !self.superseded()
+            && self.require_live().is_ok()
+    }
+
+    /// Wait until a fresh connection should replace this one; pending forever
+    /// without a renewal policy. The owner opens a candidate through its
+    /// ordinary connect path, attaches it from the observed cursor and only
+    /// then drops the old port. It never resends a request.
+    pub async fn wait_for_renewal(&self) {
+        match &self.shared.renewal {
+            Some(renewal) => renewal.wait().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// A candidate failed: postpone the next one. This connection stays in
+    /// service until its hard limit.
+    pub fn renewal_failed(&self) {
+        if let Some(renewal) = &self.shared.renewal {
+            renewal.failed();
+        }
+    }
+
+    /// Whether the channel manager already hands out a successor. Calls and
+    /// attachments of this connection still finish here.
+    #[must_use]
+    pub fn superseded(&self) -> bool {
+        self.shared.superseded.is_cancelled()
+    }
+
+    /// Wait until the channel manager hands out a successor.
+    pub async fn wait_for_successor(&self) {
+        self.shared.superseded.cancelled().await;
+    }
+
+    pub(crate) fn supersede(&self) {
+        self.shared.superseded.cancel();
+    }
+
+    /// Take over the resume cursors of `previous`, so an explicit resume on
+    /// this connection continues where the old one was observed. Refused
+    /// (`false`) unless both connections authenticated the same node and key
+    /// and serve the same host epoch. A fresh connection takes over every
+    /// cursor; one that already knows cursors only merges those of sessions
+    /// attached on `previous`, and none of its own ever moves backwards.
+    /// Pending requests, subscriptions and approval state stay with the old
+    /// connection.
+    pub fn continue_from(&self, previous: &Self) -> bool {
+        if self.authenticated_node.is_none()
+            || self.authenticated_node != previous.authenticated_node
+            || self.hello.host_epoch != previous.hello.host_epoch
+        {
+            return false;
+        }
+        #[cfg(feature = "onion-files")]
+        if self.authenticated_key != previous.authenticated_key {
+            return false;
+        }
+        // The two connection locks are never held together.
+        let (cursors, attached) = {
+            let state = lock(&previous.shared.state);
+            (
+                state.resume_cursors.clone(),
+                state.subs.keys().cloned().collect::<Vec<_>>(),
+            )
+        };
+        let mut state = lock(&self.shared.state);
+        let state = &mut *state;
+        if !state.cursors_known && state.subs.is_empty() {
+            state.resume_cursors = cursors;
+            state.cursors_known = true;
+            return true;
+        }
+        for session in attached {
+            if state.subs.contains_key(&session) {
+                continue;
+            }
+            if let Ok(Some(cursor)) = cursors.cursor(&session) {
+                state.cursors_known = true;
+                let _ = state.resume_cursors.record(&session, cursor);
+            }
+        }
+        true
+    }
+
     /// Retire an optional isolated stream without waiting for its peer to
     /// acknowledge a close frame. Resolve its pending calls and attachments.
     pub fn abort_transport(&self) {
@@ -877,6 +990,13 @@ impl RemoteConnection {
             .flatten()
     }
 
+    /// Largest message this client sends. A larger request is refused locally
+    /// with [`PortError::Denied`] and the connection stays usable.
+    #[must_use]
+    pub fn max_message_bytes(&self) -> usize {
+        self.max_message_bytes
+    }
+
     /// Send one request and await its response (correlated by id).
     async fn request(
         &self,
@@ -906,9 +1026,13 @@ impl RemoteConnection {
             ));
         }
         let params_len = envelope.params_len()?;
-        if params_len.saturating_add(ENVELOPE_SLACK) > self.max_message_bytes {
-            return Err(PortError::Protocol(format!(
-                "request exceeds the {} byte message limit",
+        // The slack counts as well, so the two numbers never contradict each
+        // other. `Denied` tells the caller that delivery is not in doubt.
+        let request_len = params_len.saturating_add(ENVELOPE_SLACK);
+        if request_len > self.max_message_bytes {
+            return Err(PortError::Denied(format!(
+                "request of {request_len} bytes exceeds the {} byte message limit; \
+                 nothing was sent",
                 self.max_message_bytes
             )));
         }
@@ -1003,9 +1127,20 @@ where
             "DoD wake requires a private channel".into(),
         ));
     }
-    start_with_liveness(ws, options, authenticated_node, pinned_onion, None).await
+    // A caller without a reconnect owner must not get a hard limit silently,
+    // so only an explicitly configured policy applies here.
+    start_socket(
+        ws,
+        options,
+        authenticated_node,
+        pinned_onion,
+        None,
+        options.limits.renewal,
+    )
+    .await
 }
 
+/// [`start`] for a managed route. Every node connection gets a renewal policy.
 pub(crate) async fn start_with_liveness<S>(
     ws: WebSocketStream<S>,
     options: &ConnectOptions,
@@ -1016,10 +1151,52 @@ pub(crate) async fn start_with_liveness<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    start_socket(
+        ws,
+        options,
+        authenticated_node,
+        pinned_onion,
+        lifetime,
+        Some(node_renewal(options, pinned_onion)),
+    )
+    .await
+}
+
+/// The configured policy, or the default of a node connection. A connection
+/// that can carry Cloud Files needs the larger limit of running downloads.
+fn node_renewal(options: &ConnectOptions, pinned_onion: bool) -> RenewalLimits {
+    options.limits.renewal.unwrap_or_else(|| {
+        if pinned_onion
+            && options
+                .features
+                .iter()
+                .any(|name| name == features::CLOUD_FILES_V1)
+        {
+            RenewalLimits::FILE_TRANSFERS
+        } else {
+            RenewalLimits::DEFAULT
+        }
+    })
+}
+
+/// Shared body of [`start`] and [`start_with_liveness`]. `renewal` applies
+/// only to an authenticated node, never to a local socket.
+async fn start_socket<S>(
+    ws: WebSocketStream<S>,
+    options: &ConnectOptions,
+    authenticated_node: Option<NodeId>,
+    pinned_onion: bool,
+    lifetime: Option<ChannelLiveness>,
+    renewal: Option<RenewalLimits>,
+) -> Result<RemoteConnection, PortError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     ChannelLiveness::require(lifetime.as_ref())?;
     let private_wake = wake::requested(options);
     let limits = options.limits;
-    let shared = Arc::new(Shared::new());
+    let renewal = renewal.filter(|_| authenticated_node.is_some());
+    let shared = Arc::new(Shared::new(renewal.map(Renewal::new)));
     let (out, mut out_rx) = mpsc::channel::<wake::Outgoing>(OUTBOUND_BUFFER);
     let (mut sink, mut stream) = ws.split();
 
@@ -1054,6 +1231,7 @@ where
                     Err(error) => break websocket_port_error(error),
                 };
                 *lock(&task_shared.last_inbound) = tokio::time::Instant::now();
+                task_shared.record_traffic(&message);
                 if let harw_session_ws::Message::Binary(bytes) = &message
                     && offered_onion_files
                 {
@@ -1102,6 +1280,7 @@ where
                 match encode_request(&request.0) {
                     Ok(message) => {
                         drop(request);
+                        task_shared.record_traffic(&message);
                         let mut send = std::pin::pin!(sink.send(message));
                         let write = poll_fn(|cx| {
                             if let Err(error) = ChannelLiveness::require(task_lifetime.as_ref()) {
@@ -1134,6 +1313,12 @@ where
                     None => std::future::pending().await,
                 }
             } => PortError::Transport("channel route retired".into()),
+            () = async {
+                match task_shared.renewal.as_ref() {
+                    Some(renewal) => renewal.expired().await,
+                    None => std::future::pending().await,
+                }
+            } => PortError::Transport("connection reached its renewal limit".into()),
             end = reader => end,
             end = writer => end,
         };
@@ -1194,6 +1379,24 @@ where
     {
         params.features.truncate(1);
         params.wire_minor = ASSISTANT_SETUP_PROPOSAL_MINOR;
+    }
+    // Endpoint hosts refuse a second name as well. Offer v2 by its own minor.
+    if matches!(options.features.as_slice(), [base, extra]
+        if base == harw_protocol::endpoint::FEATURE && extra == harw_protocol::endpoint::FEATURE_V2)
+        && params.requested_caps == Some(ClientCaps::OBSERVE)
+    {
+        params.features.truncate(1);
+        params.wire_minor = harw_protocol::endpoint::V2_MINOR;
+    }
+    // Memory hosts of v1 refuse a second name too. Offer the shared spaces by minor.
+    #[cfg(feature = "onion-files")]
+    if matches!(options.features.as_slice(), [base, extra]
+        if base == harw_protocol::channel::ASSISTANT_MEMORY_FEATURE
+            && extra == harw_protocol::channel::ASSISTANT_MEMORY_SPACES_FEATURE)
+        && params.requested_caps == Some(crate::assistant_conversation::SUBMIT_CAPS)
+    {
+        params.features.truncate(1);
+        params.wire_minor = harw_protocol::channel::ASSISTANT_MEMORY_SPACES_MINOR;
     }
     connection.hello = connection
         .call::<_, HelloAck>(METHOD_SESSION_HELLO, &params, Effect::None)
@@ -1523,9 +1726,11 @@ async fn upgrade_authenticated_node(
 ) -> Result<RemoteConnection, RemoteError> {
     #[cfg(feature = "onion-files")]
     let authenticated_key = verified_node_key(&client, &client.peer().node_id);
+    let mut options = options.clone();
+    options.limits.renewal = Some(node_renewal(&options, pinned_onion));
     let (ws, node) = open_node_socket_for(
         client,
-        options,
+        &options,
         channel,
         harw_onion::rotation::LocatorGeneration::FIRST,
     )
@@ -1534,7 +1739,7 @@ async fn upgrade_authenticated_node(
         NodeUpgradeError::Wire(error) => error,
         NodeUpgradeError::Transport(error) => upgrade_error(error),
     })?;
-    let connection = start(ws, options, Some(node), pinned_onion)
+    let connection = start(ws, &options, Some(node), pinned_onion)
         .await
         .map_err(hello_error)?;
     #[cfg(feature = "onion-files")]
@@ -1669,7 +1874,7 @@ mod tests {
     #[test]
     fn late_reply_accounts_for_a_dropped_waiter_without_admitting_unknown_ids() {
         use harw_session_ws::codec::ok_response;
-        let shared = Shared::new();
+        let shared = Shared::new(None);
         let (reply, waiter) = oneshot::channel();
         lock(&shared.state).pending.insert(
             "c1".into(),
@@ -1784,6 +1989,172 @@ mod tests {
             assert!(lock(&connection.shared.state).pending.is_empty());
             tokio::time::timeout(std::time::Duration::from_secs(5), task).await???;
         }
+        Ok(())
+    }
+
+    type Linked = (RemoteConnection, WebSocketStream<tokio::io::DuplexStream>);
+
+    /// A hello-completed client connection and the raw server side of it.
+    async fn linked(
+        node: Option<&str>,
+        host_epoch: u64,
+        renewal: Option<RenewalLimits>,
+    ) -> Result<Linked, Box<dyn std::error::Error>> {
+        use harw_session_ws::codec::{encode_response, ok_response};
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut options = ConnectOptions::new("renewal fixture");
+        options.limits.renewal = renewal;
+        let node = node.map(NodeId::try_from_str).transpose()?;
+        let (connection, hello) = tokio::join!(start(ws, &options, node, false), async {
+            let message = server
+                .next()
+                .await
+                .ok_or("missing hello")?
+                .map_err(|_| "read hello")?;
+            let Inbound::Request(hello) =
+                decode(message, &WsLimits::default()).map_err(|_| "decode hello")?
+            else {
+                return Err("expected hello");
+            };
+            let ack = HelloAck {
+                wire_minor: SESSION_WIRE_MINOR,
+                features: Vec::new(),
+                host_epoch,
+                granted: ClientCaps::OBSERVE,
+            };
+            let response = ok_response(
+                hello.id,
+                serde_json::to_value(ack).map_err(|_| "encode hello ack")?,
+            );
+            server
+                .send(encode_response(&response).map_err(|_| "encode response")?)
+                .await
+                .map_err(|_| "write hello")?;
+            Ok::<_, &'static str>(())
+        });
+        hello?;
+        Ok((connection?, server))
+    }
+
+    #[tokio::test]
+    async fn hard_limit_ends_a_node_connection_without_replaying_its_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let limits = RenewalLimits {
+            renew_bytes: 1,
+            max_bytes: 4096,
+            ..RenewalLimits::DEFAULT
+        };
+        let (connection, mut server) = linked(Some("source"), 0, Some(limits)).await?;
+        assert!(connection.renewal_due());
+        connection.renewal_failed();
+        assert!(!connection.renewal_due());
+        connection.require_live()?;
+
+        let session = SessionId::try_from_str("s-limit")?;
+        let peer = tokio::spawn(async move {
+            let mut filler = heartbeat(&session, 1);
+            filler.frame = SessionFrame::Session(SessionEvent::SessionError {
+                session_id: session,
+                message: "x".repeat(4096),
+                retryable: true,
+            });
+            let mut requests = 0;
+            while let Some(Ok(message)) = server.next().await {
+                if matches!(message, harw_session_ws::Message::Text(_)) {
+                    requests += 1;
+                    let filler = harw_session_ws::codec::encode_frame(&filler)
+                        .map_err(|_| "encode filler")?;
+                    // The client may already have closed its side.
+                    let _ = server.send(filler).await;
+                }
+            }
+            Ok::<_, &'static str>(requests)
+        });
+        let pending = connection
+            .request("dod.snapshot", Value::Null, Effect::None)
+            .await;
+        assert!(matches!(pending, Err(PortError::Transport(_))));
+        assert!(matches!(
+            connection.require_live(),
+            Err(PortError::Transport(_))
+        ));
+        assert!(!connection.renewal_due());
+        assert!(lock(&connection.shared.state).pending.is_empty());
+        let requests = tokio::time::timeout(std::time::Duration::from_secs(5), peer).await???;
+        assert_eq!(requests, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_node_connections_get_a_renewal_policy() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let limits = RenewalLimits {
+            renew_bytes: 1,
+            ..RenewalLimits::DEFAULT
+        };
+        let (local, _server) = linked(None, 0, Some(limits)).await?;
+        assert!(local.shared.renewal.is_none());
+        assert!(!local.renewal_due());
+        let (unmanaged, _server) = linked(Some("source"), 0, None).await?;
+        assert!(unmanaged.shared.renewal.is_none());
+
+        let mut options = ConnectOptions::new("policy fixture");
+        assert_eq!(node_renewal(&options, true), RenewalLimits::DEFAULT);
+        options.features.push(features::CLOUD_FILES_V1.into());
+        assert_eq!(node_renewal(&options, false), RenewalLimits::DEFAULT);
+        assert_eq!(node_renewal(&options, true), RenewalLimits::FILE_TRANSFERS);
+        options.limits.renewal = Some(limits);
+        assert_eq!(node_renewal(&options, true), limits);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn successor_takes_over_cursors_of_the_same_host_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session = SessionId::try_from_str("s-continue")?;
+        let observed = heartbeat(&session, 7).cursor;
+        let (old, _old_server) = linked(Some("source"), 3, None).await?;
+        lock(&old.shared.state)
+            .subs
+            .insert(session.clone(), Subscription::new());
+        old.shared.record_resume_cursor(&session, observed);
+
+        for (node, epoch) in [(Some("source"), 4), (Some("other"), 3), (None, 3)] {
+            let (foreign, _server) = linked(node, epoch, None).await?;
+            assert!(!foreign.continue_from(&old));
+            assert_eq!(foreign.resume_cursor(&session), None);
+        }
+
+        let (next, _server) = linked(Some("source"), 3, None).await?;
+        assert!(next.continue_from(&old));
+        assert_eq!(next.resume_cursor(&session), Some(observed));
+        assert!(lock(&next.shared.state).subs.is_empty());
+
+        // The successor moved on, with and without another attachment.
+        let newer = heartbeat(&session, 9).cursor;
+        next.shared.record_resume_cursor(&session, newer);
+        assert!(next.continue_from(&old));
+        assert_eq!(next.resume_cursor(&session), Some(newer));
+
+        // Neither does an older cursor of a session that is not attached on
+        // the previous connection move it backwards or remove it.
+        let (stale, _stale_server) = linked(Some("source"), 3, None).await?;
+        stale.shared.record_resume_cursor(&session, observed);
+        assert!(next.continue_from(&stale));
+        assert_eq!(next.resume_cursor(&session), Some(newer));
+        let (empty, _empty_server) = linked(Some("source"), 3, None).await?;
+        assert!(next.continue_from(&empty));
+        assert_eq!(next.resume_cursor(&session), Some(newer));
+
+        let other = SessionId::try_from_str("s-other")?;
+        lock(&next.shared.state)
+            .subs
+            .insert(other, Subscription::new());
+        assert!(next.continue_from(&old));
+        assert_eq!(next.resume_cursor(&session), Some(newer));
         Ok(())
     }
 
@@ -2244,7 +2615,7 @@ mod tests {
                 .ok()
                 .flatten()
         };
-        let shared = Shared::new();
+        let shared = Shared::new(None);
 
         // No subscription: dropped, nothing recorded.
         shared.on_frame(heartbeat(&session, 1));

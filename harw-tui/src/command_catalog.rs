@@ -18,7 +18,8 @@
 //!
 //! Die gemeinsamen Daten liegen in `harw_ops::command_meta`. Dieses Modul
 //! übersetzt sie über `tr` und ergänzt bei Bedarf rein interaktive Hinweise,
-//! die nicht in den Remote-Katalog gehören.
+//! die nicht in den Remote-Katalog gehören. Aus demselben Grund steht der
+//! Befehl `/assistant` nur hier: er öffnet eine Fläche dieses Terminals.
 //!
 //! # Nebenläufigkeit
 //! Nur reine Funktionen über `const`-Daten; kein geteilter Zustand.
@@ -184,7 +185,8 @@ pub(crate) const FALLBACK_COMMANDS: &[&str] = &["mode", "matrix", "plan"];
 /// [`CommandScope::TuiOnly`]. Beim Einmischen via
 /// `CommandRegistry::with_local_specs` gewinnt bei Namens-/Alias-Kollision
 /// die Operation — Ersatz-Spezifikationen verschwinden also automatisch,
-/// sobald die Operation registriert ist. Daten: `command_meta::LOCAL_COMMANDS`.
+/// sobald die Operation registriert ist. Daten: `command_meta::LOCAL_COMMANDS`,
+/// dazu `/assistant` (nur in dieser TUI, nie im Remote-Katalog).
 pub(crate) fn local_command_specs() -> Vec<CommandSpec> {
     command_meta::LOCAL_COMMANDS
         .iter()
@@ -198,6 +200,17 @@ pub(crate) fn local_command_specs() -> Vec<CommandSpec> {
                 meta.usage,
             )
         })
+        .chain(local_spec(
+            "assistant",
+            CommandDomain::Misc,
+            PermissionTier::Operator,
+            BusyAvailability::Immediate,
+            tr(
+                "commands.assistant.summary",
+                "Open the personal Assistant beside this chat",
+            ),
+            "/assistant [close]",
+        ))
         .collect()
 }
 
@@ -210,9 +223,20 @@ mod tests {
 
     /// Echte lokale Befehle (keine Ersatz-Spezifikationen).
     const REAL_LOCAL: &[&str] = &[
-        "tools", "resume", "sessions", "exit", "clear", "verbose", "keys", "whoami", "rename",
+        "tools",
+        "resume",
+        "sessions",
+        "exit",
+        "clear",
+        "verbose",
+        "keys",
+        "whoami",
+        "rename",
         // Runde 5, Teil L:
-        "btw", "image",
+        "btw",
+        "image",
+        // Nur in dieser TUI, nicht in `command_meta::LOCAL_COMMANDS`:
+        "assistant",
     ];
 
     /// Befehle, deren Operation fehlen darf. `matrix` behält nur seine
@@ -231,6 +255,23 @@ mod tests {
             let hits = specs.iter().filter(|s| s.name.as_str() == name).count();
             assert_eq!(hits, 1, "local spec '{name}' must appear exactly once");
         }
+    }
+
+    #[test]
+    fn the_assistant_command_is_immediate_and_not_shared() -> TestResult {
+        let specs = local_command_specs();
+        let spec = specs
+            .iter()
+            .find(|spec| spec.name.as_str() == "assistant")
+            .ok_or(crate::test_support::TestError::Missing("/assistant"))?;
+        assert_eq!(spec.busy, BusyAvailability::Immediate);
+        assert_eq!(spec.usage, "/assistant [close]");
+        assert!(
+            command_meta::LOCAL_COMMANDS
+                .iter()
+                .all(|meta| meta.name != "assistant")
+        );
+        Ok(())
     }
 
     #[test]

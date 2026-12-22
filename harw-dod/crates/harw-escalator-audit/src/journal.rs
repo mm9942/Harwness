@@ -20,6 +20,8 @@ use rustix::fs::{Dir, FlockOperation, flock};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const MAX_APPROVALS: usize = 256;
+/// Same per-action quota as the owning Escalator.
+const ACTIONS: usize = 5;
 const MAX_RECORD_BYTES: u64 = 8192;
 const RETIRED_RECEIPTS: usize = 32;
 const FLOOR: &str = "retired-through";
@@ -81,6 +83,8 @@ struct Proposal {
     #[serde(default = "freeze")]
     action: DefenseAction,
     original: Option<OriginalFreeze>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_isolation: Option<OriginalIsolation>,
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -92,6 +96,21 @@ struct OriginalFreeze {
     _nonce: String,
     #[serde(rename = "thaw_at")]
     _thaw_at: Timestamp,
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct OriginalIsolation {
+    #[serde(rename = "approval_digest")]
+    _approval_digest: ContentDigest,
+    #[serde(rename = "nonce")]
+    _nonce: String,
+    #[serde(rename = "issued_at")]
+    _issued_at: Timestamp,
+    #[serde(rename = "receipt")]
+    _receipt: DefenseOutcome,
+    #[serde(rename = "target_present")]
+    _target_present: bool,
 }
 
 #[derive(Deserialize)]
@@ -167,7 +186,7 @@ impl<'owner> Journal<'owner> {
     pub(super) fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
         let mut entries = Vec::new();
         for (index, item) in Dir::read_from(self.directory)?.enumerate() {
-            if index > MAX_APPROVALS * 4 + 8 {
+            if index > MAX_APPROVALS * ACTIONS * 2 + 8 {
                 return Err(invalid());
             }
             let item = item?;
@@ -178,14 +197,18 @@ impl<'owner> Journal<'owner> {
                 }
                 continue;
             };
-            if entries.len() == MAX_APPROVALS * 2 {
+            if entries.len() == MAX_APPROVALS * ACTIONS {
                 return Err(invalid());
             }
-            let (digest, action) = stem
-                .strip_suffix(".thaw")
-                .map_or((stem, DefenseAction::Freeze), |digest| {
-                    (digest, DefenseAction::Thaw)
-                });
+            let (digest, action) = [
+                (".thaw", DefenseAction::Thaw),
+                (".isolate", DefenseAction::IsolateNetwork),
+                (".lift", DefenseAction::LiftIsolation),
+                (".kill", DefenseAction::KillProcessTree),
+            ]
+            .into_iter()
+            .find_map(|(suffix, action)| Some((stem.strip_suffix(suffix)?, action)))
+            .unwrap_or((stem, DefenseAction::Freeze));
             let record_digest: ContentDigest = digest.parse().map_err(|_| invalid())?;
             if record_digest.to_string() != digest {
                 return Err(invalid());
@@ -323,20 +346,40 @@ fn project(entry: &Entry, record_digest: ContentDigest, action: DefenseAction) -
         || entry.authorization.target.path.as_str() != entry.proposal.cgroup
         || entry.authorization.action.cgroup() != &entry.authorization.target.path
         || entry.proposal.action != action
+        || entry.authorization.irreversible_ack
+            != entry.authorization.action.requires_irreversible_ack()
         || !matches!(
             (
                 action,
                 &entry.authorization.action,
-                &entry.proposal.original
+                &entry.proposal.original,
+                &entry.proposal.original_isolation
             ),
             (
                 DefenseAction::Freeze,
                 WardenAction::FreezeCgroup { .. },
+                None,
                 None
             ) | (
                 DefenseAction::Thaw,
                 WardenAction::ThawCgroup { .. },
+                Some(_),
+                None
+            ) | (
+                DefenseAction::IsolateNetwork,
+                WardenAction::IsolateNetwork { .. },
+                None,
+                None
+            ) | (
+                DefenseAction::LiftIsolation,
+                WardenAction::LiftIsolation { .. },
+                None,
                 Some(_)
+            ) | (
+                DefenseAction::KillProcessTree,
+                WardenAction::KillProcessTree { .. },
+                None,
+                None
             )
         )
         || (!entry.submission_started
@@ -355,4 +398,84 @@ fn invalid() -> io::Error {
         io::ErrorKind::InvalidData,
         "invalid private Escalator approval journal",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    /// The Escalator's file format for an action without a hold.
+    fn stored(digest: ContentDigest, action: &str, kind: &str, acknowledged: bool) -> Value {
+        json!({
+            "spool_id": format!("{:020}-{digest}", 1),
+            "proposal": {
+                "digest": ContentDigest::of(b"proposal"),
+                "finding": "finding-1",
+                "record_digest": digest,
+                "rule": "rule",
+                "severity": "critical",
+                "cgroup": "harw.slice/job",
+                "kernel_id": 7,
+                "hold_secs": 0,
+                "expires_at": 170,
+                "action": action,
+                "original": null
+            },
+            "policy_digest": ContentDigest::of(b"policy"),
+            "requester_uid": 1002,
+            "requester_pid": 3,
+            "requester_start_ticks": 27,
+            "authentication": "polkit_auth_admin",
+            "administrator_uid": null,
+            "authorization": {
+                "finding_id": "finding-1",
+                "approver": harw_types::ApprovalActor::Operator { id: "operator".to_owned() },
+                "action": {"kind": kind, "cgroup": "harw.slice/job"},
+                "stage": harw_dod_warden_proto::EscalationStage::Escalated,
+                "target": {
+                    "path": "harw.slice/job",
+                    "kernel_id": 7,
+                    "first_seen": "1970-01-01T00:01:40Z"
+                },
+                "hold_secs": null,
+                "irreversible_ack": acknowledged,
+                "nonce": vec![1; 16],
+                "issued_at": "1970-01-01T00:02:00Z",
+                "expires_at": "1970-01-01T00:02:15Z"
+            },
+            "submission_started": true,
+            "outcome": "unresolved"
+        })
+    }
+
+    #[test]
+    fn isolation_and_lift_records_need_their_acknowledgement_and_original() -> TestResult {
+        let digest = ContentDigest::of(b"finding");
+        let isolate = stored(digest, "isolate_network", "isolate-network", true);
+        let entry: Entry = serde_json::from_value(isolate)?;
+        assert!(project(&entry, digest, DefenseAction::IsolateNetwork).is_ok());
+        assert!(project(&entry, digest, DefenseAction::KillProcessTree).is_err());
+
+        let unacknowledged = stored(digest, "isolate_network", "isolate-network", false);
+        let entry: Entry = serde_json::from_value(unacknowledged)?;
+        assert!(project(&entry, digest, DefenseAction::IsolateNetwork).is_err());
+
+        let mut lift = stored(digest, "lift_isolation", "lift-isolation", false);
+        let entry: Entry = serde_json::from_value(lift.clone())?;
+        assert!(project(&entry, digest, DefenseAction::LiftIsolation).is_err());
+        lift["proposal"]["original_isolation"] = json!({
+            "approval_digest": ContentDigest::of(b"isolation"),
+            "nonce": "42".repeat(16),
+            "issued_at": "1970-01-01T00:01:50Z",
+            "receipt": "observed_isolated",
+            "target_present": true
+        });
+        let entry: Entry = serde_json::from_value(lift)?;
+        assert!(project(&entry, digest, DefenseAction::LiftIsolation).is_ok());
+        Ok(())
+    }
 }

@@ -346,6 +346,33 @@ impl OnionServer {
         .await
     }
 
+    /// Like [`Self::launch_verified`], but `stop` also ends a launch that is
+    /// still bootstrapping. The call returns only after the partial launch is
+    /// joined, or with [`OnionError::TeardownUnconfirmed`].
+    pub async fn launch_verified_until<P, H, F>(
+        config: OnionServerConfig,
+        progress: P,
+        handler: H,
+        stop: watch::Receiver<bool>,
+    ) -> Result<Self, OnionError>
+    where
+        P: FnMut(&BootstrapProgress) + Send + 'static,
+        H: Fn(crate::AcceptedOnionStream) -> F + Send + Sync + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        Self::launch_scoped(
+            config,
+            OnionServiceId::legacy(),
+            OnionPlane::Client,
+            LocatorGeneration::FIRST,
+            progress,
+            handler,
+            None,
+            Some(stop),
+        )
+        .await
+    }
+
     /// Bootstraps Tor, launches the onion service and starts accepting.
     ///
     /// `on_progress` receives every bootstrap progress change (also after

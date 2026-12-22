@@ -98,6 +98,13 @@ and every executable declared by that layout. The official Linux layout
 (`1 linux-product`) requires both launchers, the Cloud Files helper and
 the job trampoline. Pre-v0.11.0 archives without a manifest continue to
 use their existing installation and update rules.
+
+The release workflow also builds
+`harw-linux-agent-channels-<tag>-<target>.tar.gz` with the layout
+`1 linux-agent-channels`. It is a workflow artifact, not a published asset, and
+is unpacked by hand. `install.sh --binary` and `harw update` install the
+`linux-product` archive and would replace it.
+
 For the first upgrade from a pre-v0.11.0 installation, use the current
 binary installer or `make install` to install both launchers. The updater
 in the old executable copies the helper names it shipped with.
@@ -310,33 +317,75 @@ accounts and the `tmpfiles.d` directories live in one canonical tree,
 
 ## Updating
 
-`harw update` checks for a newer version and installs it:
+`harw update` checks for a newer version in your channel and installs it:
 
 ```sh
-harw update            # check, ask, then install
-harw update --yes      # install without asking (scripts, no terminal)
-harw update --check    # only check; exit code 10 = a newer release exists
-harw update --dismiss  # hide the start notice for the known newest version
+harw update                   # check, ask, then install
+harw update --channel beta    # switch to beta and remember it
+harw update --channel stable  # switch back
+harw update --yes             # install without asking (scripts, no terminal)
+harw update --yes --restart   # also restart services still on the old version
+harw update --check           # only check; exit code 10 = a newer version exists
+harw update --rollback        # put the previous executables back
+harw update --dismiss         # hide the start notice for the known newest version
 ```
 
-- **Release first.** It asks the GitHub API for the latest release
-  (`HARW_UPDATE_API` overrides the endpoint). If that release is newer, it
-  downloads `harw-<tag>-<target>.tar.gz` and `SHA256SUMS`, refuses the
-  tarball unless its checksum and executable set match the release contract,
-  and replaces the included executables in the directory recorded in
-  `~/.harw/install.toml` (else next to the running `harw`). Each replaced
-  executable, including both launchers, keeps its previous version as
-  `<name>.old`. To roll back, quiesce the relevant processes and restore
-  the prior CLI and the matching backups of its replaced helpers.
-- **Otherwise from source.** With no published release it updates the
-  source directory `make install` recorded: a Git checkout with
-  `git pull --ff-only` and `make install`, a source archive by re-running
-  its `scripts/install.sh`.
+- **Channels.** `stable` is the default, `beta` carries prereleases.
+  `--channel` stores the choice in `~/.harw/update-channel` once the query has
+  succeeded, and plain `harw update` follows it. `--check --channel beta` only
+  looks and remembers nothing. If the file holds anything else, `harw update`
+  stops until you choose again with `--channel`.
+- **Update service first.** The source is `https://upd.harw.dev`, the service
+  the app uses, over HTTPS only and without redirects. If it cannot be reached
+  or has nothing for this target, `stable` falls back to the latest GitHub
+  release. `beta` has no fallback: without a published beta nothing is
+  installed. A manifest that breaks the contract is an error, not a reason to
+  fall back. An Android/Termux update exists only if an archive was published
+  for that target.
+- **Own endpoint.** `HARW_UPDATE_API` names an endpoint in the format of
+  GitHub's `releases/latest`. When it is set, `harw` asks only that endpoint,
+  and only for `stable`.
+- **Checks before anything is replaced.** `harw` compares the archive with its
+  published SHA-256 (from the update service also its size), refuses unexpected
+  archive entries, requires the executable set of the release layout, and
+  starts the new `harw --version` once. **The checksums come from the same
+  server as the archive. They detect a damaged download, not a compromised
+  server. A signature is not checked yet.**
+- **One set.** All executables in the directory recorded in
+  `~/.harw/install.toml` (else next to the running `harw`) are replaced
+  together. If a step fails, the ones already replaced are put back and the old
+  installation keeps running. The previous version of each stays as
+  `<name>.old`.
+- **Rollback.** `harw update --rollback` swaps the installed set with its
+  `<name>.old` files; a second rollback undoes the first. It relies on
+  `.harw-update-previous.json` in the same directory and refuses if that file is
+  missing or does not match the executables. Updates by older `harw` versions
+  and source updates leave no such record, and a later manual `make install` is
+  not part of it. Only the last update can be undone. Data in `~/.harw` is not
+  rolled back.
+- **Downgrade.** An older version is installed only with an explicit
+  `--channel` and a confirmation. `--yes` replaces the confirmation only in the
+  run that actually changes the channel, so a scheduled
+  `harw update --channel stable --yes` does not go back again and again.
+- **Services.** After an install or rollback, `harw` lists the running harw
+  services that still use the old version and offers to restart exactly those.
+  `--yes` alone restarts nothing; `--restart` does. Without a terminal it prints
+  the command. It looks at the main process of your `harw*.service` user units
+  and at the detached gateway. System units, services that run a copy from
+  another place, and the machine itself are never touched. If the state cannot
+  be read, it says so. The same goes for user units on a systemd host when
+  `HARW_GATEWAY_BACKEND=detached` keeps `harw` from asking systemd; `--restart`
+  then ends with an error after the install, because those units stay unchecked.
+- **Otherwise from source.** With neither a version from the update service nor
+  a published GitHub release, `stable` updates the source directory
+  `make install` recorded: a Git checkout with `git pull --ff-only` and
+  `make install`, a source archive by re-running its `scripts/install.sh`.
 - **Start notice.** When the chat starts, `harw` reads `~/.harw/version.json`
-  and names a newer, not dismissed version. If the last check is older than
-  20 hours, it runs `harw update --check` detached in the background; the
-  chat start never waits for the network. `HARW_NO_UPDATE_CHECK=1` turns the
-  notice and the background check off.
+  and names a newer, not dismissed version of your channel. If the last check is
+  older than 20 hours or was for the other channel, it runs
+  `harw update --check` detached in the background; the chat start never waits
+  for the network. `HARW_NO_UPDATE_CHECK=1` turns the notice and the background
+  check off.
 
 Re-running an install path by hand still works the same way: it overwrites
 `harw` and `killer` in place and does not touch `~/.harw`.

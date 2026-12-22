@@ -2,6 +2,7 @@
 //! A reservation is durable before the first typed item. An abandoned pending
 //! turn invalidates the title source rather than substituting a later message.
 use crate::durability::sync_parent_directory;
+use crate::session_route::{session_dir, temp_file_in};
 use crate::store::{lock_transcript, persist_noclobber, safe_session_component};
 use crate::{RecordKind, SessionStoreError, SessionStoreResult, TranscriptRecord, TranscriptStore};
 use harw_fsutil::{OpenMode, open_nofollow};
@@ -11,7 +12,9 @@ use sha2::{Digest, Sha256};
 use std::fs::{File, symlink_metadata};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use tempfile::NamedTempFile;
+
+/// File name of the index after the session id.
+pub(crate) const TITLE_SEED_SUFFIX: &str = ".title-seed-v1.json";
 
 const COUNT: usize = 3;
 const INDEX_BYTES: u64 = 16 * 1024;
@@ -93,8 +96,8 @@ fn invalid() -> SessionStoreError {
     }
 }
 fn path(root: &Path, sid: &SessionId) -> SessionStoreResult<PathBuf> {
-    Ok(root.join(format!(
-        "{}.title-seed-v1.json",
+    Ok(session_dir(root, sid)?.join(format!(
+        "{}{TITLE_SEED_SUFFIX}",
         safe_session_component(sid)?
     )))
 }
@@ -102,8 +105,8 @@ fn revoked_path(index: &Path) -> PathBuf {
     index.with_extension("revoked")
 }
 
-// Probe entry existence without opening or inspecting the optional index.
-fn present(path: &Path) -> SessionStoreResult<bool> {
+// Probe entry existence without following, opening or inspecting the entry.
+pub(crate) fn present(path: &Path) -> SessionStoreResult<bool> {
     match symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
@@ -148,8 +151,8 @@ fn encoded(index: &Index) -> SessionStoreResult<Vec<u8>> {
 }
 fn save(path: &Path, index: &Index) -> SessionStoreResult<()> {
     let parent = path.parent().ok_or_else(invalid)?;
-    let mut temp = NamedTempFile::new_in(parent)?;
-    temp.write_all(&encoded(index)?)?;
+    let mut temp = temp_file_in(parent)?;
+    temp.as_file_mut().write_all(&encoded(index)?)?;
     temp.as_file().sync_all()?;
     temp.persist(path).map_err(|error| error.error)?;
     sync_parent_directory(parent)
@@ -300,7 +303,7 @@ pub fn invalidate_title_seed(root: &Path, sid: &SessionId) -> SessionStoreResult
         }
         // Recover a prior uncertainty only by establishing durability now.
         file.sync_all()?;
-        return sync_parent_directory(root);
+        return sync_parent_directory(index.parent().ok_or_else(invalid)?);
     }
     persist_noclobber(&marker, &[])
 }

@@ -140,6 +140,9 @@ pub mod features {
     /// The host serves `media.get`: the stored bytes of a prompt image of a session the caller may observe. A client calls it only when the host granted this feature.
     pub const MEDIA: &str = "media";
     pub const SESSION_FILES_V1: &str = "session_files_v1";
+    /// `turn.submit` accepts images by the ID of a finished session file upload
+    /// ([`super::SubmitImage::file_id`]). Requires `images` and `session_files_v1`.
+    pub const STAGED_IMAGES_V1: &str = "staged_images_v1";
     pub const SESSION_MEDIA_PREVIEW_V1: &str = "session_media_preview_v1";
     /// Global jobs and agents views (`jobs.list`, `jobs.get`, `jobs.cancel`, `jobs.retry`,
     /// `agents.list`, `agents.stop`). Additive; needs no session.
@@ -148,6 +151,8 @@ pub mod features {
     pub const ARCHIVE_CHECKPOINT_V1: &str = "archive_checkpoint_v1";
     /// Explicit reassignment to a pre-existing project; never creates a directory.
     pub const EXISTING_PROJECT_ASSIGNMENT_V1: &str = "existing_project_assignment_v1";
+    /// Owner-only project creation and project memory settings. Never granted by default.
+    pub const PROJECT_MEMORY_V1: &str = "project_memory_v1";
     /// Owner-scoped title probe and compare-and-set publication.
     pub const AUTO_TITLE_CAS_V1: &str = "auto_title_cas_v1";
     pub const AUTO_TITLE_SEED_V1: &str = "auto_title_seed_v1";
@@ -162,6 +167,8 @@ pub mod features {
     pub const CLOUD_ASSISTANT_MODELS_V1: &str = "cloud_assistant_models_v1";
     /// Explicit newly created shared room, separate from device-room v1.
     pub const CLOUD_ASSISTANT_SHARED_V1: &str = "cloud_assistant_shared_v1";
+    /// Stop of the exact running Cloud Assistant message of this connection.
+    pub const CLOUD_ASSISTANT_CANCEL_V1: &str = "cloud_assistant_cancel_v1";
     pub const ARCHIVE_RETAINED_REWRITE_V1: &str = "archive_retained_rewrite_v1";
     /// Exact retained edit/retry, atomic prompt replacement and live resync (minor >= 5).
     pub const EXACT_REWIND_V1: &str = "exact_rewind_v1";
@@ -598,6 +605,9 @@ pub struct ProjectSummary {
     pub session_count: u32,
     pub last_activity: jiff::Timestamp,
     pub active_count: u32,
+    /// Only after negotiating `project_memory_v1`. Absent = the host makes no statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<crate::project_memory::ProjectMemoryBadge>,
 }
 
 /// One row in `session.page`.
@@ -628,6 +638,9 @@ pub struct SessionRow {
     pub last_origin: Option<LastOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_message: Option<String>,
+    /// Only after negotiating `project_memory_v1`. Absent = the host makes no statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<crate::project_memory::ProjectMemoryBadge>,
 }
 
 /// `session.projects`.
@@ -837,6 +850,14 @@ pub enum SessionFrame {
     },
     /// A step-up challenge (feature `stepup`). Only to the requesting connection.
     StepupRequest(StepUpChallenge),
+    /// The model call of the running turn waits for a provider rate limit.
+    /// Live-only and informational; older clients decode [`Self::Unknown`].
+    RateLimit {
+        /// Time until the next attempt, counted from when the host sent the
+        /// frame. Zero = the attempt is due. Absent = the wait is over.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_ms: Option<u64>,
+    },
     /// A frame kind this client does not know (additive evolution). Must stay last.
     Unknown,
 }
@@ -860,6 +881,7 @@ const KNOWN_FRAME_KINDS: &[&str] = &[
     "heartbeat",
     "holder",
     "stepup_request",
+    "rate_limit",
     "unknown",
 ];
 
@@ -884,6 +906,7 @@ impl SessionFrame {
             Self::Heartbeat => "heartbeat",
             Self::Holder { .. } => "holder",
             Self::StepupRequest(_) => "stepup_request",
+            Self::RateLimit { .. } => "rate_limit",
             Self::Unknown => "unknown",
         }
     }
@@ -1334,7 +1357,10 @@ pub struct SubmitParams {
     /// "I have seen the newer head": skip the stale check.
     #[serde(default)]
     pub force: bool,
-    /// Images attached to the prompt (feature `images`). Empty = none.
+    /// Images attached to the prompt (feature `images`). Empty = none. Either all
+    /// inline ([`MAX_SUBMIT_IMAGES`], [`MAX_SUBMIT_IMAGE_B64_BYTES`]) or all uploaded
+    /// before (feature `staged_images_v1`): those have no count limit, only the
+    /// total the host is configured for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<SubmitImage>,
     /// Immutable, completed uploads scoped to this session.
@@ -1511,20 +1537,52 @@ pub fn exact_rewrite_item_id(
     ))
 }
 
-/// Most images one `turn.submit` may carry.
+/// Most inline images one `turn.submit` may carry. Staged images
+/// ([`SubmitImage::file_id`]) have no count limit.
 pub const MAX_SUBMIT_IMAGES: usize = 1000;
-/// Most base64 bytes over all images of one `turn.submit` (the transport message limit is 1 MiB).
+/// Most base64 bytes over all inline images of one `turn.submit` (the transport message limit is
+/// 1 MiB). Staged images count against the host's configured total instead.
 pub const MAX_SUBMIT_IMAGE_B64_BYTES: usize = 512 * 1024 * 1024;
 
-/// One image of a `turn.submit`: the bytes travel inline (base64), the host
-/// checks, sanitizes and stores them; transcripts only carry a media reference.
+/// One image of a `turn.submit`: the bytes travel inline (base64) or were
+/// uploaded before as a session file and are only named here. The host checks,
+/// sanitizes and stores them; transcripts only carry a media reference.
+///
+/// Exactly one of `data_b64` and `file_id` is set.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitImage {
     /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
     pub mime: String,
-    /// Standard base64 (RFC 4648, with padding) of the image bytes.
+    /// Standard base64 (RFC 4648, with padding) of the image bytes. Empty for a
+    /// staged image.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub data_b64: String,
+    /// ID of a finished upload of the same session (feature `staged_images_v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+}
+
+impl SubmitImage {
+    /// An image whose bytes travel in the message itself.
+    #[must_use]
+    pub fn inline(mime: impl Into<String>, data_b64: impl Into<String>) -> Self {
+        Self {
+            mime: mime.into(),
+            data_b64: data_b64.into(),
+            file_id: None,
+        }
+    }
+
+    /// An image that was uploaded before as the session file `file_id`.
+    #[must_use]
+    pub fn staged(mime: impl Into<String>, file_id: impl Into<String>) -> Self {
+        Self {
+            mime: mime.into(),
+            data_b64: String::new(),
+            file_id: Some(file_id.into()),
+        }
+    }
 }
 
 /// Result of `turn.submit`.
@@ -2500,6 +2558,32 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn inline_images_keep_their_exact_old_encoding() -> TestResult {
+        let json = r#"{"mime":"image/png","data_b64":"YQ=="}"#;
+        let image = SubmitImage::inline("image/png", "YQ==");
+        assert_eq!(ctx(serde_json::to_string(&image), "encode inline")?, json);
+        // What an older peer sends has no `file_id`.
+        let old: SubmitImage = ctx(serde_json::from_str(json), "decode old payload")?;
+        assert_eq!(old, image);
+        assert_eq!(old.file_id, None);
+        Ok(())
+    }
+
+    #[test]
+    fn staged_images_name_only_their_upload() -> TestResult {
+        assert_eq!(features::STAGED_IMAGES_V1, "staged_images_v1");
+        let image = SubmitImage::staged("image/webp", "a".repeat(64));
+        let value = ctx(serde_json::to_value(&image), "encode staged")?;
+        assert!(value.get("data_b64").is_none(), "{value}");
+        assert_eq!(value["file_id"], "a".repeat(64));
+        let back: SubmitImage = ctx(serde_json::from_value(value), "decode staged")?;
+        assert_eq!(back, image);
+        let unknown = r#"{"mime":"image/png","data_b64":"YQ==","name":"x"}"#;
+        assert!(serde_json::from_str::<SubmitImage>(unknown).is_err());
+        Ok(())
+    }
+
     fn sample_challenge() -> StepUpChallenge {
         StepUpChallenge {
             stepup_id: "0".repeat(32),
@@ -2816,6 +2900,7 @@ mod tests {
             holder: None,
             last_origin: None,
             first_message: None,
+            memory: None,
         };
         let value = ctx(serde_json::to_value(&row), "encode row")?;
         for absent in [
@@ -2825,6 +2910,7 @@ mod tests {
             "holder",
             "last_origin",
             "first_message",
+            "memory",
         ] {
             assert!(value.get(absent).is_none(), "{absent} must be omitted");
         }
@@ -2930,6 +3016,9 @@ mod tests {
             SessionFrame::HistoryReplaced { item_count: 3 },
             SessionFrame::Presence { attached: vec![] },
             SessionFrame::StepupRequest(sample_challenge()),
+            SessionFrame::RateLimit {
+                retry_after_ms: Some(1),
+            },
             SessionFrame::Job {
                 work_id: "w".into(),
                 kind: "work".into(),
@@ -2943,6 +3032,27 @@ mod tests {
             assert!(KNOWN_FRAME_KINDS.contains(&frame.kind()));
             let back: SessionFrame = ctx(serde_json::from_value(value), "decode")?;
             assert_eq!(back.kind(), frame.kind());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rate_limit_keeps_a_due_retry_distinct_from_the_end_of_the_wait() -> TestResult {
+        for (retry_after_ms, wire) in [
+            (
+                Some(0),
+                serde_json::json!({"kind": "rate_limit", "data": {"retry_after_ms": 0}}),
+            ),
+            (None, serde_json::json!({"kind": "rate_limit", "data": {}})),
+        ] {
+            let frame = SessionFrame::RateLimit { retry_after_ms };
+            // A dropped end of the wait would leave a stale notice.
+            assert!(!frame.is_disposable());
+            assert_eq!(ctx(serde_json::to_value(&frame), "encode")?, wire);
+            let back: SessionFrame = ctx(serde_json::from_value(wire), "decode")?;
+            assert!(
+                matches!(back, SessionFrame::RateLimit { retry_after_ms: got } if got == retry_after_ms)
+            );
         }
         Ok(())
     }
@@ -3193,6 +3303,23 @@ mod tests {
     }
 
     #[test]
+    fn cloud_assistant_cancel_is_strict() -> TestResult {
+        let json = r#"{"client_message_id":"message-1","shared":true}"#;
+        let cancel: CloudAssistantCancelV1 = ctx(serde_json::from_str(json), "decode cancel")?;
+        assert_eq!(cancel.client_message_id, "message-1");
+        assert!(cancel.shared);
+        assert_eq!(ctx(serde_json::to_string(&cancel), "encode cancel")?, json);
+        for refused in [
+            r#"{"client_message_id":"message-1"}"#,
+            r#"{"shared":false}"#,
+            r#"{"client_message_id":"message-1","shared":false,"account":"other"}"#,
+        ] {
+            assert!(serde_json::from_str::<CloudAssistantCancelV1>(refused).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn submit_result_wire_shape_is_tagged() -> TestResult {
         let json = ctx(
             serde_json::to_string(&SubmitResult::Accepted { position: 0 }),
@@ -3229,6 +3356,16 @@ pub struct CloudAssistantModelSubmitV1 {
     pub text: String,
     pub model: String,
     pub recall_message_ids: Vec<String>,
+}
+
+/// Stop one running reply of this same connection. The message ID only selects
+/// the running turn and grants nothing; the host applies the same ID rules as
+/// for a submit. `shared` picks the shared room instead of the device room.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudAssistantCancelV1 {
+    pub client_message_id: String,
+    pub shared: bool,
 }
 
 /// Provider/model IDs are not URLs or new authority selectors. A provider's

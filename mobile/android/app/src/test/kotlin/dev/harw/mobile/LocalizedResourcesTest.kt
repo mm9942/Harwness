@@ -97,6 +97,24 @@ class LocalizedResourcesTest {
     }
 
     @Test
+    fun chatImageTextsExistInEveryLanguage() {
+        val keys = setOf(
+            "chat_image_send_to", "chat_image_send_to_chat_model", "chat_image_send_described",
+            "chat_image_send_unsupported", "chat_image_send_warning_title", "chat_image_send_warning_body",
+            "chat_image_send_choose_model", "chat_image_send_open_settings", "chat_image_send_anyway",
+            "chat_image_send_progress", "chat_image_send_memory_limit", "chat_image_send_rejected",
+            "chat_image_send_restore", "chat_image_send_show_more",
+        )
+        for (folder in listOf("values", "values-de", "values-es", "values-fr")) {
+            val file = File("src/main/res/$folder/chat_image_send_strings.xml")
+            assertTrue("$folder has no chat image texts", file.isFile)
+            val names = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file)
+                .documentElement.children().map { it.getAttribute("name") }
+            assertEquals(folder, keys.sorted(), names.sorted())
+        }
+    }
+
+    @Test
     fun formattingAllowsReorderingAndSingleImplicitArgumentsWithoutDroppingRepeatedSlots() {
         assertEquals(listOf("1:d", "2:s", "2:s"), arguments("%2\$s %1\$d%% %2\$s", "fixture"))
         assertEquals(arguments("%1\$d", "fixture"), arguments("%d", "fixture"))

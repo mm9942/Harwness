@@ -199,6 +199,12 @@ mod ipc;
 mod isolation;
 mod keygen;
 mod landlock;
+#[allow(
+    dead_code,
+    reason = "shared with harw-sentinel; not every binary uses every method"
+)]
+#[path = "../../harw-sentinel/src/log_gate.rs"]
+mod log_gate;
 mod peer;
 mod protocol;
 mod seccomp;
@@ -607,6 +613,8 @@ mod tests {
             "ReadWritePaths=/run/harw-warden/holds",
             "SystemCallFilter=@system-service",
             "NoNewPrivileges=yes",
+            "LogRateLimitIntervalSec=600",
+            "LogRateLimitBurst=300",
         ] {
             if !lines.contains(&required) {
                 return Err(TestError::Unexpected(format!("unit lacks {required:?}")));

@@ -757,6 +757,8 @@ impl RoutePinStore {
         let mut committed_records = vec![replay.record];
         #[cfg(feature = "onion")]
         let mut committed = None;
+        #[cfg(feature = "onion")]
+        let mut committed_drain_until_ms = None;
         for row in &doc.history {
             replay.reserve(enrollment, &row.offer)?;
             retains |= retained.is_some_and(|value| value == replay.checkpoint());
@@ -767,7 +769,8 @@ impl RoutePinStore {
                 committed_records.push(replay.record);
             }
             #[cfg(feature = "onion")]
-            if matches!(row.decision.decision.kind, DecisionKind::Commit { .. }) {
+            if let DecisionKind::Commit { drain_until_ms } = row.decision.decision.kind {
+                committed_drain_until_ms = Some(drain_until_ms);
                 committed = Some(
                     harw_protocol::onion_rollover::CommittedAck::from_transition(
                         &row.offer.offer,
@@ -850,6 +853,8 @@ impl RoutePinStore {
             recovering: doc.recovery.is_some(),
             #[cfg(feature = "onion")]
             committed,
+            #[cfg(feature = "onion")]
+            committed_drain_until_ms,
             checkpoint,
         })
     }
@@ -1152,6 +1157,20 @@ impl VerifiedHubClientHistory {
         }
     }
 
+    /// The enrolled genesis route while the verified chain carries no signed
+    /// Commit. Aborts and pending offers leave it active.
+    pub fn uncommitted_genesis(&self) -> Option<(Digest, &RouteVersion)> {
+        match self.committed.as_slice() {
+            [(record, route)] if route.generation == 1 => Some((*record, route)),
+            _ => None,
+        }
+    }
+
+    /// Decision digest of the first signed Commit in the verified chain.
+    pub fn first_commit(&self) -> Option<Digest> {
+        self.committed.get(1).map(|(record, _)| *record)
+    }
+
     fn check_scope(
         &self,
         scope: &HubObserverScope,
@@ -1351,6 +1370,42 @@ mod recovery_tests {
             .ok_or("missing signed page")?;
         std::fs::rename(page.path(), path.join("withheld"))?;
         assert!(RoutePinStore::open(&path, enrollment, floor).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hub_history_keeps_genesis_open_until_the_first_signed_commit() -> TestResult {
+        use crate::rollover::{RecoveryBundle, tests::signed_abort};
+        let (enrollment, signer) = fixture()?;
+        let parent = tempfile::tempdir()?;
+        let store = RoutePinStore::provision(&parent.path().join("pins"), enrollment.clone())?;
+        let mut prior = store.current()?;
+        let record = prior.active_record();
+        let genesis_open = |history: &VerifiedHubClientHistory| {
+            history.first_commit().is_none()
+                && history
+                    .uncommitted_genesis()
+                    .is_some_and(|(found, route)| found == record && route.generation == 1)
+        };
+        assert!(genesis_open(&enrollment.verify_hub_observer_history(None)?));
+
+        let offer = signed_offer(&enrollment, &prior, 2, INTERMEDIATE, &signer)?;
+        let abort = signed_abort(&offer, &signer)?;
+        prior.lineage = abort.decision.commitment()?;
+        let mut chain = vec![(offer, abort)];
+        let bundle = RecoveryBundle::from_json(&RecoveryBundle::to_json(&chain)?)?;
+        assert!(genesis_open(
+            &enrollment.verify_hub_observer_history(Some(&bundle))?
+        ));
+
+        let offer = signed_offer(&enrollment, &prior, 3, TERMINAL, &signer)?;
+        let commit = signed_commit(&offer, &signer)?;
+        let successor = commit.decision.commitment()?;
+        chain.push((offer, commit));
+        let bundle = RecoveryBundle::from_json(&RecoveryBundle::to_json(&chain)?)?;
+        let history = enrollment.verify_hub_observer_history(Some(&bundle))?;
+        assert!(history.uncommitted_genesis().is_none());
+        assert_eq!(history.first_commit(), Some(successor));
         Ok(())
     }
 

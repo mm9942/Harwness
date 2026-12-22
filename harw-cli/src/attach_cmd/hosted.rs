@@ -9,7 +9,10 @@ use harw_session_remote::{
     ConnectCancellation, ConnectFailure, ConnectOptions, NodeEndpoint, RemotePort,
     connect_pinned_direct,
 };
-use harw_tui::hosted::{HostedConnector, HostedMutation};
+use harw_tui::attach::{AttachError, AttachReconnect, AttachSuccessor};
+use harw_tui::hosted::{
+    ConnectionRenewal, HostedConnection, HostedConnector, HostedMutation, RenewalWait,
+};
 use harw_types::NodeId;
 
 use super::{
@@ -593,6 +596,108 @@ impl PinnedSource {
         }
         Ok(RemotePort::new(connection))
     }
+
+    /// One connection of the fullscreen client on the pinned path.
+    async fn connect_hosted(&self) -> Result<RemotePort, PortError> {
+        let mut options = ConnectOptions::new("harw attach (fullscreen)");
+        options.requested_caps = Some(ClientCaps::ALL);
+        options.features = harw_tui::hosted::chat_features();
+        let port = self.connect_port(options).await?;
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if self.rollover_role.is_some() {
+            let hello = port.connection().hello_ack();
+            if !hello.granted.observe
+                || port.connection().route_retired()
+                || *self.managed_host_epoch.get_or_init(|| hello.host_epoch) != hello.host_epoch
+            {
+                port.connection().abort_transport();
+                return Err(PortError::Revoked);
+            }
+        }
+        Ok(port)
+    }
+
+    /// Open one line attachment. `previous` asks for a newer signed route
+    /// after a loss, which only a managed target has. `None` always performs a
+    /// fresh acquisition, also when the current connection is due for renewal.
+    async fn line_visit(
+        &self,
+        options: ConnectOptions,
+        previous: Option<u64>,
+    ) -> Result<Option<AttachSuccessor>, PortError> {
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if self.rollover_role.is_some() {
+            return Ok(self
+                .connect_managed_line_visit(options, previous)
+                .await?
+                .map(|(port, generation)| AttachSuccessor {
+                    connection: renewable(port),
+                    generation,
+                }));
+        }
+        if previous.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(AttachSuccessor {
+            connection: renewable(self.connect_port(options).await?),
+            generation: 0,
+        }))
+    }
+
+    /// Open the first line attachment together with the selector that renews
+    /// it on the same pinned path.
+    pub(super) async fn open_line(
+        self: &Arc<Self>,
+        options: ConnectOptions,
+    ) -> Result<(Arc<dyn SessionPort>, AttachReconnect), PortError> {
+        let AttachSuccessor {
+            connection: HostedConnection { port, renewal },
+            generation,
+        } = self
+            .line_visit(options.clone(), None)
+            .await?
+            .ok_or_else(|| PortError::Transport("the enrolled connection is unavailable".into()))?;
+        let source = Arc::clone(self);
+        let reconnect = AttachReconnect::renewable(generation, renewal, move |previous| {
+            let source = Arc::clone(&source);
+            let options = options.clone();
+            Box::pin(async move {
+                source
+                    .line_visit(options, previous)
+                    .await
+                    .map_err(AttachError::from)
+            })
+        });
+        Ok((port, reconnect))
+    }
+}
+
+/// Renewal schedule of the connection behind one opened port.
+struct PortRenewal(Arc<RemotePort>);
+
+impl ConnectionRenewal for PortRenewal {
+    fn connection(&self) -> usize {
+        std::ptr::from_ref(self.0.connection()).addr()
+    }
+
+    fn due(&self) -> RenewalWait<'_> {
+        Box::pin(self.0.connection().wait_for_renewal())
+    }
+
+    fn failed(&self) {
+        // The channel manager may have counted this failure already. One more
+        // backoff step is harmless; without any, a superseded connection
+        // would be due again at once.
+        self.0.connection().renewal_failed();
+    }
+}
+
+fn renewable(port: RemotePort) -> HostedConnection {
+    let port = Arc::new(port);
+    HostedConnection {
+        port: port.clone(),
+        renewal: Some(Arc::new(PortRenewal(port))),
+    }
 }
 
 impl HostedConnector for PinnedSource {
@@ -719,24 +824,11 @@ impl HostedConnector for PinnedSource {
     }
 
     fn connect(&self) -> PortFuture<'_, Arc<dyn SessionPort>> {
-        Box::pin(async move {
-            let mut options = ConnectOptions::new("harw attach (fullscreen)");
-            options.requested_caps = Some(ClientCaps::ALL);
-            options.features = harw_tui::hosted::chat_features();
-            let port = self.connect_port(options).await?;
-            #[cfg(all(target_os = "linux", feature = "onion"))]
-            if self.rollover_role.is_some() {
-                let hello = port.connection().hello_ack();
-                if !hello.granted.observe
-                    || port.connection().route_retired()
-                    || *self.managed_host_epoch.get_or_init(|| hello.host_epoch) != hello.host_epoch
-                {
-                    port.connection().abort_transport();
-                    return Err(PortError::Revoked);
-                }
-            }
-            Ok(Arc::new(port) as Arc<dyn SessionPort>)
-        })
+        Box::pin(async move { Ok(Arc::new(self.connect_hosted().await?) as Arc<dyn SessionPort>) })
+    }
+
+    fn connect_renewable(&self) -> PortFuture<'_, HostedConnection> {
+        Box::pin(async move { Ok(renewable(self.connect_hosted().await?)) })
     }
 }
 

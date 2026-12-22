@@ -2,7 +2,8 @@ import { useState } from "react";
 
 import {
   memoryKey, rights, safeText,
-  type Fact, type Facts, type ManagementCommand, type Memory, type OpenFact, type Right, type Source,
+  type Change, type Fact, type Facts, type ManagementCommand, type Memory, type OpenFact, type Right, type SharedDetail,
+  type SharedGrant, type SharedMemory, type SharedPurpose, type SharedRecord, type SharedRight, type SharedState, type Source,
 } from "@/lib/assistantManagement";
 
 type Controls = { busy: boolean; invoke: (operation: ManagementCommand) => void };
@@ -102,10 +103,185 @@ function Entry({ view, row, busy, invoke }: Controls & { view: Facts | OpenFact;
   </article>;
 }
 
-export function MemoryPanel({ view, busy, invoke }: Controls & { view: Memory | Facts | OpenFact }) {
+const sharedRights: Record<SharedRight, string> = { read: "Lesen", write: "Schreiben" };
+// Neither right implies the other. State the limit wherever one is chosen.
+const sharedLimits: Record<SharedRight, string> = {
+  read: "Lesen schließt Schreiben nicht ein. Spätere Einträge sind eingeschlossen.",
+  write: "Schreiben schließt Lesen nicht ein. Neue Einträge tragen die Kennung des Assistenten.",
+};
+const sharedPurposes: Record<SharedPurpose, string> = { conversation: "Gespräche", lessons: "Lehren" };
+const sharedStates: Record<SharedState, string> = {
+  active: "Aktiv", expired: "Abgelaufen", paused: "Assistent pausiert", unavailable: "Assistent nicht verfügbar",
+  model_changed: "Assistent nutzt ein anderes Modell",
+};
+const sharedDays = [1, 7, 30, 90];
+
+function sharedTime(value: string) {
+  return <time dateTime={value}>{new Date(value).toLocaleString("de-DE")}</time>;
+}
+
+function SharedTerms({ row }: { row: Omit<SharedGrant, "handle" | "revision" | "state"> }) {
+  return <>
+    <p>Assistent <bdi>{row.instance}</bdi></p>
+    <p>{sharedRights[row.right]} · Zweck {sharedPurposes[row.purpose]}</p>
+    {row.right === "read" && <p>Verarbeitet durch <bdi>{row.provider ?? "Unbekannt"}</bdi> / <bdi>{row.model ?? "Unbekannt"}</bdi></p>}
+    <p>{row.expires_at ? <>Gültig bis {sharedTime(row.expires_at)}</> : "Gültig, bis du den Zugriff zurücknimmst"}</p>
+  </>;
+}
+
+function SharedRecords({ rows }: { rows: SharedRecord[] }) {
+  return !rows.length ? <p>Das geteilte Gedächtnis hat noch keine Einträge.</p> : <ul>
+    {rows.map(row => <li key={row.fact}>
+      <bdi>{row.fact}</bdi> · Revision {row.revision} · Verfasst von <bdi>{row.author}</bdi> · {sharedPurposes[row.purpose]} · {sharedTime(row.updated)}
+    </li>)}
+  </ul>;
+}
+
+function CreateShared({ view, busy, invoke }: Controls & { view: SharedMemory }) {
+  const [space, setSpace] = useState("");
+  const taken = view.spaces.some(row => row.space === space);
+  return <>
+    <h3>Neues geteiltes Gedächtnis</h3>
+    <label>Name
+      <input value={space} onChange={event => setSpace(event.currentTarget.value)} autoCapitalize="none"
+        autoComplete="off" disabled={busy} maxLength={60} spellCheck={false} />
+      <small>1 bis 60 Kleinbuchstaben, Zahlen oder Bindestriche. Beginne mit einem Buchstaben oder einer Zahl.</small>
+    </label>
+    {taken && <p>Diesen Namen gibt es bereits.</p>}
+    <p>Durch das Anlegen erhält kein Assistent Zugriff.</p>
+    <button disabled={busy || taken || !memoryKey(space)} onClick={() => invoke({
+      op: "preview", change: { kind: "share_create", space },
+    })}>Anlegen prüfen</button>
+  </>;
+}
+
+function GrantShared({ view, busy, invoke }: Controls & { view: SharedMemory }) {
+  const [space, setSpace] = useState("");
+  const [recipient, setRecipient] = useState("");
+  const [right, setRight] = useState<SharedRight>();
+  const [use, setUse] = useState<SharedPurpose>();
+  const [term, setTerm] = useState("");
+  // Reading always serves conversation. Only writing has a second purpose.
+  const purpose = right === "read" ? "conversation" : use;
+  // A read right names the exact model that processes the entries.
+  const target = view.assistants.find(row => row.handle === recipient);
+  const unrouted = !!target && (!target.provider || !target.model);
+  return <fieldset className="assistant-sources" disabled={busy}>
+    <legend>Zugriff geben</legend>
+    <label>Geteiltes Gedächtnis
+      <select value={space} onChange={event => setSpace(event.currentTarget.value)}>
+        <option value="">Bitte wählen</option>
+        {view.spaces.map(row => <option key={row.handle} value={row.handle}>{row.space}</option>)}
+      </select>
+    </label>
+    <label>Assistent
+      <select value={recipient} onChange={event => setRecipient(event.currentTarget.value)}>
+        <option value="">Bitte wählen</option>
+        {view.assistants.map(row => <option key={row.handle} value={row.handle} disabled={!row.active}>
+          {row.instance}{!row.active && " · Derzeit nicht aktiv"}
+        </option>)}
+      </select>
+    </label>
+    {unrouted && <p>Verarbeitendes Modell unbekannt. Leserecht derzeit nicht möglich.</p>}
+    {(["read", "write"] as const).map(item => <label key={item}>
+      <input type="radio" name="shared-right" checked={right === item} disabled={item === "read" && unrouted} onChange={() => setRight(item)} />
+      <span>{sharedRights[item]}. {sharedLimits[item]}</span>
+    </label>)}
+    {right === "read" && <p>Zweck {sharedPurposes.conversation}</p>}
+    {right === "write" && (["conversation", "lessons"] as const).map(item => <label key={item}>
+      <input type="radio" name="shared-purpose" checked={use === item} onChange={() => setUse(item)} />
+      <span>Zweck {sharedPurposes[item]}</span>
+    </label>)}
+    <label>Dauer
+      <select value={term} onChange={event => setTerm(event.currentTarget.value)}>
+        <option value="">Bitte wählen</option>
+        {sharedDays.map(days => <option key={days} value={days}>{days === 1 ? "1 Tag" : days + " Tage"}</option>)}
+        <option value="open">Bis ich den Zugriff zurücknehme</option>
+      </select>
+    </label>
+    <button disabled={busy || !space || !recipient || !right || !purpose || !term || right === "read" && unrouted} onClick={() => {
+      if (right && purpose) invoke({ op: "preview", change: {
+        kind: "share_grant", space, recipient, right, purpose, days: term === "open" ? null : Number(term),
+      } });
+    }}>Vorschau anfordern</button>
+  </fieldset>;
+}
+
+// `writable` covers private entries of this device. The host decides about
+// shared memory on its own, so no button here depends on it.
+function SharedSpaces({ view, busy, invoke }: Controls & { view: SharedMemory }) {
+  return <>
+    <p>Nur Assistenten, denen du hier Zugriff gibst, können ein geteiltes Gedächtnis nutzen.
+      Private Gedächtnisse, Gespräche und Personas werden dadurch nie geteilt.</p>
+    {!view.spaces.length && <p>Noch kein geteiltes Gedächtnis.</p>}
+    {view.spaces.map(row => <article key={row.handle}>
+      <h3><bdi>{row.space}</bdi></h3>
+      <p>Einträge {row.records} · Aktive Leserechte {row.readers} · Aktive Schreibrechte {row.writers}</p>
+      <button disabled={busy} onClick={() => invoke({ op: "shared_space", handle: row.handle })}>Einträge und Zugriffe öffnen</button>
+    </article>)}
+    {!!view.spaces.length && (view.assistants.length ? <GrantShared view={view} busy={busy} invoke={invoke} />
+      : <p>Kein Assistent verfügbar.</p>)}
+    <CreateShared view={view} busy={busy} invoke={invoke} />
+  </>;
+}
+
+function SharedSpaceView({ view, busy, invoke }: Controls & { view: SharedDetail }) {
+  return <>
+    <h3><bdi>{view.space.space}</bdi></h3>
+    <h4>Zugriffe</h4>
+    {!view.grants.length && <p>Kein Assistent hat Zugriff.</p>}
+    {view.grants.map(row => <article key={row.handle}>
+      <SharedTerms row={row} />
+      <p>{sharedStates[row.state]} · Revision {row.revision}</p>
+      <button disabled={busy} onClick={() => invoke({
+        op: "preview", change: { kind: "share_withdraw", handle: row.handle },
+      })}>Zugriff zurücknehmen…</button>
+    </article>)}
+    <h4>Einträge</h4>
+    <SharedRecords rows={view.records} />
+    <button disabled={busy} onClick={() => invoke({ op: "shared" })}>Zurück zur Übersicht</button>
+  </>;
+}
+
+/** Confirmation of one change. A grant shows only what the host returned. */
+export function SharedSummary({ view, change }: { view: SharedMemory | SharedDetail; change: Change }) {
+  if (change.kind === "share_create") return <>
+    <h3>Geteiltes Gedächtnis <bdi>{change.space}</bdi> anlegen</h3>
+    <p>Dadurch erhält kein Assistent Zugriff.</p>
+  </>;
+  if (change.kind === "share_withdraw") {
+    const row = view.status === "shared_space" && view.grants.find(item => item.handle === change.handle);
+    return row ? <>
+      <h3>Zugriff auf <bdi>{view.space.space}</bdi> zurücknehmen</h3>
+      <SharedTerms row={row} />
+      <p>{sharedStates[row.state]} · Revision {row.revision}</p>
+      <p>Der nächste Abruf und das nächste Schreiben sind dann gesperrt.</p>
+    </> : null;
+  }
+  const effect = change.kind === "share_grant" && view.review?.effect;
+  if (!effect) return <p role="alert">Die Vorschau ist unvollständig. Bestätige sie nicht.</p>;
+  return <>
+    <h3>Zugriff auf <bdi>{effect.space}</bdi> geben</h3>
+    <SharedTerms row={effect} />
+    <p>{sharedLimits[effect.right]}</p>
+    {effect.replaces && <p>Ersetzt den bisherigen Zugriff, Revision {effect.replaces}.</p>}
+    <h4>{effect.right === "read" ? "Einträge, die dieser Assistent lesen kann"
+      : "Vorhandene Einträge, die dieser Assistent dadurch nicht lesen kann"}</h4>
+    <SharedRecords rows={effect.records} />
+  </>;
+}
+
+export function MemoryPanel({ view, busy, invoke }: Controls & {
+  view: Memory | Facts | OpenFact | SharedMemory | SharedDetail;
+}) {
   const [query, setQuery] = useState("");
   const writer = view.status === "memory" && view.sources.find(item => !item.project && item.write && item.online && item.writable);
   const search = !query || safeText(query, 256);
+  if (view.status === "shared" || view.status === "shared_space") return <>
+    <h3>Geteiltes Gedächtnis für ausgewählte Assistenten</h3>
+    {view.status === "shared" ? <SharedSpaces key={view.spaces[0]?.handle ?? view.revision} view={view} busy={busy} invoke={invoke} />
+      : <SharedSpaceView view={view} busy={busy} invoke={invoke} />}
+  </>;
   return <>
     <h3>Gedächtnis</h3>
     {view.status !== "fact" && view.partial && <p role="status">
@@ -122,6 +298,8 @@ export function MemoryPanel({ view, busy, invoke }: Controls & { view: Memory | 
       </label>
       <button type="submit" disabled={busy || !search}>Suchen</button>
     </form>
+    {view.status === "memory" && view.access.share === true
+      && <button disabled={busy} onClick={() => invoke({ op: "shared" })}>Geteiltes Gedächtnis verwalten</button>}
     {view.status === "memory" && <Profile key={view.sources[0]?.handle} view={view} busy={busy} invoke={invoke} />}
     {view.status === "memory" && view.writable && view.access.save && writer
       && <WriteFact key={writer.handle} source={writer} busy={busy} invoke={invoke} />}

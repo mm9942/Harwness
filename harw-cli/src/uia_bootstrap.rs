@@ -5,14 +5,24 @@
 //! UIA-Definition, führt [`ensure_active_uia`] stattdessen einen kurzen
 //! interaktiven Einrichtungsdialog ([`run_uia_setup_dialog`]): Name,
 //! Persönlichkeit/Ton und Nutzerkontext werden erfragt, als Vorschau gezeigt
-//! und erst nach expliziter Bestätigung geschrieben. Ohne verfügbares
+//! und erst nach expliziter Bestätigung geschrieben. Ist bereits ein
+//! Modellweg konfiguriert, bietet [`setup_help`] vor Einrichtung oder Auswahl
+//! eine befristete Hilfe an (Vorgabe: Nein); ihre Vorschläge belegen den
+//! Dialog nur vor und ersetzen weder Vorschau noch Bestätigung. Ohne
+//! Modellweg oder nach „Nein“ läuft die Einrichtung ohne Modell. Ohne verfügbares
 //! Terminal (One-shot-Aufruf ohne TTY, Gateway-/Daemon-Kontext) liefert der
 //! Bootstrap stattdessen einen klaren Fehler statt eines hängenden
 //! Leseversuchs oder einer stillen Platzhalter-Anlage.
 //!
+//! Auf Wunsch fragt der Dialog auch typisierte Persona-Felder ab (Geschlecht,
+//! Pronomen, Alter, Eigenschaften, …) und schreibt sie als `[persona]` in die
+//! `definition.toml` ([`ask_persona`]). Lernen ist dabei aus oder auf
+//! Vorschläge begrenzt, nie automatisch. Ohne diesen Schritt bleiben die
+//! Dateien wie bisher.
+//!
 //! `harw uia new` ([`run_new_uia_command`]) ruft denselben Dialog gezielt
 //! erneut auf, auch wenn bereits eine UIA aktiv ist, und aktiviert die neu
-//! angelegte UIA anschließend.
+//! angelegte UIA anschließend. Dort gibt es keine Einrichtungshilfe.
 //!
 //! ## Key types exported
 //! - [`ensure_active_uia`] — Bootstrap-Einstiegspunkt vor der Runtime-Montage.
@@ -21,7 +31,9 @@
 //! ## Concurrency
 //! Einzelthreadig und rein synchron: liest blockierend von `stdin`/`stderr`
 //! (`io::stdin().read_line`) und schreibt Dateien sequentiell über
-//! [`std::fs`]. Es werden keine Threads gespawnt und kein Zustand über
+//! [`std::fs`]. Nur die Einrichtungshilfe baut nach dem Ja kurzzeitig eine
+//! eigene Tokio-Laufzeit; der Bootstrap muss deshalb außerhalb jeder Laufzeit
+//! aufgerufen werden. Sonst werden keine Threads gespawnt und kein Zustand über
 //! `Arc`/`Mutex` geteilt; der Modul ist nicht für parallele Aufrufe aus
 //! mehreren Threads auf demselben Profilverzeichnis ausgelegt.
 //!
@@ -31,6 +43,8 @@
 //! - kein interaktives Terminal verfügbar ([`require_terminal`]),
 //! - Einrichtung bei der Bestätigung abgelehnt oder Eingabe endet vorzeitig
 //!   (EOF) ([`run_uia_setup_dialog`], [`prompt_line`]),
+//! - Definition mit Persona-Feldern besteht den DSL-Compiler nicht
+//!   ([`write_uia_files`]),
 //! - Verzeichnis-/Dateifehler beim Schreiben der Definition
 //!   ([`write_uia_files`]),
 //! - Konfigurationsfehler beim Persistieren der aktiven UIA
@@ -49,16 +63,27 @@
 //! # }
 //! ```
 
+mod setup_help;
+
 use std::{
     io::{self, IsTerminal as _, Write as _},
     path::{Path, PathBuf},
 };
 
+use harw_agent_dsl::persona::{
+    EvolutionMode, LeapDay, PersonaAge, PersonaDate, PersonaDefinition, PersonaError,
+    PersonaEvolution, PersonaLearning, PersonaSections,
+};
 use harw_agent_dsl::roles::AgentRoleId;
 use harw_config::{ConfigWriter, ResolvedConfig};
 use harw_home::{active_profile_name, profile_dir};
 use harw_registry_defaults::ConfigAgents;
+use harw_registry_defaults::setup_help::UiaProposal;
+use harw_runtime::personal_persona::PersonalPersonaProjection;
+use jiff::{Timestamp, tz::TimeZone};
 use toml_edit::value;
+
+use setup_help::HelpOutcome;
 
 /// Neutraler Vorgabetext für `Personality.md`, falls die Persönlichkeitsfrage
 /// im Einrichtungsdialog leer beantwortet wird.
@@ -75,6 +100,11 @@ const DEFAULT_PERSONALITY_TEXT: &str = "Sei klar, respektvoll und transparent. E
 /// Ergebnis. Persönlichkeit und Nutzerkontext bleiben bewusst als lokale
 /// Dateien im Profil, damit sie nicht in ein Projekt-Repository geraten.
 ///
+/// Vor Auswahl und Einrichtungsdialog bietet [`setup_help::offer`] bei
+/// konfiguriertem Modellweg eine befristete Hilfe an. Sie schreibt nichts;
+/// ihre Vorschläge belegen nur den folgenden Schritt vor. Bei genau einer
+/// Definition entfällt das Angebot.
+///
 /// # Arguments
 /// - `home` (`&Path`): geliehener Pfad zum Harwness-Home-Verzeichnis, aus dem
 ///   Profilverzeichnis und Konfigurationsdatei abgeleitet werden.
@@ -87,7 +117,9 @@ const DEFAULT_PERSONALITY_TEXT: &str = "Sei klar, respektvoll und transparent. E
 /// # Returns
 /// `Ok(None)`, wenn bereits eine `active_uia_definition` gesetzt ist (keine
 /// Änderung). `Ok(Some(id))` mit der neu aktivierten oder bestätigten UIA-ID,
-/// wenn eine einzige gefunden, ausgewählt oder frisch angelegt wurde.
+/// wenn eine einzige gefunden, ausgewählt oder frisch angelegt wurde. Wurde
+/// während der Einrichtungshilfe anderswo eine UIA gewählt, ist es deren ID;
+/// dann wird hier nichts persistiert.
 ///
 /// # Errors
 /// - Kein Terminal verfügbar, wenn mehrere Kandidaten eine Auswahl oder keine
@@ -140,10 +172,20 @@ pub(crate) fn ensure_active_uia(
         .collect();
     candidates.sort();
 
-    let selected = match candidates.len() {
-        1 => candidates.remove(0),
-        count if count > 1 => select_uia(&candidates)?,
-        _ => run_uia_setup_dialog(home, DialogContext::NoUiaConfigured)?,
+    let selected = if candidates.len() == 1 {
+        candidates.remove(0)
+    } else {
+        let proposals = match setup_help::offer(home, config, &candidates)? {
+            HelpOutcome::Continue(proposals) => proposals,
+            // Die Wahl steht bereits in der Konfiguration; der Aufrufer lädt
+            // und validiert sie neu.
+            HelpOutcome::UiaChosen(id) => return Ok(Some(id)),
+        };
+        if candidates.is_empty() {
+            run_uia_setup_dialog(home, DialogContext::NoUiaConfigured, proposals.uia.as_ref())?
+        } else {
+            select_uia(&candidates, proposals.selection.as_deref())?
+        }
     };
     persist_active_uia(home, &selected)?;
     Ok(Some(selected))
@@ -188,7 +230,7 @@ pub(crate) fn ensure_active_uia(
 pub(crate) fn run_new_uia_command(home_override: Option<PathBuf>) -> Result<(), String> {
     let home = crate::home::resolve_home(home_override)?;
     crate::home::ensure_home(&home).map_err(|error| error.to_string())?;
-    let id = run_uia_setup_dialog(&home, DialogContext::AdditionalUia)?;
+    let id = run_uia_setup_dialog(&home, DialogContext::AdditionalUia, None)?;
     persist_active_uia(&home, &id)?;
     eprintln!("UIA \"{id}\" angelegt und aktiviert.");
     Ok(())
@@ -208,11 +250,18 @@ enum DialogContext {
 // Erfordert ein Terminal (`require_terminal`); eine nicht parsbare oder
 // außerhalb `[1..=candidates.len()]` liegende Antwort ist ein Fehler statt
 // eines stillen Defaults, damit nie eine falsche UIA aktiviert wird.
-fn select_uia(candidates: &[String]) -> Result<String, String> {
+// `proposed` markiert nur die Zeile der Einrichtungshilfe; auch dann bleibt
+// eine leere Antwort ein Fehler.
+fn select_uia(candidates: &[String], proposed: Option<&str>) -> Result<String, String> {
     require_terminal()?;
     eprintln!("Mehrere Benutzeroberflächen-Agenten wurden gefunden:");
     for (index, id) in candidates.iter().enumerate() {
-        eprintln!("  {}) {id}", index + 1);
+        let note = if proposed == Some(id.as_str()) {
+            " (Vorschlag der Einrichtungshilfe)"
+        } else {
+            ""
+        };
+        eprintln!("  {}) {id}{note}", index + 1);
     }
     eprint!(
         "Welche UIA soll als Standard gespeichert werden? [1-{}]: ",
@@ -239,8 +288,9 @@ fn select_uia(candidates: &[String]) -> Result<String, String> {
 ///
 /// # Description
 /// Erfragt Name/Identität, Ton/Persönlichkeit (freitextig, mit Beispielen)
-/// sowie freiwilligen Nutzerkontext für `USER.md`, zeigt vor dem Schreiben
-/// eine Vorschau und holt eine explizite Bestätigung ein. Erst danach werden
+/// sowie freiwilligen Nutzerkontext für `USER.md` und auf Wunsch typisierte
+/// Persona-Felder ([`ask_persona`]), zeigt vor dem Schreiben eine Vorschau und
+/// holt eine explizite Bestätigung ein. Erst danach werden
 /// `definition.toml`, `agent.toml`, `Personality.md` und `USER.md` in einem
 /// neuen, kollisionsfreien Agentenverzeichnis unter `<profil>/agents/`
 /// angelegt ([`write_uia_files`]).
@@ -251,12 +301,18 @@ fn select_uia(candidates: &[String]) -> Result<String, String> {
 /// - `context` (`DialogContext`): steuert nur die Einleitungstexte
 ///   (Erstanlage vs. gezielter Zusatzaufruf über `harw uia new`), übernimmt
 ///   ansonsten keine weitere Logik.
+/// - `proposal` (`Option<&UiaProposal>`): geprüfter Vorschlag der
+///   Einrichtungshilfe. Er belegt Name, Selbstverständnis und Persönlichkeit
+///   vor (Enter übernimmt ihn); Namensprüfung, Vorschau und Bestätigung
+///   bleiben gleich. `USER.md` wird nie vorbelegt.
 ///
 /// # Returns
 /// Die kanonische ID (`harwness.agent.<slug>@1`) der neu angelegten UIA.
 ///
 /// # Errors
 /// - Kein Terminal verfügbar (One-shot ohne TTY, Gateway-/Daemon-Kontext).
+/// - Die Persona-Felder ergeben zusammen keine gültige Definition; das fällt
+///   vor der Bestätigung auf.
 /// - Die Einrichtung wird bei der Bestätigung abgelehnt oder die Eingabe
 ///   endet vorzeitig (EOF).
 /// - Verzeichnis-/Dateifehler beim Schreiben der Definition.
@@ -264,7 +320,11 @@ fn select_uia(candidates: &[String]) -> Result<String, String> {
 /// # Concurrency
 /// Einzelthreadig; blockiert wiederholt synchron auf `stdin`, bis alle
 /// Prompts beantwortet und die Bestätigung eingeholt wurden.
-fn run_uia_setup_dialog(home: &Path, context: DialogContext) -> Result<String, String> {
+fn run_uia_setup_dialog(
+    home: &Path,
+    context: DialogContext,
+    proposal: Option<&UiaProposal>,
+) -> Result<String, String> {
     require_terminal()?;
 
     match context {
@@ -278,7 +338,18 @@ fn run_uia_setup_dialog(home: &Path, context: DialogContext) -> Result<String, S
     }
     eprintln!();
 
-    let name = prompt_required("Name der UIA")?;
+    let name = match proposal {
+        Some(proposal) => {
+            eprintln!("Vorschlag der Einrichtungshilfe: {}", proposal.name);
+            let answer = prompt_line("Name der UIA (Enter = Vorschlag)")?;
+            if answer.is_empty() {
+                proposal.name.clone()
+            } else {
+                answer
+            }
+        }
+        None => prompt_required("Name der UIA")?,
+    };
     if !harw_protocol::uia::is_safe_display_name(&name) {
         return Err("Der UIA-Name ist zu lang oder enthält unzulässige Zeichen.".into());
     }
@@ -286,14 +357,21 @@ fn run_uia_setup_dialog(home: &Path, context: DialogContext) -> Result<String, S
     eprintln!();
     eprintln!("Selbstverständnis — frei formuliert, z. B.:");
     eprintln!("  - \"Ich helfe bei Ideen, Fragen und Aufgaben.\"");
-    let identity_input =
-        prompt_optional("Wer/was ist diese UIA selbst? (optional, leer = neutraler Standard)")?;
+    let identity_input = prompt_with_proposal(
+        "Wer/was ist diese UIA selbst?",
+        "optional, leer = neutraler Standard",
+        proposal.and_then(|proposal| proposal.identity.as_deref()),
+    )?;
 
     eprintln!();
     eprintln!("Ton/Persönlichkeit — freitextig, z. B.:");
     eprintln!("  - \"Ruhig, direkt, sicherheitsbewusst; erklärt Risiken offen.\"");
     eprintln!("  - \"Warmherzig, sorgfältig, fragt gezielt nach, wenn etwas unklar ist.\"");
-    let personality_input = prompt_optional("Persönlichkeit (leer = neutraler Standard)")?;
+    let personality_input = prompt_with_proposal(
+        "Persönlichkeit",
+        "leer = neutraler Standard",
+        proposal.and_then(|proposal| proposal.personality.as_deref()),
+    )?;
     let personality = if personality_input.is_empty() {
         DEFAULT_PERSONALITY_TEXT.to_owned()
     } else {
@@ -305,6 +383,14 @@ fn run_uia_setup_dialog(home: &Path, context: DialogContext) -> Result<String, S
     let user_name = prompt_optional("Dein Name (optional, leer = überspringen)")?;
     let user_context =
         prompt_optional("Weiterer Kontext (optional, eine Zeile, leer = überspringen)")?;
+
+    eprintln!();
+    let persona =
+        if confirm("Persona-Felder festlegen (Geschlecht, Pronomen, Alter, Eigenschaften …)?")? {
+            Some(ask_persona(&identity_input)?)
+        } else {
+            None
+        };
 
     let profile = profile_directory(home)?;
     let agents_dir = profile.join("agents");
@@ -323,6 +409,20 @@ fn run_uia_setup_dialog(home: &Path, context: DialogContext) -> Result<String, S
         user_md.push_str(&format!("- Kontext: {user_context}\n"));
     }
 
+    // Ein Fehler der Persona soll vor der Bestätigung auffallen.
+    let persona_preview = match &persona {
+        Some(persona) => {
+            let source = render_uia_definition(&id, &name, Some(persona))?;
+            let section = compile_uia_definition(&source)?
+                .map(|projection| projection.local_section(Timestamp::now()))
+                .transpose()
+                .map_err(|error| format!("UIA-Persona: {error}"))?
+                .flatten();
+            Some((render_persona_toml(persona)?, section))
+        }
+        None => None,
+    };
+
     eprintln!();
     eprintln!("--- Vorschau ---");
     eprintln!("ID:           {id}");
@@ -334,6 +434,14 @@ fn run_uia_setup_dialog(home: &Path, context: DialogContext) -> Result<String, S
     eprintln!("{personality}");
     eprintln!("USER.md:");
     eprintln!("{user_md}");
+    if let Some((persona_toml, section)) = &persona_preview {
+        eprintln!("Persona-Felder in definition.toml:");
+        eprintln!("{persona_toml}");
+        if let Some(section) = section {
+            eprintln!("Damit erhält das Modell derzeit:");
+            eprintln!("{section}");
+        }
+    }
     eprintln!("----------------");
 
     if !confirm("Diese UIA jetzt anlegen und aktivieren?")? {
@@ -347,8 +455,238 @@ fn run_uia_setup_dialog(home: &Path, context: DialogContext) -> Result<String, S
         &identity_md,
         &personality_md,
         &user_md,
+        persona.as_ref(),
     )?;
     Ok(id)
+}
+
+/// Fragt die typisierten Persona-Felder ab. Leere Antworten lassen ein Feld
+/// weg, ungültige werden mit Begründung erneut gefragt. `identity` ist die
+/// Antwort zum Selbstverständnis; passt sie in das typisierte Feld, lädt die
+/// Laufzeit nur dieses statt `identity.md`.
+fn ask_persona(identity: &str) -> Result<PersonaDefinition, String> {
+    eprintln!();
+    eprintln!("Persona-Felder — leer = überspringen, Listen mit Kommas trennen:");
+    let mut sections = PersonaSections::default();
+    ask_persona_field(&mut sections, "Geschlecht", |sections, answer| {
+        sections.identity.get_or_insert_default().gender = Some(answer.to_owned());
+    })?;
+    ask_persona_field(
+        &mut sections,
+        "Pronomen, z. B. sie, ihr",
+        |sections, answer| {
+            sections.identity.get_or_insert_default().pronouns = parse_persona_list(answer);
+        },
+    )?;
+    ask_persona_field(
+        &mut sections,
+        "Wie soll die UIA angesprochen werden?",
+        |sections, answer| {
+            sections.identity.get_or_insert_default().form_of_address = Some(answer.to_owned());
+        },
+    )?;
+    if let Some(age) = ask_persona_age()? {
+        sections.identity.get_or_insert_default().age = Some(age);
+    }
+    ask_persona_field(
+        &mut sections,
+        "Eigenschaften, z. B. ruhig, neugierig",
+        |sections, answer| {
+            sections.personality.get_or_insert_default().traits = parse_persona_list(answer);
+        },
+    )?;
+    ask_persona_field(&mut sections, "Kommunikationsstil", |sections, answer| {
+        sections
+            .personality
+            .get_or_insert_default()
+            .communication_style = Some(answer.to_owned());
+    })?;
+    ask_persona_field(&mut sections, "Interessen", |sections, answer| {
+        sections.personality.get_or_insert_default().interests = parse_persona_list(answer);
+    })?;
+    ask_persona_field(&mut sections, "Humor", |sections, answer| {
+        sections.personality.get_or_insert_default().humor = Some(answer.to_owned());
+    })?;
+    ask_persona_field(&mut sections, "Beziehungsstil", |sections, answer| {
+        sections
+            .interaction
+            .get_or_insert_default()
+            .relationship_style = Some(answer.to_owned());
+    })?;
+    ask_persona_field(
+        &mut sections,
+        "Sprache (de, pt-BR, … oder auto)",
+        |sections, answer| {
+            sections.interaction.get_or_insert_default().language = Some(answer.to_owned());
+        },
+    )?;
+
+    eprintln!("Lernen ist aus (Enter). Vorschläge werden nie ohne dich übernommen.");
+    let (learning, evolution) =
+        persona_learning(confirm("Darf die UIA Änderungen an sich vorschlagen?")?);
+    sections.learning = Some(learning);
+    sections.evolution = Some(evolution);
+
+    if !identity.is_empty()
+        && fill_persona_field(&mut sections, identity, |sections, answer| {
+            sections.identity.get_or_insert_default().self_description = Some(answer.to_owned());
+        })
+        .is_err()
+    {
+        eprintln!(
+            "  (Das Selbstverständnis passt nicht in das Persona-Feld und bleibt in identity.md.)"
+        );
+    }
+    PersonaDefinition::try_from(sections)
+        .map_err(|error| format!("UIA-Persona: {}", persona_reason(&error)))
+}
+
+type PersonaFill = fn(&mut PersonaSections, &str);
+
+// INTERNAL: Fragt ein Feld ab, bis die Antwort leer oder gültig ist.
+fn ask_persona_field(
+    sections: &mut PersonaSections,
+    question: &str,
+    fill: PersonaFill,
+) -> Result<(), String> {
+    loop {
+        let answer = prompt_optional(question)?;
+        if answer.is_empty() {
+            return Ok(());
+        }
+        match fill_persona_field(sections, &answer, fill) {
+            Ok(()) => return Ok(()),
+            Err(error) => eprintln!("  ({})", persona_reason(&error)),
+        }
+    }
+}
+
+/// Prüft ein Feld für sich und übernimmt es nur, wenn es gültig ist.
+fn fill_persona_field(
+    sections: &mut PersonaSections,
+    answer: &str,
+    fill: PersonaFill,
+) -> Result<(), PersonaError> {
+    let mut only = PersonaSections::default();
+    fill(&mut only, answer);
+    PersonaDefinition::try_from(only)?;
+    fill(sections, answer);
+    Ok(())
+}
+
+// INTERNAL: Alter in Jahren oder Geburtsdatum mit Zeitzone. Enter bei der
+// Zeitzone übernimmt die des Systems, sofern sie einen IANA-Namen hat.
+fn ask_persona_age() -> Result<Option<PersonaAge>, String> {
+    let age = loop {
+        let answer = prompt_optional("Alter in Jahren oder Geburtsdatum JJJJ-MM-TT")?;
+        if answer.is_empty() {
+            return Ok(None);
+        }
+        match parse_persona_age(&answer) {
+            Ok(age) => break age,
+            Err(error) => eprintln!("  ({})", persona_reason(&error)),
+        }
+    };
+    let birth_date = match age {
+        AgeAnswer::Years(years) => return Ok(Some(PersonaAge::Fixed { years })),
+        AgeAnswer::BirthDate(date) => date,
+    };
+    let system = TimeZone::system().iana_name().map(str::to_owned);
+    let question = match &system {
+        Some(name) => format!("Zeitzone für den Geburtstag (Enter = {name})"),
+        None => "Zeitzone für den Geburtstag, z. B. Europe/Berlin".to_owned(),
+    };
+    loop {
+        let mut timezone = prompt_optional(&question)?;
+        if timezone.is_empty() {
+            timezone = system.clone().unwrap_or_default();
+        }
+        match birth_date_age(birth_date, &timezone) {
+            Ok(age) => return Ok(Some(age)),
+            Err(error) => eprintln!("  ({})", persona_reason(&error)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgeAnswer {
+    Years(u16),
+    BirthDate(PersonaDate),
+}
+
+/// Ganze Jahre oder `JJJJ-MM-TT`. Alles andere ist ein Fehler.
+fn parse_persona_age(answer: &str) -> Result<AgeAnswer, PersonaError> {
+    if answer.is_empty() || !answer.bytes().all(|byte| byte.is_ascii_digit()) {
+        return PersonaDate::parse(answer).map(AgeAnswer::BirthDate);
+    }
+    let years = answer.parse().map_err(|_| PersonaError::Age)?;
+    PersonaAge::Fixed { years }.validate()?;
+    Ok(AgeAnswer::Years(years))
+}
+
+/// Geburtsdatum mit einer Zeitzone, die dieses System auch auflösen kann.
+fn birth_date_age(birth_date: PersonaDate, timezone: &str) -> Result<PersonaAge, PersonaError> {
+    let age = PersonaAge::BirthDate {
+        birth_date,
+        timezone: timezone.to_owned(),
+        leap_day: LeapDay::default(),
+    };
+    age.validate()?;
+    TimeZone::get(timezone).map_err(|_| PersonaError::Timezone)?;
+    Ok(age)
+}
+
+/// Kommagetrennte Einträge ohne Leerraum am Rand und ohne leere Teile.
+fn parse_persona_list(answer: &str) -> Vec<String> {
+    answer
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Lernregeln dieses Dialogs: aus oder nur Vorschläge, nie automatisch.
+fn persona_learning(proposals: bool) -> (PersonaLearning, PersonaEvolution) {
+    if !proposals {
+        return (
+            PersonaLearning {
+                enabled: Some(false),
+                ..Default::default()
+            },
+            PersonaEvolution::default(),
+        );
+    }
+    (
+        PersonaLearning {
+            enabled: Some(true),
+            learn_preferences: Some(true),
+            develop_interests: Some(true),
+            propose_personality_updates: Some(true),
+        },
+        PersonaEvolution {
+            mode: EvolutionMode::Proposals,
+            automatic_fields: Vec::new(),
+        },
+    )
+}
+
+/// Begründung für eine abgelehnte Antwort, ohne den eingegebenen Text.
+fn persona_reason(error: &PersonaError) -> &'static str {
+    match error {
+        PersonaError::Text(_) => {
+            "Der Text ist zu lang (höchstens 96 Zeichen) oder enthält unzulässige Zeichen."
+        }
+        PersonaError::List(_) => {
+            "Höchstens 16 verschiedene Einträge mit je höchstens 96 Zeichen, ohne unzulässige Zeichen."
+        }
+        PersonaError::Date => "Bitte ganze Jahre oder ein gültiges Datum JJJJ-MM-TT angeben.",
+        PersonaError::Age => "Das Alter muss zwischen 0 und 9999 Jahren liegen.",
+        PersonaError::Timezone => "Bitte eine bekannte Zeitzone wie Europe/Berlin angeben.",
+        PersonaError::Evolution | PersonaError::Language | PersonaError::Reflection(..) => {
+            "Diese Angabe ist ungültig."
+        }
+    }
 }
 
 fn render_identity(name: &str, description: &str) -> String {
@@ -359,11 +697,49 @@ fn render_identity(name: &str, description: &str) -> String {
     }
 }
 
+/// Inhalt der `definition.toml`. Die Persona folgt als letzte Tabelle; ohne sie
+/// enthält der Text nur die Grundangaben.
+fn render_uia_definition(
+    id: &str,
+    name: &str,
+    persona: Option<&PersonaDefinition>,
+) -> Result<String, String> {
+    let escaped_name = escape_toml_basic_string(name);
+    let mut source = format!(
+        "schema = \"harwness.agent/v1\"\nid = \"{id}\"\nversion = \"1.0.0\"\nrole = \"user-interface\"\nspecialization = \"terminal-ui\"\nname = \"{escaped_name}\"\ndescription = \"Lokale UIA, interaktiv eingerichtet.\"\n"
+    );
+    if let Some(persona) = persona {
+        source.push('\n');
+        source.push_str(&render_persona_toml(persona)?);
+    }
+    Ok(source)
+}
+
+// INTERNAL: `[persona]` mit vollen Tabellenköpfen, für Datei und Vorschau.
+fn render_persona_toml(persona: &PersonaDefinition) -> Result<String, String> {
+    let failed = |_| "UIA-Persona: TOML konnte nicht erzeugt werden".to_owned();
+    let mut root = toml::Table::new();
+    root.insert(
+        "persona".to_owned(),
+        toml::Value::try_from(persona).map_err(failed)?,
+    );
+    toml::to_string(&root).map_err(failed)
+}
+
+// INTERNAL: Derselbe Compiler wie beim Laden der Definition. `None`, wenn sie
+// keine beschreibenden Persona-Felder enthält.
+fn compile_uia_definition(source: &str) -> Result<Option<PersonalPersonaProjection>, String> {
+    PersonalPersonaProjection::compile_local(source)
+        .map_err(|error| format!("UIA-Definition: {error}"))
+}
+
 /// Schreibt eine neue UIA-Definition (`definition.toml`, `agent.toml`,
 /// `identity.md`, `Personality.md`, `USER.md`) in `dir` und setzt unter Unix
 /// `0o600`.
 ///
 /// # Description
+/// Prüft zuerst die vollständige Definition mit dem DSL-Compiler; bei einem
+/// Fehler entsteht nicht einmal das Verzeichnis.
 /// Legt `dir` rekursiv an, escaped `name` für den TOML-Basic-String-Kontext
 /// ([`escape_toml_basic_string`]) und schreibt anschließend alle fünf
 /// Dateien sequentiell. `identity.md` wird — anders als bei
@@ -384,12 +760,16 @@ fn render_identity(name: &str, description: &str) -> String {
 /// - `identity_md` (`&str`): vollständiger Inhalt für `identity.md`.
 /// - `personality_md` (`&str`): vollständiger Inhalt für `Personality.md`.
 /// - `user_md` (`&str`): vollständiger Inhalt für `USER.md`.
+/// - `persona` (`Option<&PersonaDefinition>`): typisierte Persona-Felder für
+///   `definition.toml`; `None` schreibt keine `[persona]`-Tabelle.
 ///
 /// # Returns
 /// `Ok(())`, sobald alle fünf Dateien geschrieben (und unter Unix mit
 /// `0o600` versehen) wurden.
 ///
 /// # Errors
+/// - Die Definition besteht den DSL-Compiler nicht; dann wird nichts
+///   geschrieben.
 /// - Verzeichnis kann nicht angelegt werden.
 /// - Eine der fünf Dateien kann nicht geschrieben werden.
 /// - Unter Unix: die Zugriffsrechte einer Datei können nicht gesetzt werden.
@@ -404,15 +784,16 @@ fn write_uia_files(
     identity_md: &str,
     personality_md: &str,
     user_md: &str,
+    persona: Option<&PersonaDefinition>,
 ) -> Result<(), String> {
+    let source = render_uia_definition(id, name, persona)?;
+    compile_uia_definition(&source)?;
+
     std::fs::create_dir_all(dir)
         .map_err(|error| format!("UIA-Verzeichnis {}: {error}", dir.display()))?;
 
     let escaped_name = escape_toml_basic_string(name);
     let definition = dir.join("definition.toml");
-    let source = format!(
-        "schema = \"harwness.agent/v1\"\nid = \"{id}\"\nversion = \"1.0.0\"\nrole = \"user-interface\"\nspecialization = \"terminal-ui\"\nname = \"{escaped_name}\"\ndescription = \"Lokale UIA, interaktiv eingerichtet.\"\n"
-    );
     std::fs::write(&definition, source)
         .map_err(|error| format!("UIA-Definition {}: {error}", definition.display()))?;
 
@@ -543,6 +924,35 @@ fn prompt_optional(label: &str) -> Result<String, String> {
     prompt_line(label)
 }
 
+/// Fragt ein optionales Feld ab, ggf. mit einem Vorschlag der
+/// Einrichtungshilfe. Ohne Vorschlag gilt `hint` und die Antwort unverändert.
+fn prompt_with_proposal(
+    question: &str,
+    hint: &str,
+    proposal: Option<&str>,
+) -> Result<String, String> {
+    let answer = match proposal {
+        Some(text) => {
+            eprintln!("Vorschlag der Einrichtungshilfe: {text}");
+            prompt_optional(&format!(
+                "{question} (Enter = Vorschlag, \"-\" = neutraler Standard)"
+            ))?
+        }
+        None => prompt_optional(&format!("{question} ({hint})"))?,
+    };
+    Ok(answer_or_proposal(answer, proposal))
+}
+
+/// Verrechnet eine Antwort mit einem Vorschlag: leer übernimmt ihn, `-` wählt
+/// den neutralen Standard (leer). Ohne Vorschlag bleibt die Antwort unverändert.
+fn answer_or_proposal(answer: String, proposal: Option<&str>) -> String {
+    match proposal {
+        Some(text) if answer.is_empty() => text.to_owned(),
+        Some(_) if answer == "-" => String::new(),
+        _ => answer,
+    }
+}
+
 /// Fragt eine Ja/Nein-Bestätigung ab (Vorgabe bei leerer Antwort: Nein).
 fn confirm(label: &str) -> Result<bool, String> {
     let answer = prompt_line(&format!("{label} [j/N]"))?;
@@ -593,6 +1003,23 @@ mod tests {
             .map_err(ctx("generated definition parses"))?;
         assert_eq!(parsed.role, AgentRoleId::UserInterface);
         Ok(())
+    }
+
+    // --- answer_or_proposal ---
+
+    #[test]
+    fn test_answer_or_proposal_without_proposal_keeps_the_answer() {
+        for answer in ["", "-", "eigener Text"] {
+            assert_eq!(answer_or_proposal(answer.to_owned(), None), answer);
+        }
+    }
+
+    #[test]
+    fn test_answer_or_proposal_enter_takes_dash_clears_and_text_wins() {
+        let proposal = Some("Vorschlag");
+        assert_eq!(answer_or_proposal(String::new(), proposal), "Vorschlag");
+        assert_eq!(answer_or_proposal("-".to_owned(), proposal), "");
+        assert_eq!(answer_or_proposal("eigen".to_owned(), proposal), "eigen");
     }
 
     // --- slugify ---
@@ -704,6 +1131,7 @@ mod tests {
             "# UIA-Identität\n\nIch bin Ada.\n",
             "# Persönlichkeit und Antwortverhalten\n\nRuhig und direkt.\n",
             "# Nutzerkontext\n\n- Name: Test\n",
+            None,
         );
         assert!(result.is_ok());
 
@@ -740,6 +1168,7 @@ mod tests {
             &render_identity("Ada", ""),
             "personality\n",
             "user\n",
+            None,
         )
         .map_err(ctx("write uia files"))?;
         assert!(target.join("identity.md").exists());
@@ -760,6 +1189,7 @@ mod tests {
             "identity\n",
             "personality\n",
             "user\n",
+            None,
         );
         assert!(result.is_ok());
 
@@ -789,12 +1219,149 @@ mod tests {
             "identity\n",
             "personality\n",
             "user\n",
+            None,
         );
         assert!(result.is_ok());
 
         let definition = std::fs::read_to_string(target.join("definition.toml"))
             .map_err(ctx("read definition.toml"))?;
         assert!(definition.contains("name = \"Ada \\\"the Bot\\\"\""));
+        Ok(())
+    }
+
+    // --- typed persona ---
+
+    fn full_persona(proposals: bool) -> Result<PersonaDefinition, PersonaError> {
+        let mut sections = PersonaSections::default();
+        fill_persona_field(&mut sections, "weiblich", |sections, answer| {
+            sections.identity.get_or_insert_default().gender = Some(answer.to_owned());
+        })?;
+        fill_persona_field(&mut sections, "sie, ihr", |sections, answer| {
+            sections.identity.get_or_insert_default().pronouns = parse_persona_list(answer);
+        })?;
+        fill_persona_field(&mut sections, "ruhig, neugierig", |sections, answer| {
+            sections.personality.get_or_insert_default().traits = parse_persona_list(answer);
+        })?;
+        fill_persona_field(&mut sections, "auto", |sections, answer| {
+            sections.interaction.get_or_insert_default().language = Some(answer.to_owned());
+        })?;
+        sections.identity.get_or_insert_default().age = Some(birth_date_age(
+            PersonaDate::parse("2000-02-29")?,
+            "Europe/Berlin",
+        )?);
+        let (learning, evolution) = persona_learning(proposals);
+        sections.learning = Some(learning);
+        sections.evolution = Some(evolution);
+        PersonaDefinition::try_from(sections)
+    }
+
+    #[test]
+    fn test_definition_without_persona_keeps_its_exact_text() {
+        assert_eq!(
+            render_uia_definition("harwness.agent.ada@1", "Ada", None).as_deref(),
+            Ok(
+                "schema = \"harwness.agent/v1\"\nid = \"harwness.agent.ada@1\"\nversion = \"1.0.0\"\nrole = \"user-interface\"\nspecialization = \"terminal-ui\"\nname = \"Ada\"\ndescription = \"Lokale UIA, interaktiv eingerichtet.\"\n"
+            )
+        );
+    }
+
+    #[test]
+    fn test_full_persona_compiles_and_never_learns_automatically() -> TestResult {
+        for (proposals, mode) in [(false, "mode = \"off\""), (true, "mode = \"proposals\"")] {
+            let persona = full_persona(proposals).map_err(ctx("persona fields"))?;
+            let source = render_uia_definition("harwness.agent.ada@1", "Ada", Some(&persona))
+                .map_err(ctx("render definition"))?;
+            assert!(source.contains(mode));
+            assert!(!source.contains("automatic"));
+            let raw =
+                harw_agent_dsl::parse::parse_toml(&source).map_err(ctx("definition parses"))?;
+            assert_eq!(raw.persona, Some(persona));
+            let section = compile_uia_definition(&source)
+                .map_err(ctx("definition compiles"))?
+                .map(|projection| projection.local_section(Timestamp::now()))
+                .transpose()
+                .map_err(ctx("local section"))?
+                .flatten()
+                .unwrap_or_default();
+            assert!(section.contains("weiblich") && section.contains("persona_age_years"));
+            assert!(!section.contains("2000-02-29") && !section.contains("Berlin"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_persona_age_accepts_years_and_dates_only() -> TestResult {
+        assert_eq!(parse_persona_age("0"), Ok(AgeAnswer::Years(0)));
+        assert_eq!(parse_persona_age("34"), Ok(AgeAnswer::Years(34)));
+        let date = PersonaDate::parse("2000-02-29").map_err(ctx("valid date"))?;
+        assert_eq!(
+            parse_persona_age("2000-02-29"),
+            Ok(AgeAnswer::BirthDate(date))
+        );
+        assert_eq!(parse_persona_age("10000"), Err(PersonaError::Age));
+        assert_eq!(parse_persona_age("99999999999"), Err(PersonaError::Age));
+        for invalid in ["", "-1", "34 Jahre", "2001-02-29", "29.02.2000"] {
+            assert_eq!(parse_persona_age(invalid), Err(PersonaError::Date));
+        }
+        for timezone in ["", "NoSuch/Place"] {
+            assert_eq!(
+                birth_date_age(date, timezone),
+                Err(PersonaError::Timezone),
+                "{timezone}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_persona_list_trims_and_drops_empty_parts() {
+        assert_eq!(
+            parse_persona_list(" ruhig,, sehr direkt , "),
+            ["ruhig", "sehr direkt"]
+        );
+        assert!(parse_persona_list(" , ").is_empty());
+    }
+
+    #[test]
+    fn test_invalid_persona_field_is_not_taken_over() {
+        let mut sections = PersonaSections::default();
+        for invalid in ["x".repeat(97), "bad\u{202e}".to_owned()] {
+            assert!(
+                fill_persona_field(&mut sections, &invalid, |sections, answer| {
+                    sections.identity.get_or_insert_default().gender = Some(answer.to_owned());
+                })
+                .is_err()
+            );
+        }
+        assert_eq!(sections, PersonaSections::default());
+    }
+
+    #[test]
+    fn test_write_uia_files_with_an_unusable_persona_writes_nothing() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("create temp dir"))?;
+        let target = dir.path().join("agents").join("ada");
+        // Each list is valid on its own; only the compiler sees the total size.
+        let labels = |prefix: char| -> Vec<String> {
+            (0..16)
+                .map(|index| format!("{prefix}{index:02}{}", "ä".repeat(90)))
+                .collect()
+        };
+        let mut sections = PersonaSections::default();
+        let personality = sections.personality.get_or_insert_default();
+        personality.traits = labels('a');
+        personality.interests = labels('b');
+        let persona = PersonaDefinition::try_from(sections).map_err(ctx("valid sections"))?;
+        let result = write_uia_files(
+            &target,
+            "harwness.agent.ada@1",
+            "Ada",
+            "identity\n",
+            "personality\n",
+            "user\n",
+            Some(&persona),
+        );
+        assert!(result.is_err());
+        assert!(!dir.path().join("agents").exists());
         Ok(())
     }
 

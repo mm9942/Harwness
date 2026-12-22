@@ -20,7 +20,7 @@ impl Enrollment {
             destination: None,
         };
         state
-            .grant(&context.identity, &scope, context.now)
+            .grant(context, &scope)
             .ok()
             .map(|grant| grant.expires_at)
     }
@@ -121,11 +121,7 @@ impl Enrollment {
                 return None;
             }
             let grant = state
-                .grant(
-                    &context.identity,
-                    &GrantScope::record(right, selector),
-                    context.now,
-                )
+                .grant(context, &GrantScope::record(right, selector))
                 .ok()?;
             if grant.read_revision != Some(read.revision) || grant.disclosure.is_none() {
                 return None;

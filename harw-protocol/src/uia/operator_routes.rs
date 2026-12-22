@@ -170,6 +170,138 @@ impl AssistantPermissionsReply {
                 Selection,
             ),
             route(
+                methods::METHOD_ASSISTANT_PERSONA_EDITOR,
+                channel::ASSISTANT_PERSONA_EDITOR_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_LEARNING_CONTROL,
+                channel::ASSISTANT_LEARNING_CONTROL_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_CHAT_SETTINGS,
+                channel::ASSISTANT_CHAT_SETTINGS_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_THREADS,
+                channel::ASSISTANT_THREADS_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_INTENTS,
+                channel::ASSISTANT_INTENTS_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_CAPABILITIES,
+                channel::ASSISTANT_CAPABILITIES_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_PROVISIONING,
+                channel::ASSISTANT_PROVISIONING_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_NOTICES,
+                channel::ASSISTANT_NOTICES_FEATURE,
+                ReadConversation,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_APPROVALS,
+                channel::ASSISTANT_APPROVALS_FEATURE,
+                ObserveActivity,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_WORK_LIST,
+                channel::ASSISTANT_WORK_LIST_FEATURE,
+                ObserveActivity,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_WORK_CONTROL,
+                channel::ASSISTANT_WORK_CONTROL_FEATURE,
+                ObserveActivity,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_WATCHES,
+                channel::ASSISTANT_WATCHES_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_CONTACT,
+                channel::ASSISTANT_CONTACT_FEATURE,
+                ReadConversation,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_POLICY,
+                channel::ASSISTANT_POLICY_FEATURE,
+                Configure,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_DEVICES,
+                channel::ASSISTANT_DEVICES_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_NOTEBOOK,
+                channel::ASSISTANT_NOTEBOOK_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_AUTOMATION,
+                channel::ASSISTANT_AUTOMATION_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_TOPICS,
+                channel::ASSISTANT_TOPICS_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_RESULT_DECISION,
+                channel::ASSISTANT_RESULT_DECISION_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_COOPERATION,
+                channel::ASSISTANT_COOPERATION_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_DEFENSE,
+                channel::ASSISTANT_DEFENSE_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_SESSION_CONTROL,
+                channel::ASSISTANT_SESSION_CONTROL_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
                 methods::METHOD_ASSISTANT_HISTORY,
                 channel::ASSISTANT_HISTORY_FEATURE,
                 ReadConversation,
@@ -203,6 +335,12 @@ impl AssistantPermissionsReply {
                 methods::METHOD_ASSISTANT_SUBMIT_STATUS,
                 channel::ASSISTANT_SUBMIT_STATUS_FEATURE,
                 ReadConversation,
+                SubmitReceipt,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_SUBMIT_CANCEL,
+                channel::ASSISTANT_SUBMIT_CANCEL_FEATURE,
+                SendMessage,
                 SubmitReceipt,
             ),
             route(
@@ -296,6 +434,37 @@ mod tests {
             Discover | ReadConversation => route.status == AssistantRouteStatus::CheckAtUse,
             _ => route.status == AssistantRouteStatus::NotGranted,
         }));
+        assert!(routes.iter().any(|route| {
+            route.method == methods::METHOD_ASSISTANT_SUBMIT_CANCEL
+                && route.permission == SendMessage
+                && route.status == AssistantRouteStatus::NotGranted
+        }));
+        for kind in channel::AssistantReview::ALL {
+            let mut found = routes.iter().filter(|route| route.method == kind.method());
+            let route = found.next().ok_or("missing route")?;
+            assert!(found.next().is_none(), "{}", kind.method());
+            assert_eq!(route.feature, kind.feature());
+        }
+        for (method, status) in [
+            (
+                methods::METHOD_ASSISTANT_NOTICES,
+                AssistantRouteStatus::CheckAtUse,
+            ),
+            (
+                methods::METHOD_ASSISTANT_DEVICES,
+                AssistantRouteStatus::NotGranted,
+            ),
+            (
+                methods::METHOD_ASSISTANT_POLICY,
+                AssistantRouteStatus::NotGranted,
+            ),
+        ] {
+            assert!(
+                routes
+                    .iter()
+                    .any(|route| route.method == method && route.status == status)
+            );
+        }
         grant.capabilities.push(ObserveActivity);
         assert!(
             grant

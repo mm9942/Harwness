@@ -39,7 +39,7 @@ pub use learning::{
     AssistantLearningResult, AssistantLearningScope, AssistantLearningValue,
 };
 mod memory;
-pub use memory::{
+pub use memory::{ASSISTANT_SHARED_MEMORY_GRANTS, ASSISTANT_SHARED_MEMORY_RECORDS, ASSISTANT_SHARED_MEMORY_SPACES, AssistantSharedMemoryAction, AssistantSharedMemoryAssistant, AssistantSharedMemoryGrant, AssistantSharedMemoryPurpose, AssistantSharedMemoryRecord, AssistantSharedMemoryResult, AssistantSharedMemoryRight, AssistantSharedMemorySpace, AssistantSharedMemoryState,
     ASSISTANT_MEMORY_BYTES, ASSISTANT_MEMORY_PAGE, AssistantMemoryAccess, AssistantMemoryAction,
     AssistantMemoryReply, AssistantMemoryRequest, AssistantMemoryResult, AssistantMemoryRight,
     AssistantMemoryRow, AssistantMemorySource,
@@ -57,6 +57,8 @@ pub use planning::{
     AssistantGoalRow, AssistantPlanRow, AssistantPlanningAction, AssistantPlanningChange,
     AssistantPlanningReply, AssistantPlanningRequest, AssistantPlanningResult, AssistantTaskRow,
 };
+mod project;
+pub use project::{AssistantProjectReply, AssistantProjectRequest};
 mod scheduling;
 mod workbench;
 pub use scheduling::{
@@ -105,12 +107,242 @@ pub use receipt_wire::{
     AssistantSubmitStatusRequest,
 };
 pub use submit_wire::{
-    AssistantSubmitOutcome, AssistantSubmitProof, AssistantSubmitReply, AssistantSubmitRequest,
+    AssistantSubmitCancelReply, AssistantSubmitCancelRequest, AssistantSubmitOutcome,
+    AssistantSubmitProof, AssistantSubmitReply, AssistantSubmitRequest,
     MAX_ASSISTANT_SUBMIT_MESSAGE_BYTES, MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
     is_personal_author_item_id, is_personal_interaction_item_id, personal_author_item_id,
     personal_interaction_item_id,
 };
 pub use work_reference::{AssistantOwnerWorkReference, MAX_ASSISTANT_OWNER_WORK_REFERENCE_BYTES};
+mod approvals;
+pub use approvals::{
+    ASSISTANT_APPROVAL_NOTE_BYTES, ASSISTANT_APPROVAL_QUESTION_BYTES,
+    ASSISTANT_APPROVAL_SCOPE_BYTES, ASSISTANT_APPROVALS_PAGE, ASSISTANT_APPROVALS_PAGE_TEXT_BYTES,
+    AssistantApprovalDecision, AssistantApprovalEffect, AssistantApprovalKind,
+    AssistantApprovalLocalReason, AssistantApprovalRow, AssistantApprovalState,
+    AssistantApprovalsAction, AssistantApprovalsReply, AssistantApprovalsRequest,
+    AssistantApprovalsResult,
+};
+mod attachments;
+pub use attachments::{
+    ASSISTANT_ATTACHMENT_TTL_SECS, AssistantAttachmentCapabilityReply,
+    AssistantAttachmentCapabilityRequest, AssistantAttachmentContent, AssistantAttachmentId,
+    AssistantAttachmentInfo, AssistantAttachmentMedia, AssistantAttachmentMissing,
+    AssistantAttachmentPutAction, AssistantAttachmentPutReply, AssistantAttachmentPutRequest,
+    AssistantAttachmentPutState, AssistantAttachmentReadReply, AssistantAttachmentReadRequest,
+    AssistantAttachmentRef, AssistantAttachmentRefusal, AssistantAttachmentSupport,
+    MAX_ASSISTANT_ATTACHMENT_BYTES, MAX_ASSISTANT_ATTACHMENT_CHUNK_BYTES,
+    MAX_ASSISTANT_ATTACHMENT_MESSAGE_BYTES, MAX_ASSISTANT_ATTACHMENT_TOTAL_BYTES,
+    MAX_ASSISTANT_ATTACHMENTS,
+};
+mod automation;
+pub use automation::{
+    ASSISTANT_AUTOMATION_PAGE, ASSISTANT_JITTER_SECS, ASSISTANT_OCCURRENCE_PREVIEW,
+    ASSISTANT_RUNS_PAGE, AssistantAutomationAccess, AssistantAutomationAction,
+    AssistantAutomationChange, AssistantAutomationEdit, AssistantAutomationKind,
+    AssistantAutomationReply, AssistantAutomationRequest, AssistantAutomationResult,
+    AssistantAutomationRow, AssistantAutomationSource, AssistantAutomationStatus,
+    AssistantAutomationTiming, AssistantEvidenceState, AssistantRecurrence, AssistantRecurrenceEnd,
+    AssistantRecurrenceRule, AssistantResearchEgress, AssistantResearchFinding,
+    AssistantResearchMethod, AssistantResearchReport, AssistantRunChange, AssistantRunGap,
+    AssistantRunOutcome, AssistantRunRow, AssistantWeekday,
+};
+mod capabilities;
+pub use capabilities::{
+    ASSISTANT_CAPABILITIES_PAGE, AssistantCapabilitiesAction, AssistantCapabilitiesReply,
+    AssistantCapabilitiesRequest, AssistantCapabilitiesResult, AssistantCapabilitySurface,
+    AssistantToolAccess, AssistantToolParity, AssistantToolRow, AssistantToolUnavailable,
+};
+mod chat_settings;
+pub use chat_settings::{
+    AssistantChatBudget, AssistantChatBudgetResource, AssistantChatBudgetRow,
+    AssistantChatDisclosure, AssistantChatDisclosureKind, AssistantChatRoute,
+    AssistantChatSettingsAction, AssistantChatSettingsChange, AssistantChatSettingsRefusal,
+    AssistantChatSettingsReply, AssistantChatSettingsRequest, AssistantChatSettingsResult,
+    AssistantWorkingContext,
+};
+mod contact;
+pub use contact::{
+    ASSISTANT_CONTACT_MAX_HOURS, ASSISTANT_CONTACT_MIN_HOURS, ASSISTANT_CONTACT_TOPICS,
+    AssistantContactAction, AssistantContactChange, AssistantContactKind, AssistantContactMode,
+    AssistantContactQuiet, AssistantContactReason, AssistantContactReply, AssistantContactRequest,
+    AssistantContactResult, AssistantContactRule, AssistantContactSource, AssistantContactTarget,
+    AssistantContactTopic, AssistantContactView,
+};
+mod cooperation;
+pub use cooperation::{
+    ASSISTANT_BRIEF_BYTES, ASSISTANT_CONTRIBUTION_ARTIFACTS, ASSISTANT_CONTRIBUTION_CRITERIA,
+    ASSISTANT_CONTRIBUTION_DEPENDENCIES, ASSISTANT_CONTRIBUTION_FINDINGS,
+    ASSISTANT_COOPERATION_PAGE, ASSISTANT_COOPERATION_ROWS, ASSISTANT_GROUP_MEMBERS,
+    AssistantBlockedReason, AssistantCheckOutcome, AssistantContribution,
+    AssistantContributionCheck, AssistantContributionKind, AssistantContributionReceipt,
+    AssistantContributionResult, AssistantContributionSpec, AssistantContributionState,
+    AssistantCooperationAction, AssistantCooperationChange, AssistantCooperationGrant,
+    AssistantCooperationReply, AssistantCooperationRequest, AssistantCooperationResult,
+    AssistantGroup, AssistantGroupBudget, AssistantGroupContent, AssistantGroupGoal,
+    AssistantGroupMember, AssistantGroupRole, AssistantSharedItem,
+};
+mod defense;
+pub use defense::{
+    ASSISTANT_DEFENSE_ASSIGNMENTS, ASSISTANT_DEFENSE_HOURS, ASSISTANT_DEFENSE_SCOPE_ROWS,
+    AssistantDefenseAction, AssistantDefenseAssignment, AssistantDefenseChange,
+    AssistantDefenseChoices, AssistantDefenseContact, AssistantDefenseDuty, AssistantDefenseGrant,
+    AssistantDefensePolicy, AssistantDefenseProcessor, AssistantDefenseReply,
+    AssistantDefenseRequest, AssistantDefenseResult, AssistantDefenseScope, AssistantDefenseView,
+    AssistantHumanAction, AssistantQuietHours,
+};
+mod devices;
+pub use devices::{
+    ASSISTANT_DEVICES_PAGE, AssistantDeviceRight, AssistantDeviceRow, AssistantDeviceState,
+    AssistantDevicesAction, AssistantDevicesReply, AssistantDevicesRequest, AssistantDevicesResult,
+};
+mod history2;
+pub use history2::{
+    AssistantHistoryAttachment, AssistantHistoryV2Message, AssistantHistoryV2Page,
+    AssistantHistoryV2Request, MAX_ASSISTANT_HISTORY_MESSAGE_ATTACHMENTS,
+};
+mod intents;
+pub use intents::{
+    ASSISTANT_INTENT_TEXT_BYTES, ASSISTANT_INTENTS_PAGE, AssistantIntentBlock, AssistantIntentBody,
+    AssistantIntentCondition, AssistantIntentDecision, AssistantIntentEnd, AssistantIntentQuestion,
+    AssistantIntentReceipt, AssistantIntentRepeat, AssistantIntentRow, AssistantIntentRule,
+    AssistantIntentSource, AssistantIntentState, AssistantIntentTarget, AssistantIntentTargetKind,
+    AssistantIntentWeekday, AssistantIntentWish, AssistantIntentsAction, AssistantIntentsReply,
+    AssistantIntentsRequest, AssistantIntentsResult,
+};
+mod learning_control;
+pub use learning_control::{
+    ASSISTANT_LEARNING_ACTIVITY_PAGE, ASSISTANT_LEARNING_MAX_SLOTS, AssistantConversationMemory,
+    AssistantLearnedField, AssistantLearnedPreference, AssistantLearnedValue,
+    AssistantLearningActivityReason, AssistantLearningActivityRow, AssistantLearningActivityState,
+    AssistantLearningControlAction, AssistantLearningControlChange, AssistantLearningControlReply,
+    AssistantLearningControlRequest, AssistantLearningControlResult, AssistantLearningEvidence,
+    AssistantLearningFieldRow, AssistantLearningMode, AssistantLearningPolicy,
+    AssistantLearningRefusal, AssistantLearningSlot, AssistantLearningSlotRow,
+    AssistantLearningSource, AssistantSensitivity,
+};
+mod notebook2;
+pub use notebook2::{
+    ASSISTANT_DOMAIN_REVIEW_SECS, ASSISTANT_NOTE_CHECKLIST, ASSISTANT_NOTE_LINKS,
+    ASSISTANT_NOTE_SCHEDULES, ASSISTANT_NOTE_TAGS, ASSISTANT_NOTEBOOK2_PAGE,
+    AssistantChecklistItem, AssistantLinkedSchedule, AssistantNoteContent, AssistantNoteLink,
+    AssistantNoteLinkKind, AssistantNoteLinkState, AssistantNotebook2Action,
+    AssistantNotebook2Change, AssistantNotebook2Edit, AssistantNotebook2Reply,
+    AssistantNotebook2Request, AssistantNotebook2Result, AssistantNotebook2Row,
+    AssistantScheduleChoice,
+};
+mod notices;
+pub use notices::{
+    ASSISTANT_NOTICE_TEXT_BYTES, ASSISTANT_NOTICES_PAGE, ASSISTANT_NOTICES_PAGE_TEXT_BYTES,
+    AssistantNoticeKind, AssistantNoticeRow, AssistantNoticeSource, AssistantNoticesAction,
+    AssistantNoticesReply, AssistantNoticesRequest, AssistantNoticesResult,
+};
+mod persona_editor;
+pub use persona_editor::{
+    ASSISTANT_PERSONA_DOCUMENT_BYTES, ASSISTANT_PERSONA_HISTORY_PAGE,
+    ASSISTANT_PERSONA_UNMAPPED_BYTES, ASSISTANT_REVIEW_SECS, AssistantPersonaAge,
+    AssistantPersonaAnniversary, AssistantPersonaChange, AssistantPersonaDifference,
+    AssistantPersonaDocument, AssistantPersonaEdit, AssistantPersonaEditorAction,
+    AssistantPersonaEditorReply, AssistantPersonaEditorRequest, AssistantPersonaEditorResult,
+    AssistantPersonaField, AssistantPersonaFieldEdit, AssistantPersonaFieldRow,
+    AssistantPersonaHistoryRow, AssistantPersonaInitiative, AssistantPersonaLeapDay,
+    AssistantPersonaLearnedDifference, AssistantPersonaMonthDay, AssistantPersonaOrigin,
+    AssistantPersonaRefusal, AssistantPersonaSource, AssistantPersonaUnmapped,
+    AssistantPersonaValue,
+};
+mod policy;
+pub use policy::{
+    AssistantBackgroundMode, AssistantBudgetResource, AssistantPolicyAction, AssistantPolicyBudget,
+    AssistantPolicyChange, AssistantPolicyDeletion, AssistantPolicyLimitSource,
+    AssistantPolicyReply, AssistantPolicyRequest, AssistantPolicyResult, AssistantPolicyRetention,
+    AssistantPolicySettings, AssistantPolicyStatus, AssistantPolicyUsage, AssistantPolicyView,
+    AssistantResearchMode,
+};
+mod provisioning;
+pub use provisioning::{
+    ASSISTANT_DEFINITIONS_PAGE, ASSISTANT_RETIREMENT_WORK, AssistantDefinitionChoice,
+    AssistantInstalledDefinition, AssistantOpenWorkDecision, AssistantOpenWorkRow,
+    AssistantOpenWorkState, AssistantPolicyDifference, AssistantProvisioningAction,
+    AssistantProvisioningChange, AssistantProvisioningPreview, AssistantProvisioningRefusal,
+    AssistantProvisioningReply, AssistantProvisioningRequest, AssistantProvisioningResult,
+    AssistantProvisioningStorage, AssistantProvisioningSubject, AssistantRetirementArea,
+    AssistantRetirementCount, AssistantRetirementInventory,
+};
+mod result_decision;
+pub use result_decision::{
+    ASSISTANT_DECISION_HISTORY, ASSISTANT_DECISION_NOTE_BYTES, AssistantDecisionRecord,
+    AssistantResultDecision, AssistantResultDecisionAction, AssistantResultDecisionChange,
+    AssistantResultDecisionReply, AssistantResultDecisionRequest, AssistantResultDecisionResult,
+    AssistantResultReference, AssistantResultTarget,
+};
+mod session_control;
+pub use session_control::{
+    ASSISTANT_SESSION_CONTROL_HOURS, ASSISTANT_SESSION_MESSAGES_PAGE, ASSISTANT_SESSION_SELECTION,
+    ASSISTANT_SESSION_TEXT_BYTES, ASSISTANT_SESSIONS_PAGE, AssistantApprovalNotice,
+    AssistantSessionAction, AssistantSessionChange, AssistantSessionControlState,
+    AssistantSessionEvent, AssistantSessionGrant, AssistantSessionMessage, AssistantSessionReceipt,
+    AssistantSessionReply, AssistantSessionRequest, AssistantSessionResult, AssistantSessionRight,
+    AssistantSessionRow, AssistantSessionScope, AssistantSessionState,
+};
+mod submit2;
+pub use submit2::{
+    AssistantEffectiveTurn, AssistantProviderError, AssistantQueueChoice, AssistantSubmitV2Outcome,
+    AssistantSubmitV2Reply, AssistantSubmitV2Request, AssistantTurnPurpose,
+    AssistantTurnRestriction, MAX_ASSISTANT_PROVIDER_ERROR_CHARS,
+    MAX_ASSISTANT_SUBMIT_V2_MESSAGE_BYTES, MAX_ASSISTANT_TURN_PURPOSES,
+};
+mod threads;
+pub use threads::{
+    ASSISTANT_THREADS_PAGE, AssistantThreadChange, AssistantThreadId, AssistantThreadRefusal,
+    AssistantThreadRow, AssistantThreadsAction, AssistantThreadsReply, AssistantThreadsRequest,
+    AssistantThreadsResult,
+};
+mod topics;
+pub use topics::{
+    ASSISTANT_TOPIC_EVIDENCE, ASSISTANT_TOPIC_EVIDENCE_PAGE, ASSISTANT_TOPIC_GAPS,
+    ASSISTANT_TOPIC_HISTORY, ASSISTANT_TOPIC_HYPOTHESES, ASSISTANT_TOPIC_QUESTIONS,
+    ASSISTANT_TOPIC_STOPPING, ASSISTANT_TOPICS, ASSISTANT_TOPICS_PAGE, AssistantEvidenceStance,
+    AssistantHypothesis, AssistantHypothesisActor, AssistantHypothesisProposal,
+    AssistantHypothesisStatus, AssistantHypothesisStep, AssistantTopic, AssistantTopicChange,
+    AssistantTopicContent, AssistantTopicEdit, AssistantTopicEvidence, AssistantTopicHypothesis,
+    AssistantTopicRow, AssistantTopicState, AssistantTopicsAction, AssistantTopicsReply,
+    AssistantTopicsRequest, AssistantTopicsResult,
+};
+mod turn_live;
+pub use turn_live::{
+    AssistantLiveAction, AssistantLiveCursor, AssistantLiveEnd, AssistantLiveEvent,
+    AssistantLiveFrame, AssistantLiveReply, AssistantLiveRequest, AssistantLiveResult,
+    AssistantLiveStreamId, AssistantQueuedMessage, AssistantStopOutcome, AssistantWithdrawOutcome,
+    MAX_ASSISTANT_LIVE_BATCH_EVENTS, MAX_ASSISTANT_LIVE_BATCH_TEXT_BYTES,
+    MAX_ASSISTANT_LIVE_BUFFER_BYTES, MAX_ASSISTANT_LIVE_DELTA_BYTES,
+    MAX_ASSISTANT_LIVE_MESSAGE_BYTES, MAX_ASSISTANT_LIVE_QUEUE, MAX_ASSISTANT_LIVE_WAIT_MS,
+};
+mod watches;
+pub use watches::{
+    ASSISTANT_MAX_WATCHES, ASSISTANT_WATCH_MIN_POLL_SECS, ASSISTANT_WATCHES_PAGE,
+    AssistantWatchChange, AssistantWatchEvent, AssistantWatchField, AssistantWatchFreshness,
+    AssistantWatchGap, AssistantWatchGapReason, AssistantWatchPredicate, AssistantWatchRow,
+    AssistantWatchSource, AssistantWatchStatus, AssistantWatchesAction, AssistantWatchesReply,
+    AssistantWatchesRequest, AssistantWatchesResult,
+};
+mod work_control;
+pub use work_control::{
+    ASSISTANT_WORK_INSTRUCTION_BYTES, AssistantWorkChange, AssistantWorkControlAction,
+    AssistantWorkControlReply, AssistantWorkControlRequest, AssistantWorkControlResult,
+    AssistantWorkControlTarget, AssistantWorkOperation, AssistantWorkOutcome, AssistantWorkReceipt,
+    AssistantWorkRights,
+};
+mod work_list;
+pub use work_list::{
+    ASSISTANT_WORK_EVIDENCE, ASSISTANT_WORK_HISTORY, ASSISTANT_WORK_PAGE,
+    ASSISTANT_WORK_SUMMARY_BYTES, AssistantPresence, AssistantPresenceReason,
+    AssistantPresenceState, AssistantWorkAttribution, AssistantWorkCause, AssistantWorkDetail,
+    AssistantWorkEvidence, AssistantWorkFilter, AssistantWorkGap, AssistantWorkKind,
+    AssistantWorkListAction, AssistantWorkListReply, AssistantWorkListRequest,
+    AssistantWorkListResult, AssistantWorkOpen, AssistantWorkParty, AssistantWorkPlanKind,
+    AssistantWorkPlanRef, AssistantWorkResultRef, AssistantWorkRow, AssistantWorkState,
+    AssistantWorkTransition, AssistantWorkUsage, AssistantWorkWaiting,
+};
 
 const MAX_INSTANCE_ID_BYTES: usize = 96;
 const MAX_SCOPE_ID_BYTES: usize = 192;
@@ -485,6 +717,7 @@ pub enum UiaProtocolError {
     Submit,
     Activity,
     OwnerWorkReference,
+    Project,
 }
 
 impl fmt::Display for UiaProtocolError {
@@ -501,6 +734,7 @@ impl fmt::Display for UiaProtocolError {
             Self::Submit => "invalid persistent UIA submit request or receipt",
             Self::Activity => "invalid persistent UIA job status request or reply",
             Self::OwnerWorkReference => "invalid persistent UIA owner work reference",
+            Self::Project => "invalid persistent UIA project binding",
         })
     }
 }

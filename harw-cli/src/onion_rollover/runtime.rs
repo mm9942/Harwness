@@ -278,6 +278,7 @@ impl ConfiguredRollover {
             routes(&view, false, false),
         )
         .map_err(|_| "rollover admission could not be established")?;
+        let gate = gate.with_genesis_anchor(self.journal.anchor()?);
         let gate = self.recipients.attach(gate)?;
         let recovered_probe = view
             .active_handover()
@@ -324,7 +325,11 @@ impl ConfiguredRollover {
         };
         #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
         let fleet_status = binding.status.clone();
-        let task = tokio::spawn(async move {
+        let reporter = self
+            .operator
+            .clone()
+            .map(|operator| (operator, gate.clone(), remote_dir.to_path_buf()));
+        let work = async move {
             let ready = tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut stop) => false,
@@ -429,6 +434,22 @@ impl ConfiguredRollover {
                 primary.stop_and_join().await;
             }
             crate::session_listener::project_onion_locator(None);
+        };
+        // The status never ends the controller. Only the controller's own end
+        // may drop the status.
+        let task = tokio::spawn(async move {
+            let reports = async move {
+                if let Some((operator, gate, remote)) = reporter {
+                    operator.report_recipients(gate, remote).await;
+                }
+                std::future::pending::<()>().await;
+            };
+            tokio::pin!(work, reports);
+            tokio::select! {
+                biased;
+                () = &mut work => {}
+                () = &mut reports => {}
+            }
         });
         Ok(RunningRollover {
             shutdown,
@@ -502,15 +523,7 @@ impl ConfiguredRollover {
         } else {
             None
         };
-        let (
-            predecessor,
-            offer,
-            reservation,
-            turn,
-            drain_ms,
-            auto_commit,
-            retire_unconfirmed,
-        ) = loop {
+        let (predecessor, offer, reservation, turn, drain_ms, auto_commit, retire_unconfirmed) = loop {
             if let Some(op) = &operator {
                 let wait = op.wait_until_ready();
                 tokio::pin!(wait);
@@ -778,6 +791,8 @@ impl ConfiguredRollover {
                         op.recipients(self.recipients.progress_for(Some(op.generation()))?)?;
                         op.record(operator::Phase::Staged, &self.journal.current()?)?;
                     }
+                    // An offline or incompatible recipient cannot produce this
+                    // fresh signed stage and keeps the cutover closed.
                     if !ready { continue; }
                     // No mailbox lock is held across asynchronous stage
                     // revalidation. Acquire it only at the durable CAS and
@@ -1053,6 +1068,7 @@ impl ConfiguredRollover {
     }
 
     fn spec(&self, version: &RouteVersion) -> Result<OnionServiceSpec> {
+        retention::refuse(self.journal.directory(), self.journal.anchor()?, version)?;
         if let Some(operator) = &self.operator
             && let Some(config) = operator.recovered(version, self.client_limits)?
         {

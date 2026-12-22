@@ -9,7 +9,8 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use super::{
-    RecallDirectory, Target, correction::Feedback, observation_processor, storage, valid_fact_name,
+    ApprovalTerm, RecallDirectory, Target, correction::Feedback, observation_processor, storage,
+    valid_fact_name,
 };
 
 #[derive(Serialize)]
@@ -46,7 +47,8 @@ pub(super) struct Inspection {
     instance: String,
     fact: String,
     revision: NonZeroU64,
-    expires_at: Timestamp,
+    #[serde(flatten)]
+    term: ApprovalTerm,
     authorization: Authorization,
     corrections_opted_in: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -148,7 +150,10 @@ pub(super) fn project(
             instance: catalog.instance.instance_id.as_str().to_owned(),
             fact: fact.to_owned(),
             revision: record.revision,
-            expires_at: record.expires_at,
+            // A withdrawn approval must not look like one that still stands.
+            term: ApprovalTerm(Some(record.expires_at).filter(|expiry| {
+                !record.revoked || *expiry != harw_session_host::uia_grants::UNTIL_REVOKED
+            })),
             authorization,
             corrections_opted_in: record.corrections_opted_in(),
             correction_sequence,
@@ -208,12 +213,12 @@ impl Inspection {
             "nein"
         };
         format!(
-            "Personal UIA · Faktfreigabe\nInstanz: {}\nGerät: {}\nFakt: {}\nRevision: {}\nAblauf: {}\nKorrekturfreigabe gespeichert: {corrections}{correction}{feedback}{reflection}\n{status}\n{files}\nDer Inhalt wurde nicht gelesen. Jeder Abruf wird erneut geprüft.",
+            "Personal UIA · Faktfreigabe\nInstanz: {}\nGerät: {}\nFakt: {}\nRevision: {}{}\nKorrekturfreigabe gespeichert: {corrections}{correction}{feedback}{reflection}\n{status}\n{files}\nDer Inhalt wurde nicht gelesen. Jeder Abruf wird erneut geprüft.",
             self.instance.escape_default(),
             self.device.escape_default(),
             self.fact,
             self.revision,
-            self.expires_at,
+            self.term.text(),
         )
     }
 }

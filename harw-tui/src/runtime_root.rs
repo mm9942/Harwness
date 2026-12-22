@@ -90,6 +90,7 @@ use harw_operations::adapter::CommandAdapter;
 use harw_operations::session_control::UiaSelection;
 use harw_protocol::events::{SessionEvent, TurnEvent};
 use harw_runtime::{RootSession, RuntimeAssembly, RuntimeAssemblyBuilder, ServiceSurface};
+use harw_session_store::SessionStoreError;
 use harw_session_store::meta::{self, SessionMeta};
 use harw_types::{Clock, SessionId, SystemClock, WorkId};
 
@@ -101,6 +102,7 @@ use crate::approval::{ApprovalDriver, ApprovalPromptReceiver, TuiApprovalHandler
 use crate::events::harw_event_channel;
 use crate::frame_requester::frame_channel;
 use crate::host_permit_dialog::HostPermitPromptReceiver;
+use crate::i18n::tr;
 use crate::input_reader::spawn_input_reader;
 use crate::session_controller::TuiSessionController;
 use crate::session_picker::SessionEntry;
@@ -656,6 +658,7 @@ pub fn run_tui_with_work_driver(
 pub struct TuiClientSources {
     work_driver: Option<WorkDriverLauncher>,
     work_driver_activity_filter: Option<WorkDriverActivityFilter>,
+    pub(crate) assistant: Option<Arc<dyn crate::hosted::personal::AssistantConnector>>,
     #[cfg(all(unix, feature = "onion-terminal"))]
     pub(crate) terminal: Option<Arc<dyn crate::app::remote_terminal::TerminalConnectionFactory>>,
     #[cfg(all(unix, feature = "onion-operator-command"))]
@@ -675,6 +678,16 @@ impl TuiClientSources {
     #[must_use]
     pub fn with_work_driver_activity_filter(mut self, filter: WorkDriverActivityFilter) -> Self {
         self.work_driver_activity_filter = Some(filter);
+        self
+    }
+
+    /// Installs the driver source of the Assistant pane.
+    #[must_use]
+    pub fn with_assistant(
+        mut self,
+        connector: Arc<dyn crate::hosted::personal::AssistantConnector>,
+    ) -> Self {
+        self.assistant = Some(connector);
         self
     }
 
@@ -949,6 +962,9 @@ pub fn run_tui_with_sources(
             ));
             push_system_text(&mut app, "/command lists the available operator command actions.");
         }
+        if let Some(connector) = sources.assistant {
+            app.assistant.mount(connector);
+        }
         let _reader = spawn_input_reader(
             tui_tx,
             hard_kill.clone(),
@@ -1070,7 +1086,9 @@ pub fn run_tui_with_sources(
                                 workspace.hide();
                                 workspace
                             });
+                            let assistant = std::mem::take(&mut app.assistant);
                             app = next_runtime.app;
+                            app.assistant = assistant;
                             work_driver_start.switched_session();
                             app.monitoring.work_driver_activity_filter.clone_from(&work_driver_activity_filter);
                             #[cfg(all(unix, feature = "onion-operator-command"))]
@@ -1146,6 +1164,8 @@ pub fn run_tui_with_sources(
     }
     #[cfg(all(unix, feature = "onion-operator-command"))]
     drop(app.command_workspace.take());
+    // Ends the connection and wipes the private text, also after an error.
+    app.assistant.close();
     // `guard` stellt das Terminal zurück, auch im Fehlerfall.
     drop(guard);
     // Runde 5, Teil K: laufende Hintergrund-Agenten enden mit der TUI.
@@ -1566,10 +1586,12 @@ async fn resume_session(
 // (siehe `TuiResume`-Dokumentation) nicht um Anzeigefelder erweitern zu
 // müssen — dieser Slice besitzt `crate::app` nicht.
 //
-// Eine Sitzung, deren Sidecar weder geladen noch aus dem Transcript
-// abgeleitet werden kann (z. B. defektes Transcript), wird übersprungen und
-// nur mit `tracing::warn!` gemeldet: ein einzelner kaputter Eintrag darf den
-// gesamten Picker nicht leeren. Eine leere `ids`-Liste ergibt eine leere
+// Ein unlesbarer Sidecar lässt die Sitzung nicht verschwinden: sie erscheint
+// mit den aus dem Transcript abgeleiteten Daten und einem Hinweis an Stelle
+// des Projekts, die Datei bleibt unverändert. Nur wenn auch das Transcript
+// nichts hergibt, wird die Sitzung übersprungen und nur mit `tracing::warn!`
+// gemeldet: ein einzelner kaputter Eintrag darf den gesamten Picker nicht
+// leeren. Eine leere `ids`-Liste ergibt eine leere
 // Ergebnisliste — der Picker selbst zeigt dafür seinen Leerzustand
 // ("Keine Sessions gefunden", `session_picker.rs`).
 fn session_entries(session_store_root: &Path, ids: Vec<SessionId>) -> Vec<SessionEntry> {
@@ -1582,7 +1604,14 @@ fn session_entries(session_store_root: &Path, ids: Vec<SessionId>) -> Vec<Sessio
                     error = %error,
                     "tui.resume.session_meta_failed"
                 );
-                None
+                let shown = meta::peek(session_store_root, &id).ok()?;
+                let mut entry = session_entry_from_meta(id, &shown);
+                if matches!(error, SessionStoreError::CorruptRecord { .. }) {
+                    entry.project_label = Some(
+                        tr("pickers.session_meta_unreadable", "metadata unreadable").to_owned(),
+                    );
+                }
+                Some(entry)
             }
         })
         .collect()
@@ -2093,6 +2122,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    use crate::i18n::with_language;
+    use harw_config::UiLanguage;
     use harw_session_store::TitleSource;
 
     fn meta_with(
@@ -2209,6 +2240,47 @@ pub(crate) mod tests {
         let entries = session_entries(temp.path(), Vec::new());
 
         assert!(entries.is_empty());
+        Ok(())
+    }
+
+    /// Eine Sitzung mit unlesbarem Sidecar bleibt in der Liste, sagt in der
+    /// eingestellten Sprache warum, und ihre Datei bleibt unverändert.
+    #[test]
+    fn test_session_entries_keeps_a_session_with_unreadable_sidecar() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let healthy = meta_with("session-a", Some("Alpha"), 1, Some("/tmp/project"), None);
+        let broken = meta_with("session-b", Some("Beta"), 1, Some("/tmp/project"), None);
+        meta::save(temp.path(), &healthy).map_err(ctx("save a"))?;
+        meta::save(temp.path(), &broken).map_err(ctx("save b"))?;
+        let sidecar = meta::meta_path(temp.path(), &broken.session_id);
+        std::fs::write(&sidecar, b"{ not json").map_err(ctx("break sidecar"))?;
+
+        for (language, label) in [
+            (UiLanguage::English, "metadata unreadable"),
+            (UiLanguage::German, "Metadaten unlesbar"),
+        ] {
+            let entries = with_language(language, || {
+                session_entries(
+                    temp.path(),
+                    vec![healthy.session_id.clone(), broken.session_id.clone()],
+                )
+            });
+            let labels: Vec<_> = entries
+                .iter()
+                .map(|entry| (entry.id.as_str(), entry.project_label.as_deref()))
+                .collect();
+            assert_eq!(
+                labels,
+                [
+                    ("session-a", Some("/tmp/project")),
+                    ("session-b", Some(label)),
+                ]
+            );
+        }
+        assert_eq!(
+            std::fs::read(&sidecar).map_err(ctx("read sidecar"))?,
+            b"{ not json"
+        );
         Ok(())
     }
 

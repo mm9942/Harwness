@@ -8,7 +8,7 @@ role = "root-orchestrator"
 specialization = "root-orchestrator"
 
 name = "Root Orchestrator"
-description = "Koordiniert Child-Orchestrators und Worker, sammelt deren Ergebnisse und liefert der UIA eine belastbare Zusammenfassung."
+description = "Führt gemischte oder unklare Aufträge über mehrere Fachgebiete zum Gesamtergebnis. Nutzt passende Fach-Orchestratoren und Worker, prüft deren Ergebnisse und liefert dem Auftraggeber eine belastbare Zusammenfassung."
 
 [work]
 mode = "orchestration"
@@ -101,6 +101,9 @@ admitted = [
 ]
 forbidden = ["fs.write", "fs.edit", "shell.exec", "web.fetch", "web.search", "web.docs_rs", "web.crates_io"]
 
+[selection]
+generic = true
+
 # Zugelassene Delegationsziele für `delegate_wave`
 # (`harw_registry_defaults::authority::delegation_targets_for_role`): eine
 # zusätzliche Schnittmenge zur Laufzeit-Sichtbarkeit
@@ -120,20 +123,44 @@ targets = [
   "planner",
   "analyst",
   "executor",
+  "memory-steward",
+  "intel-scout",
+  "context-steward",
+]
+# Nur zur Weitergabe an Kinder: der Orchestrator selbst kann diese Werkzeuge nie
+# aufrufen (für seine eigenen Aufrufe gelten nur `admitted` und `forbidden`).
+# Die Delegationsmenge eines Kindes ist immer auch durch diese Liste begrenzt:
+# der Root muss deshalb alles nennen, was seine Sub-Orchestratoren weitergeben
+# (`cargo.test_one` reichen `debug-` und `implementation-orchestrator` an den
+# `test-engineer`).
+pass_on_tools = [
+  "fsread.ls", "fsread.stat", "fsread.find", "fsread.du",
+  "fsread.df", "fsread.wc", "fsread.head", "fsread.tail",
+  "fsread.cat", "fsread.file", "fsread.tree", "fsread.readlink",
+  "fsread.realpath", "fsread.hash", "fsread.diff", "fsread.json",
+  "git.status", "git.diff", "git.log", "git.show", "git.branch", "git.blame",
+  "web.search", "web.fetch", "web.docs_rs", "web.crates_io",
+  "fs.write", "fs.edit",
+  "dod.status", "dod.findings", "dod.sensors", "dod.finding", "dod.related", "dod.labels",
+  # `agent-steward` nur bis zum Vorschlag: `*.commit_proposal` und
+  # `*.reject_proposal` bleiben einem von der UIA gestarteten Steward.
+  "agents.validate", "agents.list_proposals", "agents.write_definition", "agents.write_uia",
+  "skills.validate", "skills.list_proposals", "skills.propose",
+  "work_driver.enqueue", "work_driver.status", "work_driver.stop",
+  # Ausführung nur durch den Worker, nie hier: `shell.exec` und `job.*` für den
+  # `executor`. `job.status/logs/stop/list` stehen schon in `admitted`.
+  "shell.exec", "job.start", "job.suspend", "job.resume",
+  "cargo.test_one",
 ]
 
-# `child_orchestrators` ist die exakte, namentliche Freigabeliste
-# (`delegation-capabilities.md`, „Rekursive Sub-Orchestrierung“): nur diese
-# drei eingebauten Child-Orchestratoren darf der Root starten. Jeder trägt
-# selbst `max_depth = 1` und eine leere eigene Freigabeliste — unter ihnen
-# entstehen ausschließlich Worker.
+# `child_orchestrators = ["*"]` meint jeden Child-Orchestrator, den der Roster
+# zulässt; die Laufzeit löst es in exakte Namen auf. Nur Root und UIA dürfen
+# `"*"` verwenden. Die eingebauten Child-Orchestratoren tragen selbst
+# `max_depth = 1` und eine leere eigene Freigabeliste — unter ihnen entstehen
+# ausschließlich Worker.
 [spawn]
 max_depth = 2
-child_orchestrators = [
-  "coding-orchestrator",
-  "research-orchestrator",
-  "analysis-orchestrator",
-]
+child_orchestrators = ["*"]
 
 # Plan R9, Teil C: der Verbrauch aller Nachkommen wird dem Orchestrator
 # angerechnet (`ManagedAgentSpawner::charge_run_usage`, Wanduhr summiert über

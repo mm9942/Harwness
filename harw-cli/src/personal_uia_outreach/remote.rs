@@ -1,8 +1,10 @@
 //! An owner may release timing metadata and controls to one enrolled
 //! device. This path cannot select a source, enable contact or post a message.
+//! The notice inbox has its own release and shares only the checks below.
 
 mod change;
 mod grant;
+mod notices;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -25,6 +27,7 @@ use harw_session_host::{
 };
 use harw_types::ContentDigest;
 use jiff::{SignedDuration, Timestamp};
+use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -36,6 +39,9 @@ use super::{
     Outbox, State, Suppression, Transaction, digest, invalid, owner, policy::Opening, storage,
 };
 pub(super) use grant::{Args, Share, manage, valid_shares};
+
+/// Bound into every stored contact release. Never change it.
+const RELEASE: &str = "harw.personal-uia.outreach.release/v1";
 
 pub(crate) fn install(
     host: &SessionHost,
@@ -90,16 +96,16 @@ impl AssistantOutreachProvider for Fleet {
     }
 }
 
-struct Visit<'a> {
-    source: &'a Source,
-    record: &'a PersonalUiaRecord,
-    member: &'a VerifiedUserMembership,
-    revision: NonZeroU64,
-    expires_at: Timestamp,
+pub(super) struct Visit<'a> {
+    pub(super) source: &'a Source,
+    pub(super) record: &'a PersonalUiaRecord,
+    pub(super) member: &'a VerifiedUserMembership,
+    pub(super) revision: NonZeroU64,
+    pub(super) expires_at: Timestamp,
 }
 
 impl Visit<'_> {
-    fn current(&self) -> Result<(), HostError> {
+    pub(super) fn current(&self) -> Result<(), HostError> {
         let source = self.source;
         let instance = &source.instance;
         if !self.record.is_active()
@@ -116,9 +122,10 @@ impl Visit<'_> {
         require_delegate_owner(&source.remote, self.member)
     }
 
-    fn binding(&self) -> Result<ContentDigest, HostError> {
+    /// `purpose` keeps the releases of different inboxes apart.
+    pub(super) fn binding(&self, purpose: &str) -> Result<ContentDigest, HostError> {
         digest(&(
-            "harw.personal-uia.outreach.release/v1",
+            purpose,
             &self.source.profile,
             self.source.identity,
             identity(&self.source.directory)?,
@@ -131,7 +138,7 @@ impl Visit<'_> {
     }
 
     fn access(&self, store: &Outbox, request: &Request) -> Result<usize, HostError> {
-        let binding = self.binding()?;
+        let binding = self.binding(RELEASE)?;
         store
             .sharing
             .iter()
@@ -220,12 +227,12 @@ impl Visit<'_> {
     }
 }
 
-fn snapshot(data: &Outbox) -> Result<ContentDigest, HostError> {
+pub(super) fn snapshot<T: Serialize>(data: &T) -> Result<ContentDigest, HostError> {
     let bytes = Zeroizing::new(serde_json::to_vec(data).map_err(|_| invalid())?);
     Ok(ContentDigest::of(&bytes))
 }
 
-fn fresh(started: Instant, checked: Timestamp, until: Timestamp) -> bool {
+pub(super) fn fresh(started: Instant, checked: Timestamp, until: Timestamp) -> bool {
     let now = Timestamp::now();
     checked <= now
         && now < until

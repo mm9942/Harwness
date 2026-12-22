@@ -14,7 +14,8 @@ use harw_protocol::{
         AssistantCapability, AssistantCyclePreview, AssistantCycleStartReply,
         AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryPart,
         AssistantHistoryPartRequest, AssistantHistoryRequest, AssistantHistoryRole,
-        AssistantHistoryToken, AssistantInboxReply, AssistantInboxRequest, AssistantInstanceId,
+        AssistantHistoryToken, AssistantHistoryV2Message, AssistantHistoryV2Page,
+        AssistantHistoryV2Request, AssistantInboxReply, AssistantInboxRequest, AssistantInstanceId,
         AssistantJobStatusReply, AssistantJobStatusRequest, AssistantLearningReply,
         AssistantLearningRequest, AssistantLifecycleReply, AssistantLifecycleRequest,
         AssistantMemoryReply, AssistantMemoryRequest, AssistantOutreachReply,
@@ -23,35 +24,49 @@ use harw_protocol::{
         AssistantPersonaRevisionRequest, AssistantPlanningReply, AssistantPlanningRequest,
         AssistantPresentationSnapshot, AssistantSchedulingReply, AssistantSchedulingRequest,
         AssistantSettingsReply, AssistantSettingsRequest, AssistantSetupReply,
-        AssistantSetupRequest, AssistantSubmitOutcome, AssistantSubmitRequest,
-        AssistantSubmitStatusReply, AssistantSubmitStatusRequest, AssistantWorkDriverStatusReply,
-        AssistantWorkDriverStatusRequest, AssistantWorkbenchReply, AssistantWorkbenchRequest,
-        DiscoveryPage, DiscoveryRequest,
+        AssistantSetupRequest, AssistantSubmitCancelReply, AssistantSubmitCancelRequest,
+        AssistantSubmitOutcome, AssistantSubmitProof, AssistantSubmitRequest,
+        AssistantSubmitStatusReply, AssistantSubmitStatusRequest, AssistantSubmitV2Outcome,
+        AssistantSubmitV2Request, AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest,
+        AssistantWorkbenchReply, AssistantWorkbenchRequest, DiscoveryPage, DiscoveryRequest,
     },
 };
 use harw_session_host::{
-    AssistantDeliveryScope, AssistantHistoryCursor, AssistantHistoryPartCursor,
-    AssistantHistoryRequest as HostHistoryRequest, AssistantHistoryRole as HostHistoryRole,
+    AssistantDeliveryScope, AssistantHistoryCursor, AssistantHistoryPage as HostHistoryPage,
+    AssistantHistoryPartCursor, AssistantHistoryRequest as HostHistoryRequest,
+    AssistantHistoryRole as HostHistoryRole, AssistantHistoryV2Query, AssistantHistoryV2Read,
     HostConnection, HostError, SessionHost,
 };
 use harw_session_ws::{
-    dispatch::{AssistantPresentationPort, AssistantSubmissionResponse, CarrierDecisionGate},
+    dispatch::{
+        AssistantPresentationPort, AssistantSubmissionResponse, AssistantSubmissionV2Response,
+        CarrierDecisionGate,
+    },
     response_guard::{PrivateResponse, PrivateResponseGuard},
 };
-use harw_types::ContentDigest;
+use harw_types::{ContentDigest, ThreadId};
 
-use crate::assistant_submission::{Mount, SubmitProofSlot};
+use crate::assistant_submission::{Mount, StopSlot, SubmitProofSlot};
 
 const MAX_HISTORY_CURSORS: usize = 2;
+
+type IssuedCursor = (
+    AssistantHistoryToken,
+    Option<ThreadId>,
+    AssistantHistoryCursor,
+);
 
 pub(super) struct Reader {
     connection: Arc<HostConnection>,
     host: Arc<SessionHost>,
-    cursors: Mutex<VecDeque<(AssistantHistoryToken, AssistantHistoryCursor)>>,
+    /// Each continuation belongs to the exact conversation it was issued for.
+    /// No thread is the canonical one.
+    cursors: Mutex<VecDeque<IssuedCursor>>,
     parts: parts::Window<AssistantHistoryPartCursor>,
     submission: Option<Mount>,
     delivery: Option<Arc<OnceLock<CarrierDecisionGate>>>,
     submit_proof: SubmitProofSlot,
+    stops: StopSlot,
     cycle_proof: cycle::ProofSlot,
     endpoint: Option<crate::endpoint::Binding>,
 }
@@ -71,6 +86,7 @@ impl Reader {
             submission,
             delivery,
             submit_proof: SubmitProofSlot::default(),
+            stops: StopSlot::default(),
             cycle_proof: cycle::ProofSlot::default(),
             endpoint: None,
         }
@@ -84,31 +100,149 @@ impl Reader {
     fn resolve_cursor(
         &self,
         token: AssistantHistoryToken,
+        thread: Option<&ThreadId>,
     ) -> Result<AssistantHistoryCursor, PortError> {
         self.cursors
             .lock()
             .map_err(|_| unavailable())?
             .iter()
-            .find_map(|(id, cursor)| (*id == token).then(|| cursor.clone()))
+            .find_map(|(id, issued, cursor)| {
+                (*id == token && issued.as_ref() == thread).then(|| cursor.clone())
+            })
             .ok_or(PortError::Revoked)
     }
 
     fn retain_cursor(
         &self,
         token: AssistantHistoryToken,
+        thread: Option<ThreadId>,
         cursor: AssistantHistoryCursor,
     ) -> Result<(), PortError> {
         let mut cursors = self.cursors.lock().map_err(|_| unavailable())?;
-        if cursors.iter().any(|(current, _)| *current == token) {
+        if cursors.iter().any(|(current, ..)| *current == token) {
             return Err(unavailable());
         }
         // Keep the immediate predecessor so one lost read reply can be retried.
         if cursors.len() == MAX_HISTORY_CURSORS {
             cursors.pop_front();
         }
-        cursors.push_back((token, cursor));
+        cursors.push_back((token, thread, cursor));
         Ok(())
     }
+
+    /// Keep the host's continuation here and issue its opaque token.
+    fn issue_next(
+        &self,
+        page: &mut HostHistoryPage,
+        thread: Option<&ThreadId>,
+    ) -> Result<Option<AssistantHistoryToken>, PortError> {
+        let Some(cursor) = page.next.take() else {
+            return Ok(None);
+        };
+        let mut nonce = [0; 32];
+        getrandom::fill(&mut nonce).map_err(|_| unavailable())?;
+        let token = AssistantHistoryToken::from_opaque_digest(ContentDigest::of(&nonce));
+        self.retain_cursor(token, thread.cloned(), cursor)?;
+        Ok(Some(token))
+    }
+
+    /// A proof of the newest page for a device that may also send. Without the
+    /// send right the page stays readable and simply carries none.
+    async fn issue_proof(
+        &self,
+        page: &HostHistoryPage,
+        thread: Option<&ThreadId>,
+    ) -> Option<AssistantSubmitProof> {
+        let admitted = self
+            .connection
+            .admit_persistent_uia(
+                page.instance.key.instance_id.clone(),
+                AssistantCapability::SendMessage,
+            )
+            .await
+            .ok()?;
+        if admitted.instance() != &page.instance {
+            return None;
+        }
+        self.submit_proof
+            .issue(
+                page.instance.clone(),
+                page.config_revision,
+                thread.cloned(),
+                page.submit_horizon(),
+            )
+            .ok()
+    }
+
+    /// The carrier's ordered delivery gate is bound and its device enrolled.
+    fn delivery_ready(&self) -> bool {
+        self.delivery
+            .as_ref()
+            .is_some_and(|gate| gate.get().is_some())
+            && self.connection.identity_is_current()
+    }
+}
+
+/// Port pairs of the further review kinds, each under its own provider, device
+/// grant and delivery witness.
+macro_rules! review_operations {
+    ($($available:ident, $review:ident: $request:ident => $reply:ident
+        via $mounted:ident, $visit:ident;)+) => {$(
+        fn $available(&self) -> bool {
+            self.host.$mounted() && self.delivery_ready()
+        }
+
+        fn $review(
+            &self,
+            request: harw_protocol::uia::$request,
+        ) -> PortFuture<'_, PrivateResponse<harw_protocol::uia::$reply>> {
+            Box::pin(async move {
+                if !self.$available() {
+                    return Err(PortError::Revoked);
+                }
+                let (value, held) = self
+                    .connection
+                    .$visit(request)
+                    .await
+                    .map_err(read_error)?;
+                Ok(PrivateResponse {
+                    value,
+                    guard: PrivateResponseGuard::new_polling(move |transmit| {
+                        held.try_release(transmit)
+                    }),
+                })
+            })
+        }
+    )+};
+}
+
+/// The live view and the files of a conversation. The host returns only
+/// neutral errors here, and no gate or slot spans a waiting provider.
+macro_rules! conversation_operations {
+    ($($available:ident, $operation:ident: $request:ident => $reply:ident
+        via $mounted:ident, $visit:ident;)+) => {$(
+        fn $available(&self) -> bool {
+            self.host.$mounted() && self.delivery_ready()
+        }
+
+        fn $operation(
+            &self,
+            request: harw_protocol::uia::$request,
+        ) -> PortFuture<'_, PrivateResponse<harw_protocol::uia::$reply>> {
+            Box::pin(async move {
+                if !self.$available() {
+                    return Err(PortError::Revoked);
+                }
+                let (value, visit) = self.connection.$visit(request).await?;
+                Ok(PrivateResponse {
+                    value,
+                    guard: PrivateResponseGuard::new_polling(move |transmit| {
+                        visit.while_current(transmit)
+                    }),
+                })
+            })
+        }
+    )+};
 }
 
 impl AssistantPresentationPort for Reader {
@@ -555,6 +689,75 @@ impl AssistantPresentationPort for Reader {
         })
     }
 
+    review_operations! {
+        persona_editor_available, persona_editor:
+            AssistantPersonaEditorRequest => AssistantPersonaEditorReply
+            via persistent_uia_persona_editor_available, persistent_uia_persona_editor;
+        learning_control_available, learning_control:
+            AssistantLearningControlRequest => AssistantLearningControlReply
+            via persistent_uia_learning_control_available, persistent_uia_learning_control;
+        chat_settings_available, chat_settings:
+            AssistantChatSettingsRequest => AssistantChatSettingsReply
+            via persistent_uia_chat_settings_available, persistent_uia_chat_settings;
+        threads_available, threads: AssistantThreadsRequest => AssistantThreadsReply
+            via persistent_uia_threads_available, persistent_uia_threads;
+        intents_available, intents: AssistantIntentsRequest => AssistantIntentsReply
+            via persistent_uia_intents_available, persistent_uia_intents;
+        capabilities_available, capabilities:
+            AssistantCapabilitiesRequest => AssistantCapabilitiesReply
+            via persistent_uia_capabilities_available, persistent_uia_capabilities;
+        provisioning_available, provisioning:
+            AssistantProvisioningRequest => AssistantProvisioningReply
+            via persistent_uia_provisioning_available, persistent_uia_provisioning;
+        notices_available, notices: AssistantNoticesRequest => AssistantNoticesReply
+            via persistent_uia_notices_available, persistent_uia_notices;
+        approvals_available, approvals: AssistantApprovalsRequest => AssistantApprovalsReply
+            via persistent_uia_approvals_available, persistent_uia_approvals;
+        work_list_available, work_list: AssistantWorkListRequest => AssistantWorkListReply
+            via persistent_uia_work_list_available, persistent_uia_work_list;
+        work_control_available, work_control:
+            AssistantWorkControlRequest => AssistantWorkControlReply
+            via persistent_uia_work_control_available, persistent_uia_work_control;
+        watches_available, watches: AssistantWatchesRequest => AssistantWatchesReply
+            via persistent_uia_watches_available, persistent_uia_watches;
+        contact_available, contact: AssistantContactRequest => AssistantContactReply
+            via persistent_uia_contact_available, persistent_uia_contact;
+        policy_available, policy: AssistantPolicyRequest => AssistantPolicyReply
+            via persistent_uia_policy_available, persistent_uia_policy;
+        devices_available, devices: AssistantDevicesRequest => AssistantDevicesReply
+            via persistent_uia_devices_available, persistent_uia_devices;
+        notebook2_available, notebook2: AssistantNotebook2Request => AssistantNotebook2Reply
+            via persistent_uia_notebook2_available, persistent_uia_notebook2;
+        automation_available, automation: AssistantAutomationRequest => AssistantAutomationReply
+            via persistent_uia_automation_available, persistent_uia_automation;
+        topics_available, topics: AssistantTopicsRequest => AssistantTopicsReply
+            via persistent_uia_topics_available, persistent_uia_topics;
+        result_decision_available, result_decision:
+            AssistantResultDecisionRequest => AssistantResultDecisionReply
+            via persistent_uia_result_decision_available, persistent_uia_result_decision;
+        cooperation_available, cooperation: AssistantCooperationRequest => AssistantCooperationReply
+            via persistent_uia_cooperation_available, persistent_uia_cooperation;
+        defense_available, defense: AssistantDefenseRequest => AssistantDefenseReply
+            via persistent_uia_defense_available, persistent_uia_defense;
+        session_control_available, session_control: AssistantSessionRequest => AssistantSessionReply
+            via persistent_uia_session_control_available, persistent_uia_session_control;
+    }
+
+    conversation_operations! {
+        turn_live_available, turn_live: AssistantLiveRequest => AssistantLiveReply
+            via persistent_uia_turn_live_available, persistent_uia_turn_live;
+        attachment_put_available, attachment_put:
+            AssistantAttachmentPutRequest => AssistantAttachmentPutReply
+            via persistent_uia_attachment_put_available, persistent_uia_attachment_put;
+        attachment_read_available, attachment_read:
+            AssistantAttachmentReadRequest => AssistantAttachmentReadReply
+            via persistent_uia_attachment_read_available, persistent_uia_attachment_read;
+        attachment_capability_available, attachment_capability:
+            AssistantAttachmentCapabilityRequest => AssistantAttachmentCapabilityReply
+            via persistent_uia_attachment_capability_available,
+                persistent_uia_attachment_capability;
+    }
+
     fn persona_revision_available(&self) -> bool {
         self.host.persistent_uia_persona_revision_available()
             && self
@@ -702,7 +905,7 @@ impl AssistantPresentationPort for Reader {
             let newest = request.before.is_none();
             let before = request
                 .before
-                .map(|token| self.resolve_cursor(token))
+                .map(|token| self.resolve_cursor(token, None))
                 .transpose()?;
             let mut page = self
                 .connection
@@ -717,25 +920,8 @@ impl AssistantPresentationPort for Reader {
             if newest {
                 self.submit_proof.invalidate();
             }
-            let submit_proof = if newest
-                && include_submit_proof
-                && self.submit_available()
-                && let Ok(admitted) = self
-                    .connection
-                    .admit_persistent_uia(
-                        page.instance.key.instance_id.clone(),
-                        AssistantCapability::SendMessage,
-                    )
-                    .await
-                && admitted.instance() == &page.instance
-            {
-                self.submit_proof
-                    .issue(
-                        page.instance.clone(),
-                        page.config_revision,
-                        page.submit_horizon(),
-                    )
-                    .ok()
+            let submit_proof = if newest && include_submit_proof && self.submit_available() {
+                self.issue_proof(&page, None).await
             } else {
                 None
             };
@@ -752,15 +938,7 @@ impl AssistantPresentationPort for Reader {
                     truncated: message.truncated,
                 })
                 .collect();
-            let next = if let Some(cursor) = page.next.take() {
-                let mut nonce = [0; 32];
-                getrandom::fill(&mut nonce).map_err(|_| unavailable())?;
-                let token = AssistantHistoryToken::from_opaque_digest(ContentDigest::of(&nonce));
-                self.retain_cursor(token, cursor)?;
-                Some(token)
-            } else {
-                None
-            };
+            let next = self.issue_next(&mut page, None)?;
             let response = AssistantHistoryPage {
                 instance: page.instance.clone(),
                 config_revision: page.config_revision,
@@ -802,6 +980,108 @@ impl AssistantPresentationPort for Reader {
                 .map_err(read_error)?;
             Ok(PrivateResponse {
                 value: response,
+                guard: parts.guard(held),
+            })
+        })
+    }
+
+    fn history_v2_available(&self) -> bool {
+        self.host.persistent_uia_history_v2_available() && self.history_available()
+    }
+
+    fn history_v2(
+        &self,
+        request: AssistantHistoryV2Request,
+        include_submit_proof: bool,
+    ) -> PortFuture<'_, PrivateResponse<AssistantHistoryV2Page>> {
+        Box::pin(async move {
+            if !self.history_v2_available() {
+                return Err(PortError::Revoked);
+            }
+            let mut parts = self.parts.begin()?;
+            let AssistantHistoryV2Request {
+                instance_id,
+                config_revision,
+                thread_id,
+                before,
+                limit,
+            } = request;
+            let newest = before.is_none();
+            let before = before
+                .map(|token| self.resolve_cursor(token, thread_id.as_ref()))
+                .transpose()?;
+            let AssistantHistoryV2Read { mut page, details } = self
+                .connection
+                .persistent_uia_history_v2(AssistantHistoryV2Query {
+                    instance_id,
+                    config_revision,
+                    thread_id: thread_id.clone(),
+                    before,
+                    limit,
+                })
+                .await?;
+            // A newer page replaces the proof of any conversation, so a sent
+            // message can never refer to a page the user has left.
+            if newest {
+                self.submit_proof.invalidate();
+            }
+            if page.recorded_at().len() != page.messages.len()
+                || details.len() != page.messages.len()
+            {
+                return Err(unavailable());
+            }
+            let submit_proof = if newest && include_submit_proof && self.submit_available() {
+                self.issue_proof(&page, thread_id.as_ref()).await
+            } else {
+                None
+            };
+            parts.staged = page.part_cursors();
+            let recorded = page.recorded_at().to_vec();
+            let messages = std::mem::take(&mut page.messages)
+                .into_iter()
+                .zip(details)
+                .zip(recorded)
+                .map(
+                    |((message, details), recorded_at)| AssistantHistoryV2Message {
+                        id: message.id,
+                        role: match message.role {
+                            HostHistoryRole::User => AssistantHistoryRole::User,
+                            HostHistoryRole::Assistant => AssistantHistoryRole::Assistant,
+                        },
+                        text: message.text,
+                        truncated: message.truncated,
+                        recorded_at: Some(recorded_at),
+                        turn: details.turn,
+                        attachment_count: details.attachment_count,
+                        attachments: details.attachments,
+                    },
+                )
+                .collect();
+            let next = self.issue_next(&mut page, thread_id.as_ref())?;
+            let value = AssistantHistoryV2Page {
+                instance: page.instance.clone(),
+                config_revision: page.config_revision,
+                thread_id,
+                messages,
+                next,
+                submit_proof,
+            };
+            value
+                .validate()
+                .map_err(|_| PortError::Protocol("invalid Assistant history page".into()))?;
+            self.connection
+                .revalidate_persistent_uia_history(&page)
+                .await
+                .map_err(read_error)?;
+            let held = self
+                .connection
+                .persistent_uia_delivery_guard(
+                    page.submit_horizon(),
+                    AssistantDeliveryScope::History,
+                )
+                .map_err(read_error)?;
+            Ok(PrivateResponse {
+                value,
                 guard: parts.guard(held),
             })
         })
@@ -892,13 +1172,24 @@ impl AssistantPresentationPort for Reader {
                 .as_ref()
                 .filter(|_| self.submit_available())
                 .ok_or(PortError::Revoked)?;
+            // Register first: a busy slot must not spend the proof.
+            let running = self.stops.register(&request)?;
             let horizon = self.submit_proof.consume(&request)?;
             // After consumption even an error can represent a partial durable
             // outcome. This path never invokes the composer a second time.
             let outcome = mount
                 .port
-                .submit(self.connection.clone(), horizon.clone(), request)
+                .submit_with_cancel(
+                    self.connection.clone(),
+                    horizon.clone(),
+                    request,
+                    running.token().clone(),
+                )
                 .await;
+            // Only a stopped turn that ended without a reply confirms the stop.
+            let stopped = running.token().is_cancelled()
+                && matches!(outcome, Ok(AssistantSubmitOutcome::RefreshRequired));
+            running.finish(stopped);
             let Ok(AssistantSubmitOutcome::Completed {
                 user_message,
                 assistant_message,
@@ -918,6 +1209,84 @@ impl AssistantPresentationPort for Reader {
                 guard: PrivateResponseGuard::new_polling(move |transmit| {
                     held.try_release(transmit)
                 }),
+            })
+        })
+    }
+
+    // The mounted first version is required too, because only it binds the
+    // carrier's ordered send gate.
+    fn submit_v2_available(&self) -> bool {
+        self.submit_available() && self.host.persistent_uia_submit_v2_available()
+    }
+
+    fn submit_v2(
+        &self,
+        request: AssistantSubmitV2Request,
+    ) -> PortFuture<'_, AssistantSubmissionV2Response> {
+        Box::pin(async move {
+            if !self.submit_v2_available() {
+                return Err(PortError::Revoked);
+            }
+            // Register first: a busy slot must not spend the proof.
+            let running = self.stops.register_turn(
+                &request.instance_id,
+                request.config_revision,
+                &request.request_id,
+            )?;
+            let horizon = self.submit_proof.consume_v2(&request)?;
+            // After consumption even an error can represent a partial durable
+            // outcome. This path never hands the message over a second time.
+            let outcome = self
+                .connection
+                .persistent_uia_submit_v2(horizon.clone(), request, running.token().clone())
+                .await;
+            // Only these outcomes promise that no reply was committed. A lost
+            // connection never cancels the token.
+            let stopped = running.token().is_cancelled()
+                && matches!(
+                    outcome,
+                    Ok(AssistantSubmitV2Outcome::Stopped { .. }
+                        | AssistantSubmitV2Outcome::Withdrawn)
+                );
+            running.finish(stopped);
+            let refresh = AssistantSubmissionV2Response {
+                outcome: AssistantSubmitV2Outcome::RefreshRequired,
+                guard: None,
+            };
+            let outcome = match outcome {
+                Ok(AssistantSubmitV2Outcome::RefreshRequired) | Err(_) => return Ok(refresh),
+                Ok(outcome) => outcome,
+            };
+            let Ok(held) = self
+                .connection
+                .persistent_uia_delivery_guard(horizon, AssistantDeliveryScope::TurnConfirmation)
+            else {
+                return Ok(refresh);
+            };
+            Ok(AssistantSubmissionV2Response {
+                outcome,
+                guard: Some(PrivateResponseGuard::new_polling(move |transmit| {
+                    held.try_release(transmit)
+                })),
+            })
+        })
+    }
+
+    fn submit_cancel_available(&self) -> bool {
+        self.submit_available() && self.connection.identity_is_current()
+    }
+
+    fn submit_cancel(
+        &self,
+        request: AssistantSubmitCancelRequest,
+    ) -> PortFuture<'_, AssistantSubmitCancelReply> {
+        Box::pin(async move {
+            if !self.submit_cancel_available() {
+                return Err(PortError::Revoked);
+            }
+            Ok(AssistantSubmitCancelReply {
+                stopped: self.stops.stop(&request).await,
+                request_id: request.request_id,
             })
         })
     }

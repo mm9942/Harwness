@@ -97,10 +97,19 @@ fn legacy_sends_never_enable_encrypted_retention_implicitly() {
 }
 
 #[test]
+fn navigation_summary_is_a_separate_command_without_arguments() {
+    assert!(matches!(
+        serde_json::from_value::<AssistantCommand>(serde_json::json!({"action":"summary"})),
+        Ok(AssistantCommand::Summary {})
+    ));
+}
+
+#[test]
 fn browser_cannot_supply_an_identity_or_an_arbitrary_operation() {
     for command in [
         serde_json::json!({"action":"select","choice":"x","tenant":"other"}),
         serde_json::json!({"action":"login","host":"other"}),
+        serde_json::json!({"action":"summary","instance":"other"}),
         serde_json::json!({"action":"session_context","session":"foreign"}),
         serde_json::json!({"action":"session_context","grant_revision":1}),
         serde_json::json!({"action":"rpc","method":"session.send"}),
@@ -127,6 +136,8 @@ fn browser_cannot_supply_an_identity_or_an_arbitrary_operation() {
         serde_json::json!({"action":"endpoint","target":"token","operation":{"op":"start_capture","review":"x","seconds":600}}),
         serde_json::json!({"action":"endpoint","target":"token","operation":{"op":"unsubscribe","id":123}}),
         serde_json::json!({"action":"apply_settings","review":"x","choice":0,"model":"unreviewed"}),
+        serde_json::json!({"action":"apply_lifecycle","review":"x","work":true}),
+        serde_json::json!({"action":"apply_lifecycle","review":"x","pause":false}),
     ] {
         assert!(
             serde_json::from_value::<AssistantRequest>(serde_json::json!({"command":command}))

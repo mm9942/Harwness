@@ -83,8 +83,14 @@ pub(crate) fn discard_empty_session_sidecars(store_root: &Path, session: &AgentS
 
 /// Kern von [`discard_empty_session_sidecars`] ohne Sitzungsobjekt.
 fn discard_sidecars_without_transcript(store_root: &Path, id: &SessionId) -> bool {
-    let transcript = store_root.join(format!("{}.jsonl", id.as_str()));
-    if transcript.exists() {
+    // Der Store kennt den Ablageort, auch bei Sitzungen isolierter Projekte.
+    let Ok(transcript) = harw_session_store::TranscriptStore::new(store_root).transcript_path(id)
+    else {
+        return false;
+    };
+    if !std::fs::symlink_metadata(&transcript)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
         return false;
     }
     let meta = harw_session_store::meta::meta_path(store_root, id);

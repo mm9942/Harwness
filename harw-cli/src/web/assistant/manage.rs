@@ -24,9 +24,15 @@ use harw_protocol::uia::{
     AssistantScheduleChange as Control, AssistantScheduleKind as Kind, AssistantScheduleRow as Row,
     AssistantScheduleStatus as Status, AssistantSchedulingAction as Schedule,
     AssistantSchedulingReply as ScheduleReply, AssistantSchedulingResult as ScheduleResult,
+    AssistantSharedMemoryAction as Shared, AssistantSharedMemoryAssistant as Recipient,
+    AssistantSharedMemoryGrant as Share, AssistantSharedMemoryPurpose as Use,
+    AssistantSharedMemoryRecord as SharedRecord, AssistantSharedMemoryResult as SharedView,
+    AssistantSharedMemoryRight as ShareRight,
 };
 use harw_tui::hosted::HostedConnector as _;
-use harw_web::assistant::{ManagedChange as Change, ManagementCommand as Op, MemoryRight};
+use harw_web::assistant::{
+    ManagedChange as Change, ManagementCommand as Op, MemoryRight, SharedPurpose, SharedRight,
+};
 use jiff::Timestamp;
 use zeroize::Zeroizing;
 
@@ -49,6 +55,12 @@ struct Visit {
     schedule_expiry: Option<Timestamp>,
     outreach: Option<recurring::Outreach>,
     access: Option<Access>,
+    /// The last memory connection acknowledged the shared memory extension.
+    shared: bool,
+    /// Host time of the shared listing while that listing is this page.
+    shared_at: Option<Timestamp>,
+    /// Exact grant and proof the host previewed. They never leave this visit.
+    offer: Option<Shared>,
     write_space: Option<String>,
     next: Option<(String, Read)>,
     preview: Option<Proposal>,
@@ -63,6 +75,9 @@ enum Target {
     Task(EditTarget),
     Schedule { row: Row, busy: bool },
     Contact(Contact),
+    Space(String),
+    Recipient(Recipient),
+    Share { space: String, row: Share },
 }
 
 struct EditTarget {
@@ -86,6 +101,8 @@ enum Read {
     Plan(u16),
     Scheduling(u16),
     Outreach,
+    Shared,
+    SharedSpace(String),
 }
 
 enum Call {
@@ -98,7 +115,8 @@ enum Call {
 
 enum Answer {
     Learn(Learned),
-    Memory(Remembered),
+    /// The flag tells whether this connection acknowledged shared memory.
+    Memory(Remembered, bool),
     Plan(Planned),
     Schedule(ScheduleReply),
     Reach(Reached),
@@ -174,8 +192,11 @@ impl Session {
                     Call::Plan(Plan::Preview { .. })
                         | Call::Schedule(Schedule::Preview { .. })
                         | Call::Reach(Reach::Preview { .. })
+                        | Call::Memory(Memory::Shared {
+                            action: Shared::Preview { .. }
+                        })
                 ) {
-                    approve = Some((proposal, summary));
+                    approve = Some((proposal, summary, change));
                     call
                 } else {
                     let data = self.preview_change(home, &mut visit, proposal, summary, start)?;
@@ -214,6 +235,8 @@ impl Session {
                         | Read::Search(_, 1..)
                         | Read::Plan(1..)
                         | Read::Scheduling(1..)
+                        | Read::Shared
+                        | Read::SharedSpace(_)
                 );
                 let call = match &selection {
                     Read::Learn => Call::Learn(Learn::List),
@@ -231,6 +254,14 @@ impl Session {
                         Call::Schedule(Schedule::Inspect { offset: *offset })
                     }
                     Read::Outreach => Call::Reach(Reach::Inspect),
+                    Read::Shared => Call::Memory(Memory::Shared {
+                        action: Shared::Spaces,
+                    }),
+                    Read::SharedSpace(space) => Call::Memory(Memory::Shared {
+                        action: Shared::Space {
+                            space: space.clone(),
+                        },
+                    }),
                 };
                 requested = Some(selection);
                 call
@@ -264,7 +295,7 @@ impl Session {
                 .client
                 .memory_if_current(selected, visit.grant, visit.share, action, current)
                 .await
-                .map(Answer::Memory),
+                .map(|(reply, shared)| Answer::Memory(reply, shared)),
             Call::Plan(action) => self
                 .client
                 .planning_if_current(selected, visit.grant, visit.share, action, current)
@@ -325,7 +356,7 @@ impl Session {
                 None,
                 true,
             ),
-            Answer::Memory(row) => (
+            Answer::Memory(row, _) => (
                 row.checked_at,
                 row.expires_at,
                 row.grant_revision,
@@ -351,15 +382,16 @@ impl Session {
         if writing {
             return projection::outcome(answer);
         }
-        if let Answer::Memory(reply) = &answer {
+        if let Answer::Memory(reply, shared) = &answer {
             if visit
                 .access
                 .as_ref()
-                .is_some_and(|access| access != &reply.access)
+                .is_some_and(|access| access != &reply.access || visit.shared != *shared)
             {
                 return Err(Failure::Changed);
             }
             visit.access = Some(reply.access);
+            visit.shared = *shared;
         }
         visit.share = share;
         visit.writable = writable;
@@ -370,7 +402,22 @@ impl Session {
         if until <= Instant::now() {
             return Err(Failure::Page);
         }
-        if let Some((mut proposal, summary)) = approve {
+        if let Some((mut proposal, summary, change)) = approve {
+            let answer = match answer {
+                Answer::Memory(reply, _) => {
+                    let (effect, summary) = visit.share_effect(reply.result)?;
+                    // Fingerprint and device confirmation cover the exact
+                    // effect and proof of the host.
+                    proposal.digest = visit.proof(self, grant, &change)?;
+                    visit.until = visit.until.min(until);
+                    let mut data =
+                        self.preview_change(home, &mut visit, proposal, Some(summary), start)?;
+                    data["effect"] = effect;
+                    self.management.0 = Some(visit);
+                    return Ok(data);
+                }
+                answer => answer,
+            };
             match recurring::confirmation(answer, &visit)? {
                 recurring::Confirmation::Review {
                     review,
@@ -464,6 +511,7 @@ impl Visit {
             self.share,
             note,
             change,
+            &self.offer,
         ))
     }
 
@@ -480,6 +528,9 @@ impl Visit {
             schedule_expiry: None,
             outreach: None,
             access: None,
+            shared: false,
+            shared_at: None,
+            offer: None,
             write_space: None,
             next: None,
             preview: None,
@@ -500,6 +551,13 @@ impl Visit {
                 }
                 _ => Err(Failure::Page),
             },
+            // Both continue a visit whose connection knows shared memory.
+            Op::Shared {} if self.shared => Ok(Read::Shared),
+            Op::SharedSpace { handle } if self.shared => match self.target(&handle)? {
+                Target::Space(space) => Ok(Read::SharedSpace(space.clone())),
+                _ => Err(Failure::Page),
+            },
+            Op::Shared {} | Op::SharedSpace { .. } => Err(Failure::Page),
             Op::More { cursor } => self
                 .next
                 .take()

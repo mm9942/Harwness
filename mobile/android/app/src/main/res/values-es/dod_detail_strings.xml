@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_detail_show">Mostrar detalles de %1$s</string>
+    <string name="dod_detail_hide">Ocultar detalles de %1$s</string>
+    <string name="dod_detail_missing">Detalles del sensor desconocidos. Este host no los comunica.</string>
+    <string name="dod_detail_family">Familia · %1$s</string>
+    <string name="dod_detail_capability">Capacidad · %1$s</string>
+    <string name="dod_detail_configured">Configurado · %1$s</string>
+    <string name="dod_detail_provenance">Origen de los datos · %1$s</string>
+    <string name="dod_detail_last_poll">Última consulta · %1$s</string>
+    <string name="dod_detail_dropped">Observaciones perdidas desde el inicio de Sentinel · %1$s</string>
+    <string name="dod_detail_history">Últimos cambios de estado, los más recientes primero</string>
+    <string name="dod_detail_history_unknown">Cambios de estado desconocidos</string>
+    <string name="dod_detail_history_empty">No se han comunicado cambios de estado</string>
+    <string name="dod_detail_family_cpu">CPU</string>
+    <string name="dod_detail_family_memory">Memoria</string>
+    <string name="dod_detail_family_thermal">Temperatura</string>
+    <string name="dod_detail_family_gpu">GPU</string>
+    <string name="dod_detail_family_block_io">E/S de bloques</string>
+    <string name="dod_detail_family_process_cgroup">Procesos y cgroups</string>
+    <string name="dod_detail_family_network">Red</string>
+    <string name="dod_detail_family_integrity">Integridad</string>
+    <string name="dod_detail_family_container">Contenedores</string>
+    <string name="dod_detail_family_advisory">Avisos de seguridad</string>
+    <string name="dod_detail_family_probe">Sonda</string>
+    <string name="dod_detail_family_sandbox">Sandbox</string>
+    <string name="dod_detail_source_procfs">Sistema de archivos de procesos del núcleo (procfs)</string>
+    <string name="dod_detail_source_sysfs">Sistema de archivos de dispositivos del núcleo (sysfs)</string>
+    <string name="dod_detail_source_cgroupfs">Sistema de archivos de cgroups</string>
+    <string name="dod_detail_source_local_files">Archivos locales</string>
+    <string name="dod_detail_source_probe_ipc">IPC de la sonda</string>
+    <string name="dod_attribution_show">Mostrar atribución</string>
+    <string name="dod_attribution_hide">Ocultar atribución</string>
+    <string name="dod_attribution_missing">El host no comprobó la atribución. El usuario, el proceso y el cgroup son desconocidos.</string>
+    <string name="dod_attribution_uid">UID · %1$s</string>
+    <string name="dod_attribution_pid">ID del proceso · %1$s</string>
+    <string name="dod_attribution_start">Inicio del proceso (ns desde el arranque) · %1$s</string>
+    <string name="dod_attribution_command">Nombre del comando · %1$s</string>
+    <string name="dod_attribution_cgroup_digest">Huella del cgroup · %1$s</string>
+    <string name="dod_attribution_note">Registrado en el momento del hallazgo. Es posible que el proceso haya terminado y que su ID se haya reutilizado.</string>
+</resources>

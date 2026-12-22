@@ -59,6 +59,11 @@ forbidden = [
   "web.crates_io",
 ]
 
+# Ohne `cargo.test_one` könnte der Agent seine Tests nicht laufen lassen. Ein
+# Orchestrator, der ihn als Ziel nennt, muss es deshalb weitergeben.
+[selection]
+requires = ["fs.write", "cargo.test_one"]
+
 [spawn]
 max_depth = 0
 

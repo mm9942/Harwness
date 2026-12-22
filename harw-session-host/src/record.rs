@@ -3,7 +3,8 @@
 //! One JSON file per hosted session under `<state_dir>/hosted-sessions/`,
 //! written atomically with mode `0600` into a `0700` directory. The same
 //! directory holds the `epoch` file: a decimal counter the host bumps once per
-//! start, so records carry the epoch of the host that last owned them.
+//! start, so records carry the epoch of the host that last owned them. A
+//! session whose user set limits has a second file, `<id>.limits`.
 //!
 //! Session ids become file names, so every id is checked against a strict
 //! charset before it touches the filesystem (no separators, no leading dot).
@@ -22,6 +23,7 @@ use harw_types::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use crate::driver::SessionLimits;
 use crate::error::HostError;
 
 /// Name of the directory below the state dir that holds the records.
@@ -31,6 +33,11 @@ const EPOCH_FILE: &str = "epoch";
 const EPOCH_LOCK: &str = ".epoch.lock";
 /// File extension of a record file.
 const RECORD_EXT: &str = "json";
+/// File extension of the user's limits; never [`RECORD_EXT`], or
+/// [`RecordStore::list`] would read them as a record.
+const LIMITS_EXT: &str = "limits";
+const LIMITS_VERSION: u32 = 1;
+const MAX_LIMITS_FILE_BYTES: u64 = 4 * 1024;
 /// Longest session id accepted as a file name.
 const MAX_ID_LEN: usize = 128;
 /// This opt-in metadata-only observation refuses oversized legacy rows.
@@ -255,6 +262,15 @@ impl ArchivePublicationIntent {
     }
 }
 
+/// Content of a `<id>.limits` file.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsFile {
+    v: u32,
+    session_id: SessionId,
+    limits: SessionLimits,
+}
+
 /// File-backed store of [`HostedSessionRecord`]s.
 #[derive(Clone, Debug)]
 pub struct RecordStore {
@@ -335,6 +351,62 @@ impl RecordStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Write the user's limits of a session atomically and privately.
+    pub fn save_limits(&self, id: &SessionId, limits: &SessionLimits) -> Result<(), HostError> {
+        let path = self.limits_path(id)?;
+        self.ensure_root()?;
+        let bytes = serde_json::to_vec_pretty(&LimitsFile {
+            v: LIMITS_VERSION,
+            session_id: id.clone(),
+            limits: *limits,
+        })
+        .map_err(|error| HostError::Storage(format!("encode session limits: {error}")))?;
+        harw_fsutil::write_atomic(&path, &bytes, harw_fsutil::AtomicWriteOptions::private())?;
+        Ok(())
+    }
+
+    /// The user's limits of a session; `Ok(None)` when none were set.
+    ///
+    /// # Errors
+    /// [`HostError::Storage`] for anything that is not a valid limits file of
+    /// exactly this session. The text never contains file content.
+    pub fn load_limits(&self, id: &SessionId) -> Result<Option<SessionLimits>, HostError> {
+        let path = self.limits_path(id)?;
+        let damaged = || HostError::Storage("session limits file is damaged".into());
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(damaged()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let file = harw_fsutil::open_nofollow(&path, harw_fsutil::OpenMode::read_only())?;
+        let mut bytes = Vec::new();
+        file.take(MAX_LIMITS_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_LIMITS_FILE_BYTES {
+            return Err(damaged());
+        }
+        let file: LimitsFile = serde_json::from_slice(&bytes).map_err(|_| damaged())?;
+        if file.v != LIMITS_VERSION || file.session_id != *id || file.limits.check().is_err() {
+            return Err(damaged());
+        }
+        Ok(Some(file.limits))
+    }
+
+    /// Remove the user's limits of a session. A missing file is benign.
+    pub fn remove_limits(&self, id: &SessionId) -> Result<(), HostError> {
+        match std::fs::remove_file(self.limits_path(id)?) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn limits_path(&self, id: &SessionId) -> Result<PathBuf, HostError> {
+        validate_file_id(id.as_str())?;
+        Ok(self.root.join(format!("{}.{LIMITS_EXT}", id.as_str())))
     }
 
     pub(crate) fn reserve_archive_publication(
@@ -1444,6 +1516,73 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn limits_round_trip_beside_the_record() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = RecordStore::new(dir.path());
+        let rec = record("limits", HostedState::Idle, 1)?;
+        let id = &rec.session_id;
+        assert_eq!(store.load_limits(id)?, None);
+        store.remove_limits(id)?;
+        store.save(&rec)?;
+        let limits = SessionLimits {
+            turn_rounds: Some(5),
+            compact_percent: Some(40),
+            ..SessionLimits::default()
+        };
+        store.save_limits(id, &limits)?;
+        let reopened = RecordStore::new(dir.path());
+        assert_eq!(reopened.load_limits(id)?, Some(limits));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.limits_path(id)?)?
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(store.list()?, vec![rec.clone()]);
+        store.remove_limits(id)?;
+        assert_eq!(store.load_limits(id)?, None);
+        assert_eq!(store.load(id)?, Some(rec.clone()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_limits_file_is_an_error_not_a_default() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = RecordStore::new(dir.path());
+        let id = SessionId::try_from_str("damaged")?;
+        store.save_limits(&id, &SessionLimits::default())?;
+        assert_eq!(store.load_limits(&id)?, Some(SessionLimits::default()));
+        let path = store.limits_path(&id)?;
+        let too_long = format!(
+            r#"{{"v":1,"session_id":"damaged","limits":{{}}}}{}"#,
+            " ".repeat(5_000)
+        );
+        for bad in [
+            "",
+            "garbage",
+            r#"{"v":2,"session_id":"damaged","limits":{}}"#,
+            r#"{"v":1,"session_id":"other","limits":{}}"#,
+            r#"{"v":1,"session_id":"damaged","limits":{"turn_rounds":0}}"#,
+            r#"{"v":1,"session_id":"damaged","limits":{"compact_percent":71}}"#,
+            r#"{"v":1,"session_id":"damaged","limits":{"extra":1}}"#,
+            r#"{"v":1,"session_id":"damaged","limits":{},"extra":1}"#,
+            &too_long,
+        ] {
+            std::fs::write(&path, bad)?;
+            assert!(
+                matches!(store.load_limits(&id), Err(HostError::Storage(_))),
+                "{bad:.60}"
+            );
+        }
+        std::fs::remove_file(&path)?;
+        std::fs::create_dir(&path)?;
+        assert!(matches!(store.load_limits(&id), Err(HostError::Storage(_))));
         Ok(())
     }
 }

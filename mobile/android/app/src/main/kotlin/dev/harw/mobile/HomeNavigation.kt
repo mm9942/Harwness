@@ -57,15 +57,17 @@ internal fun homeShortcuts(
     selectedPersonalUiaName: String? = null,
     selectedPersonalUiaBadge: PersonalUiaBadge? = null,
 ): List<HomeShortcut> = buildList {
-    if (viewingLocal) add(HomeShortcut(HomeAction.LocalAssistant, enabled = localAssistant))
-    // Discovery also lists this phone's definitions, even without an enrolled server.
+    // Opens the configured UIA of the phone or the server, even without an enrolled server.
     add(HomeShortcut(
         HomeAction.PersonalUia, enabled = true, displayName = selectedPersonalUiaName,
         badge = selectedPersonalUiaBadge.takeIf { selectedPersonalUiaName != null },
     ))
     add(HomeShortcut(HomeAction.Settings, enabled = true))
-    if (viewingLocal) add(HomeShortcut(HomeAction.Library, enabled = privateLibrary))
-    else {
+    if (viewingLocal) {
+        // The library opens the same private room.
+        add(HomeShortcut(HomeAction.LocalAssistant, enabled = localAssistant))
+        add(HomeShortcut(HomeAction.Library, enabled = privateLibrary))
+    } else {
         add(cloudShortcut(HomeAction.CloudLibrary, online, cloudLibrary))
         add(HomeShortcut(HomeAction.CloudFiles, enabled = cloudFiles))
         if (remoteTerminal && online) add(HomeShortcut(HomeAction.RemoteTerminal, enabled = true))

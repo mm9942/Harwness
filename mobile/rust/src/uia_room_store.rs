@@ -6,6 +6,8 @@ const MAX_TURNS: usize = 128;
 const MAX_LOG_BYTES: usize = 256 * 1024;
 const MAX_USER_BYTES: usize = 8 * 1024;
 const MAX_ANSWER_BYTES: usize = 16 * 1024;
+const UIA_ROOM_DOMAIN: &str = "harw android private room per UIA v1";
+const MAX_UIA_ID_BYTES: usize = 256;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct RoomId(String);
@@ -26,6 +28,27 @@ impl RoomId {
             return Err(InvalidRoom::RoomId);
         }
         Ok(Self(value.to_owned()))
+    }
+
+    /// Room of one conversation part of a phone UIA. The id is derived from
+    /// the random anchor room, so it is stable inside one vault only. The UIA
+    /// id is hashed exactly as given, never trimmed or normalised.
+    pub(crate) fn for_uia(
+        anchor: &RoomId,
+        uia_id: &str,
+        segment: u32,
+    ) -> Result<RoomId, InvalidRoom> {
+        if uia_id.is_empty() || uia_id.len() > MAX_UIA_ID_BYTES {
+            return Err(InvalidRoom::RoomId);
+        }
+        let mut hash = blake3::Hasher::new_derive_key(UIA_ROOM_DOMAIN);
+        for field in [anchor.as_str(), uia_id] {
+            hash.update(&(field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        hash.update(&segment.to_be_bytes());
+        let hex = hash.finalize().to_hex();
+        Self::parse(&format!("{ROOM_PREFIX}{}", &hex[..32]))
     }
 }
 
@@ -161,6 +184,18 @@ impl RoomLog {
             return Err(InvalidRoom::Full);
         }
         Ok(())
+    }
+
+    /// True while any admissible message still fits together with the longest
+    /// answer. Below that the room counts as full and may be continued.
+    pub(crate) fn can_admit_max_message(&self) -> bool {
+        let stored = self
+            .completed_turns
+            .iter()
+            .map(CompletedTurn::bytes)
+            .sum::<usize>();
+        self.completed_turns.len() < MAX_TURNS
+            && stored + MAX_USER_BYTES + MAX_ANSWER_BYTES <= MAX_LOG_BYTES
     }
 
     pub(crate) fn id(&self) -> &RoomId {
@@ -555,6 +590,53 @@ mod tests {
         assert!(RoomId::parse("session-123").is_err());
         assert!(RoomId::parse("uia-local-v1:../../x").is_err());
         assert!(RoomId::parse("uia-local-v1:0123456789abcdef0123456789abcdef").is_ok());
+    }
+
+    #[test]
+    fn uia_rooms_are_stable_and_differ_per_anchor_uia_and_segment() {
+        let anchor = RoomId::parse("uia-local-v1:0123456789abcdef0123456789abcdef").unwrap();
+        let other = RoomId::parse("uia-local-v1:1123456789abcdef0123456789abcdef").unwrap();
+        let first = RoomId::for_uia(&anchor, "reader", 0).unwrap();
+        let second = RoomId::for_uia(&anchor, "reader", 1).unwrap();
+        assert_eq!(
+            first.as_str(),
+            "uia-local-v1:2c2b6cc4c4217afc91784b3a7a9ba463"
+        );
+        assert_eq!(
+            second.as_str(),
+            "uia-local-v1:b01c501fe86500ce868321908a18c2f8"
+        );
+        assert!(first != anchor);
+        assert!(RoomId::for_uia(&other, "reader", 0).unwrap() != first);
+        assert!(RoomId::for_uia(&anchor, "writer", 0).unwrap() != first);
+        assert!(RoomId::for_uia(&anchor, " reader", 0).unwrap() != first);
+    }
+
+    #[test]
+    fn uia_id_length_is_bounded() {
+        let anchor = RoomId::parse("uia-local-v1:0123456789abcdef0123456789abcdef").unwrap();
+        for refused in [String::new(), "x".repeat(257)] {
+            assert!(matches!(
+                RoomId::for_uia(&anchor, &refused, 0),
+                Err(InvalidRoom::RoomId)
+            ));
+        }
+        assert!(RoomId::for_uia(&anchor, &"x".repeat(256), 0).is_ok());
+    }
+
+    #[test]
+    fn full_room_is_reported_before_the_largest_message_is_refused() {
+        let id = RoomId::parse("uia-local-v1:0123456789abcdef0123456789abcdef").unwrap();
+        let log = |turn: &CompletedTurn, count: usize| {
+            RoomLog::restore(id.clone(), count as u64, vec![turn.clone(); count]).unwrap()
+        };
+        let small = CompletedTurn::new("user", "answer").unwrap();
+        assert!(log(&small, 0).can_admit_max_message());
+        assert!(log(&small, 127).can_admit_max_message());
+        assert!(!log(&small, 128).can_admit_max_message());
+        let large = CompletedTurn::new(&"u".repeat(8192), &"a".repeat(16_384)).unwrap();
+        assert!(log(&large, 9).can_admit_max_message());
+        assert!(!log(&large, 10).can_admit_max_message());
     }
 
     #[test]

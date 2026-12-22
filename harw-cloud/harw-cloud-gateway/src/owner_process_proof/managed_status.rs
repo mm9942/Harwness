@@ -37,7 +37,7 @@ use super::{
 use crate::route_admission::{CallerGrant, OwnerFence};
 
 const MANAGED_DOMAIN: &[u8] = b"harw-owner-process-managed-observe/v1\0";
-const AUTHORITY_KEY_BYTES: usize = 2592;
+pub(super) const AUTHORITY_KEY_BYTES: usize = 2592;
 pub const MAX_MANAGED_STATUS_TRANSCRIPT_BYTES: usize = 2048;
 
 /// Capture only from the accepted current managed publication on the Owner
@@ -247,7 +247,7 @@ pub fn reconstruct_managed_status_challenge(
     compare_managed_transcript(verified, exporter, context, reservation, wire_challenge)
 }
 
-fn reserved_nonce(reserved: &[u8]) -> Result<[u8; NONCE_BYTES], ProcessProofError> {
+pub(super) fn reserved_nonce(reserved: &[u8]) -> Result<[u8; NONCE_BYTES], ProcessProofError> {
     reserved
         .strip_prefix(RESERVED_DOMAIN)
         .and_then(|bytes| bytes.get(..NONCE_BYTES))
@@ -567,6 +567,15 @@ mod tests {
             OwnerObservationReservationId::from_bytes([15; 32]).ok_or(ProcessProofError::Scope)?;
         assert!(
             compare_managed_transcript(&verified, binding, &context, &other_reservation, &managed,)
+                .is_err()
+        );
+        // The managed body under the genesis domain, which has the same length.
+        let mut genesis = b"harw-owner-process-genesis-observe/v1\0".to_vec();
+        genesis.extend_from_slice(&managed[MANAGED_DOMAIN.len()..]);
+        assert_eq!(genesis.len(), managed.len());
+        assert!(managed_status_nonce(&verified.stamp(), &genesis).is_err());
+        assert!(
+            compare_managed_transcript(&verified, binding, &context, &reservation, &genesis)
                 .is_err()
         );
         let mut changed = managed.clone();

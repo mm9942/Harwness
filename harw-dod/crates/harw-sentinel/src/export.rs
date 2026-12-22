@@ -76,6 +76,14 @@
 //!   Modus wird auf höchstens `0640` verengt,
 //! - kein Symlink, keine Nicht-Datei am Zielpfad (sonst Schreibfehler),
 //! - jede Zeile geht in einem einzigen `write_all` hinaus,
+//! - bei jedem Öffnen wird das Dateiende geprüft: eine begonnene letzte
+//!   Zeile (Absturz, voller Datenträger) wird auf das Ende der letzten
+//!   vollständigen Zeile zurückgeschnitten; geht das nicht oder ist der Rest
+//!   nicht als eigene Zeile erkennbar, trennt ihn ein Zeilenumbruch von der
+//!   nächsten Zeile,
+//! - vollständige Zeilen werden dabei nie entfernt (fehlt nur der
+//!   Umbruch, wird er ergänzt); Schäden mitten in älteren Dateien bleiben
+//!   unangetastet,
 //! - Rotation: würde eine Zeile die Datei über [`MAX_EXPORT_BYTES`]
 //!   (16 MiB) wachsen lassen, wird sie nach `<pfad>.1` umbenannt (ein
 //!   älteres `.1` wird ersetzt) und neu angelegt.
@@ -83,8 +91,12 @@
 //! # Fehler
 //! Ein Schreib-, Öffnungs- oder Rotationsfehler bricht den Sentinel nie ab:
 //! er wird gezählt ([`FindingsExporter::failures`] und der Zähler
-//! [`FINDINGS_EXPORT_FAILURE_TOTAL`]) und per `tracing::warn!` gemeldet; die
-//! nächste Zeile versucht die Datei neu zu öffnen.
+//! [`FINDINGS_EXPORT_FAILURE_TOTAL`]) und per `tracing::warn!` gemeldet (die
+//! erste Störung, dann höchstens stündlich eine Anzahl, dann das Ende; der
+//! Pfad nur auf `debug`); die nächste Zeile versucht die Datei neu zu öffnen.
+//! Was eine gescheiterte Zeile schon in die Datei geschrieben hat, wird sofort
+//! zurückgeschnitten. Sie wird nicht nachgeholt: die Lücke in `seq` und
+//! [`FindingsExporter::lost`] zeigen den Verlust.
 //!
 //! # Nebenläufigkeit
 //! [`FindingsExporter`] lebt ausschließlich im Sammelthread (`&mut self`),
@@ -102,9 +114,10 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use harw_dod_rules::{Finding, FindingKind, RuleChecked};
 use harw_dod_signals::{EventKind, Hardness, SecurityEvent, Severity};
@@ -115,10 +128,15 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use crate::findings::event_kind_label;
+use crate::log_gate::{LogGate, LogStep};
 use crate::throttle::ThrottleStamp;
 
 /// Größenschwelle, ab der die Exportdatei nach `<pfad>.1` rotiert wird.
 pub const MAX_EXPORT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// So weit vor dem Dateiende wird der Anfang einer begonnenen Zeile gesucht
+/// ([`seal_tail`]); die Leser nehmen Zeilen bis 16 KiB an.
+const MAX_TORN_TAIL_BYTES: u64 = 64 * 1024;
 
 /// Längste exportierte `summary` in Bytes (UTF-8, Escapes und `…`
 /// eingerechnet).
@@ -713,7 +731,8 @@ fn open_export_file(path: &Path) -> io::Result<File> {
         Err(error) => return Err(error),
     }
     let mut options = OpenOptions::new();
-    options.append(true).create(true);
+    // Lesend nur für die Prüfung des Dateiendes ([`seal_tail`]).
+    options.read(true).append(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -722,6 +741,82 @@ fn open_export_file(path: &Path) -> io::Result<File> {
     let file = options.open(path)?;
     restrict_mode(&file)?;
     Ok(file)
+}
+
+/// Schreibt eine Zeile am Stück (Produktivfassung von
+/// `FindingsExporter::write`).
+fn write_line(mut file: &File, line: &[u8]) -> io::Result<()> {
+    file.write_all(line)
+}
+
+/// Kürzt auf `sealed` Bytes; verlängert nie (`set_len` würde sonst mit
+/// Nullbytes auffüllen).
+fn cut_back(file: &File, sealed: u64) -> io::Result<()> {
+    if file.metadata()?.len() > sealed {
+        file.set_len(sealed)?;
+    }
+    Ok(())
+}
+
+/// Wo in `fragment` eine begonnene Zeile dieses Exports anfängt: ein
+/// JSON-Objekt, das mittendrin endet. Größer als `0`, wenn davor vollständige
+/// Zeilen ohne Umbruch stehen; `None`, wenn nichts abzuschneiden ist.
+fn torn_row_start(fragment: &[u8]) -> Option<usize> {
+    if !fragment.starts_with(b"{") {
+        return None;
+    }
+    let mut rows =
+        serde_json::Deserializer::from_slice(fragment).into_iter::<serde::de::IgnoredAny>();
+    if !rows.any(|row| row.is_err()) {
+        return None;
+    }
+    // Nach einem Fehler zeigt `byte_offset` auf den Anfang dieses Werts.
+    let torn = rows.byte_offset();
+    fragment.get(torn..)?.starts_with(b"{").then_some(torn)
+}
+
+/// Bringt das Dateiende auf eine Zeilengrenze.
+///
+/// # Description
+/// Eine begonnene Zeile ([`torn_row_start`]) wird abgeschnitten; klebte sie
+/// an einer vollständigen, bekommt diese ihren Umbruch. In jedem anderen Fall
+/// — das Kürzen scheitert, der letzten Zeile fehlt nur der Umbruch, der Rest
+/// stammt nicht von diesem Export, sein Anfang liegt vor dem Suchfenster —
+/// wird nur ein Zeilenumbruch angehängt.
+///
+/// # Returns
+/// `true`, wenn etwas zu reparieren war.
+///
+/// # Errors
+/// Lesefehler, oder der Zeilenumbruch war nicht schreibbar; dann darf nichts
+/// angehängt werden.
+fn seal_tail(file: &File) -> io::Result<bool> {
+    let start = file.metadata()?.len().saturating_sub(MAX_TORN_TAIL_BYTES);
+    let mut handle = file;
+    handle.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    handle.take(MAX_TORN_TAIL_BYTES).read_to_end(&mut tail)?;
+    if tail.last().is_none_or(|byte| *byte == b'\n') {
+        return Ok(false);
+    }
+    let row_start = match tail.iter().rposition(|byte| *byte == b'\n') {
+        Some(newline) => Some(newline.saturating_add(1)),
+        None if start == 0 => Some(0),
+        None => None,
+    };
+    let cut = row_start.and_then(|at| {
+        let kept = torn_row_start(tail.get(at..)?)?;
+        let sealed = start.checked_add(u64::try_from(at.checked_add(kept)?).ok()?)?;
+        Some((kept, sealed))
+    });
+    if let Some((kept, sealed)) = cut
+        && cut_back(file, sealed).is_ok()
+        && kept == 0
+    {
+        return Ok(true);
+    }
+    handle.write_all(b"\n")?;
+    Ok(true)
 }
 
 /// Verengt den Modus einer bereits bestehenden Datei auf höchstens `0640`.
@@ -1167,8 +1262,12 @@ pub struct FindingsExporter {
     next_seq: u64,
     max_bytes: u64,
     file: Option<File>,
+    /// Schreibweg einer Zeile; Tests setzen einen, der mittendrin abbricht.
+    write: fn(&File, &[u8]) -> io::Result<()>,
     written: u64,
     failures: u64,
+    /// Begrenzt die Zeilen über gescheiterte Exporte.
+    log: LogGate,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -1218,8 +1317,10 @@ impl FindingsExporter {
             next_seq: 1,
             max_bytes,
             file: None,
+            write: write_line,
             written: 0,
             failures: 0,
+            log: LogGate::new(),
         }
     }
 
@@ -1289,6 +1390,14 @@ impl FindingsExporter {
         self.failures
     }
 
+    /// Anzahl verlorener Zeilen seit Prozessstart: Zeilen, die eine
+    /// Folgenummer `seq` bekamen, aber nicht in der Datei stehen. Anders als
+    /// [`Self::failures`] ohne den Öffnungsversuch in [`Self::prepare`].
+    #[must_use]
+    pub const fn lost(&self) -> u64 {
+        self.next_seq.saturating_sub(1).saturating_sub(self.written)
+    }
+
     /// Öffnet die Datei vorab (vor der Landlock-Selbstbeschränkung), damit
     /// ein Konfigurationsfehler schon beim Start im Log steht.
     ///
@@ -1352,6 +1461,14 @@ impl FindingsExporter {
         match self.append(line.as_bytes()) {
             Ok(()) => {
                 self.written = self.written.saturating_add(1);
+                if let Some(unlogged) = self.log.recovered() {
+                    tracing::info!(
+                        unlogged,
+                        failures = self.failures(),
+                        lost = self.lost(),
+                        "findings export recovered"
+                    );
+                }
                 true
             }
             Err(error) => {
@@ -1364,7 +1481,21 @@ impl FindingsExporter {
     fn ensure_open(&mut self) -> io::Result<&mut File> {
         let file = match self.file.take() {
             Some(file) => file,
-            None => open_export_file(&self.path)?,
+            None => {
+                let file = open_export_file(&self.path)?;
+                // Scheitert die Reparatur, bleibt der Deskriptor ungenutzt:
+                // hinter einem Zeilenrest wird nie angehängt.
+                if seal_tail(&file)? {
+                    // `next_seq` ist nur beim Start (`prepare`) noch 1; danach
+                    // meldet schon `record_failure` die Störung.
+                    if self.next_seq == 1 {
+                        tracing::warn!("findings export ended in an unfinished line; repaired");
+                    } else {
+                        tracing::debug!("findings export ended in an unfinished line; repaired");
+                    }
+                }
+                file
+            }
         };
         Ok(self.file.insert(file))
     }
@@ -1375,8 +1506,17 @@ impl FindingsExporter {
         if size > 0 && size.saturating_add(len) > self.max_bytes {
             self.rotate()?;
         }
-        let result = self.ensure_open()?.write_all(line);
+        let write = self.write;
+        let file: &File = self.ensure_open()?;
+        // Erst hier messen: Rotation und `ensure_open` ändern die Länge.
+        let sealed = file.metadata()?.len();
+        let result = write(file, line);
         if result.is_err() {
+            // Den Zeilenrest sofort entfernen, damit ihn weder ein Leser noch
+            // ein Neustart sieht; sonst repariert `ensure_open`.
+            if let Err(error) = cut_back(file, sealed) {
+                tracing::debug!(error = %error, "unfinished findings export line not cut back");
+            }
             // Beim nächsten Mal frisch öffnen statt auf einem kaputten
             // Deskriptor weiterzuschreiben.
             self.file = None;
@@ -1423,12 +1563,22 @@ impl FindingsExporter {
     ) {
         self.failures = self.failures.saturating_add(1);
         sink.record(&FINDINGS_EXPORT_FAILURE_TOTAL, MetricValue::Count(1), &[]);
-        tracing::warn!(
+        let step = self.log.hit(Instant::now());
+        if step != LogStep::Quiet {
+            tracing::warn!(
+                error = %error,
+                stage,
+                failures = self.failures(),
+                occurrences = step.occurrences(),
+                "findings export failed; the finding is still counted in telemetry"
+            );
+        }
+        tracing::debug!(
             error = %error,
             stage,
             path = %self.path.display(),
             failures = self.failures(),
-            "findings export failed; the finding is still logged and counted"
+            "findings export failure detail"
         );
     }
 }
@@ -2444,6 +2594,69 @@ mod tests {
         Ok(())
     }
 
+    /// Sammelt die formatierte `tracing`-Ausgabe eines Tests.
+    #[derive(Debug, Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| io::Error::other("capture lock poisoned"))?
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Ein dauerhaft gestörter Export zählt jeden Fehler, schreibt aber nur
+    /// eine Zeile ohne Pfad.
+    #[test]
+    fn test_a_persistent_export_failure_is_counted_but_logged_once() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("missing-dir").join("findings.jsonl");
+        let mut exporter = FindingsExporter::new(path, host()?);
+        let id = finding_id()?;
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..1_000 {
+                assert!(!exporter.export(
+                    &NullSink,
+                    &fields(
+                        &id,
+                        "structure-drift",
+                        Severity::Info,
+                        "s",
+                        Timestamp::UNIX_EPOCH,
+                        None,
+                    ),
+                ));
+            }
+        });
+
+        assert_eq!(exporter.failures(), 1_000);
+        let bytes = captured
+            .0
+            .lock()
+            .map_err(|_| TestError::Missing("capture lock"))?
+            .clone();
+        let text = String::from_utf8(bytes).map_err(ctx("utf-8 log output"))?;
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("findings export failed"), "{text}");
+        assert!(!text.contains("missing-dir"), "{text}");
+        Ok(())
+    }
+
     /// Länge einer Zeile mit `seq` aus genau einer Ziffer.
     fn one_digit_line_len() -> TestResult<u64> {
         let id = finding_id()?;
@@ -2563,8 +2776,226 @@ mod tests {
         );
         assert!(!ok);
         assert_eq!(exporter.failures(), 2, "prepare + export both counted");
+        assert_eq!(exporter.lost(), 1, "only the export lost a line");
         assert_eq!(exporter.written(), 0);
         assert_eq!(exporter.next_seq, 2, "the failed line used seq 1");
+        Ok(())
+    }
+
+    /// Schreibt höchstens `N` Bytes der Zeile und scheitert dann wie auf
+    /// einem vollen Datenträger.
+    fn stops_after<const N: usize>(mut file: &File, line: &[u8]) -> io::Result<()> {
+        file.write_all(line.get(..N).unwrap_or(line))?;
+        Err(io::ErrorKind::StorageFull.into())
+    }
+
+    /// Exportiert eine schlichte Zeile.
+    fn export_row(exporter: &mut FindingsExporter, id: &FindingId) -> bool {
+        exporter.export(
+            &NullSink,
+            &fields(
+                id,
+                "structure-drift",
+                Severity::Info,
+                "s",
+                Timestamp::UNIX_EPOCH,
+                None,
+            ),
+        )
+    }
+
+    /// Die `seq` jeder Zeile; jede Zeile muss vollständig sein.
+    fn read_seqs(path: &Path) -> TestResult<Vec<Option<u64>>> {
+        let mut seqs = Vec::new();
+        for line in read_lines(path)? {
+            let strict: ExportLineV3 = serde_json::from_str(&line).map_err(ctx("line"))?;
+            seqs.push(strict.seq);
+        }
+        Ok(seqs)
+    }
+
+    /// Die ersten 100 Bytes einer v3-Zeile.
+    fn torn_row() -> TestResult<&'static str> {
+        V3_FIXTURE_LINE
+            .get(..100)
+            .ok_or(TestError::Missing("torn row"))
+    }
+
+    /// Legt `before` an, startet einen Exporter darauf und liefert ihn samt
+    /// Dateiinhalt nach [`FindingsExporter::prepare`].
+    fn start_on(path: &Path, before: &[u8]) -> TestResult<(FindingsExporter, Vec<u8>)> {
+        fs::write(path, before).map_err(ctx("seed"))?;
+        let mut exporter = FindingsExporter::new(path.to_path_buf(), host()?);
+        exporter.prepare(&NullSink);
+        assert_eq!(exporter.failures(), 0, "a repaired end is no failure");
+        assert_eq!(exporter.lost(), 0);
+        let after = fs::read(path).map_err(ctx("read export"))?;
+        Ok((exporter, after))
+    }
+
+    #[test]
+    fn test_a_partial_write_is_cut_back_before_the_next_line() -> TestResult {
+        let writers: [fn(&File, &[u8]) -> io::Result<()>; 2] =
+            [stops_after::<40>, stops_after::<0>];
+        let id = finding_id()?;
+        for writer in writers {
+            let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+            let path = dir.path().join("findings.jsonl");
+            let mut exporter = FindingsExporter::new(path.clone(), host()?);
+            assert!(export_row(&mut exporter, &id));
+            let before = fs::read(&path).map_err(ctx("read export"))?;
+
+            exporter.write = writer;
+            assert!(!export_row(&mut exporter, &id));
+            assert_eq!(fs::read(&path).map_err(ctx("read export"))?, before);
+
+            exporter.write = write_line;
+            assert!(export_row(&mut exporter, &id));
+            assert_eq!(read_seqs(&path)?, vec![Some(1), Some(3)]);
+            assert_eq!(exporter.written(), 2);
+            assert_eq!(exporter.failures(), 1);
+            assert_eq!(exporter.lost(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_several_partial_writes_in_a_row_leave_only_whole_lines() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        let mut exporter = FindingsExporter::new(path.clone(), host()?);
+        let id = finding_id()?;
+        assert!(export_row(&mut exporter, &id));
+        exporter.write = stops_after::<40>;
+        for _ in 0..3 {
+            assert!(!export_row(&mut exporter, &id));
+        }
+        exporter.write = write_line;
+        assert!(export_row(&mut exporter, &id));
+        assert_eq!(read_seqs(&path)?, vec![Some(1), Some(5)]);
+        assert_eq!(exporter.lost(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_torn_first_line_leaves_an_empty_file() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        let mut exporter = FindingsExporter::new(path.clone(), host()?);
+        let id = finding_id()?;
+        exporter.write = stops_after::<40>;
+        assert!(!export_row(&mut exporter, &id));
+        assert_eq!(fs::metadata(&path).map_err(ctx("metadata"))?.len(), 0);
+        exporter.write = write_line;
+        assert!(export_row(&mut exporter, &id));
+        assert_eq!(read_seqs(&path)?, vec![Some(2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_start_cuts_a_torn_last_line() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        let torn = format!("{V3_FIXTURE_LINE}\n{}", torn_row()?);
+        let (mut exporter, after) = start_on(&path, torn.as_bytes())?;
+        assert_eq!(after, format!("{V3_FIXTURE_LINE}\n").into_bytes());
+        assert!(export_row(&mut exporter, &finding_id()?));
+        assert_eq!(read_seqs(&path)?, vec![Some(7), Some(1)]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_start_keeps_a_whole_last_line_without_line_break() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        let (mut exporter, after) = start_on(&path, V3_FIXTURE_LINE.as_bytes())?;
+        assert_eq!(after, format!("{V3_FIXTURE_LINE}\n").into_bytes());
+        assert!(export_row(&mut exporter, &finding_id()?));
+        assert_eq!(read_seqs(&path)?, vec![Some(7), Some(1)]);
+        Ok(())
+    }
+
+    /// Eine vollständige Zeile, an der eine begonnene klebt, bleibt erhalten.
+    #[test]
+    fn test_start_cuts_only_the_torn_line_behind_a_whole_one() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        let glued = format!("{V3_FIXTURE_LINE}\n{V3_FIXTURE_LINE}{}", torn_row()?);
+        let (mut exporter, after) = start_on(&path, glued.as_bytes())?;
+        assert_eq!(
+            after,
+            format!("{V3_FIXTURE_LINE}\n{V3_FIXTURE_LINE}\n").into_bytes()
+        );
+        assert!(export_row(&mut exporter, &finding_id()?));
+        assert_eq!(read_seqs(&path)?, vec![Some(7), Some(7), Some(1)]);
+        Ok(())
+    }
+
+    /// Fremder Text und ein Rest, dessen Anfang nicht im Suchfenster liegt,
+    /// werden nur abgetrennt, nie entfernt.
+    #[test]
+    fn test_start_only_separates_an_end_it_cannot_attribute() -> TestResult {
+        let window = usize::try_from(MAX_TORN_TAIL_BYTES).map_err(ctx("window"))?;
+        let oversized = format!("{{\"summary\":\"{}", "{".repeat(window));
+        for before in ["not json", oversized.as_str()] {
+            let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+            let path = dir.path().join("findings.jsonl");
+            let (mut exporter, after) = start_on(&path, before.as_bytes())?;
+            assert!(after == format!("{before}\n").into_bytes());
+            assert!(export_row(&mut exporter, &finding_id()?));
+            let lines = read_lines(&path)?;
+            assert_eq!(lines.len(), 2);
+            let last = lines.last().ok_or(TestError::Missing("last line"))?;
+            let last: ExportLineV3 = serde_json::from_str(last).map_err(ctx("last line"))?;
+            assert_eq!(last.seq, Some(1));
+        }
+        Ok(())
+    }
+
+    /// Eine Datei einer älteren Fassung mit zusammengeklebten Zeilen bleibt
+    /// Byte für Byte erhalten; ihre guten Zeilen bleiben lesbar.
+    #[test]
+    fn test_an_old_damaged_file_keeps_every_byte() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        let old = format!(
+            "{V3_FIXTURE_LINE}\n{}{V3_FIXTURE_LINE}\n{V3_FIXTURE_LINE}\n",
+            torn_row()?
+        );
+        let (mut exporter, after) = start_on(&path, old.as_bytes())?;
+        assert_eq!(after, old.as_bytes());
+        assert!(export_row(&mut exporter, &finding_id()?));
+        let text = fs::read_to_string(&path).map_err(ctx("read export"))?;
+        assert!(text.starts_with(&old));
+        assert_eq!(text.lines().count(), 4);
+        let good = text
+            .lines()
+            .filter(|line| serde_json::from_str::<ExportLineV3>(line).is_ok())
+            .count();
+        assert_eq!(good, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn test_seal_tail_reports_an_end_it_cannot_repair() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        fs::write(&path, torn_row()?).map_err(ctx("seed"))?;
+        let read_only = File::open(&path).map_err(ctx("open"))?;
+        assert!(seal_tail(&read_only).is_err());
+        let after = fs::read(&path).map_err(ctx("read export"))?;
+        assert_eq!(after, torn_row()?.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn test_cut_back_never_extends_the_file() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        fs::write(&path, b"abc").map_err(ctx("seed"))?;
+        let file = open_export_file(&path).map_err(ctx("open"))?;
+        cut_back(&file, 10).map_err(ctx("cut back"))?;
+        assert_eq!(fs::read(&path).map_err(ctx("read export"))?, b"abc");
         Ok(())
     }
 

@@ -2,7 +2,13 @@
 //! is a runtime. One lock, one canonical receipt per exact approved step.
 //! No request arguments, provider URLs, credentials or diagnostic strings.
 
-use std::{ffi::OsStr, fs::File, io, os::fd::AsFd as _, path::Path};
+use std::{
+    ffi::OsStr,
+    fs::{File, TryLockError},
+    io,
+    os::fd::AsFd as _,
+    path::Path,
+};
 
 use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, atomic::write_atomic_at_checked,
@@ -10,10 +16,11 @@ use harw_fsutil::{
 };
 use harw_types::ContentDigest;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use super::{
     bootstrap::Image,
-    flow::{Evidence, Goal, Review, now},
+    flow::{Evidence, Goal, Review, adapter, now},
     local::{CHANGED, Identity, STORAGE, Site, private, read, regular},
 };
 
@@ -69,32 +76,9 @@ impl Receipt {
     // A verified, syntactically valid receipt for one step must never be
     // accepted as evidence for another. Pending work has no endpoint verdict.
     fn consistent_evidence(&self) -> bool {
-        use Evidence::*;
-        use Goal::*;
         match self.phase {
-            Phase::Admitted => self.evidence == Uncertain,
-            Phase::Verified => matches!(
-                (self.review.goal, self.evidence),
-                (Bootstrap, BootstrapReady)
-                    | (ProtectHome, HomePrivate)
-                    | (SelectModel, ProfileModelSelected)
-                    | (SelectUia, ProfileUiaSelected)
-                    | (RestoreSelection, SelectionRestored)
-                    | (CheckProvider, ModelListed)
-                    | (CheckGateway, LocalSessionHello)
-                    | (CheckDevice, DeviceAuthorized)
-                    | (Handoff, SetupNoteSaved)
-            ),
-            Phase::Blocked => matches!(
-                (self.review.goal, self.evidence),
-                (
-                    CheckProvider,
-                    ModelMissing | CatalogIncomplete | CredentialUnavailable | CredentialRejected
-                ) | (
-                    CheckProvider | CheckGateway,
-                    EndpointUnavailable | InvalidResponse
-                )
-            ),
+            Phase::Admitted => self.evidence == Evidence::Uncertain,
+            phase => adapter(self.review.goal).accepts(phase, self.evidence),
         }
     }
 
@@ -110,7 +94,9 @@ impl Receipt {
             || self.image.is_some() && self.review.goal != Goal::Bootstrap
             || self.installation.is_some()
                 != (self.phase == Phase::Verified && self.review.goal == Goal::Bootstrap)
-            || self.proof.is_some() != matches!(self.review.goal, Goal::CheckDevice | Goal::Handoff)
+            // Without an effect there is no approval and thus no proof.
+            || self.proof.is_some()
+                != (adapter(self.review.goal).needs_proof() && !self.review.satisfied)
         {
             return Err(CHANGED.into());
         }
@@ -119,7 +105,7 @@ impl Receipt {
 }
 
 pub(super) struct Journal<'a> {
-    site: &'a Site,
+    pub(super) site: &'a Site,
     id: ContentDigest,
     pub(super) root: File,
     pub(super) dir: File,
@@ -128,6 +114,14 @@ pub(super) struct Journal<'a> {
 impl<'a> Journal<'a> {
     /// Lookup never creates a directory, lock file or missing receipt.
     pub(super) fn read(site: &Site, id: ContentDigest) -> Result<Option<Receipt>, String> {
+        match Journal::observe(site, id)? {
+            Some(journal) => journal.current(),
+            None => Ok(None),
+        }
+    }
+
+    /// Open an existing journal without its lock. Only for reading.
+    pub(super) fn observe(site: &'a Site, id: ContentDigest) -> Result<Option<Self>, String> {
         let Some(root) = site.root()? else {
             return Ok(None);
         };
@@ -139,13 +133,12 @@ impl<'a> Journal<'a> {
         }
         let dir = open_dir_at(root.as_fd(), Path::new(DIR)).map_err(|_| STORAGE)?;
         private(&dir)?;
-        let journal = Journal {
+        Ok(Some(Self {
             site,
             root,
             dir,
             id,
-        };
-        journal.current()
+        }))
     }
 
     /// The directory lock survives replacing the receipt file. Only called
@@ -178,10 +171,23 @@ impl<'a> Journal<'a> {
         Ok(())
     }
 
-    pub(super) fn current(&self) -> Result<Option<Receipt>, String> {
+    /// Whether another descriptor holds the exclusive step lock right now.
+    /// Never call this on the locked journal itself.
+    pub(super) fn busy(&self) -> Result<bool, String> {
+        match self.dir.try_lock_shared() {
+            Ok(()) => {
+                self.dir.unlock().map_err(|_| STORAGE)?;
+                Ok(false)
+            }
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(_)) => Err(STORAGE.into()),
+        }
+    }
+
+    /// One bounded, private regular file directly inside the journal.
+    pub(super) fn entry(&self, name: &str) -> Result<Option<Zeroizing<String>>, String> {
         self.check()?;
-        let name = self.id.to_string();
-        let path = Path::new(&name);
+        let path = Path::new(name);
         if entry_type_at(self.dir.as_fd(), path)
             .map_err(|_| STORAGE)?
             .is_none()
@@ -190,11 +196,50 @@ impl<'a> Journal<'a> {
         }
         let file = regular(&self.dir, path)?;
         ensure_private_regular(&file).map_err(|_| STORAGE)?;
-        let bytes = read(&self.dir, &name, LIMIT)?;
-        let receipt: Receipt = serde_json::from_str(&bytes).map_err(|_| STORAGE)?;
+        let bytes = read(&self.dir, name, LIMIT)?;
         if !same_file_at(self.dir.as_fd(), path, &file).map_err(|_| STORAGE)? {
             return Err(CHANGED.into());
         }
+        Ok(Some(bytes))
+    }
+
+    /// Replace one entry atomically. The caller holds the lock and judges
+    /// an uncertain durability itself.
+    pub(super) fn replace(&self, name: &str, bytes: &[u8]) -> Result<AtomicWriteOutcome, String> {
+        if bytes.len() as u64 > LIMIT {
+            return Err(CHANGED.into());
+        }
+        write_atomic_at_checked(
+            self.dir.as_fd(),
+            OsStr::new(name),
+            bytes,
+            AtomicWriteOptions::private(),
+            || {
+                self.check()
+                    .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
+            },
+        )
+        .map_err(|_| STORAGE.into())
+    }
+
+    /// Only the phase of a stored receipt, also when an older release wrote
+    /// it. This is no evidence for the current target.
+    pub(super) fn phase(&self, id: ContentDigest) -> Result<Option<Phase>, String> {
+        let Some(bytes) = self.entry(&id.to_string())? else {
+            return Ok(None);
+        };
+        let receipt: Receipt = serde_json::from_str(&bytes).map_err(|_| STORAGE)?;
+        if receipt.review.id()? != id {
+            return Err(CHANGED.into());
+        }
+        Ok(Some(receipt.phase))
+    }
+
+    pub(super) fn current(&self) -> Result<Option<Receipt>, String> {
+        let Some(bytes) = self.entry(&self.id.to_string())? else {
+            return Ok(None);
+        };
+        let receipt: Receipt = serde_json::from_str(&bytes).map_err(|_| STORAGE)?;
         receipt.validate(self.site, &self.root, self.id)?;
         Ok(Some(receipt))
     }
@@ -204,38 +249,73 @@ impl<'a> Journal<'a> {
         receipt.validate(self.site, &self.root, self.id)?;
         let bytes = serde_json::to_vec(receipt).map_err(|_| STORAGE)?;
         let prior = self.current()?;
-        if bytes.len() as u64 > LIMIT
-            || prior
-                .as_ref()
-                .is_some_and(|r| r.phase != Phase::Admitted || r.proof != receipt.proof)
+        if prior
+            .as_ref()
+            .is_some_and(|r| r.phase != Phase::Admitted || r.proof != receipt.proof)
         {
             return Err(CHANGED.into());
         }
-        if prior.is_none()
-            && read_dir_names(self.dir.as_fd()).map_err(|_| STORAGE)?.len() >= MAX_RECEIPTS
-        {
-            return Err(
-                "Einrichtungsjournal voll. Alte abgeschlossene Belege lokal archivieren.".into(),
-            );
+        if prior.is_none() {
+            self.room()?;
         }
-        let name = self.id.to_string();
-        let outcome = write_atomic_at_checked(
-            self.dir.as_fd(),
-            OsStr::new(&name),
-            &bytes,
-            AtomicWriteOptions::private(),
-            || {
-                self.check()
-                    .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
-            },
-        )
-        .map_err(|_| STORAGE)?;
-        match outcome {
+        match self.replace(&self.id.to_string(), &bytes)? {
             AtomicWriteOutcome::Committed => Ok(()),
             AtomicWriteOutcome::DurabilityUncertain(_) => Err(
                 "Beleg nicht sicher synchronisiert. Mit setup verify und ursprünglicher ID prüfen."
                     .into(),
             ),
         }
+    }
+
+    /// Whether the journal may take one more file.
+    pub(super) fn room(&self) -> Result<(), String> {
+        if read_dir_names(self.dir.as_fd()).map_err(|_| STORAGE)?.len() >= MAX_RECEIPTS {
+            return Err(
+                "Einrichtungsjournal voll. Alte abgeschlossene Belege lokal archivieren.".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    #[test]
+    fn only_a_satisfied_step_may_lack_its_device_proof() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        crate::home::ensure_home(temp.path())?;
+        let site = Site::open(temp.path())?;
+        let root = site.require_root()?;
+        let identity = Identity::read(&root)?;
+        let proof = Some(ContentDigest::of(b"live device"));
+        for (satisfied, proof, valid) in [
+            (true, None, true),
+            (true, proof, false),
+            (false, proof, true),
+            (false, None, false),
+        ] {
+            let review = Review {
+                version: 1,
+                nonce: ContentDigest::of(b"nonce"),
+                issued: now(),
+                scope: site.scope,
+                goal: Goal::ProvisionAssistant,
+                request: ContentDigest::of(b"request"),
+                expected: None,
+                root: Some(identity),
+                before: ContentDigest::of(b"before"),
+                after: None,
+                satisfied,
+                plan: None,
+            };
+            let id = review.id()?;
+            let receipt = Receipt::new(review, identity, proof);
+            assert_eq!(receipt.validate(&site, &root, id).is_ok(), valid);
+        }
+        Ok(())
     }
 }

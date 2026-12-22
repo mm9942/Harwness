@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 
 import {
   fields, scopes, values, goalStates, taskStates, rights, safeText,
@@ -7,7 +7,7 @@ import {
 import { Contacts, ControlSummary, Schedules } from "./AutomationControls";
 import { ScheduleRow } from "./NotebookPanel";
 import { CodeForm } from "./CodeForm";
-import { MemoryPanel } from "./MemoryPanel";
+import { MemoryPanel, SharedSummary } from "./MemoryPanel";
 import type { Run } from "./useAssistant";
 
 type Invoke = (op: ManagementCommand, code?: string) => void;
@@ -21,6 +21,7 @@ function ProposalDetails({ row }: { row: Proposal }) {
 }
 
 function Summary({ view, change }: { view: Current; change: Change }) {
+  if (view.status === "shared" || view.status === "shared_space") return <SharedSummary view={view} change={change} />;
   if (view.status === "scheduling" || view.status === "outreach") return <ControlSummary view={view} change={change} />;
   if (change.kind === "learn" && view.status === "learning") {
     const row = view.rows.find(item => item.handle === change.proposal);
@@ -121,8 +122,9 @@ const notices = {
   unchanged: "Der geprüfte Wert gilt bereits.",
 };
 
-export function ManagementPanel({ view, host, busy, pending, run, dismiss }: {
+export function ManagementPanel({ view, host, busy, pending, run, dismiss, extra }: {
   view?: Management; host: string; busy: boolean; pending: boolean; run: Run; dismiss: () => void;
+  extra?: ReactNode;
 }) {
   const invoke: Invoke = (operation, code) => { void run({ action: "manage", operation }, code); };
   const page = view && "valid_ms" in view ? view : undefined;
@@ -171,8 +173,10 @@ export function ManagementPanel({ view, host, busy, pending, run, dismiss }: {
       {page?.status === "scheduling" && <Schedules view={page} busy={disabled} invoke={invoke} />}
       {page?.status === "outreach" && <Contacts key={page.checked_at} view={page} busy={disabled} invoke={invoke} />}
       {page?.status === "planning" && <PlanView view={page} busy={disabled} invoke={invoke} />}
-      {(page?.status === "memory" || page?.status === "facts" || page?.status === "fact")
+      {(page?.status === "memory" || page?.status === "facts" || page?.status === "fact"
+        || page?.status === "shared" || page?.status === "shared_space")
         && <MemoryPanel view={page} busy={disabled} invoke={invoke} />}
+      {extra}
     </>}
   </section>;
 }

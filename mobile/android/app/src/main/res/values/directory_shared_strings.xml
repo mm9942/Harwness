@@ -73,8 +73,8 @@
     <string name="personal_uia_local_definitions">Local UIA definitions</string>
     <string name="personal_uia_unnamed_local_definition">Unnamed local UIA</string>
     <string name="personal_uia_option_number">Option %1$d</string>
-    <string name="personal_uia_inherit_default">Project or profile default</string>
-    <string name="personal_uia_use_profile">Use the active profile UIA</string>
+    <string name="personal_uia_inherit_default">Project default, otherwise Settings &gt; Personal UIA &gt; Local</string>
+    <string name="personal_uia_use_profile">Use the UIA from Settings &gt; Personal UIA &gt; Local</string>
     <string name="personal_uia_set_project">Set %1$s as the project default</string>
     <string name="personal_uia_clear_project">Remove project default (%1$s)</string>
     <string name="personal_uia_directory_phone">On this device</string>
@@ -88,8 +88,6 @@
     <string name="personal_uia_draft_title">Use the local draft with this UIA?</string>
     <string name="personal_uia_draft_detail">The draft has a different UIA selection. Review its text, attachments and model choice with this UIA before sending. Cancel to leave the draft unchanged.</string>
     <string name="personal_uia_draft_review">Review draft</string>
-    <string name="personal_uia_directory_switch">Switch UIA</string>
-    <string name="personal_uia_directory_saved">Manage saved selections</string>
     <string name="personal_uia_directory_work">Job status and work references</string>
     <string name="personal_uia_directory_details">UIA details and job status</string>
     <string name="personal_uia_persona_check">Check persona version</string>

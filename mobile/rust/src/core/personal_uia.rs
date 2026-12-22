@@ -16,12 +16,14 @@ use harw_protocol::uia::{
 #[cfg(feature = "onion")]
 use harw_session_remote::{
     AssistantConversationConnection, AssistantReceiptRecoveryScope, AssistantSubmitIntent,
-    AssistantSubmitReceiptHandle, AssistantSubmitStatus, ConnectCancellation,
+    AssistantSubmitReceiptHandle, AssistantSubmitStatus, AssistantSubmitStop, ConnectCancellation,
 };
 #[cfg(feature = "onion")]
 use std::{future::Future, num::NonZeroU64, sync::Mutex, time::Duration};
 #[cfg(feature = "onion")]
 use tokio::{runtime::Handle, time::Instant};
+#[cfg(feature = "onion")]
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum MobilePersonalUiaAvailability {
@@ -61,17 +63,21 @@ mod persona_revision;
 mod reviews;
 mod settings;
 mod setup;
+mod slots;
 pub use reviews::{
     MobileLearningProposal, MobileLearningScope, MobileLearningValue, MobileMemoryAccess,
     MobileMemoryRight, MobileMemoryRow, MobileMemorySource, MobileOutreachChange,
     MobileOutreachContact, MobilePersonalUiaOwnerCommand, MobilePersonalUiaOwnerPage,
     MobilePersonalUiaOwnerResult, MobilePersonalUiaOwnerReview, MobilePlanningItem,
-    MobilePlanningSummary, MobileReviewedSchedule, MobileScheduleChange,
+    MobilePlanningSummary, MobileReviewedSchedule, MobileScheduleChange, MobileSharedMemoryGrant,
+    MobileSharedMemoryPurpose, MobileSharedMemoryRecipient, MobileSharedMemoryRecord,
+    MobileSharedMemoryRight, MobileSharedMemorySpace, MobileSharedMemoryState,
 };
 mod workbench;
 pub use setup::{
     MobilePersonalUiaSetup, MobilePersonalUiaSetupHealth, MobilePersonalUiaSetupProposal,
 };
+pub use slots::MobilePersonalUiaFunction;
 pub use workbench::{
     MobilePersonalUiaNote, MobilePersonalUiaSchedule, MobilePersonalUiaScheduleKind,
     MobilePersonalUiaScheduleStatus, MobilePersonalUiaWorkbench, MobilePersonalUiaWorkbenchCommand,
@@ -218,6 +224,14 @@ pub struct MobilePersonalUiaPendingSend {
     reader: Arc<PersonalUiaReader>,
     #[cfg(feature = "onion")]
     send: Mutex<Option<(ConversationLane, AssistantSubmitIntent)>>,
+    #[cfg(feature = "onion")]
+    stop: AssistantSubmitStop,
+    /// The carrier of this message can pass a stop on.
+    #[cfg(feature = "onion")]
+    stoppable: bool,
+    /// Cancelled when the submission is over, on every way out.
+    #[cfg(feature = "onion")]
+    done: CancellationToken,
 }
 
 #[uniffi::export]
@@ -249,25 +263,66 @@ impl MobilePersonalUiaPendingSend {
                 .map_err(|_| unavailable())?
                 .take()
                 .ok_or_else(unavailable)?;
+            let stop = self.stop.clone();
+            let done = self.done.clone().drop_guard();
             // Allow the existing single foreground attempt to resolve its receipt.
             self.reader
                 .run_with_budget(
                     Duration::from_secs(4 * 60 + 5),
                     move |_, _, cancellation| async move {
-                        Ok(
-                            match lane.connection.submit_prepared(intent, &cancellation).await {
-                                Ok(AssistantSubmitOutcome::Completed { .. }) => {
-                                    MobilePersonalUiaSubmitResult::Confirmed
-                                }
-                                _ => MobilePersonalUiaSubmitResult::RefreshRequired,
-                            },
-                        )
+                        let _done = done;
+                        let outcome = lane
+                            .connection
+                            .submit_prepared_with_stop(intent, &stop, &cancellation)
+                            .await;
+                        Ok(match outcome {
+                            Ok(AssistantSubmitOutcome::Completed { .. }) => {
+                                MobilePersonalUiaSubmitResult::Confirmed
+                            }
+                            _ => MobilePersonalUiaSubmitResult::RefreshRequired,
+                        })
                     },
                 )
                 .await
         }
         #[cfg(not(feature = "onion"))]
         Err(unavailable())
+    }
+
+    /// Whether `stop` can end this message. Offer it only then.
+    pub fn stop_supported(&self) -> bool {
+        #[cfg(feature = "onion")]
+        {
+            self.stoppable
+        }
+        #[cfg(not(feature = "onion"))]
+        false
+    }
+
+    /// Stop this message on the user's request, before or during its submit.
+    /// `true`: no reply was committed. `false` claims nothing; read the history.
+    pub async fn stop(&self) -> bool {
+        #[cfg(feature = "onion")]
+        {
+            if !self.stoppable {
+                return false;
+            }
+            self.discard_before_dispatch() || request_stop(&self.stop, &self.done).await
+        }
+        #[cfg(not(feature = "onion"))]
+        false
+    }
+}
+
+/// Asks a dispatched submission to stop and waits for its answer, at most
+/// until the submission is over.
+#[cfg(feature = "onion")]
+async fn request_stop(stop: &AssistantSubmitStop, done: &CancellationToken) -> bool {
+    stop.request();
+    tokio::select! {
+        biased;
+        stopped = stop.outcome() => stopped,
+        () = done.cancelled() => false,
     }
 }
 
@@ -1202,6 +1257,7 @@ impl MobilePersonalUiaVisit {
                 .sender()?
                 .prepare_submit(&self.reader.expected, self.config_revision, &text)
                 .map_err(|_| unavailable())?;
+            let stoppable = lane.sender()?.can_stop_submit();
             let sender = history.take().ok_or_else(unavailable)?.into_sender()?;
             let receipt = Arc::new(MobilePersonalUiaReceipt {
                 profile: self.reader.profile.profile.clone(),
@@ -1222,6 +1278,9 @@ impl MobilePersonalUiaVisit {
                 receipt,
                 reader: Arc::clone(&self.reader),
                 send: Mutex::new(Some((sender, intent))),
+                stop: AssistantSubmitStop::new(),
+                stoppable,
+                done: CancellationToken::new(),
             }))
         }
         #[cfg(not(feature = "onion"))]
@@ -1451,6 +1510,36 @@ mod tests {
             visit.persona_revision().await,
             Err(MobileError::Denied { .. })
         ));
+    }
+
+    #[cfg(not(feature = "onion"))]
+    #[tokio::test]
+    async fn a_message_cannot_be_stopped_without_onion() {
+        let pending = MobilePersonalUiaPendingSend {
+            receipt: Arc::new(MobilePersonalUiaReceipt {}),
+        };
+        assert!(!pending.stop_supported());
+        assert!(!pending.stop().await);
+    }
+
+    #[cfg(feature = "onion")]
+    #[tokio::test]
+    async fn a_stop_waits_for_its_submission_and_claims_nothing_after_it() {
+        let stop = AssistantSubmitStop::new();
+        let done = CancellationToken::new();
+        let over = done.clone().drop_guard();
+        let waiting = request_stop(&stop, &done);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut waiting)
+                .await
+                .is_err(),
+            "a running submission has not answered yet"
+        );
+        // A submission that never starts drops its guard as well.
+        drop(over);
+        assert!(!waiting.await);
+        assert!(!request_stop(&stop, &done).await);
     }
 
     #[test]

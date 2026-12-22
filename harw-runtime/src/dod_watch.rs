@@ -3,6 +3,8 @@
 mod advisory;
 mod containment;
 mod defense_audit;
+mod handoff;
+mod incident;
 mod owner;
 mod progress;
 mod snapshot;
@@ -10,12 +12,18 @@ mod source;
 mod triage;
 
 pub use defense_audit::checked_defense_audit;
+pub use handoff::{DodHandoff, HandoffState, handoff_owner};
+pub use incident::{
+    IncidentError, IncidentFacts, IncidentOwner, ObservedGrouping, OwnedIncident, append_candidate,
+    hand_over, read_incident, record_incident,
+};
 pub use owner::{DodOwnerHandle, DodOwnerReadOptions, RemoteDodOwner, serve_notify_owner};
 pub use source::DodSystemSource;
 pub use triage::DodTriageSpawner;
 
 use self::progress::{Attempt, Disposition, MAX_PENDING, Progress};
 use self::source::SourceIdentity;
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::AsFd;
@@ -39,7 +47,9 @@ use harw_fsutil::{
 };
 use harw_observe::{BreakerPartitionKind, DispatchMetrics};
 use harw_protocol::{PortError, dod as wire};
-use harw_session_store::dod_verdict::{VerdictRef, VerdictStore};
+use harw_session_store::dod_verdict::{
+    StoredClassification, StoredSeverity, VerdictRef, VerdictStore,
+};
 use harw_types::cancel::{CancelReason, CancelToken};
 use harw_types::{ContentDigest, FindingId, ImpactSeverity};
 use serde::{Deserialize, Serialize};
@@ -55,6 +65,7 @@ const MAX_STATE: usize = 32 * 1024 * 1024;
 const MAX_HEADER: usize = 12 * 1024 * 1024;
 const FRESH: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_secs(5);
+const MAX_JUDGED: usize = 512;
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "DoD owner state refused")
@@ -84,6 +95,101 @@ struct Receipt {
     result: wire::AnswerReceipt,
 }
 
+/// The dispatcher's identity of a repeated activity. The kernel reuses cgroup
+/// ids after a restart, so a dedup key is only comparable within one boot. An
+/// unknown boot never equals a known one.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Activity {
+    dedup_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope_boot: Option<String>,
+}
+
+impl Activity {
+    fn of(line: &FindingLine) -> Option<Self> {
+        Some(Self {
+            dedup_key: line.dedup_key.clone()?,
+            scope_boot: line.scope_boot.clone(),
+        })
+    }
+
+    fn valid(&self) -> bool {
+        harw_dod_dispatch::is_dedup_key(&self.dedup_key)
+            && self
+                .scope_boot
+                .as_deref()
+                .is_none_or(harw_dod_dispatch::is_uuid_v4)
+    }
+}
+
+/// The latest model verdict on one deduplicated activity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Judged {
+    activity: Activity,
+    classification: StoredClassification,
+    severity: StoredSeverity,
+}
+
+impl Judged {
+    /// Whether an answer contradicts this verdict. Allowing contradicts any
+    /// suspicion, treating as low only a suspicion of more than low weight.
+    /// Normal treatment asks for another triage. It is counted separately, in
+    /// `Overrides::normal_treatments`.
+    fn overridden_by(&self, answer: wire::TriageAnswer) -> bool {
+        self.classification != StoredClassification::Benign
+            && match answer {
+                wire::TriageAnswer::AllowCurrent => true,
+                wire::TriageAnswer::TreatAsLow => {
+                    !matches!(self.severity, StoredSeverity::Info | StoredSeverity::Low)
+                }
+                wire::TriageAnswer::TreatNormally => false,
+            }
+    }
+}
+
+/// Verdicts a later question can override, and the committed overrides that
+/// `human_overrides_total` has not counted yet.
+///
+/// Every reported finding has a new id, so the activity is what connects a
+/// question with the verdict on an earlier occurrence. An evicted or older,
+/// unrecorded verdict is unknown and never counts as overridden or as treated
+/// normally.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Overrides {
+    judged: VecDeque<Judged>,
+    uncounted: u64,
+    /// Lifetime count of committed "treat normally" answers to a question whose
+    /// activity had a known verdict. Whether they are overrides is an open owner
+    /// decision, so they never enter `human_overrides_total`.
+    normal_treatments: u64,
+}
+
+impl Overrides {
+    fn is_empty(&self) -> bool {
+        self.judged.is_empty() && self.uncounted == 0 && self.normal_treatments == 0
+    }
+
+    fn valid(&self) -> bool {
+        let mut activities = std::collections::BTreeSet::new();
+        self.judged.len() <= MAX_JUDGED
+            && self
+                .judged
+                .iter()
+                .all(|row| row.activity.valid() && activities.insert(&row.activity))
+    }
+
+    fn remember(&mut self, verdict: Judged) {
+        self.judged.retain(|row| row.activity != verdict.activity);
+        if self.judged.len() == MAX_JUDGED {
+            self.judged.pop_front();
+        }
+        self.judged.push_back(verdict);
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
@@ -104,6 +210,8 @@ struct Header {
     source: Option<SourceIdentity>,
     #[serde(default)]
     progress: Progress,
+    #[serde(default, skip_serializing_if = "Overrides::is_empty")]
+    overrides: Overrides,
 }
 
 struct JournalEvent<'a> {
@@ -146,6 +254,7 @@ impl Header {
             journal: Vec::new(),
             source: None,
             progress: Progress::default(),
+            overrides: Overrides::default(),
         }
     }
 
@@ -159,6 +268,7 @@ impl Header {
             || self.sentinel_uid != uid
             || self.dispatcher_digest != ContentDigest::of(dispatcher).to_string()
             || !self.progress.valid()
+            || !self.overrides.valid()
             || self.source.as_ref().is_some_and(|source| {
                 source.uid != uid || !self.progress.matches_host(&source.host)
             })
@@ -348,6 +458,31 @@ impl Header {
         changed
     }
 
+    /// The latest model verdict on the activity of an open question.
+    fn judged_for(&self, ticket: &wire::QuestionTicket) -> Option<&Judged> {
+        let activity = self
+            .progress
+            .pending
+            .iter()
+            .find(|row| {
+                row.disposition.is_none()
+                    && row.line.finding_id.as_str() == ticket.finding_id
+                    && row.line.record_digest.as_deref() == Some(ticket.record_digest.as_str())
+            })
+            .and_then(|row| Activity::of(&row.line))?;
+        self.overrides
+            .judged
+            .iter()
+            .find(|row| row.activity == activity)
+    }
+
+    /// Whether an answer to an open question contradicts the latest model
+    /// verdict on the same activity.
+    fn overrides_verdict(&self, request: &wire::AnswerRequest) -> bool {
+        self.judged_for(&request.ticket)
+            .is_some_and(|verdict| verdict.overridden_by(request.answer))
+    }
+
     fn journal_page(
         &self,
         after: Option<&wire::DispatchJournalCursor>,
@@ -413,7 +548,15 @@ impl Namespace {
         if mkdir_at(home.as_fd(), Path::new("dod"), 0o700)? {
             home.sync_all()?;
         }
-        Self::claim_root(home_path, home, "dod", None)
+        let (ns, created) = Self::claim_root(home_path, home, "dod", None)?;
+        // The mark is written under this lock, so it cannot appear later.
+        if harw_fsutil::entry_type_at(ns.root.as_fd(), Path::new(handoff::HANDED_OVER))?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "legacy DoD state was handed over to the installed owner",
+            ));
+        }
+        Ok((ns, created))
     }
 
     fn claim_installed(sentinel_uid: u32) -> io::Result<(Self, bool)> {
@@ -648,6 +791,7 @@ fn project(line: &FindingLine) -> Option<DispatchFinding> {
         hardness,
         kind,
         dedup_key: line.dedup_key.clone()?,
+        scope_boot: line.scope_boot.clone(),
         cgroup_kid: line.cgroup_kid,
         uid: origin.uid,
         sensor: origin.sensor.clone(),
@@ -704,15 +848,97 @@ fn fail_restored(
     Ok(dispatcher)
 }
 
+/// Bind a decoded legacy checkpoint to the installed source.
+///
+/// Adoption keeps the epoch, receipts, journal, committed positions, and open
+/// questions. It refuses a source recorded for another installation, an
+/// unstable export, and a cursor or question that the export cannot confirm. An
+/// attempt in flight ends as failed and is never run again: no verdict was
+/// accepted here, which does not mean that none was written. Only a new
+/// occurrence can be triaged. The coverage gap is always marked.
+fn adopt(
+    mut header: Header,
+    mut dispatcher: Dispatcher,
+    source: &DodSystemSource,
+    config: DispatchConfig,
+) -> io::Result<(Header, Dispatcher)> {
+    // Older headers recorded no source; the cursor and questions bind them below.
+    if header
+        .source
+        .as_ref()
+        .is_some_and(|recorded| *recorded != source.identity)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "legacy DoD source belongs to another installation",
+        ));
+    }
+    let now = OffsetDateTime::now_utc();
+    let capture = source.tail(now)?.unwrap_or_default();
+    if capture.unstable {
+        return Err(invalid());
+    }
+    let tail = capture.tail;
+    if let Some(cursor) = &header.ingest {
+        if !tail
+            .lines
+            .iter()
+            .any(|line| FindingsCursor::of(line).as_ref() == Some(cursor))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "legacy DoD cursor cannot be bound to this installation",
+            ));
+        }
+        for position in tail.lines.iter().filter_map(FindingsCursor::of) {
+            header.progress.observe(&position);
+            if position == *cursor {
+                break;
+            }
+        }
+    }
+    if dispatcher
+        .pending_questions(now.unix_timestamp())
+        .iter()
+        .any(|question| {
+            !tail.lines.iter().any(|line| {
+                line.finding_id.as_str() == question.ticket.finding_id
+                    && line.record_digest.as_deref() == Some(question.ticket.record_digest.as_str())
+            })
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "legacy DoD questions cannot be bound to this installation",
+        ));
+    }
+    let now_unix = now.unix_timestamp();
+    // The new verdict store lacks legacy verdicts, so an attempt kept here
+    // would look unanswered to `recover` and could run again.
+    let attempts = header.progress.attempts.clone();
+    dispatcher = fail_restored(dispatcher, config, attempts.keys().copied(), now_unix)?;
+    for (job, attempt) in attempts {
+        header.progress.finish(job, &attempt.finding, None);
+        header.record(
+            now_unix,
+            JournalEvent {
+                finding: Some(attempt.finding.as_str()),
+                job: Some(job.as_u64()),
+                detail: Some("legacy-attempt-unresolved"),
+                severity: Some("info"),
+                ..JournalEvent::new(wire::DispatchEventKind::Notice)
+            },
+        );
+    }
+    header.mark_gap(now_unix, "legacy-terminal-coverage");
+    header.source = Some(source.identity.clone());
+    Ok((header, dispatcher))
+}
+
 /// Load the owner state, or create it once, optionally from a legacy home owner.
 ///
-/// Migration only reads the legacy namespace. It keeps the epoch, receipts,
-/// journal, committed positions, and open questions. It refuses a staged
-/// answer, a source recorded for another installation, an unstable export, and
-/// a cursor or question that the export cannot confirm. An attempt in flight
-/// ends as failed and is never run again: no verdict was accepted here, which
-/// does not mean that none was written. Only a new occurrence can be triaged.
-/// The coverage gap is always marked.
+/// Migration only reads the legacy namespace. It refuses a staged answer and
+/// whatever [`adopt`] refuses.
 fn initialize(
     ns: &Namespace,
     created: bool,
@@ -736,78 +962,8 @@ fn initialize(
                 "legacy DoD answer is still staged",
             ));
         }
-        let (mut header, mut dispatcher) = legacy.load(uid, config)?;
-        // Older headers recorded no source; the cursor and questions bind them below.
-        if header
-            .source
-            .as_ref()
-            .is_some_and(|recorded| *recorded != source.identity)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "legacy DoD source belongs to another installation",
-            ));
-        }
-        let now = OffsetDateTime::now_utc();
-        let capture = source.tail(now)?.unwrap_or_default();
-        if capture.unstable {
-            return Err(invalid());
-        }
-        let tail = capture.tail;
-        if let Some(cursor) = &header.ingest {
-            if !tail
-                .lines
-                .iter()
-                .any(|line| FindingsCursor::of(line).as_ref() == Some(cursor))
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "legacy DoD cursor cannot be bound to this installation",
-                ));
-            }
-            for position in tail.lines.iter().filter_map(FindingsCursor::of) {
-                header.progress.observe(&position);
-                if position == *cursor {
-                    break;
-                }
-            }
-        }
-        if dispatcher
-            .pending_questions(now.unix_timestamp())
-            .iter()
-            .any(|question| {
-                !tail.lines.iter().any(|line| {
-                    line.finding_id.as_str() == question.ticket.finding_id
-                        && line.record_digest.as_deref()
-                            == Some(question.ticket.record_digest.as_str())
-                })
-            })
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "legacy DoD questions cannot be bound to this installation",
-            ));
-        }
-        let now_unix = now.unix_timestamp();
-        // The new verdict store lacks legacy verdicts, so an attempt kept here
-        // would look unanswered to `recover` and could run again.
-        let attempts = header.progress.attempts.clone();
-        dispatcher = fail_restored(dispatcher, config, attempts.keys().copied(), now_unix)?;
-        for (job, attempt) in attempts {
-            header.progress.finish(job, &attempt.finding, None);
-            header.record(
-                now_unix,
-                JournalEvent {
-                    finding: Some(attempt.finding.as_str()),
-                    job: Some(job.as_u64()),
-                    detail: Some("legacy-attempt-unresolved"),
-                    severity: Some("info"),
-                    ..JournalEvent::new(wire::DispatchEventKind::Notice)
-                },
-            );
-        }
-        header.mark_gap(now_unix, "legacy-terminal-coverage");
-        (header, dispatcher)
+        let (header, dispatcher) = legacy.load(uid, config)?;
+        adopt(header, dispatcher, source, config)?
     } else {
         (
             Header::fresh(uid),
@@ -1051,6 +1207,13 @@ impl DodWatch {
     }
 
     fn poll(&self) -> io::Result<Vec<Work>> {
+        {
+            // An answer committed just before a stop is still uncounted.
+            let mut live = self.live.lock().map_err(|_| invalid())?;
+            if !live.poisoned {
+                self.count_overrides(&mut live)?;
+            }
+        }
         let source = self.source.as_ref().ok_or_else(invalid)?;
         let now = OffsetDateTime::now_utc();
         let health = source.health(now)?;
@@ -1264,6 +1427,76 @@ impl DodWatch {
             metrics.set_untriaged_backlog(live.dispatcher.queue_len());
         }
         Ok(())
+    }
+
+    /// Count committed overrides in `human_overrides_total`.
+    ///
+    /// The decision and its uncounted mark share one transaction. The cleared
+    /// mark is durable before the counter moves, so neither a failed save nor
+    /// a restart counts a decision twice.
+    fn count_overrides(&self, live: &mut Live) -> io::Result<()> {
+        let Some(metrics) = &self.metrics else {
+            return Ok(());
+        };
+        let uncounted = std::mem::take(&mut live.header.overrides.uncounted);
+        if uncounted == 0 {
+            return Ok(());
+        }
+        self.persist(live)?;
+        metrics.human_overrides(uncounted);
+        Ok(())
+    }
+
+    /// Keep an accepted verdict for the activities of its job that can open a
+    /// question again. Call before the job's rows become terminal.
+    fn remember_verdict(
+        &self,
+        live: &mut Live,
+        job: TriageJobId,
+        finding: &FindingId,
+        reference: VerdictRef,
+    ) {
+        let activities: Vec<Activity> = live
+            .header
+            .progress
+            .pending
+            .iter()
+            .filter(|row| {
+                row.job == Some(job)
+                    && row.disposition.is_none()
+                    && row.line.rule_id == harw_dod_dispatch::RULE_EGRESS_FLOW
+                    && row
+                        .line
+                        .dispatch
+                        .as_ref()
+                        .is_some_and(|origin| origin.loopback)
+            })
+            .filter_map(|row| Activity::of(&row.line))
+            .collect();
+        if activities.is_empty() {
+            return;
+        }
+        let record = self
+            .verdict_store()
+            .latest_for(finding)
+            .ok()
+            .flatten()
+            .filter(|record| record.reference() == reference);
+        for activity in activities {
+            match &record {
+                Some(record) => live.header.overrides.remember(Judged {
+                    activity,
+                    classification: record.classification(),
+                    severity: record.severity(),
+                }),
+                // The latest verdict is unknown; an older one no longer applies.
+                None => live
+                    .header
+                    .overrides
+                    .judged
+                    .retain(|row| row.activity != activity),
+            }
+        }
     }
 
     /// Drive source polling and bounded model runs until explicit cancellation.
@@ -1544,7 +1777,16 @@ impl DodWatch {
                     &harw_types::SystemClock,
                     &sink,
                 ) {
-                    Ok(accepted) => (Some(accepted.verdict_ref()), "triage-verdict"),
+                    Ok(accepted) => {
+                        let reference = accepted.verdict_ref();
+                        self.remember_verdict(
+                            &mut live,
+                            work.job.job_id(),
+                            accepted.finding_id(),
+                            reference,
+                        );
+                        (Some(reference), "triage-verdict")
+                    }
                     Err(VerdictAcceptError::Store(error)) => return Err(io::Error::other(error)),
                     Err(VerdictAcceptError::Unbound) => (None, "triage-unbound"),
                     Err(VerdictAcceptError::Invalid(_)) => (None, "triage-invalid"),
@@ -1577,6 +1819,7 @@ impl DodWatch {
                 .map_err(io::Error::other)?
             {
                 live.dispatcher.complete_restored(job, now);
+                self.remember_verdict(&mut live, job, &attempt.finding, reference);
                 live.header
                     .progress
                     .finish(job, &attempt.finding, Some(reference));
@@ -2027,6 +2270,18 @@ impl DodWatch {
         };
         receipt.validate()?;
         let mut header = live.header.clone();
+        if header.overrides_verdict(&receipt.request) {
+            header.overrides.uncounted = header.overrides.uncounted.saturating_add(1);
+        }
+        // Read the verdict before the pending row of the question is closed below.
+        let normal_treatment = header
+            .judged_for(&receipt.request.ticket)
+            .filter(|_| matches!(receipt.request.answer, wire::TriageAnswer::TreatNormally))
+            .map(|verdict| verdict.classification);
+        if normal_treatment.is_some() {
+            header.overrides.normal_treatments =
+                header.overrides.normal_treatments.saturating_add(1);
+        }
         header.record_actions(now, Some(&receipt.request.ticket.finding_id), &actions);
         if receipt.disposition == wire::AnswerDisposition::SkippedCurrentTriage {
             header
@@ -2048,6 +2303,22 @@ impl DodWatch {
                 ..JournalEvent::new(wire::DispatchEventKind::AnswerSaved)
             },
         );
+        if let Some(classification) = normal_treatment {
+            let detail = format!(
+                "normal-treatment-after-{}-verdict.{}",
+                classification.as_str(),
+                header.overrides.normal_treatments
+            );
+            header.record(
+                now,
+                JournalEvent {
+                    finding: Some(&receipt.request.ticket.finding_id),
+                    detail: Some(&detail),
+                    severity: Some("info"),
+                    ..JournalEvent::new(wire::DispatchEventKind::Notice)
+                },
+            );
+        }
         if header.receipts.len() == wire::MAX_RECEIPTS {
             header.receipts.remove(0);
         }
@@ -2063,6 +2334,11 @@ impl DodWatch {
         live.dispatcher = candidate;
         if let Some(metrics) = &self.metrics {
             metrics.set_untriaged_backlog(live.dispatcher.queue_len());
+        }
+        // The answer itself is already durable. A failed save marks the owner
+        // for a reload, and the next poll counts what is still uncounted.
+        if self.count_overrides(live).is_err() {
+            tracing::warn!("DoD override count could not be saved");
         }
     }
 }
@@ -2483,6 +2759,320 @@ mod tests {
         let (_, metrics) = DispatchMetrics::install(routes)?;
         owner.metrics = Some(Arc::new(metrics));
         Ok(owner)
+    }
+
+    /// Every `human_overrides_total` value a standard target received.
+    #[derive(Debug, Default)]
+    struct OverrideTotals(Mutex<Vec<u64>>);
+
+    impl OverrideTotals {
+        fn seen(&self) -> io::Result<Vec<u64>> {
+            Ok(self.0.lock().map_err(|_| invalid())?.clone())
+        }
+
+        fn install(self: &Arc<Self>) -> Result<Arc<DispatchMetrics>, harw_observe::ObserveError> {
+            let target = Arc::clone(self) as Arc<dyn harw_observe::TelemetrySink>;
+            let (_, metrics) = DispatchMetrics::install(harw_observe::RoutingSink::new(target))?;
+            Ok(Arc::new(metrics))
+        }
+    }
+
+    impl harw_observe::TelemetrySink for OverrideTotals {
+        fn record(
+            &self,
+            key: &harw_observe::MetricKey,
+            value: harw_observe::MetricValue,
+            _labels: &[(harw_observe::FieldName, harw_observe::FieldValue)],
+        ) {
+            if key.name == "human_overrides_total"
+                && let harw_observe::MetricValue::Count(total) = value
+                && let Ok(mut seen) = self.0.lock()
+            {
+                seen.push(total);
+            }
+        }
+
+        fn flush(&self) {}
+
+        fn name(&self) -> &'static str {
+            "override-totals"
+        }
+    }
+
+    pub(super) fn answer_open(
+        owner: &DodWatch,
+        answer: wire::TriageAnswer,
+        now: i64,
+    ) -> Result<wire::AnswerRequest, Box<dyn std::error::Error>> {
+        let request = wire::AnswerRequest {
+            request_id: FindingId::new().to_string(),
+            ticket: owner
+                .inbox(now)?
+                .questions
+                .first()
+                .ok_or_else(invalid)?
+                .ticket
+                .clone(),
+            answer,
+        };
+        let mut live = owner.live.lock().map_err(|_| invalid())?;
+        owner.commit_answer(&mut live, ACTOR, request.clone(), now, &|| true)?;
+        Ok(request)
+    }
+
+    /// A model judged the first occurrence. A stronger second occurrence of
+    /// the same activity then left one open question.
+    fn judged_question(
+        home: &Path,
+        classification: &str,
+        severity: &str,
+    ) -> Result<(DodWatch, Arc<OverrideTotals>, i64), Box<dyn std::error::Error>> {
+        let digest = "ab".repeat(32);
+        let mut owner = triage_fixture(home, Arc::new(harw_core::EchoModelProvider::default()))?;
+        let totals = Arc::new(OverrideTotals::default());
+        owner.metrics = Some(totals.install()?);
+        let now = OffsetDateTime::now_utc();
+        let now_unix = now.unix_timestamp();
+        owner.ingest(tail(Vec::new()), now_unix)?;
+        let mut first = line(1, 4)?;
+        first.hardness = Some(FindingHardness::Inferred);
+        owner.ingest(tail(vec![first.clone()]), now_unix)?;
+        // Without a verdict there is nothing to override.
+        answer_open(&owner, wire::TriageAnswer::TreatNormally, now_unix)?;
+
+        let source =
+            DodSystemSource::open_verified(home, home.metadata()?.uid(), first.host.clone())?;
+        let context = source.snapshot(tail(vec![first.clone()]), None, now);
+        let work = owner
+            .prepare(context, now_unix)?
+            .pop()
+            .ok_or_else(invalid)?;
+        let reply = fixture_verdict(&digest)
+            .replace("\"benign\"", &format!("\"{classification}\""))
+            .replace("\"low\"", &format!("\"{severity}\""));
+        let finished = Finished {
+            work,
+            result: Ok(reply),
+            retry: false,
+        };
+        assert!(owner.complete(finished)?.is_none());
+
+        let mut second = line(2, 4)?;
+        second.finding_id = FindingId::new();
+        second.record_digest = Some("cd".repeat(32));
+        owner.ingest(tail(vec![first, second]), now_unix)?;
+        assert_eq!(totals.seen()?, [0]);
+        Ok((owner, totals, now_unix))
+    }
+
+    #[test]
+    fn only_a_contradicting_answer_counts_as_a_human_override()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wire::TriageAnswer::{AllowCurrent, TreatAsLow, TreatNormally};
+        for (classification, severity, answer, overridden) in [
+            ("suspicious", "low", AllowCurrent, true),
+            ("confirmed", "critical", TreatAsLow, true),
+            ("suspicious", "low", TreatAsLow, false),
+            ("confirmed", "high", TreatNormally, false),
+            ("benign", "low", AllowCurrent, false),
+            ("benign", "low", TreatNormally, false),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let (owner, totals, now) = judged_question(dir.path(), classification, severity)?;
+            let request = answer_open(&owner, answer, now)?;
+            let expected: &[u64] = if overridden { &[0, 1] } else { &[0] };
+            assert_eq!(
+                totals.seen()?,
+                expected,
+                "{classification}/{severity} {answer:?}"
+            );
+
+            // An exact retry returns the saved receipt and counts nothing.
+            owner.answer(ACTOR, request.clone(), || true)?;
+            let normal = answer == TreatNormally;
+            let live = owner.live.lock().map_err(|_| invalid())?;
+            assert_eq!(
+                live.header.overrides.normal_treatments,
+                u64::from(normal),
+                "{classification}/{severity} {answer:?}"
+            );
+            let rows: Vec<_> = live
+                .header
+                .journal
+                .iter()
+                .filter(|row| {
+                    row.detail
+                        .as_deref()
+                        .is_some_and(|detail| detail.starts_with("normal-treatment-after-"))
+                })
+                .collect();
+            assert_eq!(rows.len(), usize::from(normal));
+            for row in rows {
+                assert_eq!(row.kind, wire::DispatchEventKind::Notice);
+                assert_eq!(
+                    row.finding_id.as_deref(),
+                    Some(request.ticket.finding_id.as_str())
+                );
+                assert_eq!(
+                    row.detail,
+                    Some(format!("normal-treatment-after-{classification}-verdict.1"))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_retried_override_is_counted_once_across_restarts() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let (owner, totals, now) = judged_question(dir.path(), "confirmed", "high")?;
+        let request = answer_open(&owner, wire::TriageAnswer::AllowCurrent, now)?;
+        let receipt = owner.answer(ACTOR, request.clone(), || true)?;
+        assert_eq!(totals.seen()?, [0, 1]);
+        drop(owner);
+
+        let mut restored = fixture(dir.path())?;
+        let totals = Arc::new(OverrideTotals::default());
+        restored.metrics = Some(totals.install()?);
+        assert_eq!(restored.answer(ACTOR, request, || true)?, receipt);
+        let mut live = restored.live.lock().map_err(|_| invalid())?;
+        restored.count_overrides(&mut live)?;
+        assert_eq!(totals.seen()?, [0]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_override_committed_before_a_stop_is_counted_once_later()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let (mut owner, totals, now) = judged_question(dir.path(), "confirmed", "high")?;
+        // The owner stops after the commit and before it counts the decision.
+        owner.metrics = None;
+        answer_open(&owner, wire::TriageAnswer::AllowCurrent, now)?;
+        assert_eq!(totals.seen()?, [0]);
+        drop(owner);
+
+        for expected in [vec![0_u64, 1], vec![0]] {
+            let mut restored = fixture(dir.path())?;
+            let totals = Arc::new(OverrideTotals::default());
+            restored.metrics = Some(totals.install()?);
+            // The fixture has no source, so only the leading count succeeds.
+            assert!(restored.poll().is_err());
+            assert!(restored.poll().is_err());
+            assert_eq!(totals.seen()?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_count_checkpoint_never_counts_early_or_twice()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let (mut owner, totals, now) = judged_question(dir.path(), "confirmed", "high")?;
+        let metrics = owner.metrics.take();
+        answer_open(&owner, wire::TriageAnswer::AllowCurrent, now)?;
+        owner.metrics = metrics;
+        let state = owner.ns.root_path().join(STATE);
+        let saved = fs::read(&state)?;
+        fs::remove_file(&state)?;
+        fs::create_dir(&state)?;
+        {
+            let mut live = owner.live.lock().map_err(|_| invalid())?;
+            assert!(owner.count_overrides(&mut live).is_err());
+            assert!(live.poisoned);
+        }
+        assert_eq!(totals.seen()?, [0]);
+
+        fs::remove_dir(&state)?;
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&state)?;
+            file.write_all(&saved)?;
+        }
+        owner.reload()?;
+        for _ in 0..2 {
+            let mut live = owner.live.lock().map_err(|_| invalid())?;
+            owner.count_overrides(&mut live)?;
+        }
+        assert_eq!(totals.seen()?, [0, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn remembered_verdicts_are_bounded_and_keep_the_latest() {
+        let judged = |index: usize, severity| Judged {
+            activity: Activity {
+                dedup_key: format!("{index:032x}"),
+                scope_boot: None,
+            },
+            classification: StoredClassification::Suspicious,
+            severity,
+        };
+        let mut overrides = Overrides::default();
+        assert!(overrides.is_empty());
+        for index in 0..=MAX_JUDGED {
+            overrides.remember(judged(index, StoredSeverity::Low));
+        }
+        overrides.remember(judged(1, StoredSeverity::High));
+        assert!(overrides.valid());
+        assert_eq!(overrides.judged.len(), MAX_JUDGED);
+        assert!(!overrides.judged.contains(&judged(0, StoredSeverity::Low)));
+        assert_eq!(
+            overrides.judged.back(),
+            Some(&judged(1, StoredSeverity::High))
+        );
+        overrides.judged.push_front(judged(1, StoredSeverity::Low));
+        assert!(!overrides.valid());
+    }
+
+    #[test]
+    fn a_verdict_from_another_boot_is_never_overridden() -> Result<(), Box<dyn std::error::Error>> {
+        let boot = |line: &FindingLine, boot: Option<&str>| FindingLine {
+            scope_boot: boot.map(str::to_owned),
+            ..line.clone()
+        };
+        let line = line(1, 4)?;
+        assert_eq!(
+            project(&boot(&line, Some(INSTANCE))).and_then(|finding| finding.scope_boot),
+            Some(INSTANCE.to_owned())
+        );
+        let mut header = Header::fresh(12345);
+        header.overrides.remember(Judged {
+            activity: Activity::of(&boot(&line, Some(INSTANCE))).ok_or_else(invalid)?,
+            classification: StoredClassification::Confirmed,
+            severity: StoredSeverity::High,
+        });
+        assert!(header.overrides.valid());
+        let request = wire::AnswerRequest {
+            request_id: FindingId::new().to_string(),
+            ticket: wire::QuestionTicket {
+                owner_epoch: header.epoch.clone(),
+                finding_id: FINDING.to_owned(),
+                record_digest: "ab".repeat(32),
+                revision: 1,
+            },
+            answer: wire::TriageAnswer::AllowCurrent,
+        };
+        for (scope, overridden) in [
+            (Some(INSTANCE), true),
+            (Some(FINDING), false),
+            (None, false),
+        ] {
+            header.progress = Progress::default();
+            header.progress.enqueue(
+                FindingsCursor::of(&line).ok_or_else(invalid)?,
+                boot(&line, scope),
+                false,
+            );
+            assert_eq!(header.overrides_verdict(&request), overridden, "{scope:?}");
+        }
+        Ok(())
     }
 
     struct AdvisoryProbe {
@@ -3086,16 +3676,16 @@ mod tests {
     }
 
     /// Separate legacy home, provisioned host root, and Sentinel export.
-    struct Migration {
-        home: tempfile::TempDir,
-        host: tempfile::TempDir,
-        export: tempfile::TempDir,
-        uid: u32,
-        now: i64,
+    pub(super) struct Migration {
+        pub(super) home: tempfile::TempDir,
+        pub(super) host: tempfile::TempDir,
+        pub(super) export: tempfile::TempDir,
+        pub(super) uid: u32,
+        pub(super) now: i64,
     }
 
     impl Migration {
-        fn new() -> io::Result<Self> {
+        pub(super) fn new() -> io::Result<Self> {
             use std::os::unix::fs::DirBuilderExt as _;
             let host = tempfile::tempdir()?;
             fs::DirBuilder::new()
@@ -3112,14 +3702,14 @@ mod tests {
         }
 
         /// A row that `initialize` accepts under the real clock.
-        fn row(&self, seq: u64) -> io::Result<FindingLine> {
+        pub(super) fn row(&self, seq: u64) -> io::Result<FindingLine> {
             let mut row = line(seq, 4)?;
             row.observed_at =
                 OffsetDateTime::from_unix_timestamp(self.now).map_err(io::Error::other)?;
             Ok(row)
         }
 
-        fn write_export(dir: &Path, rows: &[FindingLine]) -> io::Result<()> {
+        pub(super) fn write_export(dir: &Path, rows: &[FindingLine]) -> io::Result<()> {
             use std::os::unix::fs::PermissionsExt as _;
             let mut bytes = Vec::new();
             for row in rows {
@@ -3131,29 +3721,29 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
         }
 
-        fn source(&self, dir: &Path, host: &str) -> io::Result<DodSystemSource> {
+        pub(super) fn source(&self, dir: &Path, host: &str) -> io::Result<DodSystemSource> {
             let host = harw_types::HostId::try_from_str(host).map_err(|_| invalid())?;
             DodSystemSource::open_verified(dir, self.uid, host)
         }
 
         /// The legacy owner under the uid of the export, unlike `fixture`.
-        fn legacy(&self) -> io::Result<DodWatch> {
+        pub(super) fn legacy(&self) -> io::Result<DodWatch> {
             let (ns, created) = Namespace::claim(self.home.path())?;
             DodWatch::open_claimed(ns, created, self.uid, self.uid)
         }
 
         /// Leave one open question for the first row in the legacy namespace.
-        fn legacy_question(&self) -> io::Result<()> {
+        pub(super) fn legacy_question(&self) -> io::Result<()> {
             let owner = self.legacy()?;
             owner.ingest(tail(Vec::new()), self.now)?;
             owner.ingest(tail(vec![self.row(1)?]), self.now)
         }
 
-        fn legacy_state(&self) -> PathBuf {
+        pub(super) fn legacy_state(&self) -> PathBuf {
             self.home.path().join("dod").join(ROOT).join(STATE)
         }
 
-        fn claim_host(&self) -> io::Result<(Namespace, bool)> {
+        pub(super) fn claim_host(&self) -> io::Result<(Namespace, bool)> {
             Namespace::claim_root(
                 self.host.path().to_path_buf(),
                 File::from(open_dir_nofollow(self.host.path())?),
@@ -3273,8 +3863,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_migration_refuses_a_recorded_foreign_source()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn legacy_migration_refuses_a_recorded_foreign_source() -> Result<(), Box<dyn std::error::Error>>
+    {
         let setup = Migration::new()?;
         setup.legacy_question()?;
         let replaced = tempfile::tempdir()?;
@@ -3370,6 +3960,26 @@ mod tests {
         assert_eq!(dispatcher.counters().failed, 1);
         let next = dispatcher.next_triage(100).ok_or_else(invalid)?;
         assert_eq!(next.job_id(), kept);
+        Ok(())
+    }
+
+    #[test]
+    fn a_handed_over_legacy_state_is_never_claimed_again() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp = tempfile::tempdir()?;
+        drop(fixture(temp.path())?);
+        let mark = temp
+            .path()
+            .join("dod")
+            .join(ROOT)
+            .join(handoff::HANDED_OVER);
+        fs::write(mark, b"{}")?;
+        let error = Namespace::claim(temp.path()).err().ok_or_else(invalid)?;
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "legacy DoD state was handed over to the installed owner"
+        );
         Ok(())
     }
 

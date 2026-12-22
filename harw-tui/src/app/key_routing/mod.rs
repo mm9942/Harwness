@@ -823,6 +823,9 @@ pub(super) fn scroll_and_composer_key(
         if route_pinned_command(app, &line) {
             return true;
         }
+        if route_assistant_command(app, &line) {
+            return true;
+        }
         match classify_line(&line) {
             LineAction::Quit => {
                 app.interaction.input.clear();
@@ -946,6 +949,9 @@ pub(super) fn scroll_and_composer_key(
             InputAction::Submit(text) => {
                 #[cfg(all(unix, feature = "onion-operator-command"))]
                 if route_pinned_command(app, &text) {
+                    return true;
+                }
+                if route_assistant_command(app, &text) {
                     return true;
                 }
                 // InputEditor hat den Puffer bereits geleert.

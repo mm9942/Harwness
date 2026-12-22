@@ -33,8 +33,8 @@ class ProviderValidationResultTest {
     fun editingTheFirstModelKeepsTheActualProfileChoiceVisibleUntilActivation() {
         val edited = provider.copy(defaultModel = "grok-new")
         val overview = ProviderOverview(listOf(edited), provider.id, provider.defaultModel)
-        assertEquals("Im Profil aktiv · grok-4.6", overview.activeLabel(edited))
-        assertEquals("Aktiv", overview.copy(activeModel = "grok-new").activeLabel(edited))
+        assertEquals(ActiveLabel.InProfile("grok-4.6"), overview.activeLabel(edited))
+        assertEquals(ActiveLabel.Default, overview.copy(activeModel = "grok-new").activeLabel(edited))
         assertNull(overview.copy(activeProvider = "other").activeLabel(edited))
         assertNull(overview.copy(activeModel = null).activeLabel(edited))
     }

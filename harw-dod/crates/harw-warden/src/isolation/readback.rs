@@ -8,11 +8,24 @@ use std::{
     io::{self, Write as _},
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::Instant,
 };
 
 use harw_dod_warden_proto::CgroupTarget;
 use harw_types::{ContentDigest, dod_audit::NetworkReadback};
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
+
+use crate::log_gate::{LogGate, LogStep};
+
+// One gate per condition. Both outlive the single action, and no line names
+// a path, slot or digest.
+static CACHE_LOG: Mutex<LogGate> = Mutex::new(LogGate::new());
+static PUBLICATION_LOG: Mutex<LogGate> = Mutex::new(LogGate::new());
+
+fn lock_log(gate: &Mutex<LogGate>) -> MutexGuard<'_, LogGate> {
+    gate.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub(super) struct Publisher {
     boot: String,
@@ -55,9 +68,22 @@ impl Publisher {
         let digest = NetworkReadback::target(&self.boot, scope.to_str()?, target.kernel_id.get());
         let slot = NetworkReadback::slot(digest);
         match unlinkat(&self.directory, slot.as_str(), AtFlags::empty()) {
-            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {
+                let recovered = lock_log(&CACHE_LOG).recovered();
+                if let Some(unlogged) = recovered {
+                    tracing::info!(unlogged, "native network readback cache available again");
+                }
+            }
             Err(_) => {
-                tracing::warn!("native network readback cache unavailable");
+                let step = lock_log(&CACHE_LOG).hit(Instant::now());
+                if step == LogStep::Quiet {
+                    tracing::debug!("native network readback cache still unavailable");
+                } else {
+                    tracing::warn!(
+                        occurrences = step.occurrences(),
+                        "native network readback cache unavailable"
+                    );
+                }
                 return None;
             }
         }
@@ -80,8 +106,24 @@ impl Publication<'_> {
             ingress: installed,
             egress: installed,
         };
-        if self.write(&observation).is_err() {
-            tracing::warn!("native network readback publication unavailable");
+        if self.write(&observation).is_ok() {
+            let recovered = lock_log(&PUBLICATION_LOG).recovered();
+            if let Some(unlogged) = recovered {
+                tracing::info!(
+                    unlogged,
+                    "native network readback publication available again"
+                );
+            }
+            return;
+        }
+        let step = lock_log(&PUBLICATION_LOG).hit(Instant::now());
+        if step == LogStep::Quiet {
+            tracing::debug!("native network readback publication still unavailable");
+        } else {
+            tracing::warn!(
+                occurrences = step.occurrences(),
+                "native network readback publication unavailable"
+            );
         }
     }
 

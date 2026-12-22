@@ -30,6 +30,7 @@ use harw_session_host::record::RecordStore;
 use harw_session_host::uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord};
 use harw_session_host::uia_grants::AssistantMembershipGate;
 use harw_session_store::TranscriptStore;
+use harw_tui::i18n::tr_args_for;
 use harw_types::{ContentDigest, DeviceId, NodeId, SessionId};
 use serde::Serialize;
 
@@ -76,6 +77,20 @@ impl Ids {
         })
     }
 
+    /// The same review of the guided setup always proposes the same pair, so
+    /// that an interrupted publication can be recognized afterwards.
+    fn from_seed(seed: ContentDigest) -> Result<Self, String> {
+        let instance = setup_instance_id(seed)?;
+        let session = seeded_uuid("harw.setup.assistant-session/v1", seed);
+        if !is_uuid_v4(&session) || instance == session {
+            return Err(INVALID_CONFIRMATION.into());
+        }
+        Ok(Self {
+            instance: AssistantInstanceId::parse(&instance).map_err(|_| INVALID_CONFIRMATION)?,
+            session: SessionId::try_from_str(&session).map_err(|_| INVALID_CONFIRMATION)?,
+        })
+    }
+
     fn from_confirmation(token: &str) -> Result<Self, String> {
         if token.len() != 138 {
             return Err(INVALID_CONFIRMATION.into());
@@ -95,6 +110,141 @@ impl Ids {
             session: SessionId::try_from_str(session).map_err(|_| INVALID_CONFIRMATION)?,
         })
     }
+}
+
+fn seeded_uuid(domain: &str, seed: ContentDigest) -> String {
+    let digest = ContentDigest::of(&[domain.as_bytes(), b"\0", seed.as_bytes()].concat());
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest.as_bytes()[..16]);
+    id[6] = (id[6] & 0x0f) | 0x40;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    let hex = data_encoding::HEXLOWER.encode(&id);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+/// The instance which one review of the guided setup would provision.
+pub(crate) fn setup_instance_id(seed: ContentDigest) -> Result<String, String> {
+    let id = seeded_uuid("harw.setup.assistant-instance/v1", seed);
+    if !is_uuid_v4(&id) {
+        return Err(INVALID_CONFIRMATION.into());
+    }
+    Ok(id)
+}
+
+/// One provisioning of the guided setup. It uses the same preview and the
+/// same publication as [`run`], but the identifiers follow from the review.
+pub(crate) struct SetupProvision(ProvisionPlan);
+
+impl SetupProvision {
+    pub(crate) async fn preview(
+        home: &Path,
+        definition: &str,
+        device: &DeviceId,
+        seed: ContentDigest,
+    ) -> Result<Self, String> {
+        let plan = prepare(home, definition, device, Ids::from_seed(seed)?).await?;
+        plan.check_preview()?;
+        Ok(Self(plan))
+    }
+
+    pub(crate) fn confirmation(&self) -> Result<String, String> {
+        self.0.confirmation()
+    }
+
+    pub(crate) fn profile_name(&self) -> &str {
+        &self.0.profile_name
+    }
+
+    /// Publishes exactly the approved plan. No device grant is created.
+    pub(crate) fn apply(&self, approved: &str) -> Result<(), String> {
+        if self.confirmation()? != approved {
+            return Err(INVALID_CONFIRMATION.into());
+        }
+        self.0.apply()
+    }
+
+    /// Whether the catalog holds no record of this plan. After a refusal
+    /// this separates an untouched store from an interrupted publication.
+    pub(crate) fn unrecorded(&self) -> bool {
+        let read = || -> Result<bool, HostError> {
+            let mut directory = self.0.remote.try_clone()?;
+            for name in [STORE, "catalog"] {
+                directory = match open_dir_at(directory.as_fd(), Path::new(name)) {
+                    Ok(next) => next,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+                    Err(error) => return Err(error.into()),
+                };
+            }
+            let catalog = PersonalUiaCatalog::from_directory(directory)?;
+            Ok(catalog.read(&self.0.record.instance)?.is_none())
+        };
+        read().unwrap_or(false)
+    }
+}
+
+/// One instance of the owner as stored locally.
+pub(crate) struct LocalAssistant {
+    pub(crate) instance: String,
+    pub(crate) definition: DefinitionRef,
+    pub(crate) active: bool,
+}
+
+/// The instances of the owner of `device`, by plain local reads. A profile
+/// entry without its catalog record is an error, never an absent instance.
+pub(crate) fn local_assistants(
+    home: &Path,
+    device: &DeviceId,
+) -> Result<(VerifiedUserMembership, Vec<LocalAssistant>), String> {
+    let remote_dir = crate::session_serve_remote::remote_state_dir(home)?;
+    let remote = open_private(&remote_dir).map_err(|_| STORAGE_ERROR)?;
+    let member = Registry::open(remote_dir)?.owner_provisioning_membership(device)?;
+    let assistants = read_assistants(&remote, &member).map_err(|_| STORAGE_ERROR)?;
+    Ok((member, assistants))
+}
+
+fn read_assistants(
+    remote: &File,
+    member: &VerifiedUserMembership,
+) -> Result<Vec<LocalAssistant>, HostError> {
+    let profile = load_profile(remote)?;
+    let mut keys = profile
+        .entries()
+        .map(|(key, _)| key)
+        .filter(|key| key.scope.tenant == member.tenant && key.scope.user_id == member.user_id)
+        .peekable();
+    if keys.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    let state = open_dir_at(remote.as_fd(), Path::new(STORE))?;
+    require_private_directory(&state)?;
+    let catalog =
+        PersonalUiaCatalog::from_directory(open_dir_at(state.as_fd(), Path::new("catalog"))?)?;
+    keys.map(|key| {
+        let record = catalog.read(key)?.ok_or(HostError::Revoked)?;
+        Ok(LocalAssistant {
+            instance: key.instance_id.as_str().to_owned(),
+            active: record.is_active(),
+            definition: record.definition,
+        })
+    })
+    .collect()
+}
+
+/// The installed UIA definition and its display name, without the AuthHub.
+pub(crate) fn installed_for_setup(
+    config: &harw_config::ResolvedConfig,
+    id: &str,
+) -> Result<(DefinitionRef, String), String> {
+    let installed = ConfigAgents::from_config(config)
+        .map_err(|_| "Installierte UIA-Definitionen konnten nicht aufgelöst werden.")?;
+    installed_definition(&installed, id)
 }
 
 /// Preview a fresh binding, or apply the single exact displayed plan.
@@ -142,12 +292,41 @@ pub(crate) fn run(
         canonical_session_id: plan.record.canonical_session.as_str(),
         confirmation: confirm.is_none().then_some(token.as_str()),
         device_grant_created: false,
+        standing_persona_command: confirm.and_then(|_| {
+            standing_persona_command(
+                plan.member.device.as_str(),
+                plan.record.instance.instance_id.as_str(),
+            )
+        }),
     };
+    // The plan is already applied. An unreadable language setting must not
+    // turn that into a failure.
+    let language =
+        crate::onboarding::setup_language(&home).unwrap_or(harw_config::UiLanguage::English);
     Printer::new(global.output()).value(
-        &report.text(),
+        &report.text(language),
         serde_json::to_value(&report)
             .map_err(|_| "Personal-UIA-Vorschau konnte nicht ausgegeben werden.")?,
     )
+}
+
+/// The separately reviewed next step. Provisioning cannot approve it, because
+/// neither a model route nor a device grant exists yet.
+fn standing_persona_command(device: &str, instance: &str) -> Option<String> {
+    if device.chars().any(char::is_control) {
+        return None;
+    }
+    let plain = device
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'));
+    let device = if plain {
+        device.to_owned()
+    } else {
+        format!("'{}'", device.replace('\'', r"'\''"))
+    };
+    Some(format!(
+        "harw uia persona --device {device} --instance {instance} grant --until-revoked --purposes converse,explain,explore-idea,draft,plan --allow-canonical-readership"
+    ))
 }
 
 #[cfg(test)]
@@ -544,16 +723,30 @@ struct Report<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     confirmation: Option<&'a str>,
     device_grant_created: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    standing_persona_command: Option<String>,
 }
 
 impl Report<'_> {
-    fn text(&self) -> String {
+    fn text(&self, language: harw_config::UiLanguage) -> String {
         let action = match self.confirmation {
             Some(token) => format!("Bestätigung für --confirm: {token}"),
             None => "Provisioniert. Der laufende Gateway muss die Konfiguration beim nächsten Start laden.".to_owned(),
         };
+        let next = self
+            .standing_persona_command
+            .as_ref()
+            .map_or_else(String::new, |command| {
+                let hint = tr_args_for(
+                    language,
+                    "personal.persona_standing_next",
+                    "After confirming the model route and chat access, you can review the persona approval for every message: {command}",
+                    &[("command", command)],
+                );
+                format!("\n{hint}")
+            });
         format!(
-            "Personal UIA: {}\nProfil: {}\nCoordinator: {} ({})\nMitgliedschaft: {}/{} · {} (Revision {})\nDefinition: {} ({})\nInstanz: {}\nGespräch: {}\n{}\nGerätezugriff erfordert eine separate Freigabe.",
+            "Personal UIA: {}\nProfil: {}\nCoordinator: {} ({})\nMitgliedschaft: {}/{} · {} (Revision {})\nDefinition: {} ({})\nInstanz: {}\nGespräch: {}\n{}\nGerätezugriff erfordert eine separate Freigabe.{next}",
             self.display_name,
             self.profile.escape_default(),
             self.node.escape_default(),
@@ -648,6 +841,46 @@ mod tests {
             plan.confirmation().map_err(ctx("new definition token"))?,
             exact
         );
+        Ok(())
+    }
+
+    #[test]
+    fn setup_identifiers_follow_from_the_review_and_stay_valid() -> TestResult {
+        let seed = ContentDigest::of(b"setup review");
+        let first = Ids::from_seed(seed).map_err(ctx("seeded identifiers"))?;
+        let again = Ids::from_seed(seed).map_err(ctx("same seed"))?;
+        let other =
+            Ids::from_seed(ContentDigest::of(b"another review")).map_err(ctx("another seed"))?;
+        assert_eq!(first.instance, again.instance);
+        assert_eq!(first.session, again.session);
+        assert_ne!(first.instance, other.instance);
+        assert_ne!(first.session, other.session);
+        assert!(is_uuid_v4(first.instance.as_str()));
+        assert!(is_uuid_v4(first.session.as_str()));
+        assert_ne!(first.instance.as_str(), first.session.as_str());
+        assert_eq!(
+            setup_instance_id(seed).map_err(ctx("instance of the seed"))?,
+            first.instance.as_str()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_reads_list_only_complete_instances_of_the_owner() -> TestResult {
+        let root = tempfile::tempdir().map_err(ctx("fixture root"))?;
+        let mut plan = plan(root.path())?;
+        let list = |plan: &ProvisionPlan| read_assistants(&plan.remote, &plan.member);
+        assert!(list(&plan).map_err(ctx("empty profile"))?.is_empty());
+        plan.publish().map_err(ctx("publish fixture"))?;
+        let found = list(&plan).map_err(ctx("read fixture"))?;
+        assert!(found.len() == 1 && found[0].active);
+        assert!(found[0].definition == plan.record.definition);
+        assert_eq!(found[0].instance, plan.record.instance.instance_id.as_str());
+        std::fs::remove_dir_all(root.path().join(STORE).join("catalog"))
+            .map_err(ctx("remove catalog"))?;
+        assert!(list(&plan).is_err());
+        plan.member.user_id = "another-user".into();
+        assert!(list(&plan).map_err(ctx("other owner"))?.is_empty());
         Ok(())
     }
 

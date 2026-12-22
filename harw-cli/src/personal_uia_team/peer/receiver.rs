@@ -74,6 +74,7 @@ impl Receiver {
                     let entry = journal.entry(index)?;
                     let fresh = matches!(command.operation, Action::Admit | Action::Execute { .. });
                     owner.check(entry, fresh)?;
+                    owner.check_new_work(entry, command.operation)?;
                     let grant = entry.grant.clone();
                     let current = || {
                         owner.permits(&grant, Side::Recipient, fresh)

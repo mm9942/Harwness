@@ -21,6 +21,7 @@ use crate::ServerProfile;
 
 mod receipts;
 mod screen;
+mod text;
 mod window;
 mod writer;
 use receipts::{Receipts, Scope};

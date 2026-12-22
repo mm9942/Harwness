@@ -9,13 +9,18 @@ alias continues to require its own role and checkpoint. See
 ## Grant the intended access
 
 On the coordinator, review the exact instance and enrolled device before
-granting access. Use an RFC 3339 expiry within 24 hours. Review the
-proposal and repeat the same command with the returned confirmation.
+granting access. Review the proposal and repeat the same command with the
+returned confirmation.
 
 ```sh
 harw uia grant-personal --device "$DEVICE" --instance "$INSTANCE" \
-  --expires-at "$END" --read-conversation --send-messages
+  --read-conversation --send-messages
 ```
+
+On an Owner device the grant lasts until you revoke it. For any other device,
+add `--expires-at "$END"` with an RFC 3339 timestamp within 24 hours. You can
+also use it to limit an Owner device. To end access early, review and confirm
+`harw uia revoke-personal --device "$DEVICE" --instance "$INSTANCE"`.
 
 The example allows reading and sending. Omit `--send-messages` for a reader.
 The other flags require separate review in the same grant.
@@ -279,12 +284,22 @@ and review the exact viewer, domain and duration there. For a server
 target, the server operator can authorize the device that owns the session.
 Keep this local command open while access is needed.
 
+`harw diagnose allow` shows the remaining time and the running captures and
+subscriptions. If it was started with `--capture`, type `s` and press Enter to
+stop only the captures. `harw session list --device "$ALIAS" --json` returns
+the exact IDs of the sessions that the host authorizes for this device.
+
 ```sh
 harw diagnose allow --device "$DEVICE" --session "$SESSION" --seconds 120
 ```
 
 Use `--capture` only if a separate limited capture should be possible. End
 the local authorization with Ctrl+C. A grant lasts at most ten minutes.
+
+With `--capture`, `--max-events` (1 to 512) and `--max-bytes` (128 to 65536)
+limit everything recorded during the grant. `--no-subscribe` permits single
+reads only. `trace` and `tui` accept `--purpose stalled|slow|connection|other`
+and their own `--max-events` and `--max-bytes`, which never exceed the grant.
 
 ```sh
 harw diagnose --host "$ALIAS" list

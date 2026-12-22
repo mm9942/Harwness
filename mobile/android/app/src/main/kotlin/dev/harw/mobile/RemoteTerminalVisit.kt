@@ -238,9 +238,13 @@ internal class RemoteTerminalVisit(
                 matchesTerminal(status) && status.inputOffset >= confirmedInputOffset
     }
 
-    class Tab internal constructor(val number: Int, val key: WindowKey, internal val source: Source, internal var window: MobileTerminalWindow?, status: MobileTerminalStatus) {
-        val replayThrough = window?.replayThrough() ?: status.outputEnd
-        internal val receiptTarget = status.terminalTarget()
+    class Tab internal constructor(val number: Int, key: WindowKey, internal val source: Source, internal var window: MobileTerminalWindow?, status: MobileTerminalStatus) {
+        var key by mutableStateOf(key)
+            private set
+        var replayThrough by mutableStateOf(window?.replayThrough() ?: status.outputEnd)
+            private set
+        internal var receiptTarget by mutableStateOf(status.terminalTarget())
+            private set
         var status by mutableStateOf(status)
             internal set
         var zoomPercent by mutableStateOf(TerminalDefaultZoom)
@@ -263,6 +267,17 @@ internal class RemoteTerminalVisit(
             R.string.shell_retained
         }
         internal var observer: Job? = null
+
+        /** Follows a planned connection renewal: the same terminal under its next writer. */
+        internal fun renewWriter(next: MobileTerminalStatus): Boolean {
+            if (next.phase != MobileTerminalPhase.ATTACHED || next.writerEpoch <= receiptTarget.epoch ||
+                !receiptTarget.matchesTerminal(next)
+            ) return false
+            replayThrough = window?.replayThrough() ?: return false
+            receiptTarget = next.terminalTarget()
+            key = key.copy(epoch = next.writerEpoch)
+            return true
+        }
     }
 
     init {
@@ -884,6 +899,7 @@ internal class RemoteTerminalVisit(
     private fun applyFrame(tab: Tab, frame: DecodedFrame) {
         val status = frame.status
         if (status.inputOffset > tab.status.inputOffset) tab.previousPartialInput = null
+        val renewed = tab.renewWriter(status)
         tab.status = status
         tab.notice = frame.notice
         applyPartialInput(tab, frame.partialInput)
@@ -899,6 +915,10 @@ internal class RemoteTerminalVisit(
             if (completion != null) tab.pendingResize = null
         }
         tab.screen = frame.screen
+        if (renewed && active === tab && visible()) {
+            blur()
+            bindWriter(tab)
+        }
     }
 
     private fun applyPartialInput(tab: Tab, receipt: MobileTerminalPartialInput?) {

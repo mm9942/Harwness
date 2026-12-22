@@ -65,7 +65,7 @@ impl ManagedSnapshot {
 }
 
 impl ConfiguredObserver {
-    fn current_managed_enrollment(&self) -> Result<(), PortError> {
+    pub(super) fn current_managed_enrollment(&self) -> Result<(), PortError> {
         if self.withdrawn.load(Ordering::Acquire) {
             return Err(unavailable());
         }
@@ -98,9 +98,14 @@ impl ConfiguredObserver {
         Ok(ManagedSnapshot { signed, version })
     }
 
-    fn managed_snapshot_current(&self, expected: ArtifactVersion) -> Result<(), PortError> {
+    /// Either signed lane names its own artifact file.
+    pub(super) fn artifact_current(
+        &self,
+        file: &'static str,
+        expected: ArtifactVersion,
+    ) -> Result<(), PortError> {
         self.current_managed_enrollment()?;
-        let same = read_private_version(&self.directory, CHECKPOINT_FILE, CHECKPOINT_LIMIT)?
+        let same = read_private_version(&self.directory, file, CHECKPOINT_LIMIT)?
             .is_some_and(|(_, version)| version == expected);
         if !same {
             return Err(unavailable());
@@ -129,29 +134,31 @@ pub(in super::super) async fn confirm_managed_snapshot(
     observer: &Arc<ConfiguredObserver>,
     selected: &ManagedSnapshot,
 ) -> Result<(), PortError> {
-    refresh_snapshot(gate, observer, selected.version).await
+    refresh_snapshot(gate, observer, CHECKPOINT_FILE, selected.version).await
 }
 
-async fn refresh_snapshot(
+pub(super) async fn refresh_snapshot(
     gate: &Arc<ProofGate>,
     observer: &Arc<ConfiguredObserver>,
+    file: &'static str,
     version: ArtifactVersion,
 ) -> Result<(), PortError> {
     let gate = Arc::clone(gate);
     let observer = Arc::clone(observer);
     pin_read(move || {
         gate.current()?;
-        observer.managed_snapshot_current(version)?;
+        observer.artifact_current(file, version)?;
         gate.current()
     })
     .await
 }
 
-struct ObserverFreshness {
-    gate: Arc<ProofGate>,
-    observer: Arc<ConfiguredObserver>,
-    version: ArtifactVersion,
-    retired: AtomicBool,
+pub(super) struct ObserverFreshness {
+    pub(super) gate: Arc<ProofGate>,
+    pub(super) observer: Arc<ConfiguredObserver>,
+    pub(super) file: &'static str,
+    pub(super) version: ArtifactVersion,
+    pub(super) retired: AtomicBool,
 }
 
 impl ManagedOwnerProofFreshness for ObserverFreshness {
@@ -167,7 +174,7 @@ impl ManagedOwnerProofFreshness for ObserverFreshness {
             if !self.is_current() {
                 return Err(unavailable());
             }
-            if refresh_snapshot(&self.gate, &self.observer, self.version)
+            if refresh_snapshot(&self.gate, &self.observer, self.file, self.version)
                 .await
                 .is_err()
             {
@@ -250,6 +257,7 @@ impl ManagedOwnerStatusHandler for ConfiguredOwnerProof {
                 let freshness = ObserverFreshness {
                     gate: Arc::clone(&self.gate),
                     observer: Arc::clone(observer),
+                    file: CHECKPOINT_FILE,
                     version: selected.version,
                     retired: AtomicBool::new(false),
                 };
@@ -433,7 +441,11 @@ mod tests {
         write_private(&replacement_path, &encoded)?;
         fs::rename(&replacement_path, &checkpoint_path)
             .map_err(ctx("replace checkpoint with same bytes"))?;
-        assert!(observer.managed_snapshot_current(selected.version).is_err());
+        assert!(
+            observer
+                .artifact_current(CHECKPOINT_FILE, selected.version)
+                .is_err()
+        );
         assert!(observer.managed_snapshot().is_ok());
 
         signed.signature[0] ^= 1;

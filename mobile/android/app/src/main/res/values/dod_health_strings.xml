@@ -26,4 +26,6 @@
     <string name="dod_health_journal_unavailable">Incident history unavailable.</string>
     <string name="dod_health_journal_incidents">Distinct incident IDs on this journal page · %1$d</string>
     <string name="dod_health_journal_gap">The journal changed. This page was reset.</string>
+    <string name="dod_health_family_other">Other</string>
+    <string name="dod_health_family_unknown">Family unknown</string>
 </resources>

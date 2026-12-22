@@ -24,8 +24,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::model::{ModelFuture, ModelProvider, ModelRequest};
-use harw_types::{ModelId, ProviderId};
+use crate::model::{ActiveModelLimits, ModelFuture, ModelProvider, ModelRequest};
+use harw_types::{ModelId, ProviderId, SessionId};
 
 /// Umhüllt einen [`ModelProvider`] und pinnt Modell-/Provider-ID fest, sofern
 /// gesetzt.
@@ -90,7 +90,8 @@ impl ModelProvider for PinnedModelProvider {
     /// Neben `respond` überschreibt der Wrapper
     /// [`ModelProvider::pinned_model_id`] und
     /// [`ModelProvider::pinned_provider_id`] (Pin, sonst innerer Wert) und
-    /// reicht [`ModelProvider::pacing_wait`] unverändert an `inner` durch.
+    /// reicht [`ModelProvider::pacing_wait`] und
+    /// [`ModelProvider::active_model_limits`] unverändert an `inner` durch.
     ///
     /// # Arguments
     /// - `request` (`ModelRequest`): der Request, dessen `model_id`/
@@ -146,6 +147,11 @@ impl ModelProvider for PinnedModelProvider {
     fn pacing_wait(&self) -> Option<Duration> {
         self.inner.pacing_wait()
     }
+
+    /// Reicht die Modellgrenzen des inneren Providers unverändert durch.
+    fn active_model_limits(&self, session: &SessionId) -> Option<ActiveModelLimits> {
+        self.inner.active_model_limits(session)
+    }
 }
 
 #[cfg(test)]
@@ -157,11 +163,13 @@ mod tests {
     use crate::testing::RecordingModelProvider;
     use harw_extension_api::LoadedInstructions;
 
-    /// Innerer Fake mit fester Pacing-Wartezeit; `respond` delegiert an
+    /// Innerer Fake mit fester Pacing-Wartezeit und festen Modellgrenzen;
+    /// `respond` delegiert an
     /// [`EchoModelProvider`].
     struct PacedModel {
         echo: EchoModelProvider,
         wait: Option<Duration>,
+        limits: Option<ActiveModelLimits>,
     }
 
     impl ModelProvider for PacedModel {
@@ -171,6 +179,10 @@ mod tests {
 
         fn pacing_wait(&self) -> Option<Duration> {
             self.wait
+        }
+
+        fn active_model_limits(&self, _session: &SessionId) -> Option<ActiveModelLimits> {
+            self.limits
         }
     }
 
@@ -265,9 +277,28 @@ mod tests {
         let inner: Arc<dyn ModelProvider> = Arc::new(PacedModel {
             echo: EchoModelProvider::default(),
             wait: Some(Duration::from_millis(250)),
+            limits: None,
         });
         let provider =
             PinnedModelProvider::new(inner, Some(ProviderId::from("p")), Some(ModelId::from("m")));
         assert_eq!(provider.pacing_wait(), Some(Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn test_active_model_limits_forwards_the_inner_provider_limits() {
+        let limits = ActiveModelLimits {
+            window_tokens: 16_384,
+            max_output_tokens: None,
+            thinking: false,
+        };
+        for expected in [Some(limits), None] {
+            let inner: Arc<dyn ModelProvider> = Arc::new(PacedModel {
+                echo: EchoModelProvider::default(),
+                wait: None,
+                limits: expected,
+            });
+            let provider = PinnedModelProvider::new(inner, None, Some(ModelId::from("m")));
+            assert_eq!(provider.active_model_limits(&SessionId::new()), expected);
+        }
     }
 }

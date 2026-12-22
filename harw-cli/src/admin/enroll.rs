@@ -23,11 +23,12 @@ use harw_node_transport::{
     ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, NodeVerifier as _, PinnedPeers,
     enrollment_proof_message,
 };
-use harw_types::{DeviceId, NodeId, PermissionTier, TenantId};
+use harw_types::{ContentDigest, DeviceId, NodeId, PermissionTier, TenantId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::account::{ensure_admin_dir, write_private_atomic};
+use super::account::{admin_dir, ensure_admin_dir, write_private_atomic};
+pub(crate) use super::web::{WebReadiness, readiness};
 use crate::session_listener::PEERS_FILE;
 
 /// Lebensdauer einer Anfrage.
@@ -209,13 +210,6 @@ impl PendingStore {
         let dir = ensure_admin_dir(home)?;
         TenantId::try_from_str(tenant)
             .map_err(|_| "[admin] tenant ist keine gültige Mandanten-ID".to_owned())?;
-        let mut binding = blake3::Hasher::new();
-        binding.update(b"harw-admin-pending-v1\0");
-        binding.update(tenant.as_bytes());
-        binding.update(b"\0");
-        binding.update(server.node_id.as_bytes());
-        binding.update(b"\0");
-        binding.update(server.public_key_hex.as_bytes());
 
         let lock_path = dir.join(PENDING_LOCK);
         private_file_if_present(&lock_path)?;
@@ -233,13 +227,12 @@ impl PendingStore {
             .map_err(|error| format!("Enrollment-Speicher nicht exklusiv sperrbar: {error:?}"))?;
         Ok(Self {
             path: dir.join(PENDING_FILE),
-            binding: binding.finalize().to_hex().to_string(),
+            binding: pending_binding(server, tenant),
             _lock: lock,
         })
     }
 
     fn load(&self) -> Result<Vec<Pending>, String> {
-        let invalid = || "Gespeicherte Enrollment-Anfragen sind ungültig.".to_owned();
         if !private_file_if_present(&self.path)? {
             return Ok(Vec::new());
         }
@@ -250,76 +243,7 @@ impl PendingStore {
                     .read_to_end(&mut data)
             })
             .map_err(|error| format!("Enrollment-Speicher nicht lesbar: {error}"))?;
-        if data.len() > MAX_PENDING_BYTES {
-            return Err(invalid());
-        }
-        let snapshot: PendingSnapshot = serde_json::from_slice(&data).map_err(|_| invalid())?;
-        if snapshot.version != PENDING_VERSION
-            || snapshot.binding != self.binding
-            || snapshot.pending.len() > MAX_PENDING
-        {
-            return Err(invalid());
-        }
-        let now =
-            unix_ms().ok_or_else(|| "Systemzeit für Enrollment nicht verfügbar.".to_owned())?;
-        let monotonic = Instant::now();
-        let mut ids = HashSet::new();
-        let mut nodes = HashSet::new();
-        let mut ips = HashMap::<IpAddr, usize>::new();
-        let mut pending = Vec::new();
-        for record in snapshot.pending {
-            if record.id.len() != 32
-                || !record
-                    .id
-                    .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                || !ids.insert(record.id.clone())
-                || !nodes.insert(record.node_id.clone())
-                || NodeId::try_from_str(&record.node_id).is_err()
-                || clean_label(&record.label).as_deref() != Some(record.label.as_str())
-                || record.created_ms == 0
-                || record
-                    .approval
-                    .is_some_and(|approval| approval.tier == PermissionTier::Owner)
-            {
-                return Err(invalid());
-            }
-            if record.public_key_hex.len() != ML_DSA_65_PUBLIC_KEY_LEN * 2 {
-                return Err(invalid());
-            }
-            let public_key = unhex(&record.public_key_hex).ok_or_else(&invalid)?;
-            if derived_node_id(&public_key) != record.node_id {
-                return Err(invalid());
-            }
-            let ip: IpAddr = record.ip.parse().map_err(|_| invalid())?;
-            let count = ips.entry(ip).or_default();
-            *count += 1;
-            if *count > MAX_PENDING_PER_IP {
-                return Err(invalid());
-            }
-            // Never recreate the original 10-minute budget after a restart.
-            // A future creation time (clock rollback) is not eligible either.
-            let Some(elapsed_ms) = now.checked_sub(record.created_ms) else {
-                continue;
-            };
-            if elapsed_ms >= REQUEST_TTL_MS {
-                continue;
-            }
-            let deadline = monotonic
-                .checked_add(Duration::from_millis(REQUEST_TTL_MS - elapsed_ms))
-                .ok_or_else(&invalid)?;
-            pending.push(Pending {
-                id: record.id,
-                node_id: record.node_id,
-                public_key,
-                label: record.label,
-                ip: record.ip,
-                created_ms: record.created_ms,
-                deadline,
-                approval: record.approval,
-            });
-        }
-        Ok(pending)
+        decode_pending(&data, Some(&self.binding)).map(|(_, pending)| pending)
     }
 
     fn save(&self, pending: &[Pending]) -> Result<(), String> {
@@ -343,6 +267,93 @@ impl PendingStore {
         }
         Ok(())
     }
+}
+
+/// Names the tenant and server key for which the requests were verified.
+fn pending_binding(server: &ServerIdentity, tenant: &str) -> String {
+    let mut binding = blake3::Hasher::new();
+    binding.update(b"harw-admin-pending-v1\0");
+    binding.update(tenant.as_bytes());
+    binding.update(b"\0");
+    binding.update(server.node_id.as_bytes());
+    binding.update(b"\0");
+    binding.update(server.public_key_hex.as_bytes());
+    binding.finalize().to_hex().to_string()
+}
+
+/// The stored binding and its unexpired requests. Without an expected
+/// binding the caller must compare the returned one itself.
+fn decode_pending(data: &[u8], binding: Option<&str>) -> Result<(String, Vec<Pending>), String> {
+    let invalid = || "Gespeicherte Enrollment-Anfragen sind ungültig.".to_owned();
+    if data.len() > MAX_PENDING_BYTES {
+        return Err(invalid());
+    }
+    let snapshot: PendingSnapshot = serde_json::from_slice(data).map_err(|_| invalid())?;
+    if snapshot.version != PENDING_VERSION
+        || binding.is_some_and(|binding| snapshot.binding != binding)
+        || snapshot.pending.len() > MAX_PENDING
+    {
+        return Err(invalid());
+    }
+    let now = unix_ms().ok_or_else(|| "Systemzeit für Enrollment nicht verfügbar.".to_owned())?;
+    let monotonic = Instant::now();
+    let mut ids = HashSet::new();
+    let mut nodes = HashSet::new();
+    let mut ips = HashMap::<IpAddr, usize>::new();
+    let mut pending = Vec::new();
+    for record in snapshot.pending {
+        if record.id.len() != 32
+            || !record
+                .id
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || !ids.insert(record.id.clone())
+            || !nodes.insert(record.node_id.clone())
+            || NodeId::try_from_str(&record.node_id).is_err()
+            || clean_label(&record.label).as_deref() != Some(record.label.as_str())
+            || record.created_ms == 0
+            || record
+                .approval
+                .is_some_and(|approval| approval.tier == PermissionTier::Owner)
+        {
+            return Err(invalid());
+        }
+        if record.public_key_hex.len() != ML_DSA_65_PUBLIC_KEY_LEN * 2 {
+            return Err(invalid());
+        }
+        let public_key = unhex(&record.public_key_hex).ok_or_else(&invalid)?;
+        if derived_node_id(&public_key) != record.node_id {
+            return Err(invalid());
+        }
+        let ip: IpAddr = record.ip.parse().map_err(|_| invalid())?;
+        let count = ips.entry(ip).or_default();
+        *count += 1;
+        if *count > MAX_PENDING_PER_IP {
+            return Err(invalid());
+        }
+        // Never recreate the original 10-minute budget after a restart.
+        // A future creation time (clock rollback) is not eligible either.
+        let Some(elapsed_ms) = now.checked_sub(record.created_ms) else {
+            continue;
+        };
+        if elapsed_ms >= REQUEST_TTL_MS {
+            continue;
+        }
+        let deadline = monotonic
+            .checked_add(Duration::from_millis(REQUEST_TTL_MS - elapsed_ms))
+            .ok_or_else(&invalid)?;
+        pending.push(Pending {
+            id: record.id,
+            node_id: record.node_id,
+            public_key,
+            label: record.label,
+            ip: record.ip,
+            created_ms: record.created_ms,
+            deadline,
+            approval: record.approval,
+        });
+    }
+    Ok((snapshot.binding, pending))
 }
 
 fn private_file_if_present(path: &Path) -> Result<bool, String> {
@@ -798,6 +809,120 @@ pub(crate) fn apply_approval(
     Ok(())
 }
 
+/// The least privileged tier. The guided setup never offers another one.
+const SETUP_TIER: PermissionTier = PermissionTier::Observer;
+const SETUP_REQUEST: &str = "Keine wartende, noch gültige Geräteanfrage mit dieser Kennung. Auf der Verwaltungsseite prüfen.";
+
+/// The one request of `node` that still waits for a decision, with a digest
+/// of the binding it was stored under. Takes no lock and creates nothing.
+pub(crate) fn pending_for_setup(
+    home: &Path,
+    tenant: &str,
+    node: &str,
+) -> Result<(ContentDigest, Pending), String> {
+    TenantId::try_from_str(tenant).map_err(|_| SETUP_REQUEST)?;
+    let path = admin_dir(home).join(PENDING_FILE);
+    if !private_file_if_present(&path).map_err(|_| SETUP_REQUEST)? {
+        return Err(SETUP_REQUEST.into());
+    }
+    let mut data = Vec::new();
+    harw_fsutil::open_nofollow(&path, harw_fsutil::OpenMode::read_only())
+        .and_then(|file| {
+            file.take(MAX_PENDING_BYTES as u64 + 1)
+                .read_to_end(&mut data)
+        })
+        .map_err(|_| SETUP_REQUEST)?;
+    let (binding, pending) = decode_pending(&data, None)?;
+    let request = pending
+        .into_iter()
+        .find(|request| {
+            request.node_id == node && request.approval.is_none() && !request.remaining().is_zero()
+        })
+        .ok_or(SETUP_REQUEST)?;
+    Ok((ContentDigest::of(binding.as_bytes()), request))
+}
+
+/// What [`pending_for_setup`] returns for requests this server verified.
+pub(crate) fn setup_binding(server: &ServerIdentity, tenant: &str) -> ContentDigest {
+    ContentDigest::of(pending_binding(server, tenant).as_bytes())
+}
+
+/// The identity `harw admin serve` would present now. Asks the AuthHub for
+/// the public key only.
+pub(crate) async fn setup_server(
+    home: &Path,
+    config: &harw_config::ResolvedConfig,
+) -> Result<ServerIdentity, String> {
+    super::web::server_identity(config, readiness(home, config)?).await
+}
+
+/// The directory of this profile's fixed Client Onion identity.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) fn client_locator_dir(
+    home: &Path,
+    config: &harw_config::ResolvedConfig,
+) -> Result<PathBuf, String> {
+    super::client_onion_dir(home, config)
+}
+
+/// Approves one reviewed request with [`SETUP_TIER`] and without the right
+/// to answer approvals. Same order as the admin page: check, journal the
+/// decision, apply it once, read both stores back.
+pub(crate) fn approve_for_setup(
+    home: &Path,
+    remote_dir: &Path,
+    server: &ServerIdentity,
+    tenant: &str,
+    id: &str,
+    expected_key: &[u8],
+) -> Result<(), String> {
+    let mut state = EnrollState::open(home, server, tenant)?;
+    let request = state
+        .get(id)
+        .filter(|request| request.public_key == expected_key)
+        .ok_or(SETUP_REQUEST)?;
+    let failed = |error: String| {
+        super::audit::record(
+            home,
+            "enroll_failed",
+            "cli",
+            json!({ "device": request.node_id, "reason": "setup_step_failed" }),
+        );
+        error
+    };
+    if request.approval.is_none() {
+        preflight_approval(remote_dir, tenant, &request, SETUP_TIER, false).map_err(failed)?;
+    }
+    let (decided, fresh) = match state.begin_approval(id, SETUP_TIER, false)? {
+        ApprovalStart::Applying(pending) => (pending, true),
+        ApprovalStart::Recorded(pending) => (pending, false),
+        ApprovalStart::Missing | ApprovalStart::DifferentDecision => {
+            return Err(SETUP_REQUEST.into());
+        }
+    };
+    if fresh {
+        apply_approval(remote_dir, tenant, &decided).map_err(failed)?;
+    }
+    if !verify_approval(remote_dir, tenant, &decided)? {
+        return Err("Freigabe nicht bestätigt. Geräteliste lokal prüfen.".into());
+    }
+    state.record_completion(&decided.id)?;
+    if fresh {
+        super::audit::record(
+            home,
+            "enroll_approved",
+            "cli",
+            json!({
+                "device": decided.node_id,
+                "tier": crate::device_cmd::tier_name(SETUP_TIER),
+                "approve": false,
+                "fingerprint": decided.fingerprint(),
+            }),
+        );
+    }
+    Ok(())
+}
+
 mod client_route;
 #[cfg(test)]
 mod multiple_devices;
@@ -847,5 +972,108 @@ impl ServerIdentity {
             "harw://profile?req={request_id}&data={}",
             data_encoding::BASE64URL_NOPAD.encode(profile.as_bytes())
         ))
+    }
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    fn server() -> ServerIdentity {
+        ServerIdentity {
+            node_id: "gateway".into(),
+            public_key_hex: "07".repeat(ML_DSA_65_PUBLIC_KEY_LEN),
+            endpoint: "127.0.0.1:1".into(),
+            onion_locator_file: None,
+            rollover_config: None,
+            admin_url: None,
+        }
+    }
+
+    fn request(created_ms: u64) -> Pending {
+        let public_key = vec![3; ML_DSA_65_PUBLIC_KEY_LEN];
+        Pending {
+            id: "ab".repeat(16),
+            node_id: derived_node_id(&public_key),
+            public_key,
+            label: "phone".into(),
+            ip: "127.0.0.1".into(),
+            created_ms,
+            deadline: Instant::now() + REQUEST_TTL,
+            approval: None,
+        }
+    }
+
+    fn store(home: &Path, pending: &Pending) -> Result<(), String> {
+        PendingStore::open(home, &server(), "mobile")?.save(std::slice::from_ref(pending))
+    }
+
+    #[test]
+    fn setup_reads_only_an_open_request_and_creates_nothing() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        let now = unix_ms().ok_or("clock")?;
+        let fresh = request(now);
+        assert!(pending_for_setup(home, "mobile", &fresh.node_id).is_err());
+        assert_eq!(std::fs::read_dir(home)?.count(), 0);
+
+        store(home, &fresh)?;
+        std::fs::remove_file(admin_dir(home).join(PENDING_LOCK))?;
+        let (binding, found) = pending_for_setup(home, "mobile", &fresh.node_id)?;
+        assert_eq!(binding, setup_binding(&server(), "mobile"));
+        assert_ne!(binding, setup_binding(&server(), "other"));
+        assert_eq!(found.public_key, fresh.public_key);
+        assert!(!admin_dir(home).join(PENDING_LOCK).exists());
+        assert!(pending_for_setup(home, "mobile", "phone-other").is_err());
+
+        store(home, &request(now - REQUEST_TTL_MS))?;
+        assert!(pending_for_setup(home, "mobile", &fresh.node_id).is_err());
+        let mut decided = fresh;
+        decided.approval = Some(RecordedApproval {
+            tier: SETUP_TIER,
+            approve_optin: false,
+            phase: ApprovalPhase::Applying,
+        });
+        store(home, &decided)?;
+        assert!(pending_for_setup(home, "mobile", &decided.node_id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn setup_approves_the_reviewed_key_once_with_the_least_tier() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        std::fs::create_dir(&home)?;
+        let remote = temp.path().join("remote");
+        std::fs::create_dir(&remote)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&remote, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let pending = request(unix_ms().ok_or("clock")?);
+        store(&home, &pending)?;
+        let approve =
+            |key: &[u8]| approve_for_setup(&home, &remote, &server(), "mobile", &pending.id, key);
+        assert!(approve(&[4; ML_DSA_65_PUBLIC_KEY_LEN]).is_err());
+        assert!(!remote.join(PEERS_FILE).exists());
+        {
+            // A running admin page owns the store. Nothing is decided then.
+            let _page = EnrollState::open(&home, &server(), "mobile")?;
+            assert!(approve(&pending.public_key).is_err());
+        }
+        assert!(pending_for_setup(&home, "mobile", &pending.node_id).is_ok());
+        approve(&pending.public_key)?;
+        let records = approval_registry_records(&DeviceRegistry::new(&remote))?;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].tier, PermissionTier::Observer);
+        assert!(!records[0].approve_optin);
+        let pins = std::fs::read_to_string(remote.join(PEERS_FILE))?;
+        // A recorded decision is read back, never applied again.
+        approve(&pending.public_key)?;
+        assert_eq!(std::fs::read_to_string(remote.join(PEERS_FILE))?, pins);
+        Ok(())
     }
 }

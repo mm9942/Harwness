@@ -121,6 +121,7 @@ pub(super) fn with_live<T>(
                     member: &member,
                     identity: Identity::from_member(&member),
                     send: None,
+                    device_grant: None,
                     processor: None,
                     source_epoch: None,
                     now: Timestamp::now(),

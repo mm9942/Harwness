@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harw_protocol::session_wire::{
-    AttachParams, CreateParams, DEFAULT_TAIL_ITEMS, StreamProfile, SubmitParams,
+    AttachParams, CreateParams, DEFAULT_TAIL_ITEMS, StreamProfile, SubmitImage, SubmitParams,
 };
 use harw_protocol::{PortError, SessionFrame, SessionPort, TurnEvent};
 use harw_session_host::approvals::MemoryApprovals;
@@ -260,13 +260,23 @@ async fn client_refuses_to_send_above_its_own_limit_and_stays_usable() -> TestRe
     let created = port.create(CreateParams::default()).await?;
     let (ack, _frames) = port.attach(attach_params(&created.session_id)).await?;
 
-    let huge = "x".repeat(2 * 1024 * 1024);
-    let result = port
-        .submit(submit_params(&created.session_id, huge, ack.head))
-        .await;
-    assert!(matches!(result, Err(PortError::Protocol(_))), "{result:?}");
-    // Nothing was sent, so the connection is unharmed.
-    assert_eq!(port.list().await?.len(), 1);
+    let huge = submit_params(&created.session_id, "x".repeat(2 * 1024 * 1024), ack.head);
+    let mut picture = submit_params(&created.session_id, "look".into(), ack.head);
+    picture.images = vec![SubmitImage::inline(
+        "image/png",
+        "A".repeat(2 * 1024 * 1024),
+    )];
+    for params in [huge, picture] {
+        match port.submit(params).await {
+            Err(PortError::Denied(reason)) => assert!(
+                reason.contains("byte message limit") && reason.contains("nothing was sent"),
+                "{reason}"
+            ),
+            other => return Err(format!("expected a local refusal, got {other:?}").into()),
+        }
+        // Nothing was sent, so the connection is unharmed.
+        assert_eq!(port.list().await?.len(), 1);
+    }
     Ok(())
 }
 

@@ -3,12 +3,18 @@
 mod fields;
 mod preference;
 
-pub use fields::{PersonaFields, PersonalPersonaOverrides, PersonalPersonaProjection};
+pub use fields::{
+    PersonaFields, PersonalPersonaOverrides, PersonalPersonaProjection, ReflectionBindingStatus,
+    ReflectionDisabled,
+};
 pub use preference::{
     PreferenceField, PreferenceScope, PreferenceValue, ScopedPreference, resolve_preference,
 };
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use harw_context::{Fragment, FragmentLabel, FragmentOrigin, SectionName, Stability, TrustClass};
 use harw_core::turn_loop::{PersonalTurnPurpose, TurnControl};
@@ -31,6 +37,8 @@ pub struct PersonalPersonaCheck<'a> {
     pub turn: PersonalTurnCheck<'a>,
     pub processor_route: &'a str,
     pub projection_digest: ContentDigest,
+    /// The field categories contained in this exact projection.
+    pub disclosed_fields: &'a BTreeSet<String>,
 }
 
 /// Live approval from the trusted owner policy. The policy must separately
@@ -130,6 +138,16 @@ impl PreparedPersonalPersona {
 pub(super) type DeclaredPersona = PersonalPersonaProjection;
 
 impl PersonalPersonaProjection {
+    /// The field categories a processor would receive, without their values.
+    ///
+    /// # Errors
+    /// Rejects a projection that has nothing to disclose.
+    pub fn disclosed_fields(&self) -> RuntimeResult<BTreeSet<String>> {
+        let fields: BTreeMap<String, serde::de::IgnoredAny> =
+            serde_json::from_str(&self.encoded()?).map_err(|_| denied())?;
+        Ok(fields.into_keys().collect())
+    }
+
     pub(super) fn prepare(
         &self,
         turn: PersonalTurnCheck<'_>,
@@ -139,10 +157,12 @@ impl PersonalPersonaProjection {
         let projection = Arc::new(self.for_purpose(turn.purpose.into())?);
         let body = projection.encoded()?;
         let projection_digest = ContentDigest::of(body.as_bytes());
+        let disclosed_fields = projection.disclosed_fields()?;
         let check = PersonalPersonaCheck {
             turn,
             processor_route,
             projection_digest,
+            disclosed_fields: &disclosed_fields,
         };
         let approval = current
             .current_disclosure(&check)
@@ -308,6 +328,21 @@ initiative = "proactive"
             })
         );
         assert!(!body.contains("2000-02-29") && !body.contains("Etc/UTC"));
+        assert_eq!(
+            declared.disclosed_fields()?,
+            BTreeSet::from(
+                [
+                    "name",
+                    "self_description",
+                    "communication_style",
+                    "pronouns",
+                    "traits",
+                    "initiative",
+                    "persona_age_years",
+                ]
+                .map(str::to_owned)
+            )
+        );
         let issuer = NodeId::try_from_str("local-issuer")?;
         let binding = PersonalUiaBinding {
             instance: AssistantInstanceRef {

@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use super::{
     Action, Assignment, ContentDigest, DodOccurrence, DodReview, Evidence, Frame, HostError,
     Locked, Result, Session, State, Value, assessment::Decision, commit, denied, digest, expiry,
-    json, now,
+    json, now, show_end,
 };
 use crate::cli::{
     DodDecisionUse, DodPreferenceAction as Change, DodPreferenceField as Field,
@@ -272,8 +272,9 @@ impl Preferences {
             revision,
             id: id(p, source, *value, revision)?,
         };
-        let view = json!({"field":field, "previous":old,"proposed":row,"context":decision.context,
-            "receipt": decision.receipt,"expires_unix":p.expires_unix, "automatic_answer":false});
+        let mut view = json!({"field":field, "previous":old,"proposed":row,
+            "context":decision.context, "receipt": decision.receipt, "automatic_answer":false});
+        show_end(&mut view, "expires_unix", p.expires_unix);
         p.rows.retain(|row| row.source != source);
         if p.rows.len() >= MAX_SOURCES {
             return Err(denied(
@@ -442,8 +443,12 @@ pub(super) fn run(session: &Session<'_>, change: &Change) -> Result<Value> {
                                 "Vor einer neuen Feldfreigabe die bisherige mit disable entziehen.",
                             ));
                         }
-                        let end = expiry(expires_at, now())?;
-                        if end > a.grant.as_ref().ok_or(HostError::Revoked)?.expires_unix {
+                        // Without a date exactly the end of the learning grant.
+                        let limit = a.grant.as_ref().ok_or(HostError::Revoked)?.expires_unix;
+                        let end = expires_at
+                            .as_deref()
+                            .map_or(Ok(limit), |value| expiry(value, now()))?;
+                        if end > limit {
                             return Err(HostError::Revoked);
                         }
                         let policy = Policy {
@@ -454,11 +459,9 @@ pub(super) fn run(session: &Session<'_>, change: &Change) -> Result<Value> {
                             rows: Vec::new(),
                         };
                         next.preferences.fields.push(policy);
-                        (
-                            "enable",
-                            &control.review,
-                            json!({"field":control.field,"expires_unix":end}),
-                        )
+                        let mut view = json!({"field":control.field});
+                        show_end(&mut view, "expires_unix", end);
+                        ("enable", &control.review, view)
                     }
                     Change::Pin(control) | Change::Unpin(control) => {
                         let p = next.preferences.active_mut(control.field, now())?;

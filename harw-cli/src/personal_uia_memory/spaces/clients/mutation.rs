@@ -1,5 +1,6 @@
 //! Device mutations reuse the local CAS, grant retirement, provenance cleanup,
-//! tombstones and receipts. No form of client action can grant access.
+//! tombstones and receipts. No form of client action can grant access to a
+//! private record. Rights between assistants are reviewed in `assistants`.
 
 use super::*;
 

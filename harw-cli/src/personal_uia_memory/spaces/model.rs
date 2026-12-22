@@ -1,10 +1,14 @@
 //! Durable, versioned authority for one owner, instance and privacy mode.
+//! The shared store of an owner has the same form with its own namespace.
 //! The catalog and memberships are verified by the caller on every operation.
 //! Names are never used as filesystem components or bearer capabilities.
 
 use std::collections::BTreeMap;
 
 use harw_memory::routing::federation::MAX_SELECTION;
+use harw_protocol::uia::{
+    AssistantInstanceId, AssistantSharedMemoryPurpose, AssistantSharedMemoryRight,
+};
 use harw_secrets::SecretRecord;
 use harw_types::NodeId;
 
@@ -62,6 +66,10 @@ impl Identity {
 pub(super) struct Namespace {
     pub mode: Mode,
     pub id: ContentDigest,
+    /// One store for all assistants of the owner on this coordinator. This
+    /// value is part of every seal, so the ordinary form keeps its bytes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shared: bool,
 }
 
 impl Namespace {
@@ -84,10 +92,40 @@ impl Namespace {
             mode,
             device,
         ))?;
-        Ok(Self { mode, id })
+        Ok(Self {
+            mode,
+            id,
+            shared: false,
+        })
+    }
+
+    /// Names neither an instance nor a conversation, so every assistant of
+    /// this owner on this coordinator resolves the same store.
+    pub(super) fn shared(
+        catalog: &PersonalUiaRecord,
+        member: &VerifiedUserMembership,
+    ) -> Result<Self, HostError> {
+        let scope = &catalog.instance.scope;
+        if scope.user_id != member.user_id || scope.tenant != member.tenant {
+            return Err(unavailable());
+        }
+        let id = digest(&(
+            "uia-shared-namespace/v1",
+            scope,
+            &catalog.coordinator_node,
+            catalog.coordinator_key,
+        ))?;
+        Ok(Self {
+            mode: Mode::Hosted,
+            id,
+            shared: true,
+        })
     }
 
     pub(super) fn purpose(&self) -> String {
+        if self.shared {
+            return format!("memory-shared-{}", self.id);
+        }
         match self.mode {
             Mode::Hosted => "memory-hosted".into(),
             Mode::Local => format!("memory-local-{}", self.id),
@@ -109,6 +147,10 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+pub(super) fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct State {
@@ -121,6 +163,9 @@ pub(super) struct State {
     pub profiles: BTreeMap<String, Profile>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub clients: BTreeMap<String, clients::Enrollment>,
+    /// Rights of the owner's assistants. Only the shared store has any.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub instance_grants: BTreeMap<String, InstanceGrant>,
     pub receipts: BTreeMap<String, Receipt>,
     /// Number of oldest receipts already dropped. They are always the
     /// contiguous prefix of revisions up to and including this one.
@@ -165,6 +210,9 @@ pub(super) struct Record {
     pub revision: NonZeroU64,
     pub updated: Timestamp,
     pub value: Option<ValueRecord>,
+    /// Attribution of a live record in the shared store, otherwise absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<Author>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -196,6 +244,114 @@ pub(super) struct Grant {
     pub record_revision: Option<NonZeroU64>,
     pub read_revision: Option<NonZeroU64>,
     pub disclosure: Option<MemoryRecord>,
+    /// Set for a grant without its own 24 hour limit. It works only with this
+    /// exact device grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_grant: Option<NonZeroU64>,
+}
+
+impl Grant {
+    pub(super) fn has_device_grant(&self, context: &Context<'_>) -> bool {
+        self.device_grant.is_none_or(|revision| {
+            context
+                .device_grant
+                .is_some_and(|(live, _)| live == revision)
+        })
+    }
+}
+
+/// Right of an assistant on a shared space. Neither one implies the other.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum InstanceRight {
+    /// Alle Einträge des Speichers beim Erinnern verwenden.
+    Read,
+    /// Neue Einträge anlegen und eigene berichtigen.
+    Write,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum InstancePurpose {
+    /// Vom Eigentümer geprüfte Einträge für Gespräche.
+    Conversation,
+    /// Geprüfte Lehren aus abgeschlossener Arbeit. Nur mit Schreibrecht.
+    Lessons,
+}
+
+impl From<AssistantSharedMemoryRight> for InstanceRight {
+    fn from(right: AssistantSharedMemoryRight) -> Self {
+        match right {
+            AssistantSharedMemoryRight::Read => Self::Read,
+            AssistantSharedMemoryRight::Write => Self::Write,
+        }
+    }
+}
+
+impl From<InstanceRight> for AssistantSharedMemoryRight {
+    fn from(right: InstanceRight) -> Self {
+        match right {
+            InstanceRight::Read => Self::Read,
+            InstanceRight::Write => Self::Write,
+        }
+    }
+}
+
+impl From<AssistantSharedMemoryPurpose> for InstancePurpose {
+    fn from(purpose: AssistantSharedMemoryPurpose) -> Self {
+        match purpose {
+            AssistantSharedMemoryPurpose::Conversation => Self::Conversation,
+            AssistantSharedMemoryPurpose::Lessons => Self::Lessons,
+        }
+    }
+}
+
+impl From<InstancePurpose> for AssistantSharedMemoryPurpose {
+    fn from(purpose: InstancePurpose) -> Self {
+        match purpose {
+            InstancePurpose::Conversation => Self::Conversation,
+            InstancePurpose::Lessons => Self::Lessons,
+        }
+    }
+}
+
+/// Exact processor that a read grant discloses the space to.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProcessorPin {
+    pub route: String,
+    pub provider: String,
+    pub model: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InstanceGrant {
+    pub space: String,
+    pub instance: AssistantInstanceId,
+    pub right: InstanceRight,
+    pub purpose: InstancePurpose,
+    /// None lasts until the owner revokes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+    pub revision: NonZeroU64,
+    /// Exact assistant behind the name. A later one inherits nothing.
+    pub binding: ContentDigest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processor: Option<ProcessorPin>,
+    /// Attribution only. This grant does not end with the one of that device.
+    pub approved_by: Identity,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Author {
+    pub instance: AssistantInstanceId,
+    pub device: DeviceId,
+    pub purpose: InstancePurpose,
+    /// Provenance of a lesson.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ContentDigest>,
 }
 
 impl GrantScope {
@@ -246,6 +402,7 @@ impl State {
             grants: BTreeMap::new(),
             profiles: BTreeMap::new(),
             clients: BTreeMap::new(),
+            instance_grants: BTreeMap::new(),
             receipts: BTreeMap::new(),
             retired: 0,
             remote: remote::Federation::default(),
@@ -264,6 +421,7 @@ impl State {
                 .sum::<usize>()
             + self.remote.slots()
             + self.grants.len()
+            + self.instance_grants.len()
             + self
                 .spaces
                 .values()
@@ -312,9 +470,10 @@ impl State {
             && self.namespace == *namespace
             && self.revision > 0
             && self.retired.checked_add(self.receipts.len() as u64) == Some(self.revision)
-            && self.receipts.values().all(|row| {
-                row.revision.get() > self.retired && row.revision.get() <= self.revision
-            })
+            && self
+                .receipts
+                .values()
+                .all(|row| row.revision.get() > self.retired && row.revision.get() <= self.revision)
             && self.receipts.len() <= MAX_RECEIPTS
             && self.clients.len() <= clients::MAX_CLIENTS
             && (namespace.mode == Mode::Hosted || self.clients.is_empty())
@@ -361,7 +520,18 @@ impl State {
                     .key(&grant.identity)
                     .is_ok_and(|expected| key == &expected)
                     && grant.revision.get() <= self.revision
+                    && (grant.device_grant.is_none() || namespace.mode == Mode::Hosted)
             })
+            && if namespace.shared {
+                self.valid_shared()
+            } else {
+                self.instance_grants.is_empty()
+                    && self
+                        .spaces
+                        .values()
+                        .flat_map(|space| space.records.values())
+                        .all(|record| record.author.is_none())
+            }
     }
 
     pub(super) fn profile(&self, identity: &Identity) -> Result<&Profile, HostError> {
@@ -389,16 +559,18 @@ impl State {
 
     pub(super) fn grant(
         &self,
-        identity: &Identity,
+        context: &Context<'_>,
         scope: &GrantScope,
-        now: Timestamp,
     ) -> Result<&Grant, HostError> {
         let space = self.online(&scope.space)?;
         let grant = self
             .grants
-            .get(&scope.key(identity)?)
+            .get(&scope.key(&context.identity)?)
             .filter(|grant| {
-                &grant.identity == identity && &grant.scope == scope && now < grant.expires_at
+                grant.identity == context.identity
+                    && &grant.scope == scope
+                    && context.now < grant.expires_at
+                    && grant.has_device_grant(context)
             })
             .ok_or_else(unavailable)?;
         if let Some(name) = &scope.fact {
@@ -425,37 +597,32 @@ impl State {
         if !profile.read.contains(&selector.space) {
             return Err(unavailable());
         }
-        let read = self.grant(
-            &context.identity,
-            &GrantScope::record(Right::Read, selector),
-            context.now,
-        )?;
+        let read = self.grant(context, &GrantScope::record(Right::Read, selector))?;
         let (record, value) = self.live_record(selector)?;
         let mut deadline = read.expires_at;
         for origin in &value.origins {
             if origin.author != context.identity || !profile.read.contains(&origin.selector.space) {
                 return Err(unavailable());
             }
-            deadline = deadline.min(self.origin_deadline(origin, &selector.space, context.now)?);
+            deadline = deadline.min(self.origin_deadline(context, origin, &selector.space)?);
         }
         Ok((record, value, read, deadline))
     }
 
     pub(super) fn origin_deadline(
         &self,
+        context: &Context<'_>,
         origin: &Origin,
         destination: &str,
-        now: Timestamp,
     ) -> Result<Timestamp, HostError> {
+        if origin.author != context.identity {
+            return Err(unavailable());
+        }
         let (source, value) = self.live_record(&origin.selector)?;
-        let read = self.grant(
-            &origin.author,
-            &GrantScope::record(Right::Read, &origin.selector),
-            now,
-        )?;
+        let read = self.grant(context, &GrantScope::record(Right::Read, &origin.selector))?;
         let mut derive = GrantScope::record(Right::Derive, &origin.selector);
         derive.destination = Some(destination.to_owned());
-        let transfer = self.grant(&origin.author, &derive, now)?;
+        let transfer = self.grant(context, &derive)?;
         if source.revision != origin.revision
             || value.digest != origin.digest
             || !value.origins.is_empty()
@@ -534,11 +701,26 @@ impl State {
                     .filter(|space| space.visible(context))
                     .ok_or_else(unavailable)?;
                 let record = space.records.get(&selected.fact).ok_or_else(unavailable)?;
-                let grants: Vec<Value> = self.grants.values().filter(|g| g.identity == context.identity
-                    && g.scope.space == selected.space
-                    && g.scope.fact.as_ref().is_none_or(|fact| fact == &selected.fact))
-                    .map(|g| json!({"right":g.scope.right, "revision":g.revision, "expires_at":g.expires_at,
-                        "destination":g.scope.destination, "expired":context.now >= g.expires_at})).collect();
+                let grants: Vec<Value> = self
+                    .grants
+                    .values()
+                    .filter(|g| {
+                        g.identity == context.identity
+                            && g.scope.space == selected.space
+                            && g.scope
+                                .fact
+                                .as_ref()
+                                .is_none_or(|fact| fact == &selected.fact)
+                    })
+                    .map(|g| {
+                        with_term(
+                            json!({"right":g.scope.right, "revision":g.revision,
+                        "destination":g.scope.destination, "expired":context.now >= g.expires_at,
+                        "device_grant_revision":g.device_grant}),
+                            Some(g.expires_at),
+                        )
+                    })
+                    .collect();
                 let origins = record.value.as_ref().map(|v| {
                     v.origins
                         .iter()

@@ -10,7 +10,7 @@
     <string name="uia_cap_activity">Consultar el progreso</string>
     <string name="uia_cap_delegate">Delegar tareas autorizadas</string>
     <string name="uia_cap_persona">Leer la revisión del perfil</string>
-    <string name="uia_cap_lifecycle">Pausar o reanudar la UIA</string>
+    <string name="uia_cap_lifecycle">Pausar o reanudar la UIA o sus trabajos nuevos</string>
     <string name="uia_management_title">Pausar o reanudar</string>
     <string name="uia_management_unconfirmed">Cambio sin confirmar. Vuelve a abrir la UIA y comprueba su estado antes de continuar.</string>
     <string name="uia_management_unavailable">No se pudo verificar el acceso actual.</string>
@@ -24,4 +24,14 @@
     <string name="uia_review_resume">Esta UIA está pausada. ¿Reanudarla en el coordinador para todos los dispositivos? No se reenviarán mensajes anteriores.</string>
     <string name="uia_pause">Pausar UIA</string>
     <string name="uia_resume">Reanudar UIA</string>
+    <string name="uia_work_title">Trabajos nuevos</string>
+    <string name="uia_work_revision">Revisión del estado de trabajo %1$s</string>
+    <string name="uia_work_unreported">El coordinador no indicó si los trabajos nuevos están en pausa. No se puede cambiar aquí.</string>
+    <string name="uia_review_work_pause">Los trabajos nuevos están activos, no en pausa. ¿Pausarlos en el coordinador para todos los dispositivos? No se aceptarán tareas nuevas. La conversación y las tareas en curso no cambian.</string>
+    <string name="uia_review_work_resume">Los trabajos nuevos están en pausa. ¿Volver a permitirlos en el coordinador para todos los dispositivos? Las tareas rechazadas no se iniciarán después.</string>
+    <string name="uia_work_pause">Pausar trabajos nuevos</string>
+    <string name="uia_work_resume">Permitir trabajos nuevos</string>
+    <string name="uia_work_paused_confirmed">Trabajos nuevos en pausa. Vuelve a abrir la UIA para comprobar su estado.</string>
+    <string name="uia_work_resumed_confirmed">Trabajos nuevos permitidos de nuevo. Vuelve a abrir la UIA para comprobar su estado.</string>
+    <string name="uia_grant_permanent">Este permiso no tiene fecha de fin. Es válido hasta que lo revoques.</string>
 </resources>

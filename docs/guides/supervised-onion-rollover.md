@@ -53,6 +53,44 @@ the [Internal recipient](../setup/onion-internal-recipient.md) separately.
 The control directory is private local write authority. Never export it to
 an enrolled phone, peer, browser or model.
 
+## Additional Internal peers
+
+An Internal service can require up to three peers besides its first
+recipient. List each one in the probe configuration, where it also needs an
+entry in `peers` and a matching `peer_registry_digest`.
+
+```toml
+[[rollover_probe_policy.additional]]
+recipient = "second-peer"
+enrollment_revision = 1
+policy_revision = 1
+```
+
+Add one entry per peer to `recipients` in the controller JSON, in the same
+order. Each has its own `scope`, `recipient_public_key_hex`,
+`authority_public_key_hex`, `authority_directory`, `journal_directory` and
+`exchange_directory`. Every directory is private and separate from all others.
+
+- **Add:** stop the controller and set `"provision": true` for the new peer
+  only. After the start, replace it with `retained_checkpoint`, the 32 bytes
+  of the checkpoint that the controller logged for this peer. The start
+  refuses a peer that cannot mount the current generation before it writes
+  anything. At generation one without an aborted attempt every peer can join.
+- **Rotate:** every required peer must stage within the same two minutes and
+  keep its channel live until the decision. The old address stays until every
+  peer has confirmed, unless you choose `retire`.
+- **Remove:** stop the controller and delete the entry from both files. At
+  least one additional peer has to remain.
+
+Enrolled peers that the policy does not list get no offer and lose the old
+address at the cutover.
+
+`status` lists every required peer under `recipients` with an opaque label.
+On the Internal plane the state is `not_observed`, `staged` or `committed`.
+`not_observed` does not mean offline, because this plane only sees stages and
+confirmations. `null` means unknown. The review of `commit` is bound to this
+list of peers.
+
 ## Review and schedule
 
 Start the gateway with this configuration. Run the following in Bash as the
@@ -102,7 +140,11 @@ A successful probe gives no business session or operator privileges.
 4. Investigate missing receipts before using `retire`. This explicit choice
    accepts that some recipients will require recovery. It takes effect no
    earlier than the signed deadline. Verify `retired` and the active
-   generation before preparing another deployment.
+   generation before preparing another deployment. The old private key can
+   then be [archived or deleted](managed-onion-backups.md#archive-or-delete-a-retired-key).
+
+`status` shows `pending_exports` while a signed file could not be written.
+The controller keeps retrying and never repeats the commit.
 
 `pause` blocks further preparation or commit and clears pending commit
 consent. `resume` can resume the same attempt within its original windows.

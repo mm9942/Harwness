@@ -1820,7 +1820,7 @@ impl SudoToolProvider {
 // `host.sudo_exec` ist das einzige Werkzeug; der Executor trägt Kanal, Worker,
 // Limits, Zeitfenster und Audit-Senke des Providers. `parallel_safe: none` —
 // ein Aufruf als root ist nie kommutativ.
-harw_tools::tool_provider! {
+harw_tools::tool_provider_core! {
     impl for SudoToolProvider as provider, parallel_safe: none {
         SUDO_EXEC_TOOL => {
             spec: ToolSpec::Function(FunctionToolSpec {
@@ -1852,6 +1852,38 @@ harw_tools::tool_provider! {
                 sudo_path: None,
             },
         },
+    }
+}
+
+// Hand-written because the generated impl cannot carry authored model help.
+impl harw_extension_api::contributors::ToolProvider for SudoToolProvider {
+    fn tools(&self) -> Vec<ToolSpec> {
+        self.tool_specs()
+    }
+
+    fn model_tool_spec(&self, name: &ToolName) -> Option<ToolSpec> {
+        // Authored help only; the callable contract stays that of the full spec.
+        let help = match name.as_str() {
+            SUDO_EXEC_TOOL => {
+                "Runs ONE exact command as root on the local host via sudo, after the user approves argv and reason in a TUI window and types any password there. Never ask for the password in chat or command, use sudo -S, or call sudo via shell.exec. If denied or authentication fails, do not retry on your own; ask the user. Returns exit_code/stdout/stderr. Never say sudo is impossible while this tool is available."
+            }
+            _ => return None,
+        };
+        let mut spec = self
+            .tool_specs()
+            .into_iter()
+            .find(|spec| spec.name() == name.as_str())?;
+        let ToolSpec::Function(function) = &mut spec;
+        function.description = help.to_owned();
+        Some(spec)
+    }
+
+    fn executor(&self, name: &ToolName) -> Option<std::sync::Arc<dyn harw_tools::ToolExecutor>> {
+        self.tool_executor(name.as_str())
+    }
+
+    fn parallel_safe(&self, name: &ToolName) -> bool {
+        SudoToolProvider::tool_parallel_safe(name.as_str())
     }
 }
 
@@ -2284,6 +2316,32 @@ mod tests {
         assert_eq!(specs[0].name(), SUDO_EXEC_TOOL);
         assert!(!provider.parallel_safe(&ToolName::new(SUDO_EXEC_TOOL)));
         assert!(provider.executor(&ToolName::new("shell.exec")).is_none());
+    }
+
+    #[test]
+    fn test_authored_help_is_concise_and_keeps_approval_conditions() -> TestResult {
+        let (sender, _receiver) = sudo_prompt_channel();
+        let provider = SudoToolProvider::new(sender, "uia-shell-worker");
+        let full = provider
+            .tools()
+            .pop()
+            .ok_or(TestError::Missing("sudo spec"))?;
+        let projected = provider
+            .model_tool_spec(&ToolName::new(SUDO_EXEC_TOOL))
+            .ok_or(TestError::Missing("authored projection"))?;
+        harw_tools::model_schema::authored_model_spec(&full, projected.clone())
+            .map_err(ctx("same callable contract"))?;
+        let (ToolSpec::Function(full), ToolSpec::Function(concise)) = (full, projected);
+        assert!(concise.description.len() < full.description.len());
+        for needle in [
+            "user approves",
+            "Never ask for the password",
+            "do not retry",
+            "shell.exec",
+        ] {
+            assert!(concise.description.contains(needle), "missing {needle:?}");
+        }
+        Ok(())
     }
 
     // ── Freigabe-Kette (fail-closed) ─────────────────────────────────────

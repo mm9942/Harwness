@@ -17,13 +17,24 @@ pub struct Arguments {
     /// Absolute, private Worker-Freigabe für eine versiegelte Zustellung.
     #[arg(
         long,
-        required_unless_present = "recipient_config",
-        conflicts_with = "recipient_config"
+        required_unless_present_any = ["recipient_config", "broker_config"],
+        conflicts_with_all = ["recipient_config", "broker_config"]
     )]
     sender_config: Option<PathBuf>,
     /// Absolute, private Empfängerfreigabe für den Sitzungshost.
-    #[arg(long, required_unless_present = "sender_config")]
+    #[arg(
+        long,
+        required_unless_present_any = ["sender_config", "broker_config"],
+        conflicts_with_all = ["sender_config", "broker_config"]
+    )]
     recipient_config: Option<PathBuf>,
+    /// Absolute, private Konfiguration der internen Postfächer. Nur mit verify.
+    #[arg(
+        long,
+        required_unless_present_any = ["sender_config", "recipient_config"],
+        conflicts_with_all = ["sender_config", "recipient_config"]
+    )]
+    broker_config: Option<PathBuf>,
     #[command(subcommand)]
     operation: Operation,
 }
@@ -45,7 +56,8 @@ pub(crate) enum Operation {
         #[arg(long)]
         confirm: Option<ContentDigest>,
     },
-    /// Öffnet nur verschlüsselte Bestände ohne Änderung der Zustellung.
+    /// Öffnet nur verschlüsselte Bestände ohne Änderung der Zustellung und nennt
+    /// Zahlen und Zeiten der Warteschlange.
     Verify,
     /// Prüft den Altbestand. Dieselbe Auswahl mit --confirm verschlüsselt die Dateien.
     Migrate {
@@ -166,17 +178,20 @@ impl Operation {
                     .role
                     .verify(journal, floor, context)
                     .map_err(|_| UNAVAILABLE)?;
-                match scope.role {
+                let now = u64::try_from(jiff::Timestamp::now().as_millisecond())
+                    .map_err(|_| UNAVAILABLE)?;
+                let queue = match scope.role {
                     ChildInfoJournal::Sender => {
                         SealedChildInfoOutbox::reopen(journal, floor, context)
-                            .and_then(|store| store.status())
-                            .map_err(|_| UNAVAILABLE)?;
+                            .and_then(|store| store.queue_status(now))
                     }
                     ChildInfoJournal::Recipient => {
                         SealedDeliveryLedger::reopen(journal, floor, context)
-                            .map_err(|_| UNAVAILABLE)?;
+                            .and_then(|store| store.queue_status(now))
                     }
                 }
+                .map_err(|_| UNAVAILABLE)?;
+                output["queue"] = json!(queue);
                 output["storage"] = json!("opened");
             }
             Self::Migrate { confirm } => {
@@ -223,12 +238,49 @@ impl Operation {
     }
 }
 
+/// Queue numbers of the sender store under this configuration, if readable.
+/// Only the numbers leave this module, never the journal context.
+pub(crate) fn sender_queue(path: &Path) -> Option<Value> {
+    let status = crate::job_worker::sender_journal(path, &Operation::Verify).ok()?;
+    status.get("queue").cloned()
+}
+
+/// Queue numbers of the recipient ledger under this configuration. The read
+/// takes the ledger's try-lock, so it runs only when an operator asks for it.
+pub(crate) fn recipient_queue(path: &Path) -> Option<Value> {
+    let status = crate::session_listener::recipient_journal(path, &Operation::Verify).ok()?;
+    status.get("queue").cloned()
+}
+
+#[cfg(feature = "onion-child-info-broker")]
+impl Operation {
+    /// The mailboxes belong to a running gateway and are only ever read.
+    fn verify_broker(&self, path: &Path) -> Result<Value, String> {
+        if !matches!(self, Self::Verify) {
+            return Err(UNAVAILABLE.into());
+        }
+        self.inspect_broker(path).map_err(|_| UNAVAILABLE.into())
+    }
+}
+
+#[cfg(not(feature = "onion-child-info-broker"))]
+impl Operation {
+    /// This build contains no internal mailboxes.
+    fn verify_broker(&self, _path: &Path) -> Result<Value, String> {
+        Err(UNAVAILABLE.into())
+    }
+}
+
 impl Arguments {
     pub(super) fn run(self) -> Result<(), String> {
         if let Operation::Revoke { confirm } = self.operation {
-            let (role, path) = match (self.sender_config, self.recipient_config) {
-                (Some(path), None) => (ChildInfoJournal::Sender, path),
-                (None, Some(path)) => (ChildInfoJournal::Recipient, path),
+            let (role, path) = match (
+                self.sender_config,
+                self.recipient_config,
+                self.broker_config,
+            ) {
+                (Some(path), None, None) => (ChildInfoJournal::Sender, path),
+                (None, Some(path), None) => (ChildInfoJournal::Recipient, path),
                 _ => return Err(UNAVAILABLE.into()),
             };
             let review = role
@@ -241,14 +293,67 @@ impl Arguments {
             println!("{result}");
             return Ok(());
         }
-        let result = match (self.sender_config, self.recipient_config) {
-            (Some(path), None) => crate::job_worker::sender_journal(&path, &self.operation),
-            (None, Some(path)) => {
+        let result = match (
+            self.sender_config,
+            self.recipient_config,
+            self.broker_config,
+        ) {
+            (Some(path), None, None) => crate::job_worker::sender_journal(&path, &self.operation),
+            (None, Some(path), None) => {
                 crate::session_listener::recipient_journal(&path, &self.operation)
             }
+            (None, None, Some(path)) => self.operation.verify_broker(&path),
             _ => Err(UNAVAILABLE.into()),
         }?;
         println!("{result}");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::*;
+
+    #[derive(clap::Parser)]
+    struct Probe {
+        #[command(flatten)]
+        options: Arguments,
+    }
+
+    fn parse(arguments: &[&str]) -> Option<Arguments> {
+        Probe::try_parse_from(std::iter::once("probe").chain(arguments.iter().copied()))
+            .ok()
+            .map(|probe| probe.options)
+    }
+
+    #[test]
+    fn exactly_one_configuration_selects_the_storage() {
+        let options = ["--sender-config", "--recipient-config", "--broker-config"];
+        for option in options {
+            assert!(parse(&[option, "/private.toml", "verify"]).is_some());
+            for other in options {
+                assert!(
+                    parse(&[option, "/a.toml", other, "/b.toml", "verify"]).is_none(),
+                    "{option} {other}"
+                );
+            }
+        }
+        assert!(parse(&["verify"]).is_none());
+        let broker = parse(&["--broker-config", "/private.toml", "verify"]);
+        assert_eq!(
+            broker.and_then(|options| options.broker_config),
+            Some(PathBuf::from("/private.toml"))
+        );
+    }
+
+    #[test]
+    fn mailboxes_refuse_every_changing_operation() {
+        for operation in ["provision", "enroll", "revoke", "migrate"] {
+            let result =
+                parse(&["--broker-config", "/missing/broker.toml", operation]).map(Arguments::run);
+            assert_eq!(result, Some(Err(UNAVAILABLE.to_owned())), "{operation}");
+        }
     }
 }

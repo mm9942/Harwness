@@ -37,7 +37,8 @@ use leases::Leases;
 
 const MAX_WORKERS: usize = 12;
 const CLEANUP_RETRY: Duration = Duration::from_millis(250);
-const MAX_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
+/// Hard ceiling per lease. The broker's configured lifetime stays within it.
+pub(crate) const MAX_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
 
 /// Private launch configuration. Loaded only from a root-owned startup file.
 #[derive(Deserialize)]

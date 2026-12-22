@@ -2,7 +2,10 @@
 //! `/diary`, `/palace`, `/dream`).
 //!
 //! # Beschreibung
-//! - [`knowledge_store`] löst den Speicher aus dem [`OpContext`] auf.
+//! - [`knowledge_store`] löst den Speicher aus dem [`OpContext`] auf; ein
+//!   isoliertes Projekt bekommt nur den seines eigenen Anteils.
+//!   [`labelled_knowledge_store`] ist die Variante der Workbench, die neuen
+//!   Einträgen auch im gewöhnlichen Projekt die Projektherkunft gibt.
 //! - [`KnowledgeCaller`] bündelt, *wer* schreibt ([`caller_agent`]), *mit
 //!   welcher Sicht* gelesen wird ([`viewer_scope`]) und — falls die Montage
 //!   sie vorgibt — die vertrauenswürdige [`CallerIdentity`]; abgeleitet aus
@@ -42,9 +45,11 @@ use std::sync::Arc;
 use harw_core::agent_events::AgentEventHub;
 use harw_knowledge::artifact::RecallQuery;
 use harw_knowledge::caller_identity::CallerIdentity;
-use harw_knowledge::{AgentId, KnowledgeError, KnowledgeStore, VisibilityScope};
+use harw_knowledge::{AgentId, KnowledgeError, KnowledgeOrigin, KnowledgeStore, VisibilityScope};
 use harw_operations::{OpContext, OpError};
 use harw_types::{Principal, PrincipalKind};
+
+use crate::project_memory;
 
 /// Fläche `/workbench` im Knowledge-Event.
 pub const AREA_WORKBENCH: &str = "workbench";
@@ -59,12 +64,52 @@ pub const AREA_DREAM: &str = "dream";
 
 /// Löst `Arc<KnowledgeStore>` aus dem Kontext auf.
 ///
+/// # Beschreibung
+/// Ohne gebundenen Root-Space und im gewöhnlichen Projekt ist es unverändert
+/// der eingetragene Speicher. Ein isoliertes Projekt bekommt immer den seines
+/// Anteils, auch wenn der eingetragene der des Profils ist; neue Artefakte
+/// tragen dort die Projektherkunft.
+///
 /// # Fehler
-/// [`OpError::NotAvailable`], wenn die Fläche keinen Speicher trägt.
+/// [`OpError::NotAvailable`], wenn die Fläche keinen Speicher trägt oder das
+/// Projektgedächtnis gesperrt, geändert oder nicht verfügbar ist.
 pub fn knowledge_store(ctx: &OpContext) -> Result<Arc<KnowledgeStore>, OpError> {
-    ctx.service::<Arc<KnowledgeStore>>()
+    let injected = ctx
+        .service::<Arc<KnowledgeStore>>()
         .cloned()
-        .ok_or_else(|| OpError::NotAvailable("kein Knowledge-Store im Kontext".to_owned()))
+        .ok_or_else(|| OpError::NotAvailable("kein Knowledge-Store im Kontext".to_owned()))?;
+    let Some(scope) = project_memory::resolve(ctx)? else {
+        return Ok(injected);
+    };
+    scope.check_current()?;
+    let Some(layout) = scope.layout() else {
+        return Ok(injected);
+    };
+    scope.prepare_part()?;
+    let own = if injected.root() == layout.knowledge {
+        KnowledgeStore::clone(&injected)
+    } else {
+        KnowledgeStore::new(&layout.knowledge)
+    };
+    Ok(Arc::new(own.with_write_origin(scope.knowledge_origin())))
+}
+
+/// Wie [`knowledge_store`], im gewöhnlichen Projekt mit Kennung aber zusätzlich
+/// an die Projektherkunft gebunden.
+///
+/// Nur für Schreibvorgänge, die nachweislich Projektinhalt sind (Workbench);
+/// alles andere bleibt ohne Beleg unbekannt.
+///
+/// # Fehler
+/// Wie [`knowledge_store`].
+pub(crate) fn labelled_knowledge_store(ctx: &OpContext) -> Result<Arc<KnowledgeStore>, OpError> {
+    let store = knowledge_store(ctx)?;
+    match project_memory::resolve(ctx)?.map(|scope| scope.knowledge_origin()) {
+        Some(origin @ KnowledgeOrigin::Project(_)) => Ok(Arc::new(
+            KnowledgeStore::clone(&store).with_write_origin(origin),
+        )),
+        _ => Ok(store),
+    }
 }
 
 /// Aufrufer einer Wissens-Op: Autor-Identität, Lesesicht und optional die
@@ -202,11 +247,16 @@ pub fn map_knowledge_error(error: KnowledgeError) -> OpError {
 
 #[cfg(test)]
 mod tests {
-    use super::{KnowledgeCaller, viewer_scope};
-    use crate::test_support::{TestError, TestResult};
+    use super::{KnowledgeCaller, knowledge_store, labelled_knowledge_store, viewer_scope};
+    use crate::knowledge_test_support::{op_context, temporary_store};
+    use crate::project_memory::fixture::{IsolatedProject, Reads};
+    use crate::test_support::{TestError, TestResult, ctx};
     use harw_knowledge::caller_identity::CallerIdentity;
-    use harw_knowledge::{AgentId, VisibilityScope};
+    use harw_knowledge::{AgentId, KnowledgeOrigin, KnowledgeStore, VisibilityScope};
+    use harw_operations::OpError;
+    use harw_operations::context::ServiceMap;
     use harw_types::{IngressSurface, PermissionTier, Principal, PrincipalKind};
+    use std::sync::Arc;
 
     fn principal(kind: PrincipalKind) -> Principal {
         Principal::trusted_ingress(kind, "p", IngressSurface::Tui, PermissionTier::Operator)
@@ -227,6 +277,50 @@ mod tests {
                 VisibilityScope::SelfOnly
             );
         }
+    }
+
+    #[test]
+    fn an_isolated_project_uses_the_store_of_its_part() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let profile = harw_home::knowledge_dir(&project.profile_dir());
+        let mut services = project.services();
+        services.insert(Arc::new(KnowledgeStore::new(&profile)));
+        let op = op_context(services)?;
+        for store in [knowledge_store(&op), labelled_knowledge_store(&op)] {
+            let store = store.map_err(ctx("isolated store"))?;
+            assert_eq!(store.root(), project.layout()?.knowledge);
+            assert!(matches!(store.write_origin(), KnowledgeOrigin::Project(_)));
+        }
+        assert!(!profile.exists());
+
+        // Ohne eingetragenen Speicher bleibt die Fläche ohne Speicher.
+        assert!(matches!(
+            knowledge_store(&project.op_context()?),
+            Err(OpError::NotAvailable(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn an_ordinary_project_keeps_the_injected_store() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("temporary directory"))?;
+        let injected = Arc::new(temporary_store("common-ordinary")?);
+        let mut services = ServiceMap::new();
+        services.insert(crate::config_util::test_home_context(dir.path())?);
+        services.insert(Arc::clone(&injected));
+        let op = op_context(services)?;
+        let store = knowledge_store(&op).map_err(ctx("ordinary store"))?;
+        assert!(Arc::ptr_eq(&store, &injected));
+        // Ohne Projektkennung gibt es auch hier nichts zu belegen.
+        let labelled = labelled_knowledge_store(&op).map_err(ctx("labelled store"))?;
+        assert!(Arc::ptr_eq(&labelled, &injected));
+
+        let mut services = ServiceMap::new();
+        services.insert(Arc::clone(&injected));
+        let unbound = knowledge_store(&op_context(services)?).map_err(ctx("unbound store"))?;
+        assert!(Arc::ptr_eq(&unbound, &injected));
+        std::fs::remove_dir_all(injected.root()).ok();
+        Ok(())
     }
 
     #[test]

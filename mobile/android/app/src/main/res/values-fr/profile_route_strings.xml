@@ -44,4 +44,19 @@
     <string name="harw_onion_recovery_done">Route Onion vérifiée pour la génération %1$s.</string>
     <string name="harw_onion_role_import">Importer le rôle de rotation Onion</string>
     <string name="harw_onion_role_requires_onion">Ce profil inscrit nécessite sa route Onion gérée.</string>
+    <string name="harw_onion_rotation_title">Rotation de l’adresse Onion</string>
+    <string name="harw_onion_rotation_generation">Dernière génération d’adresse vérifiée : %1$s</string>
+    <string name="harw_onion_rotation_generation_unknown">Dernière génération d’adresse vérifiée : inconnue</string>
+    <string name="harw_onion_rotation_checking">Vérification de l’état enregistré de l’adresse …</string>
+    <string name="harw_onion_rotation_unknown">Impossible de vérifier l’état enregistré de l’adresse. Harw le vérifiera à nouveau après la prochaine tentative de connexion ou à la réouverture de cet écran.</string>
+    <string name="harw_onion_rotation_unmanaged">Non gérée : ce profil utilise une adresse Onion fixe.</string>
+    <string name="harw_onion_rotation_current">À jour : aucun changement d’adresse n’est en attente.</string>
+    <string name="harw_onion_rotation_pending">Changement d’adresse en attente. Harw le termine pendant une connexion.</string>
+    <string name="harw_onion_rotation_expired">Le changement d’adresse en attente a expiré sans décision. Connectez-vous pour rechercher une décision ou récupérez la route Onion avec un fichier de votre opérateur.</string>
+    <string name="harw_onion_rotation_committed">Changement d’adresse effectué. L’ancienne adresse est en cours de retrait ou la confirmation du serveur est encore attendue.</string>
+    <string name="harw_onion_rotation_recovery">Récupération nécessaire : l’état enregistré de l’adresse n’a pas pu être vérifié ou une récupération est inachevée. Reconnectez-vous ou récupérez la route Onion avec un fichier de votre opérateur.</string>
+    <string name="harw_onion_rotation_channel">Problèmes d’adresse Onion</string>
+    <string name="harw_onion_rotation_notice_title">L’adresse Onion demande votre attention</string>
+    <string name="harw_onion_rotation_notice_recovery">L’adresse enregistrée doit être récupérée. Ouvrez les paramètres de connexion dans Harw.</string>
+    <string name="harw_onion_rotation_notice_expired">Un changement d’adresse en attente a expiré. Ouvrez les paramètres de connexion dans Harw.</string>
 </resources>

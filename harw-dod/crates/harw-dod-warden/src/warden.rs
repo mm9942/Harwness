@@ -3567,6 +3567,139 @@ mod tests {
         Ok(())
     }
 
+    // Isolate, lift and kill, each with the one call it may cause.
+    fn untimed_cases() -> TestResult<[(WardenAction, RecordedCall); 3]> {
+        let job = cgroup(JOB)?;
+        Ok([
+            (
+                WardenAction::IsolateNetwork {
+                    cgroup: job.clone(),
+                },
+                RecordedCall::Isolate(job.clone()),
+            ),
+            (
+                WardenAction::LiftIsolation {
+                    cgroup: job.clone(),
+                },
+                RecordedCall::LiftIsolation(job.clone()),
+            ),
+            (
+                WardenAction::KillProcessTree {
+                    cgroup: job.clone(),
+                },
+                RecordedCall::Kill(job),
+            ),
+        ])
+    }
+
+    fn receipt(warden: &Warden, lookup: &FreezeReceiptQuery) -> TestResult<FreezeReceipt> {
+        warden.freeze_receipt(lookup).map_err(ctx("receipt"))
+    }
+
+    #[test]
+    fn test_lost_isolate_lift_and_kill_replies_settle_after_restart_without_repeating() -> TestResult
+    {
+        for (action, call) in untimed_cases()? {
+            let fixture = Fixture::new()?;
+            let planned = body(&action, EscalationStage::Escalated, None, 21)?;
+            let lookup = FreezeReceiptQuery::new(planned.clone());
+            let submitted = signed(KEY_OLD, "escalator", &action, planned)?;
+            let warden = escalator_warden(&fixture)?;
+            assert_eq!(receipt(&warden, &lookup)?, FreezeReceipt::Unknown);
+            assert!(ledger_events(&fixture)?.is_empty());
+            assert!(executed(&warden.handle(&submitted, at(1)?)));
+            drop(warden);
+
+            let reopened = escalator_warden(&fixture)?;
+            assert_eq!(receipt(&reopened, &lookup)?, FreezeReceipt::Executed);
+            assert_eq!(receipt(&reopened, &lookup)?, FreezeReceipt::Executed);
+            let recorded = [LedgerEvent::Attempt, LedgerEvent::Executed];
+            assert_eq!(ledger_events(&fixture)?, recorded);
+            let expected = [call];
+            assert_eq!(fixture.calls.calls(), expected);
+
+            let replayed = reopened.handle(&submitted, at(1)?);
+            assert_eq!(denied(&replayed), Some(Denial::ProofMismatch));
+            assert_eq!(ledger_events(&fixture)?, recorded);
+            assert_eq!(fixture.calls.calls(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_failed_isolate_and_lift_have_a_failed_receipt() -> TestResult {
+        let job = cgroup(JOB)?;
+        for action in [
+            WardenAction::IsolateNetwork {
+                cgroup: job.clone(),
+            },
+            WardenAction::LiftIsolation { cgroup: job },
+        ] {
+            let fixture = Fixture::new()?;
+            let mut parts = fixture.parts(
+                ring(&[("escalator", KEY_OLD)])?,
+                all_actions_policy(&["harw.slice"], DenyList::builtin())?,
+            )?;
+            parts.isolator = Box::new(MissingNftIsolator {
+                observer: fixture.observer.clone(),
+                replacement: None,
+            });
+            let warden = Warden::new(parts);
+            let planned = body(&action, EscalationStage::Escalated, None, 22)?;
+            let lookup = FreezeReceiptQuery::new(planned.clone());
+            let submitted = signed(KEY_OLD, "escalator", &action, planned)?;
+            assert_eq!(
+                warden.handle(&submitted, at(1)?),
+                WardenOutcome::ExecutionFailed
+            );
+            assert_eq!(receipt(&warden, &lookup)?, FreezeReceipt::Failed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_kill_without_a_durable_terminal_row_stays_unknown() -> TestResult {
+        let fixture = Fixture::new()?;
+        let action = WardenAction::KillProcessTree {
+            cgroup: cgroup(JOB)?,
+        };
+        let planned = body(&action, EscalationStage::Escalated, None, 23)?;
+        let lookup = FreezeReceiptQuery::new(planned.clone());
+        let submitted = signed(KEY_OLD, "escalator", &action, planned)?;
+        let warden = escalator_warden(&fixture)?;
+        fail_terminal_for(&fixture, &warden)?;
+        assert_eq!(
+            warden.handle(&submitted, at(1)?),
+            WardenOutcome::Unavailable
+        );
+        assert_eq!(warden.freeze_receipt(&lookup), Err(Denial::Unavailable));
+        drop(warden);
+
+        let reopened = escalator_warden(&fixture)?;
+        assert_eq!(receipt(&reopened, &lookup)?, FreezeReceipt::Unknown);
+        assert_eq!(ledger_events(&fixture)?, [LedgerEvent::Attempt]);
+        assert_eq!(
+            fixture.calls.calls(),
+            vec![RecordedCall::Kill(cgroup(JOB)?)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_isolation_signed_with_another_key_has_no_escalator_receipt() -> TestResult {
+        let fixture = Fixture::new()?;
+        let warden = Warden::new(mixed_warden_parts(&fixture)?);
+        let action = WardenAction::IsolateNetwork {
+            cgroup: cgroup(JOB)?,
+        };
+        let planned = body(&action, EscalationStage::Escalated, None, 24)?;
+        let lookup = FreezeReceiptQuery::new(planned.clone());
+        let submitted = signed(KEY_NEW, "k-new", &action, planned)?;
+        assert!(executed(&warden.handle(&submitted, at(1)?)));
+        assert_eq!(receipt(&warden, &lookup)?, FreezeReceipt::Unknown);
+        Ok(())
+    }
+
     #[test]
     fn test_request_waiting_for_enforcement_cannot_use_pre_lock_time() -> TestResult {
         use std::sync::atomic::{AtomicBool, Ordering};

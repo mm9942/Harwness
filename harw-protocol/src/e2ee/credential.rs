@@ -1,7 +1,7 @@
 //! Bounded canonical endpoint credential records. Verification and key custody
 //! belong to the independently pinned issuer and recipient policy.
 
-use core::fmt;
+use core::{fmt, num::NonZeroU32};
 
 use harw_types::ContentDigest;
 
@@ -19,6 +19,11 @@ const MAX_BODY_BYTES: usize = MAX_RECORD_BYTES - SEALED_CONTROL_SIGNATURE_BYTES;
 const ML_KEM_1024_BYTES: usize = 1568;
 pub const RECIPIENT_PUBLIC_KEY_BYTES: usize = ML_KEM_1024_BYTES + 97;
 pub const MESSAGE_PUBLIC_KEY_BYTES: usize = 1952;
+/// Ceiling for newly issued records. Decoding and verification do not apply
+/// it, so credentials issued earlier keep their own validity.
+pub const MAX_ENDPOINT_CREDENTIAL_LIFETIME_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// AuthHub namespace of keys that sign sealed messages and their receipts.
+pub const MESSAGE_SIGNING_NAMESPACE: &str = "harw.sealed-message-signing";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndpointCredentialShapeError {
@@ -389,6 +394,35 @@ pub fn issuer_scope_namespace(
     Ok(format!("harw.endpoint-credential-issuer.{commitment}"))
 }
 
+/// Separate key purposes of the endpoint protocol. A key of one purpose never
+/// serves another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EndpointKeyPurpose {
+    EndpointCredentialIssuer,
+    SealedMessageSigning,
+    SealedMessageRecipient,
+}
+
+/// One exact key held elsewhere. The version is mandatory: there is no form
+/// that means the latest key. `Debug` is omitted because `key` names it.
+#[derive(Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointKeyReference {
+    pub purpose: EndpointKeyPurpose,
+    pub key: String,
+    pub version: NonZeroU32,
+    pub public_key: ContentDigest,
+}
+
+impl EndpointKeyReference {
+    /// Whether this names a key of exactly this purpose and version.
+    #[must_use]
+    pub fn admits(&self, purpose: EndpointKeyPurpose, version: NonZeroU32) -> bool {
+        self.purpose == purpose && self.version == version && self.public_key.as_bytes() != &[0; 32]
+    }
+}
+
 fn validate_id(id: &str) -> Result<(), EndpointCredentialShapeError> {
     if id.is_empty()
         || id.len() > MAX_ID_BYTES
@@ -454,6 +488,59 @@ mod tests {
             issuer_scope_namespace("", "tenant", SealedControlPlane::AgentInternal),
             Err(EndpointCredentialShapeError::Identifier)
         );
+    }
+
+    #[test]
+    fn key_reference_admits_only_its_exact_purpose_and_version() -> Result<(), serde_json::Error> {
+        let digest = ContentDigest::of(b"public key");
+        let reference = |public_key: &str| {
+            serde_json::from_value::<EndpointKeyReference>(serde_json::json!({
+                "purpose": "sealed-message-signing", "key": "worker",
+                "version": 1, "public_key": public_key,
+            }))
+        };
+        let next = NonZeroU32::MIN.saturating_add(1);
+        let pinned = reference(&digest.to_string())?;
+        assert!(pinned.admits(EndpointKeyPurpose::SealedMessageSigning, NonZeroU32::MIN));
+        assert!(!pinned.admits(EndpointKeyPurpose::SealedMessageSigning, next));
+        for other in [
+            EndpointKeyPurpose::EndpointCredentialIssuer,
+            EndpointKeyPurpose::SealedMessageRecipient,
+        ] {
+            assert!(!pinned.admits(other, NonZeroU32::MIN));
+        }
+        let unpinned = reference(&"0".repeat(64))?;
+        assert!(!unpinned.admits(EndpointKeyPurpose::SealedMessageSigning, NonZeroU32::MIN));
+        Ok(())
+    }
+
+    #[test]
+    fn key_reference_requires_a_version_and_known_fields() {
+        let digest = ContentDigest::of(b"public key").to_string();
+        let parses = |value: serde_json::Value| {
+            serde_json::from_value::<EndpointKeyReference>(value).is_ok()
+        };
+        let complete = serde_json::json!({
+            "purpose": "sealed-message-signing", "key": "worker",
+            "version": 1, "public_key": digest,
+        });
+        assert!(parses(complete.clone()));
+        for (field, value) in [
+            ("version", serde_json::Value::Null),
+            ("version", 0.into()),
+            ("version", "latest".into()),
+            ("purpose", "node-identity".into()),
+            ("seed", "file".into()),
+        ] {
+            let mut changed = complete.clone();
+            changed[field] = value;
+            assert!(!parses(changed), "{field}");
+        }
+        let mut missing = complete;
+        if let Some(fields) = missing.as_object_mut() {
+            fields.remove("version");
+        }
+        assert!(!parses(missing));
     }
 
     fn credential() -> Result<EndpointCredential, EndpointCredentialShapeError> {

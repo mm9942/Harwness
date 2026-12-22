@@ -402,6 +402,7 @@ pub fn run(procfs: &ProcFs, args: &SsArgs) -> ToolOutput {
 #[harw_macros::tool(
     name = "sys.ss",
     description = "Lists network sockets like ss/netstat from /proc/net: -t tcp, -u udp, -x unix, -l listening only, -a all, -4/-6 address family, port filter (local or remote). Use when you need to know which ports are listening or which connections exist instead of running ss or netstat. Returns JSON {sockets:[{proto,state,local_addr,local_port,remote_addr,remote_port,uid,user,inode}], count, matched, truncated}. No process names (-p needs root); read-only, Linux only.",
+    model_description = "Lists TCP, UDP and Unix sockets from /proc/net with state and port filters. No process names. Default 200, max 2000. Read-only, Linux only.",
     permission = "execute_process",
     parallel_safe,
     skill = "sys-tools"

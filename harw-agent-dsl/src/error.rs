@@ -16,6 +16,7 @@
 //! - Zyklische Vererbung (`InheritanceCycle`)
 //! - Authority-Verletzungen (`AuthorityElevation`)
 //! - Rollenkonflikte bei Mixins (`IllegalRoleForMixin`)
+//! - `[selection]` oder `pass_on_tools` aus Mixin oder Patch (`InvalidSelectionSource`)
 //! - Unbekannte Merge-Operatoren (`UnknownMergeOp`) und ungültige Patches
 //!   (`PatchPathMissing`, `PatchTypeMismatch`, `PatchExceedsParent`,
 //!   `PatchAmbiguous`, `AuthorityOpForbidden`)
@@ -211,6 +212,17 @@ pub enum DslError {
         /// The exact definition that declared the unsupported metadata.
         of: Box<DefinitionId>,
         /// Why the declaration is unavailable.
+        reason: &'static str,
+        /// Path to the declaration.
+        location: DiagLocation,
+    },
+
+    /// `[selection]` or `delegation.pass_on_tools` comes from a mixin or a
+    /// patch; a definition must state both itself.
+    InvalidSelectionSource {
+        /// The mixin or the patching definition (boxed).
+        of: Box<DefinitionId>,
+        /// Why the source is refused.
         reason: &'static str,
         /// Path to the declaration.
         location: DiagLocation,
@@ -454,6 +466,15 @@ impl std::fmt::Display for DslError {
                 "definition '{of}' has unsupported persona metadata: {reason}{}",
                 location.format_suffix(),
             ),
+            DslError::InvalidSelectionSource {
+                of,
+                reason,
+                location,
+            } => write!(
+                f,
+                "definition '{of}' cannot contribute selection data or pass-on tools: {reason}{}",
+                location.format_suffix(),
+            ),
             DslError::UnknownMergeOp { name } => {
                 write!(f, "Unbekannte Merge-Operation: '{name}'")
             }
@@ -613,6 +634,11 @@ mod tests {
                 skill: "Bad_Name".to_owned(),
                 reason: "ungültig",
                 location: DiagLocation::field("skills[0]"),
+            },
+            DslError::InvalidSelectionSource {
+                of: Box::new(make_id()?),
+                reason: "a mixin cannot set them",
+                location: DiagLocation::field("selection"),
             },
             DslError::UnknownMergeOp {
                 name: "supermerge".to_owned(),

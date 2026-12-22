@@ -17,8 +17,9 @@ use tokio::net::UnixStream;
 
 use crate::{
     AuthenticatedPeer, LocalNode, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, NodeIdentity,
-    NodeSigner, NodeTransportClient, NodeTransportServer, PinnedPeers, ServerOptions, SignFuture,
-    SignerError, TranscriptWrappedSigner, TranscriptWrappedVerifier, TransportError,
+    NodeSigner, NodeTransportClient, NodeTransportServer, ObservedTransport, PinnedPeers,
+    ServerOptions, SignFuture, SignerError, TranscriptWrappedSigner, TranscriptWrappedVerifier,
+    TransportClass, TransportError,
 };
 
 const MAX_HANDSHAKE: Duration = Duration::from_secs(8);
@@ -137,6 +138,15 @@ impl WorkloadIpcIdentity {
     #[must_use]
     pub fn pin(&self) -> WorkloadIpcPin {
         self.pin.clone()
+    }
+
+    /// Requires at least `required` for this side of the stream; see
+    /// [`LocalNode::with_required_transport`]. A stream below it fails with
+    /// [`TransportError::InsufficientTransport`].
+    #[must_use]
+    pub fn with_required_transport(mut self, required: Option<TransportClass>) -> Self {
+        self.local = self.local.with_required_transport(required);
+        self
     }
 
     fn check_setup(
@@ -281,6 +291,12 @@ impl<I> WorkloadIpc<I> {
     #[must_use]
     pub fn peer(&self) -> &AuthenticatedPeer {
         &self.peer
+    }
+
+    /// The transport class of this stream.
+    #[must_use]
+    pub fn observed_transport(&self) -> ObservedTransport {
+        ObservedTransport::ENCRYPTED_IPC
     }
 
     /// The provisioned process that the kernel proved on this stream.
@@ -517,6 +533,49 @@ mod tests {
         let mut plaintext = [0; 15];
         broker.read_exact(&mut plaintext).await?;
         assert_eq!(&plaintext, b"bounded fixture");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn required_transport_is_checked_on_the_encrypted_stream() -> TestResult {
+        for (required, admitted) in [
+            (TransportClass::EncryptedIpc, true),
+            (TransportClass::RemoteTls, false),
+        ] {
+            let (worker_io, broker_io) = UnixStream::pair()?;
+            let expected = KernelPeer {
+                pid: NonZeroU32::new(std::process::id()).ok_or("pid")?,
+                uid: worker_io.peer_cred()?.uid(),
+            };
+            let worker = WorkloadIpcIdentity::generate(NodeId::try_from_str("worker-attempt-10")?)?
+                .with_required_transport(Some(required));
+            let broker = WorkloadIpcIdentity::generate(NodeId::try_from_str("broker-attempt-10")?)?;
+            let worker_pin = worker.pin();
+            let broker_pin = broker.pin();
+            let (worker, _broker) = tokio::join!(
+                worker.connect(worker_io, expected, &broker_pin, Duration::from_secs(2)),
+                broker.accept(broker_io, expected, &worker_pin, Duration::from_secs(2)),
+            );
+            match worker {
+                Ok(worker) => {
+                    assert!(admitted);
+                    assert_eq!(
+                        worker.observed_transport().class(),
+                        TransportClass::EncryptedIpc
+                    );
+                }
+                Err(error) => {
+                    assert!(!admitted, "{error}");
+                    assert!(matches!(
+                        error,
+                        WorkloadIpcError::Transport(TransportError::InsufficientTransport {
+                            required: TransportClass::RemoteTls,
+                            observed: TransportClass::EncryptedIpc,
+                        })
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 

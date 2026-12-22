@@ -27,6 +27,8 @@ struct Attempt {
 struct State {
     revoked: bool,
     parked: bool,
+    /// The room of this lease is being selected or continued.
+    switching: bool,
     last: i64,
     attempt: Option<Attempt>,
 }
@@ -45,7 +47,7 @@ impl RoomOperations {
         if id <= s.last {
             return Err(Admission::Invalid);
         }
-        if s.attempt.is_some() {
+        if s.attempt.is_some() || s.switching {
             return Err(Admission::Busy);
         }
         s.last = id;
@@ -56,6 +58,22 @@ impl RoomOperations {
         });
         Ok(())
     }
+
+    /// Excludes every new attempt until the returned guard is dropped, so that
+    /// the room of a lease never changes under an attempt. The state is not
+    /// locked meanwhile: `revoke` does not wait for the switch.
+    pub(crate) fn switch(self: &Arc<Self>) -> Result<RoomSwitch, Admission> {
+        let mut s = self.0.lock().map_err(|_| Admission::Locked)?;
+        if s.revoked {
+            return Err(Admission::Locked);
+        }
+        if s.parked || s.attempt.is_some() || s.switching {
+            return Err(Admission::Busy);
+        }
+        s.switching = true;
+        Ok(RoomSwitch(Arc::clone(self)))
+    }
+
     pub(crate) fn take(&self, id: i64) -> Result<CancelToken, Admission> {
         let mut s = self.0.lock().map_err(|_| Admission::Locked)?;
         if s.revoked || s.parked {
@@ -147,6 +165,19 @@ impl RoomOperations {
         if let Some(job) = s.attempt.take() {
             job.publication.revoke();
         }
+    }
+}
+
+/// A running room switch of one lease; dropping it admits attempts again.
+pub(crate) struct RoomSwitch(Arc<RoomOperations>);
+
+impl Drop for RoomSwitch {
+    fn drop(&mut self) {
+        self.0
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .switching = false;
     }
 }
 
@@ -401,5 +432,40 @@ mod tests {
         let token = ops.take(2).expect("next token");
         assert!(!token.is_cancelled());
         assert!(ops.take(2).is_err());
+    }
+
+    #[test]
+    fn a_room_switch_and_an_attempt_exclude_each_other() {
+        let ops = Arc::new(RoomOperations::default());
+        let switch = ops.switch().expect("idle lease");
+        assert!(ops.active());
+        assert!(matches!(ops.switch(), Err(Admission::Busy)));
+        assert!(matches!(ops.reserve(1), Err(Admission::Busy)));
+        drop(switch);
+        // The refused id was not used up.
+        ops.reserve(1).expect("free again");
+        assert!(matches!(ops.switch(), Err(Admission::Busy)));
+        ops.take(1).expect("running");
+        assert!(matches!(ops.switch(), Err(Admission::Busy)));
+
+        let gate = ops.publication(1).expect("gate");
+        let attempt = blake3::hash(b"attempt");
+        assert!(gate.begin_response(attempt, RoomActorKind::Text));
+        assert!(gate.generation_observed(attempt, RoomActorKind::Text));
+        assert!(ops.park(1).is_some());
+        assert!(matches!(ops.switch(), Err(Admission::Busy)));
+        assert!(ops.finish(1));
+        assert!(matches!(ops.switch(), Err(Admission::Busy)));
+    }
+
+    #[test]
+    fn revoke_does_not_wait_for_a_room_switch() {
+        let ops = Arc::new(RoomOperations::default());
+        let switch = ops.switch().expect("idle lease");
+        ops.revoke();
+        assert!(!ops.active());
+        drop(switch);
+        assert!(matches!(ops.switch(), Err(Admission::Locked)));
+        assert!(matches!(ops.reserve(1), Err(Admission::Locked)));
     }
 }

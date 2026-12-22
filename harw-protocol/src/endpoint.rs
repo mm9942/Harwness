@@ -3,7 +3,7 @@
 //! no text, provider argument, proxy, session mutation or log export method.
 pub mod context;
 
-use harw_types::{DeviceId, NodeId, SessionId, TenantId};
+use harw_types::{ApprovalId, DeviceId, NodeId, SessionId, TenantId};
 use serde::{Deserialize, Serialize};
 
 use crate::HostedState;
@@ -13,7 +13,23 @@ pub const METHOD: &str = "endpoint.exchange";
 pub const MAX_PAGE_EVENTS: usize = 24;
 pub const MAX_ENDPOINTS: usize = 12;
 pub const MAX_LEASE_SECS: u16 = 600;
+/// Upper bound for the events recorded under captures of one grant.
+pub const MAX_CAPTURE_EVENTS: u16 = 512;
+/// Every event of this closed schema is shorter, including two decimal u64s.
+pub const MAX_EVENT_BYTES: u32 = 128;
+pub const MAX_CAPTURE_BYTES: u32 = 64 * 1024;
 pub const INVITATION_SECS: u64 = 120;
+
+/// The verified directory with presence. Released hosts refuse a second
+/// feature name in hello, so this name appears only in an acknowledgement.
+pub const FEATURE_V2: &str = "endpoint.diagnostics.v2";
+/// Offer v2 on this carrier using minor 6 and the original singleton name.
+/// Only an ACK with this minor and both ordered features enables it. This is
+/// not the general Session minor, which stays independent.
+pub const V2_MINOR: u32 = 6;
+/// Keeps a complete directory below the 8 KiB message limit of this visit.
+pub const MAX_DIRECTORY_BYTES: usize = 7 * 1024;
+const MAX_FEATURES: usize = 8;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,7 +125,313 @@ impl EndpointDescriptor {
                     *duration_secs <= self.remaining_secs
                 }
                 DiagnosticOperation::Inspect { .. } => self.kind == EndpointKind::Server,
+                // Answered from a v2 descriptor only, never by the endpoint.
+                // A v1 descriptor cannot state the limits of a capture, and a
+                // v1 viewer cannot read the full inspection.
+                DiagnosticOperation::Capabilities
+                | DiagnosticOperation::StartCaptureV2 { .. }
+                | DiagnosticOperation::InspectV2 { .. } => false,
                 _ => true,
+            }
+    }
+
+    /// Whether the exact terms behind this descriptor permit the operation.
+    #[must_use]
+    pub fn allows_under(&self, terms: &GrantTerms, operation: &DiagnosticOperation) -> bool {
+        self.valid()
+            && self.allow_capture == terms.rights.capture
+            && terms.allows(operation)
+            && match operation {
+                DiagnosticOperation::StartCaptureV2 { duration_secs, .. } => {
+                    *duration_secs <= self.remaining_secs
+                }
+                DiagnosticOperation::InspectV2 { .. } => self.kind == EndpointKind::Server,
+                _ => self.allows(operation),
+            }
+    }
+}
+
+/// The issuer's last observation of an endpoint, never a promise.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointPresence {
+    Reachable,
+    Starting,
+    Suspended,
+    Offline,
+    Unknown,
+}
+
+/// What an endpoint supports. This does not state what a viewer may do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointFeature {
+    Snapshot,
+    Subscribe,
+    Capture,
+    Inspect,
+    Presence,
+}
+
+/// The exact rights offered to the authenticated viewer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagnosticRights {
+    pub read: bool,
+    pub subscribe: bool,
+    pub capture: bool,
+    pub export: bool,
+    /// Stated, but never granted. No operation acts on an endpoint.
+    pub action: bool,
+}
+
+impl DiagnosticRights {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.read && !self.action
+    }
+}
+
+/// Where observations of a grant may go.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticDestination {
+    /// Shown on the reviewed viewing device.
+    Viewer,
+    /// A file which the viewing person explicitly saves.
+    File,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSensitivity {
+    /// States, attachment and timing. For a shared server session also its
+    /// current stage and model request, whether the model is local or remote,
+    /// id and kind of a pending approval, and counts of agents and jobs.
+    Status,
+    /// Also detailed progress stages during a capture.
+    Progress,
+}
+
+/// Why a capture was requested. A closed name, never free text.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapturePurpose {
+    Stalled,
+    Slow,
+    Connection,
+    Other,
+}
+
+/// Everything a grant permits until its deadline. The budgets cover all events
+/// recorded under captures during the whole grant. Both are 0 without capture.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantTerms {
+    pub rights: DiagnosticRights,
+    pub destinations: Vec<DiagnosticDestination>,
+    pub sensitivity: DiagnosticSensitivity,
+    pub max_events: u16,
+    pub max_bytes: u32,
+}
+
+impl GrantTerms {
+    /// What a v1 offer has always meant.
+    #[must_use]
+    pub fn legacy(allow_capture: bool) -> Self {
+        Self {
+            rights: DiagnosticRights {
+                read: true,
+                subscribe: true,
+                capture: allow_capture,
+                export: false,
+                action: false,
+            },
+            destinations: vec![DiagnosticDestination::Viewer],
+            sensitivity: if allow_capture {
+                DiagnosticSensitivity::Progress
+            } else {
+                DiagnosticSensitivity::Status
+            },
+            max_events: if allow_capture { MAX_CAPTURE_EVENTS } else { 0 },
+            max_bytes: if allow_capture { MAX_CAPTURE_BYTES } else { 0 },
+        }
+    }
+
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.rights.valid()
+            && self.destinations.len() <= 2
+            && self
+                .destinations
+                .iter()
+                .enumerate()
+                .all(|(index, destination)| !self.destinations[..index].contains(destination))
+            && self.destinations.contains(&DiagnosticDestination::Viewer)
+            && self.rights.export == self.destinations.contains(&DiagnosticDestination::File)
+            && self.rights.capture == (self.sensitivity == DiagnosticSensitivity::Progress)
+            && if self.rights.capture {
+                valid_budget(self.max_events, self.max_bytes)
+            } else {
+                self.max_events == 0 && self.max_bytes == 0
+            }
+    }
+
+    /// Rights and budgets only. The descriptor states the remaining time.
+    #[must_use]
+    pub fn allows(&self, operation: &DiagnosticOperation) -> bool {
+        self.valid()
+            && operation.valid()
+            && match operation {
+                DiagnosticOperation::StartCaptureV2 {
+                    max_events,
+                    max_bytes,
+                    ..
+                } => {
+                    self.rights.capture
+                        && *max_events <= self.max_events
+                        && *max_bytes <= self.max_bytes
+                }
+                DiagnosticOperation::StartCapture { .. }
+                | DiagnosticOperation::StopCapture { .. }
+                | DiagnosticOperation::CaptureStatus { .. } => self.rights.capture,
+                DiagnosticOperation::Subscribe { .. }
+                | DiagnosticOperation::Next { .. }
+                | DiagnosticOperation::Unsubscribe { .. } => self.rights.subscribe,
+                DiagnosticOperation::Status
+                | DiagnosticOperation::Snapshot { .. }
+                | DiagnosticOperation::Inspect { .. }
+                | DiagnosticOperation::InspectV2 { .. }
+                | DiagnosticOperation::Capabilities => self.rights.read,
+            }
+    }
+}
+
+/// What is left to record. Shared by both producers so that a limit means the
+/// same everywhere. The default is spent, so a missing limit permits nothing.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CaptureBudget {
+    events: u16,
+    bytes: u32,
+}
+
+impl CaptureBudget {
+    #[must_use]
+    pub fn new(max_events: u16, max_bytes: u32) -> Self {
+        Self {
+            events: max_events,
+            bytes: max_bytes,
+        }
+    }
+
+    /// Account for one recorded event by its serialized size.
+    pub fn charge(&mut self, event: &DiagnosticEvent) {
+        let size = serde_json::to_vec(event)
+            .ok()
+            .and_then(|encoded| u32::try_from(encoded.len()).ok())
+            .unwrap_or(MAX_EVENT_BYTES);
+        self.events = self.events.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(size);
+    }
+
+    /// An unspent budget always fits the next event and is never exceeded.
+    #[must_use]
+    pub fn spent(&self) -> bool {
+        self.events == 0 || self.bytes < MAX_EVENT_BYTES
+    }
+}
+
+/// One directory row. The issuer takes every identity from its verified
+/// membership, never from a statement of the endpoint. No route is included.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointDescriptorV2 {
+    pub target: EndpointRef,
+    pub kind: EndpointKind,
+    pub domain: DiagnosticDomain,
+    pub tenant: TenantId,
+    pub issuer: NodeId,
+    pub owner: String,
+    /// `None` for a server.
+    pub device: Option<DeviceId>,
+    pub protocol: u16,
+    pub features: Vec<EndpointFeature>,
+    pub presence: EndpointPresence,
+    /// Unix milliseconds of the last verification on the issuer's clock.
+    pub observed_at: u64,
+    pub remaining_secs: u16,
+    pub rights: DiagnosticRights,
+}
+
+fn valid_support(protocol: u16, features: &[EndpointFeature]) -> bool {
+    (1..=2).contains(&protocol)
+        && features.len() <= MAX_FEATURES
+        && features
+            .iter()
+            .enumerate()
+            .all(|(index, feature)| !features[..index].contains(feature))
+}
+
+impl EndpointDescriptorV2 {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.target.valid()
+            && visible_identifier(self.tenant.as_str())
+            && visible_identifier(self.issuer.as_str())
+            && visible_identifier(&self.owner)
+            && match self.kind {
+                EndpointKind::Android => self
+                    .device
+                    .as_ref()
+                    .is_some_and(|device| visible_identifier(device.as_str())),
+                EndpointKind::Server => self.device.is_none() && self.issuer == self.target.node,
+            }
+            && valid_support(self.protocol, &self.features)
+            && self.observed_at != 0
+            && valid_duration(self.remaining_secs)
+            && match self.presence {
+                EndpointPresence::Reachable => self.rights.valid(),
+                _ => self.rights == DiagnosticRights::default(),
+            }
+    }
+
+    #[must_use]
+    pub fn to_v1(&self) -> EndpointDescriptor {
+        EndpointDescriptor {
+            target: self.target.clone(),
+            kind: self.kind,
+            domain: self.domain,
+            allow_capture: self.rights.capture,
+            remaining_secs: self.remaining_secs,
+        }
+    }
+
+    /// Anything other than a reachable endpoint is a status only.
+    #[must_use]
+    pub fn allows(&self, operation: &DiagnosticOperation) -> bool {
+        self.valid()
+            && self.presence == EndpointPresence::Reachable
+            && match operation {
+                DiagnosticOperation::Capabilities => self.rights.read,
+                DiagnosticOperation::Subscribe { .. }
+                | DiagnosticOperation::Next { .. }
+                | DiagnosticOperation::Unsubscribe { .. } => {
+                    self.rights.subscribe && self.to_v1().allows(operation)
+                }
+                // The host checks the budgets against the terms of the grant.
+                DiagnosticOperation::StartCaptureV2 { duration_secs, .. } => {
+                    self.protocol >= 2
+                        && self.rights.capture
+                        && operation.valid()
+                        && *duration_secs <= self.remaining_secs
+                }
+                DiagnosticOperation::InspectV2 { .. } => {
+                    self.protocol >= 2
+                        && self.rights.read
+                        && self.kind == EndpointKind::Server
+                        && operation.valid()
+                }
+                _ => self.rights.read && self.to_v1().allows(operation),
             }
     }
 }
@@ -146,23 +468,54 @@ pub enum DiagnosticOperation {
     Inspect {
         session: SessionId,
     },
+    /// Read the exact rights of this viewer. Requires v2 and is answered by
+    /// the issuer. It is never forwarded to an endpoint.
+    Capabilities,
+    /// A capture with a stated purpose and its own limits. Requires v2.
+    StartCaptureV2 {
+        id: u64,
+        purpose: CapturePurpose,
+        duration_secs: u16,
+        max_events: u16,
+        max_bytes: u32,
+    },
+    /// Everything known about one shared session. Requires v2 and a server.
+    InspectV2 {
+        session: SessionId,
+    },
 }
 
 fn valid_duration(seconds: u16) -> bool {
     (1..=MAX_LEASE_SECS).contains(&seconds)
 }
 
+fn valid_budget(events: u16, bytes: u32) -> bool {
+    (1..=MAX_CAPTURE_EVENTS).contains(&events)
+        && (MAX_EVENT_BYTES..=MAX_CAPTURE_BYTES).contains(&bytes)
+}
+
 impl DiagnosticOperation {
     #[must_use]
     pub fn valid(&self) -> bool {
         match self {
-            Self::Status | Self::Snapshot { .. } => true,
-            Self::Inspect { session } => visible_identifier(session.as_str()),
+            Self::Status | Self::Snapshot { .. } | Self::Capabilities => true,
+            Self::Inspect { session } | Self::InspectV2 { session } => {
+                visible_identifier(session.as_str())
+            }
             Self::Subscribe {
                 id, duration_secs, ..
             }
             | Self::StartCapture { id, duration_secs } => {
                 *id != 0 && valid_duration(*duration_secs)
+            }
+            Self::StartCaptureV2 {
+                id,
+                duration_secs,
+                max_events,
+                max_bytes,
+                ..
+            } => {
+                *id != 0 && valid_duration(*duration_secs) && valid_budget(*max_events, *max_bytes)
             }
             Self::Next { id, .. }
             | Self::Unsubscribe { id }
@@ -197,6 +550,21 @@ pub enum DiagnosticStage {
     WaitingForChild,
     Queued,
     Idle,
+    ProviderRequestStarted,
+    /// First output or usage seen from the provider, never a count or text.
+    ProviderFirstByte,
+    ProviderStreamFinished,
+}
+
+impl DiagnosticStage {
+    /// The provider milestones. A released v1 viewer cannot parse them.
+    #[must_use]
+    pub const fn requires_v2(self) -> bool {
+        matches!(
+            self,
+            Self::ProviderRequestStarted | Self::ProviderFirstByte | Self::ProviderStreamFinished
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -216,6 +584,133 @@ pub enum CaptureState {
     Stopped,
     Expired,
     Exhausted,
+}
+
+/// One observed value. Unknown is never reported as zero, false or none.
+/// `age_ms` counts from the observation until the source answered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "certainty", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Observed<T> {
+    Known {
+        value: T,
+        age_ms: u64,
+    },
+    Unknown,
+    /// Correct as far as it goes, but more may exist.
+    Partial {
+        value: T,
+        age_ms: u64,
+    },
+    /// Belongs to an earlier turn or model round.
+    Stale {
+        value: T,
+        age_ms: u64,
+    },
+}
+
+impl<T> Observed<T> {
+    #[must_use]
+    pub fn value(&self) -> Option<&T> {
+        match self {
+            Self::Known { value, .. } | Self::Partial { value, .. } | Self::Stale { value, .. } => {
+                Some(value)
+            }
+            Self::Unknown => None,
+        }
+    }
+
+    #[must_use]
+    pub fn age_ms(&self) -> Option<u64> {
+        match self {
+            Self::Known { age_ms, .. }
+            | Self::Partial { age_ms, .. }
+            | Self::Stale { age_ms, .. } => Some(*age_ms),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Where an inspected session runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionOwner {
+    Server,
+    Device,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalClass {
+    Command,
+    Patch,
+    Tool,
+    Question,
+}
+
+/// Names the exact request, never its text or arguments. It cannot be
+/// answered over this visit.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingApproval {
+    pub id: ApprovalId,
+    pub kind: ApprovalClass,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkCounts {
+    pub running: u16,
+    pub waiting: u16,
+    pub done: u16,
+    /// Includes timed out and cancelled work.
+    pub failed: u16,
+}
+
+/// Where the model runs, without its name, URL or credential.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderClass {
+    Local,
+    Remote,
+}
+
+/// Why the one shared session waits. No text, title or name of a tool,
+/// model or provider is included.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionInspect {
+    pub session: SessionId,
+    pub owner: SessionOwner,
+    /// Unix milliseconds on the source's clock. All ages count back from here.
+    pub observed_at: u64,
+    pub attached: Observed<bool>,
+    pub state: Observed<HostedState>,
+    pub stage: Observed<DiagnosticStage>,
+    /// `value: None` states that nothing is pending.
+    pub approval: Observed<Option<PendingApproval>>,
+    pub workers: Observed<WorkCounts>,
+    pub jobs: Observed<WorkCounts>,
+    pub provider_class: Observed<ProviderClass>,
+    /// The latest of the three provider milestones.
+    pub provider_stage: Observed<DiagnosticStage>,
+}
+
+impl SessionInspect {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        visible_identifier(self.session.as_str())
+            && self.observed_at != 0
+            && self
+                .approval
+                .value()
+                .and_then(Option::as_ref)
+                .is_none_or(|pending| visible_identifier(pending.id.as_str()))
+            && self.stage.value().is_none_or(|stage| !stage.requires_v2())
+            && self
+                .provider_stage
+                .value()
+                .is_none_or(|stage| stage.requires_v2())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -246,9 +741,19 @@ pub enum DiagnosticResult {
         state: HostedState,
         last_event_age_ms: Option<u64>,
     },
+    Capabilities {
+        protocol: u16,
+        features: Vec<EndpointFeature>,
+        terms: GrantTerms,
+        remaining_secs: u16,
+    },
     Unavailable,
     Conflict,
     Busy,
+    InspectionV2 {
+        last_event_age_ms: Option<u64>,
+        inspect: Box<SessionInspect>,
+    },
 }
 
 impl DiagnosticResult {
@@ -264,7 +769,23 @@ impl DiagnosticResult {
             (Self::Inspection { session, .. }, Op::Inspect { session: expected }) => {
                 session == expected
             }
+            (Self::InspectionV2 { inspect, .. }, Op::InspectV2 { session }) => {
+                inspect.session == *session && inspect.valid()
+            }
             (Self::Unsubscribed { id }, Op::Unsubscribe { id: expected }) => id == expected,
+            (
+                Self::Capabilities {
+                    protocol,
+                    features,
+                    terms,
+                    remaining_secs,
+                },
+                Op::Capabilities,
+            ) => {
+                valid_support(*protocol, features)
+                    && terms.valid()
+                    && valid_duration(*remaining_secs)
+            }
             (
                 Self::Capture {
                     id,
@@ -272,6 +793,7 @@ impl DiagnosticResult {
                     remaining_secs,
                 },
                 Op::StartCapture { id: expected, .. }
+                | Op::StartCaptureV2 { id: expected, .. }
                 | Op::StopCapture { id: expected }
                 | Op::CaptureStatus { id: expected },
             ) => {
@@ -351,6 +873,28 @@ pub enum EndpointRequest {
         target: EndpointRef,
         operation: DiagnosticOperation,
     },
+    /// The directory with verified identities and presence.
+    DiscoverV2,
+    /// Sent by an endpoint about its own share. `Suspended` ends the share
+    /// and leaves only a status until the original deadline.
+    Announce {
+        target: EndpointRef,
+        presence: EndpointPresence,
+    },
+    /// Revoke an own share at once, without leaving a status.
+    Withdraw {
+        target: EndpointRef,
+    },
+    /// An offer with its exact terms. It is answered like [`Self::Offer`].
+    OfferV2 {
+        code: u64,
+        viewer: DiagnosticViewer,
+        runtime_epoch: u64,
+        grant_revision: u64,
+        domain: DiagnosticDomain,
+        terms: GrantTerms,
+        duration_secs: u16,
+    },
 }
 
 #[must_use]
@@ -358,11 +902,25 @@ pub fn valid_code(code: u64) -> bool {
     (1_000_000_000_000_000..10_000_000_000_000_000).contains(&code)
 }
 
+fn valid_offer(
+    code: u64,
+    viewer: &DiagnosticViewer,
+    runtime_epoch: u64,
+    grant_revision: u64,
+    duration_secs: u16,
+) -> bool {
+    valid_code(code)
+        && viewer.valid()
+        && runtime_epoch != 0
+        && grant_revision != 0
+        && valid_duration(duration_secs)
+}
+
 impl EndpointRequest {
     #[must_use]
     pub fn valid(&self) -> bool {
         match self {
-            Self::Discover => true,
+            Self::Discover | Self::DiscoverV2 => true,
             Self::Invite { code } | Self::Review { code } => valid_code(*code),
             Self::Offer {
                 code,
@@ -371,18 +929,63 @@ impl EndpointRequest {
                 grant_revision,
                 duration_secs,
                 ..
+            } => valid_offer(
+                *code,
+                viewer,
+                *runtime_epoch,
+                *grant_revision,
+                *duration_secs,
+            ),
+            Self::OfferV2 {
+                code,
+                viewer,
+                runtime_epoch,
+                grant_revision,
+                terms,
+                duration_secs,
+                ..
             } => {
-                valid_code(*code)
-                    && viewer.valid()
-                    && *runtime_epoch != 0
-                    && *grant_revision != 0
-                    && valid_duration(*duration_secs)
+                terms.valid()
+                    && valid_offer(
+                        *code,
+                        viewer,
+                        *runtime_epoch,
+                        *grant_revision,
+                        *duration_secs,
+                    )
             }
             Self::Poll { target, completed } => {
                 target.valid() && completed.as_ref().is_none_or(|d| d.sequence != 0)
             }
             Self::Query { target, operation } => target.valid() && operation.valid(),
+            Self::Announce { target, presence } => {
+                target.valid()
+                    && matches!(
+                        presence,
+                        EndpointPresence::Starting | EndpointPresence::Suspended
+                    )
+            }
+            Self::Withdraw { target } => target.valid(),
         }
+    }
+
+    /// Whether this request may be sent only after [`FEATURE_V2`] was
+    /// acknowledged on the same visit.
+    #[must_use]
+    pub fn requires_v2(&self) -> bool {
+        matches!(
+            self,
+            Self::DiscoverV2
+                | Self::Announce { .. }
+                | Self::Withdraw { .. }
+                | Self::OfferV2 { .. }
+                | Self::Query {
+                    operation: DiagnosticOperation::Capabilities
+                        | DiagnosticOperation::StartCaptureV2 { .. }
+                        | DiagnosticOperation::InspectV2 { .. },
+                    ..
+                }
+        )
     }
 }
 
@@ -413,9 +1016,81 @@ pub enum EndpointResponse {
         target: EndpointRef,
         result: DiagnosticResult,
     },
+    DirectoryV2 {
+        viewer: DiagnosticViewer,
+        endpoints: Vec<EndpointDescriptorV2>,
+        /// More rows exist than fit into one message.
+        truncated: bool,
+    },
+    Announced {
+        target: EndpointRef,
+        presence: EndpointPresence,
+    },
+    Withdrawn {
+        target: EndpointRef,
+    },
+}
+
+/// Whether an accepted share is exactly the one that was offered.
+fn offered(
+    endpoint: &EndpointDescriptor,
+    runtime_epoch: u64,
+    grant_revision: u64,
+    domain: DiagnosticDomain,
+    allow_capture: bool,
+    duration_secs: u16,
+) -> bool {
+    endpoint.valid()
+        && endpoint.kind == EndpointKind::Android
+        && endpoint.target.runtime_epoch == runtime_epoch
+        && endpoint.target.grant_revision == grant_revision
+        && endpoint.domain == domain
+        && endpoint.allow_capture == allow_capture
+        && endpoint.remaining_secs <= duration_secs
 }
 
 impl EndpointResponse {
+    /// Keep the given order and stop at the row or size limit. An oversized
+    /// message would otherwise lose the whole directory.
+    #[must_use]
+    pub fn directory_v2(viewer: DiagnosticViewer, rows: Vec<EndpointDescriptorV2>) -> Self {
+        let total = rows.len();
+        let mut size = 0;
+        let endpoints: Vec<_> = rows
+            .into_iter()
+            .take(MAX_ENDPOINTS)
+            .take_while(|row| {
+                serde_json::to_vec(row).is_ok_and(|encoded| {
+                    size += encoded.len() + 1;
+                    size <= MAX_DIRECTORY_BYTES
+                })
+            })
+            .collect();
+        Self::DirectoryV2 {
+            viewer,
+            truncated: endpoints.len() < total,
+            endpoints,
+        }
+    }
+
+    /// What a visit without [`FEATURE_V2`] may read. The provider milestones
+    /// are left out and the cursor still moves past every other event.
+    #[must_use]
+    pub fn for_v1(mut self) -> Self {
+        if let Self::Result {
+            result: DiagnosticResult::Events { cursor, events, .. },
+            ..
+        } = &mut self
+            && events.iter().any(|event| event.stage.requires_v2())
+        {
+            events.retain(|event| !event.stage.requires_v2());
+            if let Some(last) = events.last() {
+                *cursor = last.sequence;
+            }
+        }
+        self
+    }
+
     #[must_use]
     pub fn valid_for(&self, request: &EndpointRequest) -> bool {
         use EndpointRequest as Req;
@@ -445,15 +1120,32 @@ impl EndpointResponse {
                     duration_secs,
                     ..
                 },
-            ) => {
-                endpoint.valid()
-                    && endpoint.kind == EndpointKind::Android
-                    && endpoint.target.runtime_epoch == *runtime_epoch
-                    && endpoint.target.grant_revision == *grant_revision
-                    && endpoint.domain == *domain
-                    && endpoint.allow_capture == *allow_capture
-                    && endpoint.remaining_secs <= *duration_secs
-            }
+            ) => offered(
+                endpoint,
+                *runtime_epoch,
+                *grant_revision,
+                *domain,
+                *allow_capture,
+                *duration_secs,
+            ),
+            (
+                Self::Offered { endpoint },
+                Req::OfferV2 {
+                    runtime_epoch,
+                    grant_revision,
+                    domain,
+                    terms,
+                    duration_secs,
+                    ..
+                },
+            ) => offered(
+                endpoint,
+                *runtime_epoch,
+                *grant_revision,
+                *domain,
+                terms.rights.capture,
+                *duration_secs,
+            ),
             (Self::Idle { target }, Req::Poll { target: exact, .. }) => target == exact,
             (
                 Self::Command {
@@ -468,7 +1160,12 @@ impl EndpointResponse {
                     && viewer.valid()
                     && *sequence != 0
                     && operation.valid()
-                    && !matches!(operation, DiagnosticOperation::Inspect { .. })
+                    && !matches!(
+                        operation,
+                        DiagnosticOperation::Inspect { .. }
+                            | DiagnosticOperation::InspectV2 { .. }
+                            | DiagnosticOperation::Capabilities
+                    )
             }
             (
                 Self::Result { target, result },
@@ -477,6 +1174,32 @@ impl EndpointResponse {
                     operation,
                 },
             ) => target == exact && result.valid_for(operation),
+            (
+                Self::DirectoryV2 {
+                    viewer, endpoints, ..
+                },
+                Req::DiscoverV2,
+            ) => {
+                viewer.valid()
+                    && endpoints.len() <= MAX_ENDPOINTS
+                    && endpoints.iter().enumerate().all(|(index, endpoint)| {
+                        endpoint.valid()
+                            && endpoint.tenant == viewer.tenant
+                            && endpoint.issuer == endpoints[0].issuer
+                            && endpoint.device.as_ref() != Some(&viewer.device)
+                            && !endpoints[..index]
+                                .iter()
+                                .any(|other| other.target == endpoint.target)
+                    })
+            }
+            (
+                Self::Announced { target, presence },
+                Req::Announce {
+                    target: exact,
+                    presence: expected,
+                },
+            ) => target == exact && presence == expected,
+            (Self::Withdrawn { target }, Req::Withdraw { target: exact }) => target == exact,
             _ => false,
         }
     }
@@ -603,6 +1326,631 @@ mod tests {
         assert!(receipt.valid_for(&DiagnosticOperation::CaptureStatus { id: 1 }));
         assert!(!receipt.valid_for(&DiagnosticOperation::CaptureStatus { id: 2 }));
         assert!(!receipt.valid_for(&DiagnosticOperation::StopCapture { id: 1 }));
+        Ok(())
+    }
+
+    fn target(name: &str) -> Result<EndpointRef, Box<dyn std::error::Error>> {
+        Ok(EndpointRef {
+            node: NodeId::try_from_str(name)?,
+            runtime_epoch: 3,
+            grant_revision: 4,
+            route_epoch: 5,
+        })
+    }
+
+    fn viewer() -> Result<DiagnosticViewer, Box<dyn std::error::Error>> {
+        Ok(DiagnosticViewer {
+            tenant: TenantId::try_from_str("tenant")?,
+            device: DeviceId::try_from_str("laptop")?,
+            node: NodeId::try_from_str("laptop-node")?,
+            key_fingerprint: [1; 32],
+            membership_revision: 2,
+        })
+    }
+
+    fn phone(name: &str) -> Result<EndpointDescriptorV2, Box<dyn std::error::Error>> {
+        Ok(EndpointDescriptorV2 {
+            target: target(name)?,
+            kind: EndpointKind::Android,
+            domain: DiagnosticDomain::Stream,
+            tenant: TenantId::try_from_str("tenant")?,
+            issuer: NodeId::try_from_str("gateway")?,
+            owner: "owner".into(),
+            device: Some(DeviceId::try_from_str(format!("{name}-device"))?),
+            protocol: 2,
+            features: vec![EndpointFeature::Snapshot, EndpointFeature::Presence],
+            presence: EndpointPresence::Reachable,
+            observed_at: 1_700_000_000_000,
+            remaining_secs: 60,
+            rights: GrantTerms::legacy(false).rights,
+        })
+    }
+
+    fn limited(max_events: u16, max_bytes: u32) -> DiagnosticOperation {
+        DiagnosticOperation::StartCaptureV2 {
+            id: 7,
+            purpose: CapturePurpose::Slow,
+            duration_secs: 30,
+            max_events,
+            max_bytes,
+        }
+    }
+
+    #[test]
+    fn v1_bytes_stay_exact() -> Result<(), Box<dyn std::error::Error>> {
+        let row = phone("phone")?.to_v1();
+        let target =
+            r#"{"node":"phone","runtime_epoch":3,"grant_revision":4,"route_epoch":5}"#.to_owned();
+        assert_eq!(
+            serde_json::to_string(&row)?,
+            format!(
+                r#"{{"target":{target},"kind":"android","domain":"stream","allow_capture":false,"remaining_secs":60}}"#
+            )
+        );
+        assert_eq!(
+            serde_json::to_string(&EndpointRequest::Discover)?,
+            r#"{"request":"discover"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&EndpointRequest::Query {
+                target: row.target,
+                operation: DiagnosticOperation::Status,
+            })?,
+            format!(r#"{{"request":"query","target":{target},"operation":{{"op":"status"}}}}"#)
+        );
+        assert_eq!(
+            serde_json::to_string(&DiagnosticOperation::StartCapture {
+                id: 7,
+                duration_secs: 30,
+            })?,
+            r#"{"op":"start_capture","id":7,"duration_secs":30}"#
+        );
+        let offer = EndpointRequest::Offer {
+            code: 1_000_000_000_000_000,
+            viewer: viewer()?,
+            runtime_epoch: 3,
+            grant_revision: 4,
+            domain: DiagnosticDomain::Stream,
+            allow_capture: true,
+            duration_secs: 60,
+        };
+        let key = ["1"; 32].join(",");
+        assert_eq!(
+            serde_json::to_string(&offer)?,
+            format!(
+                r#"{{"request":"offer","code":1000000000000000,"viewer":{{"tenant":"tenant","device":"laptop","node":"laptop-node","key_fingerprint":[{key}],"membership_revision":2}},"runtime_epoch":3,"grant_revision":4,"domain":"stream","allow_capture":true,"duration_secs":60}}"#
+            )
+        );
+        assert!(offer.valid() && !offer.requires_v2());
+        let answer = EndpointResponse::Offered {
+            endpoint: EndpointDescriptor {
+                allow_capture: true,
+                ..phone("phone")?.to_v1()
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&answer)?,
+            format!(
+                r#"{{"response":"offered","endpoint":{{"target":{target},"kind":"android","domain":"stream","allow_capture":true,"remaining_secs":60}}}}"#
+            )
+        );
+        assert!(answer.valid_for(&offer));
+        Ok(())
+    }
+
+    #[test]
+    fn terms_and_limits_need_v2_and_an_exact_right() -> Result<(), Box<dyn std::error::Error>> {
+        let start = limited(100, 4096);
+        assert_eq!(
+            serde_json::to_string(&start)?,
+            r#"{"op":"start_capture_v2","id":7,"purpose":"slow","duration_secs":30,"max_events":100,"max_bytes":4096}"#
+        );
+        let request = EndpointRequest::Query {
+            target: target("phone")?,
+            operation: start.clone(),
+        };
+        assert!(request.valid() && request.requires_v2());
+        let mut row = phone("phone")?;
+        assert!(!row.allows(&start));
+        row.rights.capture = true;
+        assert!(row.valid() && row.allows(&start));
+        assert!(!row.to_v1().allows(&start));
+        let terms = GrantTerms::legacy(true);
+        assert!(row.to_v1().allows_under(&terms, &start));
+        assert!(!row.to_v1().allows_under(&GrantTerms::legacy(false), &start));
+        let mut ending = row.to_v1();
+        ending.remaining_secs = 29;
+        assert!(!ending.allows_under(&terms, &start));
+        row.protocol = 1;
+        assert!(row.valid() && !row.allows(&start));
+        row.protocol = 2;
+        row.rights.action = true;
+        assert!(!row.valid());
+
+        let offer = |terms: GrantTerms| {
+            Ok::<_, Box<dyn std::error::Error>>(EndpointRequest::OfferV2 {
+                code: 1_000_000_000_000_000,
+                viewer: viewer()?,
+                runtime_epoch: 3,
+                grant_revision: 4,
+                domain: DiagnosticDomain::Stream,
+                terms,
+                duration_secs: 60,
+            })
+        };
+        let request = offer(GrantTerms::legacy(false))?;
+        assert!(request.valid() && request.requires_v2());
+        let answer = |allow_capture| {
+            Ok::<_, Box<dyn std::error::Error>>(EndpointResponse::Offered {
+                endpoint: EndpointDescriptor {
+                    allow_capture,
+                    ..phone("phone")?.to_v1()
+                },
+            })
+        };
+        assert!(answer(false)?.valid_for(&request));
+        assert!(!answer(true)?.valid_for(&request));
+        let mut unbounded = GrantTerms::legacy(true);
+        unbounded.max_events = 0;
+        assert!(!offer(unbounded)?.valid());
+        Ok(())
+    }
+
+    #[test]
+    fn terms_state_each_right_and_limit_consistently() {
+        use DiagnosticOperation as Op;
+        let full = GrantTerms::legacy(true);
+        assert!(full.valid() && GrantTerms::legacy(false).valid());
+        let mut export = full.clone();
+        export.rights.export = true;
+        assert!(!export.valid());
+        export.destinations.push(DiagnosticDestination::File);
+        assert!(export.valid());
+        let changes: [fn(&mut GrantTerms); 11] = [
+            |terms| terms.rights.action = true,
+            |terms| terms.rights.read = false,
+            |terms| terms.rights.capture = false,
+            |terms| terms.sensitivity = DiagnosticSensitivity::Status,
+            |terms| terms.destinations.clear(),
+            |terms| terms.destinations.push(DiagnosticDestination::Viewer),
+            |terms| terms.destinations.push(DiagnosticDestination::File),
+            |terms| terms.max_events = 0,
+            |terms| terms.max_events = MAX_CAPTURE_EVENTS + 1,
+            |terms| terms.max_bytes = MAX_EVENT_BYTES - 1,
+            |terms| terms.max_bytes = MAX_CAPTURE_BYTES + 1,
+        ];
+        for change in changes {
+            let mut terms = full.clone();
+            change(&mut terms);
+            assert!(!terms.valid() && !terms.allows(&Op::Status));
+        }
+
+        let mut terms = full;
+        terms.max_events = 100;
+        terms.max_bytes = 4096;
+        assert!(terms.allows(&limited(100, 4096)));
+        assert!(!terms.allows(&limited(101, 4096)));
+        assert!(!terms.allows(&limited(100, 4097)));
+        assert!(!limited(0, 4096).valid() && !limited(1, 0).valid());
+        terms.rights.subscribe = false;
+        for operation in [
+            Op::Subscribe {
+                id: 1,
+                after: 0,
+                duration_secs: 5,
+            },
+            Op::Next { id: 1, after: 0 },
+            Op::Unsubscribe { id: 1 },
+        ] {
+            assert!(!terms.allows(&operation));
+            assert!(GrantTerms::legacy(false).allows(&operation));
+        }
+        for operation in [
+            Op::StartCapture {
+                id: 1,
+                duration_secs: 5,
+            },
+            Op::StopCapture { id: 1 },
+            Op::CaptureStatus { id: 1 },
+        ] {
+            assert!(terms.allows(&operation));
+            assert!(!GrantTerms::legacy(false).allows(&operation));
+        }
+        assert!(terms.allows(&Op::Snapshot { after: 0 }) && terms.allows(&Op::Capabilities));
+    }
+
+    fn inspection(session: &str) -> Result<SessionInspect, Box<dyn std::error::Error>> {
+        Ok(SessionInspect {
+            session: SessionId::try_from_str(session)?,
+            owner: SessionOwner::Server,
+            observed_at: 1_700_000_000_000,
+            attached: Observed::Known {
+                value: false,
+                age_ms: 0,
+            },
+            state: Observed::Known {
+                value: HostedState::WaitingForApproval,
+                age_ms: 0,
+            },
+            stage: Observed::Known {
+                value: DiagnosticStage::WaitingForApproval,
+                age_ms: 0,
+            },
+            approval: Observed::Known {
+                value: Some(PendingApproval {
+                    id: ApprovalId::try_from_str("approval")?,
+                    kind: ApprovalClass::Command,
+                }),
+                age_ms: 0,
+            },
+            workers: Observed::Unknown,
+            jobs: Observed::Partial {
+                value: WorkCounts::default(),
+                age_ms: 0,
+            },
+            provider_class: Observed::Unknown,
+            provider_stage: Observed::Stale {
+                value: DiagnosticStage::ProviderStreamFinished,
+                age_ms: 1200,
+            },
+        })
+    }
+
+    #[test]
+    fn the_short_inspection_stays_exact() -> Result<(), Box<dyn std::error::Error>> {
+        let session = SessionId::try_from_str("session")?;
+        let operation = DiagnosticOperation::Inspect {
+            session: session.clone(),
+        };
+        assert_eq!(
+            serde_json::to_string(&operation)?,
+            r#"{"op":"inspect","session":"session"}"#
+        );
+        let reply = DiagnosticResult::Inspection {
+            session,
+            state: HostedState::Queued { depth: 2 },
+            last_event_age_ms: Some(7),
+        };
+        assert_eq!(
+            serde_json::to_string(&reply)?,
+            r#"{"result":"inspection","session":"session","state":{"state":"queued","depth":2},"last_event_age_ms":7}"#
+        );
+        assert!(reply.valid_for(&operation));
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_inspection_needs_v2_and_a_readable_server() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let operation = DiagnosticOperation::InspectV2 {
+            session: SessionId::try_from_str("session")?,
+        };
+        assert_eq!(
+            serde_json::to_string(&operation)?,
+            r#"{"op":"inspect_v2","session":"session"}"#
+        );
+        let phone = phone("phone")?;
+        assert!(phone.valid() && !phone.allows(&operation));
+        let terms = GrantTerms::legacy(false);
+        assert!(!phone.to_v1().allows_under(&terms, &operation));
+        let mut row = EndpointDescriptorV2 {
+            kind: EndpointKind::Server,
+            device: None,
+            issuer: phone.target.node.clone(),
+            ..phone
+        };
+        assert!(row.valid() && row.allows(&operation));
+        assert!(!row.to_v1().allows(&operation));
+        assert!(row.to_v1().allows_under(&terms, &operation));
+        let mut unreadable = terms;
+        unreadable.rights.read = false;
+        assert!(!unreadable.allows(&operation));
+        assert!(!row.to_v1().allows_under(&unreadable, &operation));
+        row.protocol = 1;
+        assert!(row.valid() && !row.allows(&operation));
+
+        let request = EndpointRequest::Query {
+            target: row.target.clone(),
+            operation: operation.clone(),
+        };
+        assert!(request.valid() && request.requires_v2());
+        let command = EndpointResponse::Command {
+            target: row.target.clone(),
+            viewer: viewer()?,
+            sequence: 1,
+            operation,
+        };
+        assert!(!command.valid_for(&EndpointRequest::Poll {
+            target: row.target,
+            completed: None,
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn an_inspection_names_its_session_and_only_its_own_stages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let operation = DiagnosticOperation::InspectV2 {
+            session: SessionId::try_from_str("session")?,
+        };
+        let valid = |inspect: SessionInspect| {
+            DiagnosticResult::InspectionV2 {
+                last_event_age_ms: None,
+                inspect: Box::new(inspect),
+            }
+            .valid_for(&operation)
+        };
+        assert!(valid(inspection("session")?));
+        assert!(!valid(inspection("other")?));
+        let known = |value| Observed::Known { value, age_ms: 0 };
+        let mut wrong = inspection("session")?;
+        wrong.stage = known(DiagnosticStage::ProviderFirstByte);
+        assert!(!valid(wrong));
+        let mut wrong = inspection("session")?;
+        wrong.provider_stage = known(DiagnosticStage::AnswerProgress);
+        assert!(!valid(wrong));
+        let mut wrong = inspection("session")?;
+        wrong.observed_at = 0;
+        assert!(!valid(wrong));
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_value_is_neither_zero_nor_none() -> Result<(), Box<dyn std::error::Error>> {
+        let inspect = inspection("session")?;
+        let reply = DiagnosticResult::InspectionV2 {
+            last_event_age_ms: None,
+            inspect: Box::new(inspect.clone()),
+        };
+        let encoded = serde_json::to_string(&reply)?;
+        assert_eq!(serde_json::from_str::<DiagnosticResult>(&encoded)?, reply);
+        assert_eq!(
+            serde_json::to_string(&inspect.workers)?,
+            r#"{"certainty":"unknown"}"#
+        );
+        assert_eq!(inspect.workers.value(), None);
+        assert_eq!(inspect.workers.age_ms(), None);
+        assert_eq!(inspect.jobs.value(), Some(&WorkCounts::default()));
+        assert_eq!(inspect.provider_stage.age_ms(), Some(1200));
+        let none: Observed<Option<PendingApproval>> = Observed::Known {
+            value: None,
+            age_ms: 0,
+        };
+        let encoded = serde_json::to_string(&none)?;
+        assert_eq!(encoded, r#"{"certainty":"known","value":null,"age_ms":0}"#);
+        assert_eq!(
+            serde_json::from_str::<Observed<Option<PendingApproval>>>(&encoded)?,
+            none
+        );
+        assert_ne!(none, Observed::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn a_v1_page_leaves_out_milestones_and_still_advances() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use DiagnosticStage::{Idle, ProviderFirstByte, ProviderRequestStarted, TurnStarted};
+        let target = target("server")?;
+        let request = EndpointRequest::Query {
+            target: target.clone(),
+            operation: DiagnosticOperation::Snapshot { after: 4 },
+        };
+        for (stages, cursor, left) in [
+            (vec![TurnStarted, Idle], 6, 2),
+            (vec![TurnStarted, ProviderRequestStarted, Idle], 7, 2),
+            (vec![TurnStarted, ProviderRequestStarted], 5, 1),
+            (vec![ProviderRequestStarted, ProviderFirstByte], 6, 0),
+        ] {
+            let events: Vec<_> = (5..)
+                .zip(stages)
+                .map(|(sequence, stage)| DiagnosticEvent {
+                    sequence,
+                    elapsed_ms: sequence,
+                    stage,
+                })
+                .collect();
+            let page = EndpointResponse::Result {
+                target: target.clone(),
+                result: DiagnosticResult::Events {
+                    cursor: events.last().map_or(4, |event| event.sequence),
+                    dropped: 0,
+                    gap: false,
+                    remaining_secs: None,
+                    events,
+                },
+            }
+            .for_v1();
+            assert!(page.valid_for(&request));
+            let EndpointResponse::Result {
+                result:
+                    DiagnosticResult::Events {
+                        cursor: moved,
+                        events,
+                        ..
+                    },
+                ..
+            } = page
+            else {
+                return Err("page".into());
+            };
+            assert_eq!((moved, events.len()), (cursor, left));
+            assert!(events.iter().all(|event| !event.stage.requires_v2()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_budget_ends_by_events_or_bytes_and_is_never_exceeded()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let event = DiagnosticEvent {
+            sequence: u64::MAX,
+            elapsed_ms: u64::MAX,
+            stage: DiagnosticStage::WaitingForApproval,
+        };
+        let size = u32::try_from(serde_json::to_vec(&event)?.len())?;
+        assert!(size < MAX_EVENT_BYTES);
+        assert!(CaptureBudget::default().spent());
+        let mut budget = CaptureBudget::new(2, MAX_CAPTURE_BYTES);
+        budget.charge(&event);
+        assert!(!budget.spent());
+        budget.charge(&event);
+        assert!(budget.spent());
+        let mut budget = CaptureBudget::new(MAX_CAPTURE_EVENTS, 300);
+        let mut recorded = 0;
+        while !budget.spent() {
+            budget.charge(&event);
+            recorded += size;
+        }
+        assert!(recorded > 0 && recorded <= 300);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_reachable_row_carries_rights() -> Result<(), Box<dyn std::error::Error>> {
+        let row = phone("phone")?;
+        assert!(row.valid());
+        assert!(row.allows(&DiagnosticOperation::Capabilities));
+        assert!(row.allows(&DiagnosticOperation::Status));
+        assert!(!row.allows(&DiagnosticOperation::StopCapture { id: 1 }));
+        assert!(!row.to_v1().allows(&DiagnosticOperation::Capabilities));
+        for presence in [
+            EndpointPresence::Starting,
+            EndpointPresence::Suspended,
+            EndpointPresence::Offline,
+            EndpointPresence::Unknown,
+        ] {
+            let mut status = EndpointDescriptorV2 {
+                presence,
+                ..row.clone()
+            };
+            assert!(!status.valid());
+            status.rights = DiagnosticRights::default();
+            assert!(status.valid());
+            assert!(!status.allows(&DiagnosticOperation::Status));
+            assert!(!status.allows(&DiagnosticOperation::Capabilities));
+        }
+        for invalid in [
+            EndpointDescriptorV2 {
+                device: None,
+                ..row.clone()
+            },
+            EndpointDescriptorV2 {
+                observed_at: 0,
+                ..row.clone()
+            },
+            EndpointDescriptorV2 {
+                features: vec![EndpointFeature::Snapshot; 2],
+                ..row.clone()
+            },
+            EndpointDescriptorV2 {
+                kind: EndpointKind::Server,
+                device: None,
+                ..row
+            },
+        ] {
+            assert!(!invalid.valid());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn announcements_are_limited_and_v2_requests_are_marked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let target = target("phone")?;
+        for (presence, allowed) in [
+            (EndpointPresence::Starting, true),
+            (EndpointPresence::Suspended, true),
+            (EndpointPresence::Reachable, false),
+            (EndpointPresence::Offline, false),
+            (EndpointPresence::Unknown, false),
+        ] {
+            let request = EndpointRequest::Announce {
+                target: target.clone(),
+                presence,
+            };
+            assert_eq!(request.valid(), allowed);
+            assert!(request.requires_v2());
+        }
+        let capabilities = EndpointRequest::Query {
+            target: target.clone(),
+            operation: DiagnosticOperation::Capabilities,
+        };
+        assert!(capabilities.requires_v2());
+        assert!(EndpointRequest::DiscoverV2.requires_v2());
+        assert!(!EndpointRequest::Discover.requires_v2());
+        let command = EndpointResponse::Command {
+            target: target.clone(),
+            viewer: viewer()?,
+            sequence: 1,
+            operation: DiagnosticOperation::Capabilities,
+        };
+        assert!(!command.valid_for(&EndpointRequest::Poll {
+            target,
+            completed: None,
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn directory_is_bounded_and_bound_to_the_viewer() -> Result<(), Box<dyn std::error::Error>> {
+        let valid = |rows| {
+            Ok::<_, Box<dyn std::error::Error>>(
+                EndpointResponse::directory_v2(viewer()?, rows)
+                    .valid_for(&EndpointRequest::DiscoverV2),
+            )
+        };
+        let (first, second) = (phone("first")?, phone("second")?);
+        assert!(valid(vec![first.clone(), second.clone()])?);
+        assert!(!valid(vec![first.clone(), first.clone()])?);
+        for foreign in [
+            EndpointDescriptorV2 {
+                tenant: TenantId::try_from_str("other")?,
+                ..second.clone()
+            },
+            EndpointDescriptorV2 {
+                issuer: NodeId::try_from_str("other")?,
+                ..second.clone()
+            },
+            EndpointDescriptorV2 {
+                device: Some(viewer()?.device),
+                ..second
+            },
+        ] {
+            assert!(!valid(vec![first.clone(), foreign])?);
+        }
+
+        let wide = "w".repeat(120);
+        let rows = (0..MAX_ENDPOINTS)
+            .map(|index| {
+                Ok::<_, Box<dyn std::error::Error>>(EndpointDescriptorV2 {
+                    owner: wide.clone(),
+                    issuer: NodeId::try_from_str(wide.clone())?,
+                    ..phone(&format!("{index:02}{}", "p".repeat(110)))?
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let EndpointResponse::DirectoryV2 {
+            endpoints,
+            truncated,
+            ..
+        } = EndpointResponse::directory_v2(viewer()?, rows.clone())
+        else {
+            return Err("directory".into());
+        };
+        assert!(truncated);
+        assert!(!endpoints.is_empty() && endpoints.len() < rows.len());
+        assert_eq!(endpoints, rows[..endpoints.len()]);
+        let size: usize = endpoints
+            .iter()
+            .map(|row| serde_json::to_vec(row).map(|encoded| encoded.len() + 1))
+            .sum::<Result<_, _>>()?;
+        assert!(size <= MAX_DIRECTORY_BYTES);
+        let EndpointResponse::DirectoryV2 { truncated, .. } =
+            EndpointResponse::directory_v2(viewer()?, vec![first])
+        else {
+            return Err("directory".into());
+        };
+        assert!(!truncated);
         Ok(())
     }
 }

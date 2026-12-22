@@ -77,18 +77,38 @@ fn runtime_root(owner: &Owner<'_>) -> Result<std::path::PathBuf, HostError> {
     Ok(path)
 }
 
+/// The trigger outbox owns one approved occurrence. A new anchor gets its
+/// own one-shot key, so prior outbox receipts remain independently
+/// reconcilable and the same intent cannot move when the clock advances.
+fn occurrence_digest(
+    scope: ContentDigest,
+    row: &Entry,
+    reserved: Reservation,
+) -> Result<ContentDigest, HostError> {
+    match (row.occurrence_key(), &row.plan.recurrence) {
+        // One schedule and anchor is one job, whatever its revision or delay.
+        // The approval separates a later schedule that reuses the ID.
+        (Some(key), Some(_)) => digest(&(
+            "harw.personal-uia.notebook.recurring-occurrence/v1",
+            scope,
+            key,
+            row.approval,
+        )),
+        // Work in flight before an update depends on these exact bytes.
+        (None, None) => digest(&(
+            "harw.personal-uia.notebook.occurrence/v1",
+            scope,
+            &row.plan.id,
+            reserved.revision,
+            reserved.due_at,
+        )),
+        _ => Err(HostError::Revoked),
+    }
+}
+
 fn schedule(owner: &Owner<'_>, row: &Entry) -> Result<TriggerSchedule, HostError> {
     let reserved = row.reservation.ok_or_else(unavailable)?;
-    // The trigger outbox owns one approved occurrence. A new anchor gets
-    // its own one-shot key, so prior outbox receipts remain independently
-    // reconcilable and the same intent cannot move when the clock advances.
-    let key = digest(&(
-        "harw.personal-uia.notebook.occurrence/v1",
-        owner.scope,
-        &row.plan.id,
-        reserved.revision,
-        reserved.due_at,
-    ))?;
+    let key = occurrence_digest(owner.scope, row, reserved)?;
     let key = trigger_key(owner.record, WorkId::from_str(format!("notebook-{key}")))?;
     Ok(TriggerSchedule {
         key,
@@ -388,7 +408,12 @@ impl Occurrence {
 }
 
 /// Caller holds exact current membership, enrollment, source and calendar.
-pub(super) fn begin(owner: &Owner<'_>, row: &Entry) -> Result<Step, HostError> {
+/// `attempted` stays false only if this pass certainly claimed no job.
+pub(super) fn begin(
+    owner: &Owner<'_>,
+    row: &Entry,
+    attempted: &mut bool,
+) -> Result<Step, HostError> {
     if cancellation::resume(owner, row)? {
         return Ok(Step::Cancelled);
     }
@@ -422,6 +447,8 @@ pub(super) fn begin(owner: &Owner<'_>, row: &Entry) -> Result<Step, HostError> {
         }
         _ => return Err(HostError::Revoked),
     }
+    // Set before the call: an uncertain claim counts as an attempt.
+    *attempted = true;
     let claim = occurrence
         .jobs
         .claim_exact(

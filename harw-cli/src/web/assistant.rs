@@ -9,6 +9,8 @@ mod evidence;
 mod manage;
 mod notebook;
 mod pairing;
+mod slots;
+mod summary;
 mod work;
 
 use std::{
@@ -122,7 +124,9 @@ struct Session {
     tenant: Option<harw_types::TenantId>,
     expires: Instant,
     source: Arc<PinnedSource>,
-    client: Client,
+    client: Arc<Client>,
+    // Dropping the session ends an outstanding summary read.
+    alive: tokio::sync::watch::Sender<()>,
     directory: Vec<(String, Snapshot)>,
     selection: PersonalUiaSelection,
     selected: Option<String>,
@@ -178,7 +182,8 @@ impl Bridge {
             tenant: access.tenant.clone(),
             expires,
             source,
-            client,
+            client: Arc::new(client),
+            alive: tokio::sync::watch::channel(()).0,
             directory: Vec::new(),
             selection: PersonalUiaSelection::default(),
             selected: None,
@@ -210,6 +215,11 @@ impl Bridge {
     }
 
     async fn handle(&self, access: &BrowserAccess, request: AssistantRequest) -> Result<Value> {
+        // The navigation only reads. It must neither occupy this device
+        // during its round trips nor reset a review in another window.
+        if matches!(request.command, Command::Summary {}) {
+            return Box::pin(self.summary(access, request.selection.is_some())).await;
+        }
         // Serialize effects on this one device. Never queue another send or
         // replay a confirmation when its predecessor is still in flight.
         let mut guard = if matches!(
@@ -261,6 +271,10 @@ impl Bridge {
                     ..
                 }
         ) || matches!(&request.command, Command::Manage { operation } if operation.needs_device());
+        let requires_code = match &request.command {
+            Command::Domain { domain, operation } => slots::needs_device(*domain, operation),
+            _ => requires_code,
+        };
         if access.code.is_some() != requires_code {
             if matches!(
                 request.command,
@@ -378,60 +392,24 @@ impl Session {
     }
 
     async fn refresh_permissions(&mut self) -> Result<()> {
-        let start = Instant::now();
-        let reply = match self.client.permissions(&self.selection).await {
-            Ok(reply) => reply,
-            Err(error) => {
-                let reason = Failure::from(error);
-                // Old coordinators only provided the presentation's reduced
-                // read permissions. Never infer additional rights.
-                if matches!(reason, Failure::Unsupported) && self.permissions.is_none() {
-                    return Ok(());
-                }
-                return Err(reason);
-            }
+        let Some(grant) = read_grant(
+            &self.client,
+            &self.selection,
+            self.permissions.as_ref(),
+            self.inbox.is_some(),
+        )
+        .await?
+        else {
+            return Ok(());
         };
-        let view = self.selection.presentation().ok_or(Failure::Changed)?;
-        reply.operator_routes(view).map_err(|_| Failure::Changed)?;
-        let mut until = grant_deadline(start, reply.checked_at, reply.expires_at)?;
-        if self.permissions.as_ref().is_some_and(|previous| {
-            previous.grant_revision != reply.grant_revision
-                || previous.capabilities != reply.capabilities
-                || previous.expires_at != reply.expires_at
-        }) {
-            return Err(Failure::Changed);
-        }
-        if reply.capabilities.contains(&Capability::ReadConversation) {
-            let start = Instant::now();
-            match self.client.inbox(&self.selection).await {
-                Ok(inbox)
-                    if inbox.grant_revision == reply.grant_revision
-                        && inbox.expires_at == reply.expires_at =>
-                {
-                    until = until.min(grant_deadline(start, inbox.checked_at, inbox.expires_at)?);
-                    self.inbox = Some(inbox)
-                }
-                Ok(_) => return Err(Failure::Changed),
-                Err(error) => {
-                    let reason = Failure::from(error);
-                    if !matches!(reason, Failure::Unsupported) || self.inbox.is_some() {
-                        return Err(reason);
-                    }
-                }
-            }
-        } else {
-            self.inbox = None;
-        }
-        if until <= Instant::now() {
-            return Err(Failure::Denied);
-        }
-        self.grant_until = Some(until);
-        self.permissions = Some(reply);
+        self.inbox = grant.inbox;
+        self.grant_until = Some(grant.until);
+        self.permissions = Some(grant.permissions);
         Ok(())
     }
 
     fn envelope(&self, data: Value) -> Value {
-        json!({
+        let mut value = json!({
             "state":"ok", "csrf":self.csrf,
             "expires_in":self.expires.saturating_duration_since(Instant::now()).as_secs(),
             "host":self.binding.alias, "selection":self.selected,
@@ -443,6 +421,9 @@ impl Session {
                     value["grant_expires_at"]=json!(permissions.expires_at.to_string());
                     value["grant_ms"]=json!(self.grant_until.map_or(0, |deadline|
                         deadline.saturating_duration_since(Instant::now()).as_millis()));
+                    if permissions.expires_at == jiff::Timestamp::MAX {
+                        value["grant_until_revoked"] = json!(true);
+                    }
                 }
                 if let Some(inbox) = &self.inbox {
                     value["unread"] = json!(inbox.unread_count);
@@ -456,7 +437,12 @@ impl Session {
             "pending":self.chat.pending(), "restored":self.chat.restored(), "exportable":self.chat.exportable(),
             "watching":self.work.watching(), "data":data,
             "inbox_alert_ms":self.unread_watch.remaining_ms(),
-        })
+        });
+        let domains = self.domains();
+        if !domains.is_empty() {
+            value["domains"] = json!(domains);
+        }
+        value
     }
 
     async fn run(
@@ -492,9 +478,10 @@ impl Session {
             self.questions = Default::default();
         }
         match command {
-            Command::Login {} | Command::Logout {} | Command::SessionContext {} => {
-                Err(Failure::Invalid)
-            }
+            Command::Login {}
+            | Command::Logout {}
+            | Command::Summary {}
+            | Command::SessionContext {} => Err(Failure::Invalid),
             Command::Resume {} if self.selected.is_none() => Ok(Value::Null),
             Command::CloseEndpoints {} => {
                 self.monitor = None;
@@ -584,6 +571,8 @@ impl Session {
                     Ok(Value::Null)
                 }
             }
+            // A hidden function never causes a network call.
+            Command::Domain { domain, .. } if !self.offers(domain) => Err(Failure::Unsupported),
             _ => {
                 let expected = self
                     .selection
@@ -633,7 +622,8 @@ impl Session {
                     | Command::Manage { .. }
                     | Command::Setup {}
                     | Command::AssignedIncidents {}
-                    | Command::OriginalQuestion { .. } => Capability::Discover,
+                    | Command::OriginalQuestion { .. }
+                    | Command::Domain { .. } => Capability::Discover,
                     Command::Lifecycle {} | Command::ApplyLifecycle { .. } => {
                         Capability::ManageLifecycle
                     }
@@ -725,6 +715,9 @@ impl Session {
                         self.work.read(&self.client, &self.selection).await
                     }
                     Command::Activity {} => self.work.read(&self.client, &self.selection).await,
+                    Command::Domain { domain, operation } => {
+                        self.domain(home, access, domain, operation).await
+                    }
                     command => self.review(home, access, command).await,
                 }
             }
@@ -761,15 +754,85 @@ impl Session {
     }
 }
 
+/// One authenticated read of the current grant and its inbox.
+struct Grant {
+    permissions: AssistantPermissionsReply,
+    until: Instant,
+    inbox: Option<harwness_sdk::AssistantInboxReply>,
+}
+
+/// Compare a fresh grant with the one last accepted for this selection.
+/// `None` means an older coordinator without a separate permissions read.
+async fn read_grant(
+    client: &Client,
+    selection: &PersonalUiaSelection,
+    previous: Option<&AssistantPermissionsReply>,
+    had_inbox: bool,
+) -> Result<Option<Grant>> {
+    let start = Instant::now();
+    let reply = match client.permissions(selection).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            let reason = Failure::from(error);
+            // Old coordinators only provided the presentation's reduced
+            // read permissions. Never infer additional rights.
+            if matches!(reason, Failure::Unsupported) && previous.is_none() {
+                return Ok(None);
+            }
+            return Err(reason);
+        }
+    };
+    let view = selection.presentation().ok_or(Failure::Changed)?;
+    reply.operator_routes(view).map_err(|_| Failure::Changed)?;
+    let mut until = grant_deadline(start, reply.checked_at, reply.expires_at)?;
+    if previous.is_some_and(|previous| {
+        previous.grant_revision != reply.grant_revision
+            || previous.capabilities != reply.capabilities
+            || previous.expires_at != reply.expires_at
+    }) {
+        return Err(Failure::Changed);
+    }
+    let mut current = None;
+    if reply.capabilities.contains(&Capability::ReadConversation) {
+        let start = Instant::now();
+        match client.inbox(selection).await {
+            Ok(inbox)
+                if inbox.grant_revision == reply.grant_revision
+                    && inbox.expires_at == reply.expires_at =>
+            {
+                until = until.min(grant_deadline(start, inbox.checked_at, inbox.expires_at)?);
+                current = Some(inbox);
+            }
+            Ok(_) => return Err(Failure::Changed),
+            Err(error) => {
+                let reason = Failure::from(error);
+                if !matches!(reason, Failure::Unsupported) || had_inbox {
+                    return Err(reason);
+                }
+            }
+        }
+    }
+    if until <= Instant::now() {
+        return Err(Failure::Denied);
+    }
+    Ok(Some(Grant {
+        permissions: reply,
+        until,
+        inbox: current,
+    }))
+}
+
 /// Use the coordinator's duration and a monotonic local clock. Starting
 /// before the round trip conservatively charges all transit to the grant.
+/// A grant until revoked ends at `Timestamp::MAX`, which stays far in the
+/// future here. The live check with the host decides about a revocation.
 fn grant_deadline(
     start: Instant,
     checked: jiff::Timestamp,
     expires: jiff::Timestamp,
 ) -> Result<Instant> {
-    let nanos = (expires.as_nanosecond() - checked.as_nanosecond()).min(86_400_000_000_000);
-    let elapsed = Duration::from_nanos(u64::try_from(nanos).map_err(|_| Failure::Denied)?);
+    let elapsed =
+        Duration::try_from(expires.duration_since(checked)).map_err(|_| Failure::Denied)?;
     start
         .checked_add(elapsed)
         .filter(|until| *until > Instant::now())
@@ -794,4 +857,35 @@ fn presentation(view: &Snapshot) -> Value {
         "unread":view.unread_count,
         "initials":harw_protocol::uia::presentation_initials(&view.display_name),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn second(value: i64) -> std::result::Result<jiff::Timestamp, &'static str> {
+        jiff::Timestamp::from_second(value).map_err(|_| "valid timestamp")
+    }
+
+    #[test]
+    fn a_grant_ends_at_its_real_time_or_stays_until_revoked()
+    -> std::result::Result<(), &'static str> {
+        let day = Duration::from_secs(24 * 3_600);
+        let checked = second(1_900_000_000)?;
+        let start = Instant::now();
+        let deadline =
+            |expires| grant_deadline(start, checked, expires).map_err(|_| "current grant");
+        assert!(deadline(jiff::Timestamp::MAX)? > start + 30 * day);
+        assert_eq!(
+            deadline(second(1_900_000_000 + 48 * 3_600)?)?,
+            start + 2 * day
+        );
+        for ended in [1_900_000_000, 1_899_999_999] {
+            assert!(matches!(
+                grant_deadline(start, checked, second(ended)?),
+                Err(Failure::Denied)
+            ));
+        }
+        Ok(())
+    }
 }

@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
+    io::ErrorKind,
     num::NonZeroU64,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
@@ -13,8 +14,9 @@ use harw_job_store::{RecordLock, RecordStore};
 use harw_plan_bridge::team_contribution::{MAX_TEAM_BYTES, TeamError, TeamResult};
 use harw_protocol::{
     internal_probe::peer_work::{Action, Command, Receipt, State, TextReview, Ticket},
-    uia::AssistantScope,
+    uia::{AssistantInstanceKey, AssistantScope},
 };
+use harw_session_host::{HostError, uia_catalog::PersonalUiaRecord};
 use harw_types::{ContentDigest, DeviceId, WorkId};
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +26,13 @@ use super::super::{
 use super::{
     Side,
     grant::{Grant, MAX_PARALLEL},
+    jobs,
+};
+use crate::{
+    personal_uia_grant::GrantTerm,
+    personal_uia_lifecycle::retirement::{
+        Found, Holding, OpenWorkState, Outcome, WorkItem, WorkKind, actor, still_current,
+    },
 };
 
 const ROOT: &str = "personal-uia-peer-v1";
@@ -264,6 +273,193 @@ fn directory(parent: &File, name: &str, create: bool) -> TeamResult<File> {
     .map_err(|_| TeamError::Evidence)
 }
 
+fn owner_key(owner: &AssistantScope) -> TeamResult<String> {
+    let scope = serde_json::to_vec(&("harw.peer-work.owner/v1", owner))?;
+    Ok(ContentDigest::of(&scope).to_string())
+}
+
+/// Read the ledger without its locks and without creating a file. A save in
+/// progress leaves a mismatch with the checkpoint and is refused. As in
+/// [`Journal::at`], a ledger exists only once one of the two files does.
+fn stored(base: &Path, owner: &AssistantScope) -> TeamResult<Option<Ledger>> {
+    let key = owner_key(owner)?;
+    let read = |path: PathBuf, kind: &str, id: &str| -> TeamResult<Option<Vec<u8>>> {
+        match open_private(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(TeamError::Evidence),
+        }
+        match RecordStore::<()>::open_existing_ambient(&path)? {
+            Some(store) => Ok(store.read_sidecar(kind, id)?),
+            None => Ok(None),
+        }
+    };
+    let snapshot = || -> TeamResult<_> {
+        Ok((
+            read(base.join(ROOT).join(&key), "peer", LOCK)?,
+            read(base.join(CHECKPOINTS), "owner", &key)?,
+        ))
+    };
+    let before = snapshot()?;
+    let ledger: Ledger = match &before {
+        (None, None) => return Ok(None),
+        (Some(data), Some(checkpoint))
+            if data.len() <= MAX_JOURNAL
+                && checkpoint.as_slice() == ContentDigest::of(data).as_bytes().as_slice() =>
+        {
+            serde_json::from_slice(data)?
+        }
+        _ => return Err(TeamError::InvalidLedger),
+    };
+    if ledger.owner != *owner {
+        return Err(TeamError::Denied);
+    }
+    ledger.validate()?;
+    if snapshot()? != before {
+        return Err(TeamError::Conflict);
+    }
+    Ok(Some(ledger))
+}
+
+fn belongs(entry: &Entry, instance: &AssistantInstanceKey) -> bool {
+    entry.grant.party(entry.side).instance.key == *instance
+}
+
+/// Work which still holds a reservation. An origin that has asked for a step
+/// cannot know its result before the receipt arrives.
+fn open_state(entry: &Entry) -> Option<OpenWorkState> {
+    let status = entry.status();
+    if !entry.reserved || status.terminal() {
+        return None;
+    }
+    if entry.awaiting_receipt.is_some() || entry.execution_requested {
+        return Some(OpenWorkState::Uncertain);
+    }
+    Some(match status {
+        State::Reserved => OpenWorkState::Queued,
+        State::Placed { .. } => OpenWorkState::Running,
+        _ => OpenWorkState::Uncertain,
+    })
+}
+
+fn holdings(ledger: &Ledger, instance: &AssistantInstanceKey) -> Found {
+    let mut found = Found::default();
+    for entry in ledger.entries.iter().filter(|row| belongs(row, instance)) {
+        if let Some(state) = open_state(entry) {
+            found.work.push(WorkItem {
+                work: entry.ticket.work_id.as_str().to_owned(),
+                kind: WorkKind::Peer,
+                state,
+                attempt: u64::from(entry.ticket.attempt.get()),
+                // Only the executing side can prove a stop.
+                settleable: entry.side == Side::Recipient,
+            });
+        }
+        if !entry.revoked {
+            let kind = match entry.side {
+                Side::Origin => "peer_origin",
+                Side::Recipient => "peer_recipient",
+            };
+            found.holdings.push(Holding {
+                revision: Some(entry.grant.revision(entry.side).get()),
+                term: Some(GrantTerm::new(Some(entry.grant.expires_at))),
+                ..Holding::ends(kind, entry.ticket.operation.to_string())
+            });
+        }
+    }
+    found
+}
+
+fn outcome(status: State) -> Option<Outcome> {
+    Some(match status {
+        State::CancelledBeforeAdmission | State::Cancelled { started: false, .. } => {
+            Outcome::Cancelled
+        }
+        State::Cancelled { started: true, .. } => Outcome::Stopped,
+        State::Reviewed { .. } => Outcome::Completed,
+        State::Failed { .. } => Outcome::Failed,
+        State::Unseen | State::Reserved | State::Placed { .. } | State::Uncertain { .. } => {
+            return None;
+        }
+    })
+}
+
+fn unavailable(_: TeamError) -> HostError {
+    HostError::Storage("Die Freigaben für andere Gateways sind nicht verfügbar.".into())
+}
+
+/// The retirement holds the membership, the epoch and the exact paused record.
+/// These paths only reduce, so no device grant is required.
+impl Target {
+    /// Grants and open work with other gateways, read without a lock.
+    pub(crate) fn peer_holdings(&self, record: &PersonalUiaRecord) -> Result<Found, HostError> {
+        let ledger = stored(self.remote_dir(), &record.instance.scope).map_err(unavailable)?;
+        Ok(ledger.map_or_else(Found::default, |ledger| holdings(&ledger, &record.instance)))
+    }
+
+    /// Stop one accepted contribution. If it finished first, its unchanged
+    /// result is returned.
+    pub(crate) fn settle_peer_work(
+        &self,
+        record: &PersonalUiaRecord,
+        epoch: NonZeroU64,
+        work: &str,
+    ) -> Result<Outcome, HostError> {
+        let mut journal = Journal::open(self, false).map_err(unavailable)?;
+        let index = journal
+            .ledger
+            .entries
+            .iter()
+            .position(|row| {
+                belongs(row, &record.instance)
+                    && row.side == Side::Recipient
+                    && row.ticket.work_id.as_str() == work
+            })
+            .ok_or(HostError::Revoked)?;
+        if epoch < journal.entry(index).map_err(unavailable)?.authorized_epoch {
+            return Err(HostError::Revoked);
+        }
+        let stop = Some(actor(self));
+        let receipt = jobs::handle(&mut journal, index, Action::Cancel, stop, &|| {
+            still_current(self)
+        })
+        .map_err(unavailable)?;
+        outcome(receipt.status).ok_or(HostError::Revoked)
+    }
+
+    /// Withdraw every grant of this assistant. Charges, receipts and kept work
+    /// stay in the ledger.
+    pub(crate) fn withdraw_peer_grants(
+        &self,
+        record: &PersonalUiaRecord,
+        epoch: NonZeroU64,
+    ) -> Result<(), HostError> {
+        // Opening creates lock files, so an unused journal stays untouched.
+        if self.peer_holdings(record)?.holdings.is_empty() {
+            return Ok(());
+        }
+        let mut journal = Journal::open(self, false).map_err(unavailable)?;
+        withdraw(&mut journal, &record.instance, epoch)?;
+        journal.save(&|| still_current(self)).map_err(unavailable)
+    }
+}
+
+fn withdraw(
+    journal: &mut Journal,
+    instance: &AssistantInstanceKey,
+    epoch: NonZeroU64,
+) -> Result<(), HostError> {
+    for entry in &mut journal.ledger.entries {
+        if belongs(entry, instance) {
+            if epoch < entry.authorized_epoch {
+                return Err(HostError::Revoked);
+            }
+            entry.revoked = true;
+        }
+    }
+    Ok(())
+}
+
 impl Journal {
     pub fn open(target: &Target, create: bool) -> TeamResult<Self> {
         let remote = open_private(target.remote_dir()).map_err(|_| TeamError::Denied)?;
@@ -287,8 +483,7 @@ impl Journal {
         owner: &AssistantScope,
         create: bool,
     ) -> TeamResult<Self> {
-        let key = ContentDigest::of(&serde_json::to_vec(&("harw.peer-work.owner/v1", owner))?)
-            .to_string();
+        let key = owner_key(owner)?;
         let root = base.join(ROOT).join(&key);
         let checkpoints_path = base.join(CHECKPOINTS);
         let checkpoints_directory = directory(remote, CHECKPOINTS, create)?;
@@ -578,5 +773,56 @@ impl Journal {
             review.trailing_whitespace_lines += u32::from(line.ends_with([' ', '\t']));
         }
         Ok(review)
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn owner(user: &str) -> Result<AssistantScope, Box<dyn std::error::Error>> {
+        Ok(AssistantScope {
+            issuer: harw_types::NodeId::try_from_str("coordinator")?,
+            issuer_key_fingerprint: [1; 32],
+            tenant: harw_types::TenantId::try_from_str("tenant")?,
+            user_id: user.into(),
+        })
+    }
+
+    #[test]
+    fn a_lone_or_changed_ledger_is_unreadable_and_reading_creates_nothing() -> TestResult {
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let owner = owner("first")?;
+        assert!(stored(root.path(), &owner)?.is_none());
+        assert_eq!(fs::read_dir(root.path())?.count(), 0);
+
+        let remote = open_private(root.path())?;
+        let journal = Journal::at(&remote, root.path(), &owner, true)?;
+        journal.save(&|| true)?;
+        // The reader needs no lock, even while the journal is held.
+        let ledger = stored(root.path(), &owner)?.ok_or("missing ledger")?;
+        assert!(ledger.entries.is_empty());
+        let file = journal.root.join("peer").join(format!("{LOCK}.json"));
+        let checkpoint = root
+            .path()
+            .join(CHECKPOINTS)
+            .join("owner")
+            .join(format!("{}.json", journal.checkpoint_key));
+        drop(journal);
+
+        let bytes = fs::read(&file)?;
+        fs::write(&file, [&bytes[..], b" "].concat())?;
+        assert!(stored(root.path(), &owner).is_err());
+        fs::write(&file, &bytes)?;
+        assert!(stored(root.path(), &owner)?.is_some());
+        fs::remove_file(&checkpoint)?;
+        assert!(stored(root.path(), &owner).is_err());
+        Ok(())
     }
 }

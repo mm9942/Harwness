@@ -1,14 +1,28 @@
 //! Held authority for releasing one already authorized personal response.
 
+mod conversation;
 mod cycle;
 mod permissions;
 mod review;
 mod settings;
 mod setup;
 mod workbench;
+pub use conversation::{
+    AssistantAttachmentCapabilityProvider, AssistantAttachmentPutProvider,
+    AssistantAttachmentReadProvider, AssistantConversationVisit, AssistantHistoryV2Details,
+    AssistantHistoryV2Provider, AssistantHistoryV2Query, AssistantHistoryV2Read,
+    AssistantSubmitV2Provider, AssistantTurnLiveProvider,
+};
 pub use review::{
-    AssistantLearningProvider, AssistantMemoryProvider, AssistantOutreachProvider,
-    AssistantPlanningProvider, AssistantSchedulingProvider,
+    AssistantApprovalsProvider, AssistantAutomationProvider, AssistantCapabilitiesProvider,
+    AssistantChatSettingsProvider, AssistantContactProvider, AssistantCooperationProvider,
+    AssistantDefenseProvider, AssistantDevicesProvider, AssistantIntentsProvider,
+    AssistantLearningControlProvider, AssistantLearningProvider, AssistantMemoryProvider,
+    AssistantNotebook2Provider, AssistantNoticesProvider, AssistantOutreachProvider,
+    AssistantPersonaEditorProvider, AssistantPlanningProvider, AssistantPolicyProvider,
+    AssistantProvisioningProvider, AssistantResultDecisionProvider, AssistantSchedulingProvider,
+    AssistantSessionControlProvider, AssistantThreadsProvider, AssistantTopicsProvider,
+    AssistantWatchesProvider, AssistantWorkControlProvider, AssistantWorkListProvider,
 };
 pub use setup::{
     AssistantNotebookDeliveryGuard, AssistantNotebookWitness, AssistantSetupProjection,

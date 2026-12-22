@@ -189,10 +189,14 @@ impl Context<'_> {
             return Err(HostError::Revoked);
         }
         self.target.with_current_recall_grant(&send, || {
-            let policy = self
-                .state
-                .policy(slot, self.binding(Some(&send))?, Timestamp::now())?;
+            let now = Timestamp::now();
+            let policy = self.state.policy(slot, self.binding(Some(&send))?, now)?;
             self.require_policy_owner(policy.mode == Mode::Automatic, policy.allow_model)?;
+            // A device that lost its Owner tier must not keep a standing policy.
+            // With at most 24 hours left it is within the limit for any device.
+            if policy.expires_at.duration_since(now) > MAX_TTL && !self.owner_device()? {
+                return Err(HostError::Revoked);
+            }
             if self.snapshot.fields.owner().owns(slot.field) {
                 return Err(HostError::Revoked);
             }
@@ -241,7 +245,7 @@ impl Context<'_> {
             }
         }
         if slot.field == PreferenceField::SelfDescription
-            && base.fields().self_description.is_some()
+            && base.defines(PreferenceField::SelfDescription)
         {
             return Err(HostError::Denied(
                 "Eine vorgegebene Selbstbeschreibung bleibt Eigentümertext.".into(),
@@ -342,6 +346,8 @@ impl Context<'_> {
             let approved = if apply {
                 if Timestamp::now() >= policy.expires_at { return Err(HostError::Revoked); }
                 if let Some(route) = &route {
+                    // A model reflection is a new job. Recording without a model is not.
+                    self.catalog.require_new_work(self.record)?;
                     let pending = model::Pending::reserve(self, work_source.ok_or(HostError::Revoked)?, route.clone(), event, policy, check.clone())?;
                     *job = Some(pending);
                     self.snapshot.revision

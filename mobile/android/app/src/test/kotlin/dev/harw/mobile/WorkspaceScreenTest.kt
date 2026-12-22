@@ -60,13 +60,19 @@ class WorkspaceScreenTest {
         ) = ProjectSessionsState(project = null, rows = rows, query = query, share = share, legacy = legacy)
 
         assertNull(projectEmptyText(view(rows = listOf(row("a"))), canCreate = true))
-        assertTrue(projectEmptyText(view(query = "abc"), canCreate = true)!!.contains("abc"))
+        assertEquals(
+            ProjectEmptyText(R.string.workspace_project_search_empty, "abc"),
+            projectEmptyText(view(query = "abc"), canCreate = true),
+        )
         val off = MobileShareInfo(MobileShareMode.OFF, MobileTier.OPERATOR)
         assertEquals(
-            "Dieses Gateway teilt keine TUI-Sessions.",
+            ProjectEmptyText(R.string.workspace_project_share_off),
             projectEmptyText(view(share = off, legacy = false), canCreate = true),
         )
-        assertTrue(projectEmptyText(view(legacy = true), canCreate = true)!!.startsWith("Dieser Server kennt keine Projekte"))
+        assertEquals(
+            ProjectEmptyText(R.string.workspace_project_legacy),
+            projectEmptyText(view(legacy = true), canCreate = true),
+        )
         val withCreate = projectEmptyText(view(), canCreate = true)
         val withoutCreate = projectEmptyText(view(), canCreate = false)
         assertNotNull(withCreate)
@@ -76,9 +82,8 @@ class WorkspaceScreenTest {
 
     @Test
     fun tier_labels() {
-        val labels = MobileTier.values().map { it.label() }
+        val labels = MobileTier.values().map { it.workspaceLabel() }
         assertEquals(4, labels.size)
-        assertTrue(labels.all { it.isNotBlank() })
         assertEquals(labels.size, labels.toSet().size)
     }
 

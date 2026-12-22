@@ -5,7 +5,10 @@ use std::future::Future;
 use harw_node_transport::{PinnedPeers, TranscriptWrappedVerifier, node_key_fingerprint};
 use harw_onion::OnionStream;
 use harw_protocol::{
-    onion_rollover::{RouteVersion, hub_observer::managed_status::ManagedStatusClient},
+    onion_rollover::{
+        RouteVersion,
+        hub_observer::{genesis_status::GenesisStatusClient, managed_status::ManagedStatusClient},
+    },
     session_wire::OwnerObservationStatus,
 };
 use harw_types::SessionId;
@@ -18,6 +21,45 @@ pub(crate) struct ManagedStatusOutcome {
     status: OwnerObservationStatus,
     lifetime: crate::ChannelLiveness,
     network: NonZeroU64,
+}
+
+/// The one signed lane of this visit. A refused visit never falls back to the
+/// other lane and is not repeated on it.
+#[derive(Clone, Copy)]
+enum StatusTuple {
+    Managed(ManagedStatusClient),
+    Genesis(GenesisStatusClient),
+}
+
+/// Only an enrolled first route without any retained Commit is a genesis
+/// route. Every other state keeps the managed checks and their refusals.
+fn is_genesis_route(committed: bool, generation: u64, record_is_root: bool) -> bool {
+    !committed && generation == 1 && record_is_root
+}
+
+fn status_tuple(enrollment: &RolloverEnrollment, snapshot: &PinSnapshot) -> Result<StatusTuple> {
+    let locator = snapshot.active();
+    let route = RouteVersion {
+        generation: locator.generation().get(),
+        locator: locator.locator().to_string(),
+    };
+    let record = snapshot.active_record();
+    if is_genesis_route(
+        snapshot.committed.is_some(),
+        route.generation,
+        record == enrollment.root_digest,
+    ) {
+        return Ok(StatusTuple::Genesis(GenesisStatusClient::from_publication(
+            &enrollment.scope,
+            &route,
+            record,
+        )?));
+    }
+    Ok(StatusTuple::Managed(ManagedStatusClient::from_publication(
+        &enrollment.scope,
+        &route,
+        record,
+    )?))
 }
 
 impl ManagedOnionRollover {
@@ -38,14 +80,7 @@ impl ManagedOnionRollover {
         require_pins(&self.connector, enrollment)?;
         let (snapshot, fence) = self.active_route()?;
         let locator = snapshot.active();
-        let tuple = ManagedStatusClient::from_publication(
-            &enrollment.scope,
-            &RouteVersion {
-                generation: locator.generation().get(),
-                locator: locator.locator().to_string(),
-            },
-            snapshot.active_record(),
-        )?;
+        let tuple = status_tuple(enrollment, &snapshot)?;
         let hub_key = node_key_fingerprint(hub.public_key()).ok_or(RolloverError::Scope)?;
         if hub.node_id().as_str() == enrollment.scope.recipient_node
             || hub_key == enrollment.scope.recipient_fingerprint
@@ -81,15 +116,39 @@ impl ManagedOnionRollover {
                     .dial_isolated(hub.onion(), hub_scope, deadline, network),
                 |io| {
                     let owner_io = Box::pin(FencedStream::new(io, lifetime.clone(), lease));
-                    device.connect_managed_owner(
-                        owner_io,
-                        &enrollment.peer,
-                        enrollment.scope.transport_fingerprint,
-                        self.connector.node.verifier.as_ref(),
-                        locator.generation(),
-                        &transport,
-                        lifetime.clone(),
-                    )
+                    let lifetime = lifetime.clone();
+                    let (device, transport) = (&device, &transport);
+                    async move {
+                        let verifier = self.connector.node.verifier.as_ref();
+                        match tuple {
+                            StatusTuple::Managed(_) => {
+                                device
+                                    .connect_managed_owner(
+                                        owner_io,
+                                        &enrollment.peer,
+                                        enrollment.scope.transport_fingerprint,
+                                        verifier,
+                                        locator.generation(),
+                                        transport,
+                                        lifetime,
+                                    )
+                                    .await
+                            }
+                            StatusTuple::Genesis(_) => {
+                                device
+                                    .connect_genesis_owner(
+                                        owner_io,
+                                        &enrollment.peer,
+                                        enrollment.scope.transport_fingerprint,
+                                        verifier,
+                                        locator.generation(),
+                                        transport,
+                                        lifetime,
+                                    )
+                                    .await
+                            }
+                        }
+                    }
                 },
                 |io| async {
                     let hub_io = Box::pin(FencedStream::new(io, lifetime.clone(), ()));
@@ -112,10 +171,15 @@ impl ManagedOnionRollover {
                 .reserve(session)
                 .await
                 .map_err(|_| RolloverError::ManagedStatus(ManagedStatusStage::OwnerReservation))?;
-            reservation
-                .read_managed(&mut hub_link, tuple)
-                .await
-                .map_err(RolloverError::ManagedStatus)
+            match tuple {
+                StatusTuple::Managed(client) => {
+                    reservation.read_managed(&mut hub_link, client).await
+                }
+                StatusTuple::Genesis(client) => {
+                    reservation.read_genesis(&mut hub_link, client).await
+                }
+            }
+            .map_err(RolloverError::ManagedStatus)
         };
 
         let status = tokio::select! {
@@ -236,6 +300,20 @@ mod tests {
                 ManagedStatusStage::OwnerAuthentication
             )))
         ));
+    }
+
+    #[test]
+    fn genesis_lane_needs_the_enrolled_first_route_without_a_commit() {
+        assert!(is_genesis_route(false, 1, true));
+        for (committed, generation, record_is_root) in [
+            (true, 1, true),
+            (true, 2, false),
+            (false, 0, true),
+            (false, 2, true),
+            (false, 1, false),
+        ] {
+            assert!(!is_genesis_route(committed, generation, record_is_root));
+        }
     }
 
     #[test]

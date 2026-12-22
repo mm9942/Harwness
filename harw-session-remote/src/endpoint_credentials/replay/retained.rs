@@ -103,6 +103,15 @@ impl Floor {
         Ok(self.checkpoint())
     }
 
+    /// Sequences whose first signed receipt is still retained.
+    pub(super) fn signed_sequences(
+        &self,
+        files: &PrivateDirectory,
+    ) -> Result<BTreeSet<u64>, Error> {
+        let receipts = self.load(files, u64::MAX)?;
+        Ok(receipts.entries.iter().map(|row| row.sequence).collect())
+    }
+
     fn load(&self, files: &PrivateDirectory, now_ms: u64) -> Result<Receipts, Error> {
         let Self::WithReceipts(head) = self else {
             return Ok(Receipts {

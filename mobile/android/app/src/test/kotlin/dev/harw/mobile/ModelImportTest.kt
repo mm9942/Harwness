@@ -2,6 +2,7 @@ package dev.harw.mobile
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -55,5 +56,12 @@ class ModelImportTest {
         assertTrue(isGgufName("a.GGUF"))
         assertFalse(isGgufName(".a.gguf"))
         assertFalse(isGgufName("a.gguf.json"))
+    }
+
+    @Test
+    fun failedImportWithoutDetailUsesLocalizedText() {
+        val failed = ImportResult.Failed(detail = null)
+        assertEquals(R.string.models_screen_import_failed, failed.text)
+        assertNull(failed.detail)
     }
 }

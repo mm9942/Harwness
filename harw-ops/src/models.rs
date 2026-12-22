@@ -581,6 +581,15 @@ fn render_show(
     }
 }
 
+/// Image capability of `provider`/`model` in the bundled catalogue; `None` when
+/// the catalogue does not list the model.
+fn bundled_image_input(provider: &str, model: &str) -> Option<bool> {
+    harw_model_catalog::descriptor::bootstrap_descriptors()
+        .into_iter()
+        .find(|entry| entry.provider.as_str() == provider && entry.model.as_str() == model)
+        .map(|entry| entry.capabilities.image_input)
+}
+
 /// Explicit image choices require declared vision capability before persistence.
 fn validate_image_target(
     config: &ResolvedConfig,
@@ -597,12 +606,7 @@ fn validate_image_target(
                 .filter(|entry| entry.input_types.iter().any(|kind| kind == "image"))
                 .map(|_| true)
         })
-        .or_else(|| {
-            harw_model_catalog::descriptor::bootstrap_descriptors()
-                .into_iter()
-                .find(|entry| entry.provider.as_str() == provider && entry.model.as_str() == model)
-                .map(|entry| entry.capabilities.image_input)
-        });
+        .or_else(|| bundled_image_input(provider, model));
     if image_input != Some(true) {
         return Err(OpError::InvalidArguments(format!(
             "{provider}/{model} ist kein bestätigtes Bildmodell. Wähle ein Modell mit image_input = true; GLM-5.3 unterstützt nur Text."
@@ -996,7 +1000,8 @@ pub struct ModelView {
     pub max_tokens: Option<u64>,
     /// Reasoning-fähig?
     pub reasoning: bool,
-    /// Eingabearten.
+    /// Eingabearten. Nicht leer und ohne `"image"`: das Modell nimmt keine
+    /// Bilder an. Leer: unbekannt.
     pub input_types: Vec<String>,
     /// `"active" | "deprecated" | "retirement_window" | "retired" | "unknown"`.
     pub lifecycle: &'static str,
@@ -1076,6 +1081,40 @@ fn lifecycle_label(
     }
 }
 
+/// Input kinds of `entry` as clients see them: a non-empty list without
+/// `"image"` means the model takes no images, an empty list means unknown.
+///
+/// An explicit `image_input` overrides the declared list. The bundled catalogue
+/// only confirms image input for an entry that declares nothing; its `false` is
+/// no proof about the configured endpoint and stays unknown.
+fn effective_input_types(config: &ResolvedConfig, entry: &harw_config::ModelToml) -> Vec<String> {
+    let mut kinds = entry.input_types.clone();
+    match entry.capabilities.image_input {
+        Some(false) => {
+            kinds.retain(|kind| kind != "image");
+            if kinds.is_empty() {
+                kinds.push("text".to_owned());
+            }
+        }
+        Some(true) => {
+            if !kinds.iter().any(|kind| kind == "text") {
+                kinds.insert(0, "text".to_owned());
+            }
+            if !kinds.iter().any(|kind| kind == "image") {
+                kinds.push("image".to_owned());
+            }
+        }
+        None if kinds.is_empty() => {
+            let provider = canonical_provider_name(config, &entry.provider);
+            if bundled_image_input(&provider, &entry.id) == Some(true) {
+                kinds = vec!["text".to_owned(), "image".to_owned()];
+            }
+        }
+        None => {}
+    }
+    kinds
+}
+
 /// Baut die geschwärzte Katalogsicht. Rein; `now` bestimmt den Lebenszyklus,
 /// die Live-Werte liefert der Aufrufer (Controller-Snapshot).
 #[must_use]
@@ -1121,7 +1160,7 @@ pub fn catalog_view(
                 context_window: entry.context_window,
                 max_tokens: entry.max_tokens,
                 reasoning: entry.reasoning,
-                input_types: entry.input_types.clone(),
+                input_types: effective_input_types(config, entry),
                 lifecycle,
             }
         })
@@ -3290,6 +3329,75 @@ mod remote_tests {
         assert_eq!(view.live.model.as_deref(), Some("m1"));
         assert_eq!(view.models.len(), 1);
         assert_eq!(view.models[0].lifecycle, "unknown");
+        Ok(())
+    }
+
+    fn viewed_input_types(entry: harw_config::ModelToml) -> TestResult<Vec<String>> {
+        let mut config = ResolvedConfig::default();
+        config.models.insert("entry".to_owned(), entry);
+        catalog_view(&config, None, None, now())
+            .models
+            .into_iter()
+            .next()
+            .map(|view| view.input_types)
+            .ok_or(TestError::Missing("model view"))
+    }
+
+    #[test]
+    fn catalog_view_input_types_follow_image_input() -> TestResult {
+        type Case = (
+            Option<bool>,
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let cases: [Case; 15] = [
+            (None, &[], &[]),
+            (None, &["text"], &["text"]),
+            (None, &["image"], &["image"]),
+            (None, &["text", "image"], &["text", "image"]),
+            (None, &["pdf", "image"], &["pdf", "image"]),
+            (Some(true), &[], &["text", "image"]),
+            (Some(true), &["text"], &["text", "image"]),
+            (Some(true), &["image"], &["text", "image"]),
+            (Some(true), &["text", "image"], &["text", "image"]),
+            (Some(true), &["pdf", "image"], &["text", "pdf", "image"]),
+            (Some(false), &[], &["text"]),
+            (Some(false), &["text"], &["text"]),
+            (Some(false), &["image"], &["text"]),
+            (Some(false), &["text", "image"], &["text"]),
+            (Some(false), &["pdf", "image"], &["pdf"]),
+        ];
+        for (image_input, declared, expected) in cases {
+            let mut entry = model("not-in-the-catalogue", "p1")?;
+            entry.capabilities.image_input = image_input;
+            entry.input_types = declared.iter().map(|kind| (*kind).to_owned()).collect();
+            assert_eq!(
+                viewed_input_types(entry)?,
+                expected,
+                "{image_input:?} {declared:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_bundled_catalogue_only_confirms_image_input() -> TestResult {
+        let bundled = harw_model_catalog::descriptor::bootstrap_descriptors();
+        let entry_for = |image_input: bool| -> TestResult<harw_config::ModelToml> {
+            let found = bundled
+                .iter()
+                .find(|entry| entry.capabilities.image_input == image_input)
+                .ok_or(TestError::Missing("bundled descriptor"))?;
+            model(found.model.as_str(), found.provider.as_str())
+        };
+        assert_eq!(viewed_input_types(entry_for(true)?)?, ["text", "image"]);
+        assert!(
+            viewed_input_types(entry_for(false)?)?.is_empty(),
+            "a bundled false is no proof and stays unknown"
+        );
+        let mut refused = entry_for(true)?;
+        refused.capabilities.image_input = Some(false);
+        assert_eq!(viewed_input_types(refused)?, ["text"]);
         Ok(())
     }
 

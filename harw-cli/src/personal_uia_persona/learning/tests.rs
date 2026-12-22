@@ -200,6 +200,55 @@ fn learning_never_changes_owner_fields_and_cannot_self_grant() -> TestResult {
 }
 
 #[test]
+fn only_an_owner_policy_may_stand_until_its_device_grant_ends() -> TestResult {
+    let now = Timestamp::UNIX_EPOCH;
+    let day = now.checked_add(SignedDuration::from_hours(24))?;
+    let month = now.checked_add(SignedDuration::from_hours(30 * 24))?;
+    let past = now.checked_sub(SignedDuration::from_secs(1))?;
+    let instant = SignedDuration::from_nanos(1);
+    for grant in [Timestamp::MAX, month] {
+        assert_eq!(policy_expiry(true, None, grant, now)?, grant);
+        assert_eq!(policy_expiry(true, Some(month), grant, now)?, month);
+        assert!(matches!(
+            policy_expiry(false, None, grant, now),
+            Err(HostError::Denied(_))
+        ));
+        assert_eq!(policy_expiry(false, Some(day), grant, now)?, day);
+        assert!(policy_expiry(false, Some(day.checked_add(instant)?), grant, now).is_err());
+        for owner in [false, true] {
+            assert!(policy_expiry(owner, Some(past), grant, now).is_err());
+            assert!(policy_expiry(owner, Some(now), grant, now).is_err());
+        }
+    }
+    // An explicit date past the grant is refused, not shortened.
+    assert!(policy_expiry(true, Some(month.checked_add(instant)?), month, now).is_err());
+    assert!(policy_expiry(true, Some(Timestamp::MAX), month, now).is_err());
+    assert!(policy_expiry(true, None, now, now).is_err());
+    Ok(())
+}
+
+#[test]
+fn status_names_a_standing_policy_without_changing_its_stored_deadline() -> TestResult {
+    let standing = policy();
+    let mut timed = policy();
+    timed.slot.scope = PreferenceScope::Explain;
+    timed.expires_at = Timestamp::UNIX_EPOCH;
+    let mut state = State::default();
+    state.policies.extend([standing, timed]);
+    let status = state.status(&Snapshot::default());
+    let rows = &status["policies"];
+    assert!(rows[0]["expires_at"].is_null());
+    assert_eq!(rows[0]["until_revoked"], true);
+    // A timed row keeps exactly its stored form.
+    assert_eq!(rows[1], serde_json::to_value(timed)?);
+    assert!(rows[1].get("until_revoked").is_none());
+    let stored = serde_json::to_value(standing)?;
+    assert!(stored["expires_at"].is_string() && stored.get("until_revoked").is_none());
+    assert_eq!(serde_json::from_value::<Policy>(stored)?, standing);
+    Ok(())
+}
+
+#[test]
 fn purpose_and_revision_each_bind_an_independent_disclosure() {
     use crate::personal_uia_persona::{disclosure_digest, purpose, purpose_disclosure_digest};
     use harw_core::turn_loop::PersonalTurnPurpose::{Converse, Plan};
@@ -259,6 +308,10 @@ fn operator_flags_cannot_turn_into_session_overrides() -> TestResult {
         "--learning-mode",
         "propose",
     ];
+    // Without a date the owner check decides, not the argument parser.
+    let standing = [&configure[..5], &configure[7..]].concat();
+    assert!(!standing.contains(&"--expires-at"));
+    parse(&standing)?;
     let configure = parse(&configure)?;
     assert!(configure.global.model.is_none() && configure.global.mode.is_none());
     let eval = [

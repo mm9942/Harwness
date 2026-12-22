@@ -102,3 +102,20 @@ pub(super) fn model_failure_notice(error: &CoreError) -> Option<&'static str> {
         _ => "The model request failed before a complete reply was available.",
     })
 }
+
+/// The fixed notice for a message whose new images were refused for good.
+/// `RequestFailed` carries no HTTP status, so an unrelated permanent refusal
+/// such as an unknown model name is treated the same way. Provider text never
+/// enters the transcript; the failure event still carries it.
+pub(super) fn rejected_images_notice(
+    error: &CoreError,
+    unanswered_images: usize,
+) -> Option<&'static str> {
+    use crate::model::ModelError;
+    (unanswered_images > 0
+        && matches!(
+            error,
+            CoreError::Model(ModelError::RequestFailed(_) | ModelError::ContextLength { .. })
+        ))
+    .then_some(crate::history::REJECTED_IMAGES_NOTICE)
+}

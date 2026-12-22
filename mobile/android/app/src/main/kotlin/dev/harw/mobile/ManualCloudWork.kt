@@ -13,6 +13,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.SavedStateHandle
 import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
@@ -82,6 +83,7 @@ internal fun ManualCloudWorkCard(
     val scope = rememberCoroutineScope()
     var loading by remember(target) { mutableStateOf(false) }
     var confirm by remember(target) { mutableStateOf(false) }
+    val workTitle = stringResource(R.string.work_panel_cloud_title)
     LaunchedEffect(target, selection) {
         if (latestAllowed() && selection.receipt == ManualCloudWorkReceipt.Unavailable) {
             val result = port.attempt(target, 0) // Local vault read: no RPC.
@@ -96,7 +98,7 @@ internal fun ManualCloudWorkCard(
                 val result = port.attempt(target, action)
                 if (!latestAllowed()) return@launch
                 if (result is ManualCloudWorkReceipt.Confirmed && selection.work?.link?.sessionId != result.sessionId) {
-                    val link = LocalUiaWorkLink(result.sessionId, target.generation, "Cloud-Arbeitssession",
+                    val link = LocalUiaWorkLink(result.sessionId, target.generation, workTitle,
                         System.currentTimeMillis(), SystemClock.elapsedRealtime())
                     selection.work = LocalAssistantSearchedWork(link, HarwWindowModel(SavedStateHandle()).also { it.select(result.sessionId) })
                 }
@@ -107,24 +109,24 @@ internal fun ManualCloudWorkCard(
     }
     when (selection.receipt) {
         ManualCloudWorkReceipt.Empty -> OutlinedButton(onClick = { confirm = true }, enabled = !loading) {
-            Text("Leere Cloud-Arbeitssession anlegen")
+            Text(stringResource(R.string.work_panel_cloud_create))
         }
         ManualCloudWorkReceipt.Pending, ManualCloudWorkReceipt.Unconfirmed -> {
-            OutlinedButton(onClick = { request(2) }, enabled = !loading) { Text("Cloud-Anlage prüfen") }
-            Text("Nur die frühere Anfrage wird geprüft. Es wird keine zweite Session angelegt.")
+            OutlinedButton(onClick = { request(2) }, enabled = !loading) { Text(stringResource(R.string.work_panel_cloud_check)) }
+            Text(stringResource(R.string.work_panel_cloud_check_note))
         }
         is ManualCloudWorkReceipt.Confirmed -> OutlinedButton(
             enabled = !loading && selection.work != null,
             onClick = { if (latestAllowed()) selection.openSession = selection.work },
-        ) { Text("Bestätigte Cloud-Arbeitssession öffnen") }
+        ) { Text(stringResource(R.string.work_panel_cloud_open)) }
         ManualCloudWorkReceipt.Unavailable -> Unit
     }
-    if (loading) Text("Cloud-Arbeitssession wird geprüft …")
+    if (loading) Text(stringResource(R.string.work_panel_cloud_checking))
     if (confirm) AlertDialog(
         onDismissRequest = { confirm = false },
-        title = { Text("Leere Cloud-Arbeitssession anlegen?") },
-        text = { Text("Ziel: "+target.profileLabel+". Dein privater Verlauf, Entwurf und deine Merkliste bleiben auf dem Gerät. Ohne eine separat gesendete Nachricht startet kein Modell.") },
-        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Abbrechen") } },
-        confirmButton = { TextButton(onClick = { confirm = false; request(1) }) { Text("Leer anlegen") } },
+        title = { Text(stringResource(R.string.work_panel_cloud_confirm_title)) },
+        text = { Text(stringResource(R.string.work_panel_cloud_confirm_text, target.profileLabel)) },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.common_cancel)) } },
+        confirmButton = { TextButton(onClick = { confirm = false; request(1) }) { Text(stringResource(R.string.work_panel_cloud_confirm_create)) } },
     )
 }

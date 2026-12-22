@@ -87,6 +87,9 @@ impl<'a> History<'a> {
             let action = match row.action {
                 DefenseAction::Freeze => "Freeze",
                 DefenseAction::Thaw => "Thaw",
+                DefenseAction::IsolateNetwork => "Isolate network",
+                DefenseAction::LiftIsolation => "Lift isolation",
+                DefenseAction::KillProcessTree => "Stop processes",
             };
             lines.push(format!(
                 "Entry {} of {} · {action} · issued {}",
@@ -121,6 +124,9 @@ fn outcome(value: DefenseOutcome) -> &'static str {
         DefenseOutcome::NoEffect => "No effect recorded",
         DefenseOutcome::Unresolved => "Outcome unresolved",
         DefenseOutcome::RetiredUnresolved => "Approval retired, outcome unresolved",
+        DefenseOutcome::ObservedIsolated => "Network isolation observed",
+        DefenseOutcome::ObservedIsolationLifted => "Isolation rules observed absent",
+        DefenseOutcome::ObservedProcessesGone => "No processes observed in target",
     }
 }
 
@@ -141,7 +147,7 @@ mod tests {
 
     #[test]
     fn mixed_audit_outcomes_remain_distinct_and_never_report_current_containment() {
-        use DefenseAction::{Freeze, Thaw};
+        use DefenseAction::{Freeze, IsolateNetwork, KillProcessTree, LiftIsolation, Thaw};
         use DefenseOutcome::*;
 
         let frozen = row(90, Freeze, ObservedFrozen);
@@ -158,17 +164,20 @@ mod tests {
                 row(85, Freeze, NoEffect),
                 row(84, Thaw, ObservedThawed),
                 row(83, Freeze, RetiredUnresolved),
+                row(82, IsolateNetwork, ObservedIsolated),
+                row(81, LiftIsolation, ObservedIsolationLifted),
+                row(80, KillProcessTree, ObservedProcessesGone),
             ],
         );
         let history = History::new(100, DodDefenseAuditState::Verified, Some(&audit));
-        assert_eq!(history.row_count(), 8);
+        assert_eq!(history.row_count(), 11);
         let summary = history.summary();
         assert!(summary.contains("partial history"));
         assert!(summary.contains("current containment unknown"));
         let first = history.body(0);
         assert!(first.contains("Snapshot 100"));
         assert!(first.contains("Journal published 95"));
-        assert!(first.contains("Entry 1 of 8 · Freeze · issued 90\nFrozen state observed"));
+        assert!(first.contains("Entry 1 of 11 · Freeze · issued 90\nFrozen state observed"));
         assert!(first.contains(&frozen.record_digest.to_string()));
         assert!(!first.contains(&failed.record_digest.to_string()));
         for label in [
@@ -180,13 +189,31 @@ mod tests {
             "Denied",
             "Outcome unresolved",
             "Approval retired, outcome unresolved",
+            "Network isolation observed",
+            "Isolation rules observed absent",
+            "No processes observed in target",
         ] {
             assert!(first.lines().any(|line| line == format!("1 · {label}")));
         }
         let third = history.body(2);
-        assert!(third.contains("Entry 3 of 8 · Thaw · issued 88\nFailure recorded"));
+        assert!(third.contains("Entry 3 of 11 · Thaw · issued 88\nFailure recorded"));
         assert!(third.contains(&failed.record_digest.to_string()));
         assert!(third.contains("Current containment and Warden holds are unknown."));
+        for (selected, entry) in [
+            (8, "Isolate network · issued 82\nNetwork isolation observed"),
+            (
+                9,
+                "Lift isolation · issued 81\nIsolation rules observed absent",
+            ),
+            (
+                10,
+                "Stop processes · issued 80\nNo processes observed in target",
+            ),
+        ] {
+            let body = history.body(selected);
+            assert!(body.contains(entry));
+            assert!(body.contains("Current containment and Warden holds are unknown."));
+        }
     }
 
     #[test]

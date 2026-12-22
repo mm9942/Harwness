@@ -6,18 +6,75 @@ Start with the [DoD setup guide](dod.md). The installed system export and the lo
 
 ## Assign and grant
 
-Use the active profile and the exact enrolled device, instance ID and rule. Times use RFC 3339. Choose an assignment ending within 24 hours and a grant ending no later than that assignment. Adapt these shell variables to the local enrollment.
+Use the active profile and the exact enrolled device, instance ID and rule. Adapt these shell variables to the local enrollment.
 
 ```sh
 scope=(--owner-device "$DEVICE" --instance "$ASSISTANT" --rule "$RULE")
 harw dod assistant "${scope[@]}" show
-harw dod assistant "${scope[@]}" assign --expires-at "$ASSIGN_UNTIL"
-harw dod assistant "${scope[@]}" assign --expires-at "$ASSIGN_UNTIL" --confirm "$ASSIGN_CONFIRM"
-harw dod assistant "${scope[@]}" grant --expires-at "$READ_UNTIL" --orient --recommend
-harw dod assistant "${scope[@]}" grant --expires-at "$READ_UNTIL" --orient --recommend --confirm "$GRANT_CONFIRM"
+harw dod assistant "${scope[@]}" assign
+harw dod assistant "${scope[@]}" assign --confirm "$ASSIGN_CONFIRM"
+harw dod assistant "${scope[@]}" grant --orient --recommend
+harw dod assistant "${scope[@]}" grant --orient --recommend --confirm "$GRANT_CONFIRM"
 ```
 
-For each change, inspect the preview before repeating the exact command with its returned `confirm` value. A changed scope, source or revision invalidates the preview. Assigning a new primary clears previous grants. The base grant permits observation. Select each additional task explicitly with `--orient`, `--recommend`, `--recover`, `--analyze` or `--learn`. A replacement grant clears earlier decision hints.
+For each change, inspect the preview before repeating the exact command with its returned `confirm` value. A changed scope, source or revision invalidates the preview. Without any change, its `confirm` value stays valid for 12 to 24 hours, until the time in `confirm_until_unix`. Assigning a new primary clears previous grants. The base grant permits observation. Select each additional task explicitly with `--orient`, `--recommend`, `--recover`, `--analyze` or `--learn`. A replacement grant clears earlier decision hints.
+
+An assignment lasts until you revoke it, and a grant lasts as long as its assignment. To choose an end instead, add `--expires-at` with an RFC 3339 time to `assign` or `grant`. A grant cannot end after its assignment. Existing assignments keep the end they were given. `show` reports `until_revoked`, or the end in `expires_unix`.
+
+Use `revoke` to end all duties and keep the assignment. Use `unassign` to end the assignment itself. Both show a preview first.
+
+An assignment also stops working, and needs a new confirmed `assign` and `grant`, in these cases:
+
+- The device is no longer an Owner device or was enrolled again.
+- The catalog record of the assistant changed, for example its configuration or a pause.
+- The DoD source or the dispatcher changed.
+- Harw restarted and the assignment has an end. An assignment until revoked survives a restart.
+
+An assignment that stopped working this way still reserves its rules for this assistant. You can take it back at any time. `revoke`, `unassign` and `forget` also work for a paused, retired or released assistant, with the same preview and confirmation. Run them on this host with an Owner device. A paused assistant has no effective duty. Showing or changing an assignment still needs an active assistant.
+
+The limits on evidence and health age stay short and are independent of these ends. A hint for an assigned incident shows an end of at most 24 hours, even if the right behind it goes on.
+
+## Cover several rules
+
+An assignment without further options covers exactly the rule in `--rule`. Any option in this section creates an assignment with stored limits.
+
+```sh
+harw dod assistant "${scope[@]}" assign --also-rule listener-new --class endpoint --max-runs 48
+```
+
+- `--also-rule` adds another rule.
+- `--class` adds all rules of a class: `egress`, `endpoint`, `structure`, `baseline` or `sensor-health`.
+- `--source` limits the assignment to findings of the named sensor. A finding with an unknown sensor is then excluded.
+
+Each of these can be repeated, up to 16 entries each. The rule in `--rule` counts as one of the rules. Only one assistant can cover a rule at a time.
+
+| Limit | Default | Range |
+|---|---|---|
+| `--cadence-secs`, least time between runs | 3600 | 60 to 86400 |
+| `--max-runs` | 24 | 1 to 288 |
+| `--max-tokens` | 0, no model call | |
+| `--concurrency` | 1 | 1 to 4 |
+| `--min-interval-secs`, least time between optional messages | 3600 | 0 to 86400 |
+| `--severity-floor` for optional messages | `medium` | `info` to `critical` |
+| `--quiet-zone`, `--quiet-from`, `--quiet-until`, only together | none | IANA time zone and `HH:MM` |
+| `--retain-secs`, shorter retention of learned hints | none | |
+
+Runs and tokens count for the whole assignment. They do not renew with time, a new assignment starts new counters. With `--retain-secs`, a grant with `--learn` needs its own `--expires-at` within that time. Mandatory High and Critical alerts ignore all of these limits.
+
+Five further grant options need an assignment with stored limits: `--notify`, `--correlate`, `--diagnose`, `--chat-evidence` and `--custody`. They only record your permission today. No function uses them yet.
+
+Analysis, learning and preferences work only for the leading rule, which is the rule given in `--rule` when the assignment was created. Nothing in this section can isolate, stop, release, answer or sign anything.
+
+## Share the assignments with an owner device
+
+`share` lets the device in `--owner-device` see the assignments of this assistant, or also change them after its own confirmation. It gives the assistant no duty and needs no `--rule`.
+
+```sh
+harw dod assistant --owner-device "$DEVICE" --instance "$ASSISTANT" share --access read
+harw dod assistant --owner-device "$DEVICE" --instance "$ASSISTANT" share --access read --confirm "$SHARE_CONFIRM"
+```
+
+Choose `read`, `manage` or `off`. For `read` and `manage` the device must be an Owner device with the right to approve and hold a current grant to send messages to this assistant. If that grant lasts until revoked, the access also survives a restart of Harw. If the grant has an end, the access is tied to the current start of Harw as well. A changed grant, assistant record or enrollment ends it, and you then confirm it again. `off` always works, also for an assistant that is not active. No client uses this access yet.
 
 ## Inspect one occurrence
 
@@ -35,6 +92,12 @@ harw dod assistant "${scope[@]}" recommend "${event[@]}"
 - **Recommend** returns a short-lived proposal for an independent human review. Review the original evidence with `harw dod inbox`. The proposal expires within 30 seconds or at grant expiry, whichever comes first.
 - **Recover** presents verification steps. Preserve holds, reconcile the original receipt and use a separately trusted operator path to decide on restoration, release or restart. The assistant does not perform those actions.
 
+To see the stored record of one incident with its proposals, take the ID from the `incident` field of `observe`, `orient`, `recommend` or `recover`. This command changes nothing.
+
+```sh
+harw dod assistant "${scope[@]}" incident --id "$INCIDENT"
+```
+
 ## Run a bounded analysis
 
 With `--analyze` granted, preview the exact input, plan, executable, platform, resources, output cap and expiry using the same incident selectors. The owner needs independent permission to delegate work. The account must be unprivileged, with a delegated cgroup v2 root explicitly configured in the trusted `[jobs]` settings, an installed `harw-job-exec`, root-owned `/usr/bin/jq`, Bubblewrap and Landlock ABI 5 or later. Mandatory isolation dimensions must all be enforced.
@@ -47,23 +110,23 @@ harw dod assistant "${scope[@]}" show
 
 The fixed parser sees a read-only normalized document up to 2 KiB. It receives no arbitrary command, shell, supplied filter, network, credentials or operator socket. Limits include 4 MiB scratch space, 128 MiB memory, 16 processes, ten seconds elapsed and 1 KiB of output per stream. Only an independently checked result from a finalized attempt can be displayed.
 
-One analysis consumes its approval before submission. The owner record must identify the exact job and attempt before the runtime can start the parser. At launch it rechecks the grant, original export and occurrence, input bytes, private directory identities, tools and delegated cgroup. A changed grant, expired authorization or uncertain submission prevents automatic replay. The successful result includes the plan, grant revision and input digest from the reviewed preview.
+One analysis consumes its approval before submission. Each grant allows one analysis, also if the grant lasts until revoked. Another analysis needs a new `grant`, which also clears the decision hints. The owner record must identify the exact job and attempt before the runtime can start the parser. At launch it rechecks the grant, original export and occurrence, input bytes, private directory identities, tools and delegated cgroup. A changed grant, expired authorization or uncertain submission prevents automatic replay. The successful result includes the plan, grant revision and input digest from the reviewed preview.
 
 Use `show` to inspect the original job identity and completion metadata. It compares the stored attempt with the scoped job, runner, lease epoch, terminal state and recorded outcome. Missing or conflicting evidence leaves the result unknown. A completed job alone cannot recover lost parser output. Independent reconciliation is required before deciding what to do next. The original source and DoD controls stay in place.
 
 ## Manage decision hints and stop assistance
 
-With `--learn` granted, review an existing human answer using `harw dod inbox --receipt "$REQUEST"`. Preview `learn` with the original occurrence and `--receipt "$REQUEST"`, then explicitly confirm it. Up to 32 local, time-limited hints can inform matching future recommendations. Each retains the original operator receipt. They cannot answer another question or enter general assistant memory.
+With `--learn` granted, review an existing human answer using `harw dod inbox --receipt "$REQUEST"`. Preview `learn` with the original occurrence and `--receipt "$REQUEST"`, then explicitly confirm it. Up to 32 local hints can inform matching future recommendations. They last as long as this grant. Each retains the original operator receipt. They cannot answer another question or enter general assistant memory.
 
 Use `decision --receipt "$REQUEST" --usage pin`, `normal`, `ignore` or `forget` to adjust one hint. Use `forget` to remove all hints, `revoke` to remove the grant or `unassign` to remove the assignment. Each operation requires its own preview and confirmation. Original audit records, independent warnings and any active defense measures remain intact.
 
 ## Review narrowly scoped decision preferences
 
-`grant --learn` permits retaining exactly reviewed human receipts. It grants no preference field, notification change, decision delegation or operation. For optional preferences, enable each field independently within that grant’s expiry. Use the same `scope` and `event` values as above. Each change below is a preview until repeated with that preview’s `--confirm TOKEN`.
+`grant --learn` permits retaining exactly reviewed human receipts. It grants no preference field, notification change, decision delegation or operation. For optional preferences, enable each field independently. A field lasts as long as that grant. To choose an earlier end, add `--expires-at` to `preferences enable`. Use the same `scope` and `event` values as above. Each change below is a preview until repeated with that preview’s `--confirm TOKEN`.
 
 ```sh
 harw dod assistant "${scope[@]}" learn "${event[@]}" --receipt "$REQUEST"
-harw dod assistant "${scope[@]}" preferences enable --field decision-pattern --expires-at "$FIELD_UNTIL"
+harw dod assistant "${scope[@]}" preferences enable --field decision-pattern
 harw dod assistant "${scope[@]}" preferences record --field decision-pattern --value observed --receipt "$REQUEST"
 harw dod assistant "${scope[@]}" preferences show
 ```

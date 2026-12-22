@@ -2,10 +2,27 @@
 //! these editors can submit an Apply or emit a chat message.
 use super::{Command, tr};
 use harw_protocol::uia::{
+    AssistantAutomationAction as Automation, AssistantAutomationChange as AutomationChange,
+    AssistantAutomationEdit, AssistantAutomationSource, AssistantAutomationTiming,
     AssistantOutreachAction as Contact, AssistantOutreachChange as Preference,
-    AssistantOutreachContact, AssistantScheduleChange as DateChange,
-    AssistantSchedulingAction as Schedule,
+    AssistantOutreachContact, AssistantRecurrence, AssistantRecurrenceEnd, AssistantRecurrenceRule,
+    AssistantScheduleChange as DateChange, AssistantSchedulingAction as Schedule,
+    AssistantWeekday as Weekday,
 };
+use jiff::Timestamp;
+
+/// Spread of a new background check with a calendar rule.
+const RESEARCH_JITTER_SECS: u32 = 300;
+/// Input names of the weekdays, in the order of a stored rule.
+const WEEK: [(&str, Weekday); 7] = [
+    ("mon", Weekday::Monday),
+    ("tue", Weekday::Tuesday),
+    ("wed", Weekday::Wednesday),
+    ("thu", Weekday::Thursday),
+    ("fri", Weekday::Friday),
+    ("sat", Weekday::Saturday),
+    ("sun", Weekday::Sunday),
+];
 
 #[derive(Clone)]
 pub struct ReminderSource {
@@ -19,6 +36,15 @@ impl Command {
     pub fn scheduling() -> Self {
         Self::Scheduling {
             action: Schedule::Inspect { offset: 0 },
+            review: None,
+            source: None,
+        }
+    }
+    /// Reminders and standing checks with their own remote right.
+    #[must_use]
+    pub fn automation() -> Self {
+        Self::Automation {
+            action: Automation::Page { offset: 0 },
             review: None,
             source: None,
         }
@@ -53,6 +79,47 @@ pub enum TimingEditor {
         expected: u64,
         review: String,
     },
+    AutomationReminder {
+        note: String,
+        revision: u64,
+        review: String,
+    },
+    AutomationResearch {
+        note: String,
+        revision: u64,
+        review: String,
+    },
+    AutomationEdit {
+        id: String,
+        expected: u64,
+        research: bool,
+        /// Spread for a new calendar rule. Always zero for a reminder.
+        jitter: u32,
+        /// The opened note as `(id, revision)`, if it can replace the source.
+        source: Option<(String, u64)>,
+        review: String,
+    },
+    AutomationResume {
+        id: String,
+        expected: u64,
+        review: String,
+    },
+}
+
+/// The host applies the same shape to every schedule ID.
+fn schedule_id(value: &str) -> Option<String> {
+    (value.len() <= 80
+        && value.as_bytes().first()?.is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    .then(|| value.to_owned())
+}
+
+/// The remaining words. Repeated spaces have no meaning in a search term.
+fn rest<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<String> {
+    let text = words.collect::<Vec<_>>().join(" ");
+    (1..=128).contains(&text.len()).then_some(text)
 }
 
 /// Parse a whole local minute. Midnight and zero-padded input are unambiguous.
@@ -70,8 +137,137 @@ pub fn clock_minutes(value: &str) -> Option<u16> {
 }
 
 impl TimingEditor {
+    /// One timing in the shared form of the terminal and the command line:
+    /// `once DUE EXPIRES`, `every:SECONDS FIRST xRUNS EXPIRES` or
+    /// `daily|mon,fri|monthly:15 HH:MM xRUNS|YYYY-MM-DD EXPIRES`. Only a
+    /// reminder runs once and only research has a fixed interval. A calendar
+    /// rule starts now. The host checks all dates against its own clock.
+    #[must_use]
+    pub fn timing<'a>(
+        time_zone: &str,
+        words: &mut impl Iterator<Item = &'a str>,
+        research: bool,
+        jitter: u32,
+    ) -> Option<AssistantAutomationTiming> {
+        let runs = |word: &str| word.strip_prefix('x')?.parse::<u16>().ok();
+        let time_zone = time_zone.to_owned();
+        let rule = words.next()?;
+        if rule == "once" {
+            let due_at = words.next()?.parse::<Timestamp>().ok()?;
+            let expires_at = words.next()?.parse::<Timestamp>().ok()?;
+            return (!research && due_at < expires_at).then_some(AssistantAutomationTiming::Once {
+                due_at,
+                time_zone,
+                expires_at,
+            });
+        }
+        if let Some(seconds) = rule.strip_prefix("every:") {
+            let seconds = seconds.parse::<u32>().ok()?;
+            let first_due = words.next()?.parse::<Timestamp>().ok()?;
+            let max_runs = runs(words.next()?)?;
+            let expires_at = words.next()?.parse::<Timestamp>().ok()?;
+            return (research
+                && (300..=7_776_000).contains(&seconds)
+                && (2..=64).contains(&max_runs)
+                && first_due < expires_at)
+                .then_some(AssistantAutomationTiming::Interval {
+                    first_due,
+                    time_zone,
+                    seconds,
+                    max_runs,
+                    expires_at,
+                });
+        }
+        let rule = if rule == "daily" {
+            AssistantRecurrenceRule::Daily {}
+        } else if let Some(day) = rule.strip_prefix("monthly:") {
+            let day = day
+                .parse::<u8>()
+                .ok()
+                .filter(|day| (1..=31).contains(day))?;
+            AssistantRecurrenceRule::MonthDay { day }
+        } else {
+            let days = rule
+                .split(',')
+                .map(|name| WEEK.iter().find(|(day, _)| *day == name).map(|row| row.1))
+                .collect::<Option<Vec<_>>>()?;
+            // One rule has exactly one form.
+            if !days.is_sorted_by(|a, b| (*a as u8) < (*b as u8)) {
+                return None;
+            }
+            AssistantRecurrenceRule::Weekdays { days }
+        };
+        let wall_minute = clock_minutes(words.next()?)?;
+        let end = words.next()?;
+        let end = if end.starts_with('x') {
+            AssistantRecurrenceEnd::Count {
+                runs: runs(end).filter(|runs| (2..=366).contains(runs))?,
+            }
+        } else {
+            AssistantRecurrenceEnd::Until {
+                date: end.parse().ok()?,
+            }
+        };
+        let starts_at = Timestamp::now();
+        let expires_at = words.next()?.parse::<Timestamp>().ok()?;
+        (starts_at < expires_at).then_some(AssistantAutomationTiming::Calendar {
+            recurrence: AssistantRecurrence {
+                time_zone,
+                rule,
+                wall_minute,
+                end,
+                jitter_seconds: if research { jitter } else { 0 },
+            },
+            starts_at,
+            expires_at,
+        })
+    }
+
+    /// An exact page address. The host compares the normalized form, in which
+    /// a host name alone ends with a slash.
+    #[must_use]
+    pub fn page_url(value: &str) -> Option<String> {
+        let rest = value.strip_prefix("https://")?;
+        if rest.is_empty()
+            || value.len() > 2047
+            || value.contains(['?', '#', '\\', '@'])
+            || !value.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return None;
+        }
+        Some(if rest.contains('/') {
+            value.to_owned()
+        } else {
+            format!("{value}/")
+        })
+    }
+
+    /// Longest accepted draft in bytes.
+    pub(super) const fn limit(&self) -> usize {
+        match self {
+            Self::AutomationResearch { .. } | Self::AutomationEdit { .. } => 2560,
+            _ => 320,
+        }
+    }
+
     pub(super) fn prompt(&self) -> &'static str {
         match self {
+            Self::AutomationReminder { .. } => tr(
+                "personal.automation_remind_hint",
+                "New ID, time zone and timing · Enter Review",
+            ),
+            Self::AutomationResearch { .. } => tr(
+                "personal.automation_research_hint",
+                "New ID, time zone, timing, page and search term · Enter Review",
+            ),
+            Self::AutomationEdit { .. } => tr(
+                "personal.automation_edit_hint",
+                "Change exactly one part · Enter Review",
+            ),
+            Self::AutomationResume { .. } => tr(
+                "personal.automation_end_hint",
+                "New end with UTC offset · Enter Review",
+            ),
             Self::Pause { .. } => tr(
                 "personal.outreach_pause_hint",
                 "Up to 24 hours · Use a timestamp with UTC offset.",
@@ -112,6 +308,49 @@ impl TimingEditor {
                 contact.until_minute % 60
             ),
             Self::Pause { .. } => tr("personal.outreach_pause", "Pause contact until").to_owned(),
+            Self::AutomationReminder { note, revision, .. } => format!(
+                "{} · {note} · v{revision}\n\
+                 ID ZONE once DUE EXPIRES\n\
+                 ID ZONE daily|mon,fri|monthly:15 HH:MM xRUNS|YYYY-MM-DD EXPIRES",
+                tr("personal.automation_remind", "New reminder with timing")
+            ),
+            Self::AutomationResearch { note, revision, .. } => format!(
+                "{} · {note} · v{revision}\n\
+                 ID ZONE every:SECONDS FIRST xRUNS EXPIRES notify|quiet URL TERM\n\
+                 ID ZONE daily|mon,fri|monthly:15 HH:MM xRUNS|YYYY-MM-DD EXPIRES notify|quiet URL TERM",
+                tr("personal.automation_research", "New page check")
+            ),
+            Self::AutomationEdit {
+                id,
+                expected,
+                research,
+                source,
+                ..
+            } => {
+                let mut heading = format!(
+                    "{} · {id} · v{expected}\ntime ZONE ",
+                    tr("personal.automation_edit", "Edit")
+                );
+                heading.push_str(if *research {
+                    "every:SECONDS FIRST xRUNS EXPIRES"
+                } else {
+                    "once DUE EXPIRES"
+                });
+                heading.push_str(
+                    "\ntime ZONE daily|mon,fri|monthly:15 HH:MM xRUNS|YYYY-MM-DD EXPIRES",
+                );
+                if *research {
+                    heading.push_str("\nurl URL\nterm TERM\nnotify on|off");
+                }
+                if let Some((note, revision)) = source {
+                    heading.push_str(&format!("\nnote · {note} · v{revision}"));
+                }
+                heading
+            }
+            Self::AutomationResume { id, expected, .. } => format!(
+                "{} · {id} · v{expected}\nYYYY-MM-DDThh:mm:ssZ",
+                tr("personal.automation_extend", "Resume with a new end")
+            ),
         }
     }
 
@@ -126,15 +365,7 @@ impl TimingEditor {
                 revision,
                 review,
             } => {
-                let id = words.next()?;
-                if id.len() > 80
-                    || !id.as_bytes().first()?.is_ascii_alphanumeric()
-                    || !id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                {
-                    return None;
-                }
+                let id = schedule_id(words.next()?)?;
                 let time_zone = words.next()?.to_owned();
                 let due_at = words.next()?.parse().ok()?;
                 let expires_at = words.next()?.parse().ok()?;
@@ -144,7 +375,7 @@ impl TimingEditor {
                 Command::Scheduling {
                     action: Schedule::Preview {
                         change: DateChange::Remind {
-                            id: id.into(),
+                            id,
                             note: note.clone(),
                             note_revision: *revision,
                             due_at,
@@ -202,14 +433,263 @@ impl TimingEditor {
                 },
                 review: Some(review.clone()),
             },
+            Self::AutomationReminder {
+                note,
+                revision,
+                review,
+            } => automation(
+                AutomationChange::CreateReminder {
+                    id: schedule_id(words.next()?)?,
+                    source: AssistantAutomationSource {
+                        note: note.clone(),
+                        revision: *revision,
+                    },
+                    timing: Self::timing(words.next()?, &mut words, false, 0)?,
+                },
+                review,
+            ),
+            Self::AutomationResearch {
+                note,
+                revision,
+                review,
+            } => {
+                let id = schedule_id(words.next()?)?;
+                let timing =
+                    Self::timing(words.next()?, &mut words, true, RESEARCH_JITTER_SECS)?;
+                let notify_changes = match words.next()? {
+                    "notify" => true,
+                    "quiet" => false,
+                    _ => return None,
+                };
+                automation(
+                    AutomationChange::CreateResearch {
+                        id,
+                        source: AssistantAutomationSource {
+                            note: note.clone(),
+                            revision: *revision,
+                        },
+                        url: Self::page_url(words.next()?)?,
+                        term: rest(&mut words)?,
+                        timing,
+                        notify_changes,
+                    },
+                    review,
+                )
+            }
+            Self::AutomationEdit {
+                id,
+                expected,
+                research,
+                jitter,
+                source,
+                review,
+            } => {
+                let mut edit = AssistantAutomationEdit {
+                    timing: None,
+                    source: None,
+                    url: None,
+                    term: None,
+                    notify_changes: None,
+                };
+                match words.next()? {
+                    "time" => {
+                        edit.timing =
+                            Some(Self::timing(words.next()?, &mut words, *research, *jitter)?);
+                    }
+                    "note" => {
+                        let (note, revision) = source.as_ref()?;
+                        edit.source = Some(AssistantAutomationSource {
+                            note: note.clone(),
+                            revision: *revision,
+                        });
+                    }
+                    "url" if *research => edit.url = Some(Self::page_url(words.next()?)?),
+                    "term" if *research => edit.term = Some(rest(&mut words)?),
+                    "notify" if *research => {
+                        edit.notify_changes = Some(match words.next()? {
+                            "on" => true,
+                            "off" => false,
+                            _ => return None,
+                        });
+                    }
+                    _ => return None,
+                }
+                automation(
+                    AutomationChange::Edit {
+                        id: id.clone(),
+                        expected: *expected,
+                        edit,
+                    },
+                    review,
+                )
+            }
+            Self::AutomationResume {
+                id,
+                expected,
+                review,
+            } => automation(
+                AutomationChange::Resume {
+                    id: id.clone(),
+                    expected: *expected,
+                    expires_at: Some(words.next()?.parse().ok()?),
+                },
+                review,
+            ),
         };
         words.next().is_none().then_some(command)
+    }
+}
+
+/// Every editor ends with a server preview. None of them can apply a change.
+fn automation(change: AutomationChange, review: &str) -> Command {
+    Command::Automation {
+        action: Automation::Preview { change },
+        review: Some(review.to_owned()),
+        source: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const END: &str = "2199-01-01T00:00:00Z";
+
+    fn parsed(text: &str, research: bool) -> Option<AssistantAutomationTiming> {
+        let mut words = text.split_ascii_whitespace();
+        let timing = TimingEditor::timing("UTC", &mut words, research, 300)?;
+        words.next().is_none().then_some(timing)
+    }
+
+    #[test]
+    fn one_timing_has_exactly_one_form() {
+        for (good, research) in [
+            ("once 2198-01-01T00:00:00Z", false),
+            ("every:300 2198-01-01T00:00:00Z x64", true),
+            ("daily 08:00 x2", false),
+            ("daily 08:00 x2", true),
+            ("mon,fri 23:59 2198-12-31", false),
+            ("monthly:31 00:00 x366", false),
+        ] {
+            assert!(parsed(&format!("{good} {END}"), research).is_some(), "{good}");
+        }
+        for (bad, research) in [
+            ("once 2198-01-01T00:00:00Z", true),
+            ("every:300 2198-01-01T00:00:00Z x64", false),
+            ("every:299 2198-01-01T00:00:00Z x64", true),
+            ("every:300 2198-01-01T00:00:00Z x65", true),
+            ("every:300 2198-01-01T00:00:00Z 64", true),
+            ("fri,mon 08:00 x2", false),
+            ("mon,mon 08:00 x2", false),
+            ("mon, 08:00 x2", false),
+            ("monthly:32 08:00 x2", false),
+            ("monthly:0 08:00 x2", false),
+            ("daily 8:00 x2", false),
+            ("daily 08:00 x1", false),
+            ("daily 08:00 x367", false),
+            ("daily 08:00 2198-13-01", false),
+            ("weekly 08:00 x2", false),
+        ] {
+            assert!(parsed(&format!("{bad} {END}"), research).is_none(), "{bad}");
+        }
+        assert!(parsed("daily 08:00 x2", false).is_none());
+        assert!(parsed("daily 08:00 x2 2001-01-01T00:00:00Z", false).is_none());
+    }
+
+    #[test]
+    fn only_a_background_check_has_a_spread() {
+        for (research, expected) in [(false, 0), (true, 300)] {
+            assert!(matches!(
+                parsed(&format!("daily 08:00 x2 {END}"), research),
+                Some(AssistantAutomationTiming::Calendar { recurrence, .. })
+                    if recurrence.jitter_seconds == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn automation_editors_only_preview_the_selected_schedule() {
+        let research = TimingEditor::AutomationResearch {
+            note: "book".into(),
+            revision: 2,
+            review: "context".into(),
+        };
+        let line = format!("id UTC daily 08:00 x2 {END} quiet https://example.org two words");
+        assert!(matches!(
+            research.preview(&line),
+            Some(Command::Automation {
+                action: Automation::Preview {
+                    change: AutomationChange::CreateResearch { url, term, notify_changes: false, .. },
+                },
+                source: None,
+                ..
+            }) if url == "https://example.org/" && term == "two words"
+        ));
+        for bad in [
+            format!("id UTC daily 08:00 x2 {END} quiet https://example.org"),
+            format!("id UTC daily 08:00 x2 {END} quiet http://example.org term"),
+            format!("id UTC daily 08:00 x2 {END} quiet https://example.org/?q=a term"),
+            format!("id UTC daily 08:00 x2 {END} loud https://example.org term"),
+            format!("../id UTC daily 08:00 x2 {END} quiet https://example.org term"),
+        ] {
+            assert!(research.preview(&bad).is_none(), "{bad}");
+        }
+        let editor = |research, source| TimingEditor::AutomationEdit {
+            id: "one".into(),
+            expected: 3,
+            research,
+            jitter: 0,
+            source,
+            review: "context".into(),
+        };
+        for line in ["url https://example.org/", "term word", "notify off"] {
+            assert!(editor(true, None).preview(line).is_some());
+            assert!(editor(false, None).preview(line).is_none());
+        }
+        assert!(editor(false, None).preview("note").is_none());
+        assert!(
+            editor(false, Some(("book".into(), 2)))
+                .preview("note")
+                .is_some()
+        );
+        assert!(editor(true, None).preview("notify off now").is_none());
+        let resume = TimingEditor::AutomationResume {
+            id: "one".into(),
+            expected: 3,
+            review: "context".into(),
+        };
+        assert!(resume.preview("").is_none());
+        assert!(matches!(
+            resume.preview(END),
+            Some(Command::Automation {
+                action: Automation::Preview {
+                    change: AutomationChange::Resume {
+                        expected: 3,
+                        expires_at: Some(_),
+                        ..
+                    },
+                },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn only_lines_with_an_address_are_longer() {
+        let resume = TimingEditor::AutomationResume {
+            id: "one".into(),
+            expected: 3,
+            review: "context".into(),
+        };
+        let research = TimingEditor::AutomationResearch {
+            note: "book".into(),
+            revision: 2,
+            review: "context".into(),
+        };
+        assert_eq!(resume.limit(), 320);
+        assert_eq!(research.limit(), 2560);
+    }
+
     #[test]
     fn exact_minutes_are_local_and_quiet_windows_can_only_grow() {
         assert_eq!(clock_minutes("00:00"), Some(0));

@@ -14,6 +14,9 @@ pub enum Action {
     #[default]
     Freeze,
     Thaw,
+    IsolateNetwork,
+    LiftIsolation,
+    KillProcessTree,
 }
 
 impl Action {
@@ -38,6 +41,18 @@ pub struct OriginalFreeze {
     pub thaw_at: jiff::Timestamp,
 }
 
+/// The recorded isolation a lift refers to. Its receipt may be unknown.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginalIsolation {
+    pub approval_digest: String,
+    pub nonce: String,
+    pub issued_at: jiff::Timestamp,
+    pub receipt: Outcome,
+    /// False only when the exact isolated cgroup no longer exists.
+    pub target_present: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proposal {
@@ -54,6 +69,20 @@ pub struct Proposal {
     pub action: Action,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original: Option<OriginalFreeze>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_isolation: Option<OriginalIsolation>,
+}
+
+impl Proposal {
+    /// The exact phrase a human types in addition to the short digest. It names
+    /// the kernel ID, so a phrase typed for another target never matches.
+    pub fn acknowledgement(&self) -> Option<String> {
+        match self.action {
+            Action::KillProcessTree => Some(format!("end {} permanently", self.kernel_id)),
+            Action::IsolateNetwork => Some(format!("cut {} connections", self.kernel_id)),
+            Action::Freeze | Action::Thaw | Action::LiftIsolation => None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,6 +90,9 @@ pub struct Proposal {
 pub struct Confirmation {
     pub digest: String,
     pub typed_short_digest: String,
+    /// What the human typed at the separate second prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub irreversible_ack: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -81,6 +113,9 @@ pub enum Outcome {
     NoEffect,
     Unresolved,
     RetiredUnresolved,
+    ObservedIsolated,
+    ObservedIsolationLifted,
+    ObservedProcessesGone,
 }
 
 pub fn read_before(stream: &UnixStream, deadline: Instant) -> impl BufRead + '_ {

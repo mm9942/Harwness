@@ -36,6 +36,7 @@ use super::{Deployment, Pin, now_ms, refused};
 use crate::{EmbeddedAgent, RuntimeResult, embedded::EffectiveRights};
 
 mod identity;
+mod messages;
 mod model;
 use identity::{Credentials, Settings, stores};
 #[cfg(feature = "eop-agent-peer")]
@@ -135,14 +136,14 @@ impl Owner {
             .then_some(request)
     }
 
-    async fn exchange(
+    /// One signed exchange. Callers order it against the renewals, because
+    /// the confirmation and the handoff already hold that lock.
+    async fn send(
         &self,
         stream: &mut AttemptChannel,
         lease: &Lease,
         request: Request,
-        subject: &Request,
-        expected: WorkerOperation,
-    ) -> Option<()> {
+    ) -> Option<ResultBody> {
         let now = lease.current_time()?;
         let (runtime, owner) = self.credentials.resolve(&self.settings, now)?;
         let endpoints = AttemptEndpoints {
@@ -154,7 +155,18 @@ impl Owner {
             .send(request, &endpoints, || lease.current_time())
             .await
             .ok()?;
-        let ResultBody::Receipt { observation } = response.body else {
+        Some(response.body)
+    }
+
+    async fn exchange(
+        &self,
+        stream: &mut AttemptChannel,
+        lease: &Lease,
+        request: Request,
+        subject: &Request,
+        expected: WorkerOperation,
+    ) -> Option<()> {
+        let ResultBody::Receipt { observation } = self.send(stream, lease, request).await? else {
             return None;
         };
         (observation.operation == subject.operation
@@ -248,6 +260,16 @@ impl Lease {
                     .as_ref()
                     .is_some_and(|(channel, sent)| channel.is_live() && sent.elapsed() < FRESH)
             })
+    }
+
+    /// Whether the next renewal is not due yet. Optional exchanges start
+    /// only then, so a renewal never waits behind one with an aged proof.
+    fn renewed(&self) -> bool {
+        self.confirmed.lock().is_ok_and(|status| {
+            status
+                .as_ref()
+                .is_some_and(|(_, sent)| sent.elapsed() < REFRESH)
+        })
     }
 
     fn ready(&self) -> bool {
@@ -380,6 +402,9 @@ pub struct MountedNetworkWorker {
     owner: Arc<Owner>,
     lease: Arc<Lease>,
     launch: Launch,
+    pace: Mutex<messages::Pace>,
+    /// Lookup of parent messages and its own stop, only with the grant.
+    inbox: Mutex<Option<(CancelToken, JoinHandle<()>)>>,
     refresh: Option<JoinHandle<()>>,
     watch: Option<JoinHandle<()>>,
     #[cfg(feature = "eop-agent-peer")]
@@ -544,11 +569,12 @@ impl MountedNetworkWorker {
             admissions,
         ));
         let watch = tokio::spawn(watch(lease.clone()));
-        #[allow(unused_mut)]
         let mut this = Self {
             owner,
             lease,
             launch,
+            pace: Mutex::default(),
+            inbox: Mutex::new(None),
             refresh: Some(refresh),
             watch: Some(watch),
             #[cfg(feature = "eop-agent-peer")]
@@ -569,6 +595,22 @@ impl MountedNetworkWorker {
         let agent = agent
             .with_network_mount(NetworkMountEvidence(Arc::downgrade(&this.lease)))
             .ok()?;
+        if this
+            .owner
+            .settings
+            .policy
+            .grants
+            .contains(&Permit::WorkerMessages)
+        {
+            let stop = this.lease.stop.child();
+            let task = tokio::spawn(messages::attend(
+                this.owner.clone(),
+                this.lease.clone(),
+                this.launch.nonce,
+                stop.clone(),
+            ));
+            this.inbox = Mutex::new(Some((stop, task)));
+        }
         Some((this, agent, prompt))
     }
 
@@ -583,14 +625,43 @@ impl MountedNetworkWorker {
         &self.lease.sandbox
     }
 
-    /// The authorized handoff contains the digest and bounded usage only.
-    /// No response is replayed automatically after an uncertain submission.
+    /// Optional status line for the parent, at most one per interval. It is
+    /// dropped without the grant, on any failure and when time is short.
+    pub async fn progress(&self, text: &str) {
+        let cursor = self
+            .pace
+            .lock()
+            .ok()
+            .and_then(|mut pace| pace.admit(Instant::now()));
+        if let Some(cursor) = cursor {
+            let _ = self
+                .owner
+                .progress(&self.lease, self.launch.nonce, cursor, text)
+                .await;
+        }
+    }
+
+    /// The signed finish contains the digest and bounded usage only and is
+    /// never repeated after an uncertain submission. With the `worker_body`
+    /// grant the exact text of a completed turn is delivered before it, in
+    /// idempotent pieces.
     pub async fn handoff(&self, text: &str, tokens: u64, completed: bool) -> RuntimeResult<()> {
         if !self.lease.started.load(Ordering::Acquire)
             || !self.lease.ready()
             || !self.lease.model.take(text, tokens, completed)
         {
             return Err(refused());
+        }
+        // The owner serves one exchange at a time and the finish is never
+        // repeated, so no message lookup may still be open now.
+        self.close_inbox().await;
+        if completed {
+            // Without the whole text the owner still settles the usage and
+            // reports the answer as missing. The finish follows either way.
+            let _ = self
+                .owner
+                .deliver(&self.lease, self.launch.nonce, text)
+                .await;
         }
         let op = WorkerOperation::Finish {
             nonce: self.launch.nonce,
@@ -624,9 +695,20 @@ impl MountedNetworkWorker {
             .ok_or_else(refused)
     }
 
+    /// Ends the lookup of parent messages after its open exchange, which has
+    /// its own short limit.
+    async fn close_inbox(&self) {
+        let inbox = self.inbox.lock().ok().and_then(|mut inbox| inbox.take());
+        if let Some((stop, task)) = inbox {
+            stop.cancel(CancelReason::Shutdown);
+            let _ = task.await;
+        }
+    }
+
     /// Stop issuing credentials before draining the peer and refresh tasks.
     pub async fn shutdown(mut self) {
         self.retire();
+        self.close_inbox().await;
         if let Some(task) = self.refresh.take() {
             let _ = task.await;
         }
@@ -652,6 +734,11 @@ impl Drop for MountedNetworkWorker {
             task.abort();
         }
         if let Some(task) = &self.watch {
+            task.abort();
+        }
+        if let Ok(inbox) = self.inbox.get_mut()
+            && let Some((_, task)) = inbox
+        {
             task.abort();
         }
     }

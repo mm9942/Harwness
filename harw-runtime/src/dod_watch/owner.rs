@@ -289,7 +289,7 @@ fn refused(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, reason)
 }
 
-fn bounded_read(file: &File, max: usize) -> io::Result<Vec<u8>> {
+pub(super) fn bounded_read(file: &File, max: usize) -> io::Result<Vec<u8>> {
     if !file.metadata()?.is_file() || file.metadata()?.len() > max as u64 {
         return Err(invalid());
     }
@@ -1055,15 +1055,21 @@ fn serve(
     Ok(())
 }
 
-/// Run the separate notify-mode owner with its installed state and Sentinel
-/// export. Only the root gateway may use the socket. There is no model route.
-pub fn serve_notify_owner(socket: &Path, decision_dir: &Path) -> io::Result<()> {
+/// The uid of the dedicated service account this process must run as.
+pub(super) fn service_account() -> io::Result<u32> {
     let uid = rustix::process::geteuid().as_raw();
     if uid == 0 || rustix::process::getuid().as_raw() != uid {
         return Err(refused(
             "DoD owner requires a dedicated nonroot service account",
         ));
     }
+    Ok(uid)
+}
+
+/// Run the separate notify-mode owner with its installed state and Sentinel
+/// export. Only the root gateway may use the socket. There is no model route.
+pub fn serve_notify_owner(socket: &Path, decision_dir: &Path) -> io::Result<()> {
+    let uid = service_account()?;
     let decisions = DecisionLog::open(decision_dir)?;
     let mut watch =
         DodWatch::open_inner(None, DodRoute::Notify(NOTIFY), 1, None, Some(&decisions))?;

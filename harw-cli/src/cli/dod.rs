@@ -112,8 +112,8 @@ pub struct DodAssistantArgs {
     /// Vorhandene Instanz-ID ohne automatische Auswahl.
     #[arg(long)]
     pub instance: String,
-    /// Genau eine Regel des installierten Sentinels.
-    #[arg(long)]
+    /// Genau eine Regel des installierten Sentinels. Nur für share nicht erforderlich.
+    #[arg(long, default_value = "", hide_default_value = true)]
     pub rule: String,
     #[command(subcommand)]
     pub action: DodAssistantAction,
@@ -144,6 +144,92 @@ pub struct DodReview {
     pub confirm: Option<String>,
 }
 
+// Weitere Regeln und Grenzen einer Zuweisung. Ohne jede Angabe gilt nur die
+// eine Regel. Kein Doc-Kommentar, clap würde ihn als Hilfe von assign zeigen.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub struct DodAssignmentTerms {
+    /// Weitere Regel neben --rule. Mehrfach möglich.
+    #[arg(long, value_name = "REGEL")]
+    pub also_rule: Vec<String>,
+    /// Regelklasse: egress, endpoint, structure, baseline oder sensor-health. Mehrfach möglich.
+    #[arg(long, value_name = "KLASSE")]
+    pub class: Vec<String>,
+    /// Nur Befunde dieses Sensors. Mehrfach möglich. Ohne Angabe alle Sensoren.
+    #[arg(long, value_name = "SENSOR")]
+    pub source: Vec<String>,
+    /// Mindestabstand selbst begonnener Läufe in Sekunden (Standard 3600).
+    #[arg(long)]
+    pub cadence_secs: Option<u32>,
+    /// Höchstzahl der Läufe der gesamten Zuweisung (Standard 24). Sie erneuert sich nicht mit der Zeit.
+    #[arg(long)]
+    pub max_runs: Option<u16>,
+    /// Höchstzahl der Modell-Token der gesamten Zuweisung, ohne Erneuerung mit der Zeit.
+    /// Mit 0 ist kein Modellaufruf erlaubt (Standard).
+    #[arg(long)]
+    pub max_tokens: Option<u32>,
+    /// Höchstzahl gleichzeitiger Läufe (Standard 1).
+    #[arg(long)]
+    pub concurrency: Option<u8>,
+    /// IANA-Zeitzone der Ruhezeit, z. B. Europe/Berlin.
+    #[arg(long, requires_all = ["quiet_from", "quiet_until"])]
+    pub quiet_zone: Option<String>,
+    /// Beginn der Ruhezeit für freiwillige Hinweise als HH:MM.
+    #[arg(long, value_name = "HH:MM", value_parser = parse_minute, requires_all = ["quiet_zone", "quiet_until"])]
+    pub quiet_from: Option<u16>,
+    /// Ende der Ruhezeit als HH:MM. Sie darf über Mitternacht reichen.
+    #[arg(long, value_name = "HH:MM", value_parser = parse_minute, requires_all = ["quiet_zone", "quiet_from"])]
+    pub quiet_until: Option<u16>,
+    /// Mindestabstand freiwilliger Hinweise in Sekunden (Standard 3600).
+    #[arg(long)]
+    pub min_interval_secs: Option<u32>,
+    /// Mindestschwere freiwilliger Hinweise (Standard medium). Pflichtwarnungen bleiben unberührt.
+    #[arg(long, value_enum)]
+    pub severity_floor: Option<DodSeverity>,
+    /// Kürzere Aufbewahrung gelernter Hinweise in Sekunden. Eine Lernfreigabe benötigt dann
+    /// ein Ende innerhalb dieser Zeit.
+    #[arg(long)]
+    pub retain_secs: Option<u32>,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+impl DodAssignmentTerms {
+    /// Any given value asks for an assignment with stored limits.
+    #[must_use]
+    pub fn requested(&self) -> bool {
+        *self != Self::default()
+    }
+}
+
+/// Local minute of the day from exactly `HH:MM`.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn parse_minute(value: &str) -> Result<u16, String> {
+    let two = |text: &str| {
+        (text.len() == 2 && text.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| text.parse::<u16>().ok())
+            .flatten()
+    };
+    value
+        .split_once(':')
+        .and_then(|(hour, minute)| Some((two(hour)?, two(minute)?)))
+        .filter(|(hour, minute)| *hour < 24 && *minute < 60)
+        .map(|(hour, minute)| hour * 60 + minute)
+        .ok_or_else(|| format!("`{value}`: erwartet HH:MM von 00:00 bis 23:59"))
+}
+
+/// Zugriff des angegebenen Geräts auf die Zuweisungen dieser Assistenz.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DodSharingAccess {
+    /// Zuweisungen und wirksame Freigaben ansehen.
+    Read,
+    /// Zusätzlich Änderungen prüfen und nach eigener Bestätigung speichern.
+    Manage,
+    /// Zugriff dieses Geräts beenden.
+    Off,
+}
+
 #[cfg(all(target_os = "linux", feature = "onion"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -157,21 +243,24 @@ pub enum DodDecisionUse {
 #[cfg(all(target_os = "linux", feature = "onion"))]
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum DodAssistantAction {
-    /// Zeigt Zuweisung, eigene Rechte, letzte Analyse und befristete lokale Entscheidungshinweise.
+    /// Zeigt Zuweisung, eigene Rechte, letzte Analyse und lokale Entscheidungshinweise.
     Show,
     /// Neue primäre Zuweisung ohne Rechte. Ersetzt vorherige Zuweisung und deren Freigaben.
     Assign {
-        /// RFC 3339, maximal 24 Stunden.
+        /// Optionales Ende nach RFC 3339. Ohne Angabe gilt die Zuweisung bis zum Widerruf.
         #[arg(long)]
-        expires_at: String,
+        expires_at: Option<String>,
+        #[command(flatten)]
+        terms: DodAssignmentTerms,
         #[command(flatten)]
         review: DodReview,
     },
     /// Leserecht für genau diese Zuweisung mit optionalen zusätzlichen Aufgaben.
     Grant {
-        /// RFC 3339, höchstens bis zum Ende der Zuweisung.
+        /// Optionales Ende nach RFC 3339, höchstens bis zum Ende der Zuweisung.
+        /// Ohne Angabe gilt das Recht genauso lange wie die Zuweisung.
         #[arg(long)]
-        expires_at: String,
+        expires_at: Option<String>,
         /// Triage- und Schutzverlauf zum Befund einordnen.
         #[arg(long)]
         orient: bool,
@@ -187,6 +276,30 @@ pub enum DodAssistantAction {
         /// Bestätigte menschliche Entscheidungen als lokale Hinweise aufnehmen.
         #[arg(long)]
         learn: bool,
+        /// Freiwillige Hinweise innerhalb der Kontaktregeln. Erfordert eine Zuweisung mit Grenzen.
+        #[arg(long)]
+        notify: bool,
+        /// Verwandte Beobachtungen verknüpfen. Erfordert eine Zuweisung mit Grenzen.
+        #[arg(long)]
+        correlate: bool,
+        /// Vorab erlaubte lesende Prüfungen. Erfordert eine Zuweisung mit Grenzen.
+        #[arg(long)]
+        diagnose: bool,
+        /// Zugewiesene Befunde im persönlichen Chat erläutern. Erfordert eine Zuweisung mit Grenzen.
+        #[arg(long)]
+        chat_evidence: bool,
+        /// Freigegebene Belege sichern. Erfordert eine Zuweisung mit Grenzen.
+        #[arg(long)]
+        custody: bool,
+        #[command(flatten)]
+        review: DodReview,
+    },
+    /// Gibt dem angegebenen Owner-Gerät Einsicht in die Zuweisungen oder beendet sie.
+    /// Gewährt der Assistenz keine Aufgabe.
+    Share {
+        /// Ansehen, verwalten oder beenden.
+        #[arg(long, value_enum)]
+        access: DodSharingAccess,
         #[command(flatten)]
         review: DodReview,
     },
@@ -220,6 +333,12 @@ pub enum DodAssistantAction {
     Recommend(DodOccurrence),
     /// Ermittelt offene Wiederherstellungsschritte ohne Freigabe und Neustart.
     Recover(DodOccurrence),
+    /// Zeigt einen gespeicherten Vorfall mit seinen Vorschlägen. Ändert nichts.
+    Incident {
+        /// Exakte Vorfall-ID aus einer früheren Ausgabe.
+        #[arg(long)]
+        id: String,
+    },
     /// Analysiert nur normalisierte Metadaten in einem separaten, obligatorisch isolierten Job.
     Analyze {
         #[command(flatten)]
@@ -395,5 +514,24 @@ mod tests {
         for bad in ["", "24", "h", "0h", "1y", "-1h", "400d", "1.5h"] {
             assert!(parse_since(bad).is_err(), "{bad}");
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn quiet_minutes_need_an_exact_local_time() {
+        for (text, minute) in [("00:00", 0), ("07:05", 425), ("23:59", 1439)] {
+            assert_eq!(parse_minute(text), Ok(minute));
+        }
+        for bad in ["", "7:05", "24:00", "12:60", "12", "+1:00", "12:00:00"] {
+            assert!(parse_minute(bad).is_err(), "{bad}");
+        }
+        assert!(!DodAssignmentTerms::default().requested());
+        assert!(
+            DodAssignmentTerms {
+                max_runs: Some(24),
+                ..DodAssignmentTerms::default()
+            }
+            .requested()
+        );
     }
 }

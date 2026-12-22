@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="local_uia_open_progress">Opening the private chat with %1$s…</string>
+    <string name="local_uia_open_wait">The local host may need a moment to start.</string>
+    <string name="local_uia_open_work">New work session</string>
+    <string name="local_uia_open_work_label">New work session with %1$s</string>
+    <string name="local_uia_open_not_included">This version of the app does not include the private assistant. You can still start a work session.</string>
+    <string name="local_uia_open_host_failed">The local host could not be started. The private chat was not opened.</string>
+    <string name="local_uia_open_unavailable">The private assistant is not available on this phone. You can still start a work session.</string>
+    <string name="local_uia_open_profile_changed">The local profile changed. Nothing was opened. Try again.</string>
+    <string name="local_uia_open_vault_busy">The local vault is being reset. Try again when it is finished.</string>
+</resources>

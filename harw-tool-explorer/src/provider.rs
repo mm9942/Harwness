@@ -357,6 +357,7 @@ fn find_match_json(index: &ExplorerIndex, node: &Node) -> Value {
                    paths and '..' are rejected. 'depth' limits the depth below 'path' \
                    (default 3, max 12). 'include_ignored' also lists entries hidden by \
                    .gitignore/.ignore rules. Output is capped at ~64 KiB. Read-only.",
+    model_description = "Shows a workspace directory tree with a file-kind and project summary. path is workspace-relative (no absolute or '..'); depth default 3, max 12; include_ignored adds gitignored entries. Capped at ~64 KiB. Read-only.",
     permission = "read_workspace",
     parallel_safe
 )]
@@ -425,6 +426,7 @@ async fn explore_tree(
                    collections), including nested ones. Returns JSON {projects:[{root, kind, \
                    name, manifest, members}], summary, truncated}. Paths are relative to the \
                    workspace root ('.' = root). Output is capped at ~64 KiB. Read-only.",
+    model_description = "Lists projects detected anywhere in the workspace, including nested ones, with kind, manifest and members. Capped at ~64 KiB. Read-only.",
     permission = "read_workspace",
     parallel_safe
 )]
@@ -468,6 +470,7 @@ async fn explore_projects(
                    root) keeps only relations whose source or target lies at or below it; \
                    optional 'kind' filters by relation kind. Returns JSON {relations:[{from, \
                    to, kind, label}], total, truncated}. Output is capped at ~64 KiB. Read-only.",
+    model_description = "Lists workspace project relations (member, path-dep, dep, nested, link), optionally filtered by workspace-relative project or kind. Capped at ~64 KiB. Read-only.",
     permission = "read_workspace",
     parallel_safe
 )]
@@ -541,6 +544,7 @@ async fn explore_relations(
                    project_name}], count, truncated}; 'project' is the innermost project \
                    containing the match. 'limit' defaults to 50 (max 500). Output is capped \
                    at ~64 KiB. Read-only.",
+    model_description = "Finds workspace files/directories by case-insensitive path substring or glob, with kind, size and containing project. Default 50, max 500 matches. Capped at ~64 KiB. Read-only.",
     permission = "read_workspace",
     parallel_safe
 )]
@@ -786,6 +790,27 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn every_tool_has_concise_model_help_with_the_same_contract() {
+        let provider = ExplorerToolProvider::new();
+        for full in provider.tools() {
+            let name = harw_tools::ToolName::new(full.name());
+            let concise = provider.model_tool_spec(&name);
+            assert!(
+                concise.is_some_and(|concise| {
+                    let harw_tools::ToolSpec::Function(original) = &full;
+                    let harw_tools::ToolSpec::Function(projected) = &concise;
+                    projected.description.len() < original.description.len()
+                        && projected.description.contains("Read-only")
+                        && harw_tools::model_schema::authored_model_spec(&full, concise.clone())
+                            .is_ok()
+                }),
+                "{}",
+                full.name()
+            );
+        }
     }
 
     #[test]

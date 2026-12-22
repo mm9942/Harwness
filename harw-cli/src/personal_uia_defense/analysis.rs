@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    DodOccurrence, DodReview, Evidence, Result, Session, commit, denied, digest,
+    DodOccurrence, DodReview, Evidence, Result, Session, commit, denied, digest, show_end,
     state::{Locked, State, now},
 };
 use crate::personal_uia_grant::require_delegate_owner;
@@ -244,7 +244,7 @@ pub(super) fn run(
             grant: grant.revision,
             status: Status::Reserved,
         });
-        let details = json!({
+        let mut details = json!({
             "plan":plan, "scope":scope, "occurrence":evidence.position,
             "finding_id":evidence.finding, "record_digest":evidence.record,
             "source":assignment.source, "grant_revision":grant.revision,
@@ -255,9 +255,13 @@ pub(super) fn run(
             "resources":spec.spec.resources, "scratch_bytes":SCRATCH_BYTES,
             "wall_seconds":payload::WALL_SECONDS,
             "output_limit_per_stream":payload::MAX_OUTPUT,
-            "approval_expires_unix":grant.expires_unix,
             "retention":"private_job_metadata_and_digest_only",
         });
+        show_end(&mut details, "approval_expires_unix", grant.expires_unix);
+        // The preview stays available. A confirmation would admit a new job.
+        if review.confirm.is_some() {
+            session.target.require_new_work()?;
+        }
         let view = commit(
             &locked,
             reserved.clone(),

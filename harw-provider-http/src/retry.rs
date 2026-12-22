@@ -668,6 +668,13 @@ impl<P: ModelProvider> ModelProvider for RetryingProvider<P> {
     fn pacing_wait(&self) -> Option<Duration> {
         self.inner.pacing_wait()
     }
+
+    fn active_model_limits(
+        &self,
+        session: &harw_types::SessionId,
+    ) -> Option<harw_core::ActiveModelLimits> {
+        self.inner.active_model_limits(session)
+    }
 }
 
 #[cfg(test)]

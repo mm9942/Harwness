@@ -1,10 +1,12 @@
 //! Resolve an explicit, bounded memory selection for a sealed foreground turn.
 //! A memory grant never conveys transport or conversation authority.
 
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use harw_core::turn_loop::PersonalTurnPurpose;
-use harw_local_host::personal_uia::{PersonalForegroundMessage, PersonalForegroundRecall};
+use harw_local_host::personal_uia::{
+    PersonalForegroundDisclosure, PersonalForegroundMessage, PersonalForegroundRecall,
+};
 use harw_memory::FactScope;
 use harw_protocol::PortError;
 use harw_runtime::{
@@ -27,8 +29,12 @@ use harw_session_store::SessionStoreError;
 use harw_types::{ContentDigest, IngressSurface, ItemId, PermissionTier, Principal, PrincipalKind};
 use jiff::Timestamp;
 
-use crate::personal_uia_memory::{
-    MemoryRecord, PERSONA_DISCLOSURE_SLOT, RecallDirectory, SpaceSelection, valid_fact_name,
+use crate::{
+    personal_uia_memory::{
+        MemoryRecord, PERSONA_DISCLOSURE_SLOT, PERSONA_STANDING_SLOT, RecallDirectory,
+        SpaceSelection, StandingPersona, valid_fact_name,
+    },
+    personal_uia_persona::Snapshot,
 };
 
 /// The exact local profile and runtime layering that constructed the
@@ -104,6 +110,8 @@ fn persona_unavailable() -> PortError {
 struct Selection<'a> {
     fact: Option<&'a str>,
     persona: bool,
+    /// Any recognised directive. It replaces the standing approval's default.
+    directive: bool,
 }
 
 /// Only the leading token selects disclosures. A quoted directive in the
@@ -116,6 +124,7 @@ fn selection(text: &str) -> Result<Selection<'_>, PortError> {
         "/persona" => Ok(Selection {
             fact: None,
             persona: true,
+            directive: true,
         }),
         "/recall" | "/recall+persona" | "/recall-spaces" | "/recall-spaces+persona" => {
             let Some((name, question)) = rest.trim_start().split_once(char::is_whitespace) else {
@@ -132,6 +141,7 @@ fn selection(text: &str) -> Result<Selection<'_>, PortError> {
             Ok(Selection {
                 fact: Some(name),
                 persona: directive.ends_with("+persona"),
+                directive: true,
             })
         }
         _ => Ok(Selection::default()),
@@ -141,6 +151,31 @@ fn selection(text: &str) -> Result<Selection<'_>, PortError> {
 fn unavailable() -> PortError {
     // Do not distinguish a missing fact from a different owner or expired grant.
     PortError::Denied("personal recall unavailable".into())
+}
+
+/// Persona state read once for this turn. It confers no disclosure.
+#[derive(Clone)]
+pub(crate) struct TurnPersona {
+    snapshot: Snapshot,
+    fields: BTreeSet<String>,
+    digest: ContentDigest,
+}
+
+impl TurnPersona {
+    pub(crate) fn read(
+        composer: &PersonalUiaComposer,
+        purpose: PersonalTurnPurpose,
+        snapshot: Snapshot,
+    ) -> Option<Self> {
+        let projection = composer
+            .persona_projection(purpose, &snapshot.fields)
+            .ok()?;
+        Some(Self {
+            fields: projection.disclosed_fields().ok()?,
+            digest: projection.digest().ok()?,
+            snapshot,
+        })
+    }
 }
 
 pub(crate) struct Request {
@@ -198,6 +233,33 @@ pub(crate) fn for_persona(
     .map_err(|_| persona_unavailable())
 }
 
+/// Bind an ordinary message, or one that asks for the Persona, to the standing
+/// approval. A pure recall directive selects no Persona. `None` keeps the turn
+/// neutral and never fails it.
+pub(crate) fn for_standing(
+    directory: &RecallDirectory,
+    record: &PersonalUiaRecord,
+    composer: &PersonalUiaComposer,
+    connection: &Arc<HostConnection>,
+    admission: &AssistantAdmission,
+    message: &PersonalForegroundMessage,
+) -> Option<Request> {
+    let selected = selection(&message.text).ok()?;
+    if selected.directive && !selected.persona {
+        return None;
+    }
+    bind_request(
+        directory,
+        record,
+        composer,
+        connection,
+        admission,
+        message,
+        PERSONA_STANDING_SLOT,
+    )
+    .ok()
+}
+
 fn bind_request(
     directory: &RecallDirectory,
     record: &PersonalUiaRecord,
@@ -208,7 +270,7 @@ fn bind_request(
     name: &str,
 ) -> Result<Request, PortError> {
     let binding = composer.binding();
-    let supports_purpose = if name == PERSONA_DISCLOSURE_SLOT {
+    let supports_purpose = if matches!(name, PERSONA_DISCLOSURE_SLOT | PERSONA_STANDING_SLOT) {
         crate::personal_uia_persona::purpose(&message.text) == message.purpose
     } else {
         message.purpose == PersonalTurnPurpose::Converse
@@ -297,7 +359,10 @@ impl Request {
         self,
         processor: Arc<ProcessorRoutePolicy>,
     ) -> Result<PersonalRecallSelection, PortError> {
-        if self.name == PERSONA_DISCLOSURE_SLOT {
+        if matches!(
+            self.name.as_str(),
+            PERSONA_DISCLOSURE_SLOT | PERSONA_STANDING_SLOT
+        ) {
             return Err(unavailable());
         }
         if let Some(selected) = SpaceSelection::parse(&self.name) {
@@ -329,22 +394,29 @@ impl Request {
     pub(crate) fn open_persona(
         self,
         processor: Arc<ProcessorRoutePolicy>,
+        persona: TurnPersona,
     ) -> Result<Arc<dyn PersonalPersonaDisclosureAuthority>, PortError> {
         if self.name != PERSONA_DISCLOSURE_SLOT {
             return Err(persona_unavailable());
         }
         let grant = self.current().ok_or_else(persona_unavailable)?;
-        let persona = self
-            .directory
-            .current_persona(&self.record)
-            .map_err(|_| persona_unavailable())?;
+        // A grant for another purpose or revision must not hide a standing one.
+        if grant.fact_digest
+            != crate::personal_uia_persona::purpose_disclosure_digest(
+                self.purpose,
+                persona.snapshot.revision,
+                persona.digest,
+            )
+        {
+            return Err(persona_unavailable());
+        }
         Ok(Arc::new(PersonaGrant {
             bound: Arc::new(BoundGrant {
                 request: self,
                 grant,
                 processor,
             }),
-            persona,
+            persona: persona.snapshot,
         }))
     }
 
@@ -444,6 +516,7 @@ impl PersonalSpaceAuthority for SpaceGrant {
         let commit_gate: PersonalRecallCommitGate = Arc::new(move |append| {
             // The host writer already holds the send grant. Retain the
             // selected spaces' shared lock until the transcript append ends.
+            // It covers the store shared between assistants if one is selected.
             commit
                 .with_current(Some(proof), |_, _, _| Ok(append()))
                 .map_err(|_| {
@@ -475,7 +548,7 @@ impl BoundGrant {
 
     fn commit_gate(
         self: &Arc<Self>,
-        persona: Option<crate::personal_uia_persona::Snapshot>,
+        persona: Option<Snapshot>,
     ) -> (PersonalRecallCommitGate, Timestamp) {
         let bound = Arc::clone(self);
         let gate: PersonalRecallCommitGate = Arc::new(move |append| {
@@ -501,16 +574,18 @@ impl BoundGrant {
                     .directory
                     .with_exact_recall_disclosure(&bound.grant, publish),
             };
-            held.map_err(|_| {
-                SessionStoreError::Io(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "personal reply disclosure unavailable",
-                ))
-            })?;
+            held.map_err(|_| reply_denied())?;
             append_result
         });
         (gate, self.grant.expires_at)
     }
+}
+
+fn reply_denied() -> SessionStoreError {
+    SessionStoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "personal reply disclosure unavailable",
+    ))
 }
 
 struct RecallGrant(Arc<BoundGrant>);
@@ -568,7 +643,7 @@ impl PersonalRecallAuthority for RecallGrant {
 
 struct PersonaGrant {
     bound: Arc<BoundGrant>,
-    persona: crate::personal_uia_persona::Snapshot,
+    persona: Snapshot,
 }
 
 impl PersonaGrant {
@@ -630,6 +705,155 @@ impl PersonalPersonaDisclosureAuthority for PersonaGrant {
     }
 }
 
+/// Disclose the Persona under the owner's standing approval, or `None` for a
+/// neutral turn. The record, member and purpose come from the bound request.
+/// Everything a later refusal could name is checked here, because a turn that
+/// carries a disclosure fails once that disclosure is withdrawn. Blocking.
+pub(crate) fn standing_disclosure(
+    request: Request,
+    persona: TurnPersona,
+    processor: Arc<ProcessorRoutePolicy>,
+) -> Option<PersonalForegroundDisclosure> {
+    if request.name != PERSONA_STANDING_SLOT {
+        return None;
+    }
+    let approval = request
+        .with_current_sender(|| {
+            request
+                .directory
+                .with_current_standing(&request.admission.member().device, |_| Ok(()))
+        })
+        .ok()?;
+    let grant = StandingGrant(Arc::new(BoundStanding {
+        request,
+        approval,
+        persona,
+        processor,
+    }));
+    if !grant.0.is_current() {
+        return None;
+    }
+    Some(PersonalForegroundDisclosure {
+        recall: None,
+        persona: Some(Arc::new(grant)),
+        data: Vec::new(),
+    })
+}
+
+/// Resolve the Persona for one message. A directive prefers its own timed
+/// grant and can use the standing approval for the same purpose. Blocking.
+pub(crate) fn approved_persona(
+    directed: Option<Request>,
+    standing: Option<Request>,
+    persona: TurnPersona,
+    processor: Arc<ProcessorRoutePolicy>,
+) -> Option<Arc<dyn PersonalPersonaDisclosureAuthority>> {
+    if let Some(request) = directed
+        && let Ok(timed) = request.open_persona(Arc::clone(&processor), persona.clone())
+    {
+        return Some(timed);
+    }
+    standing_disclosure(standing?, persona, processor)?.persona
+}
+
+struct BoundStanding {
+    request: Request,
+    approval: StandingPersona,
+    persona: TurnPersona,
+    processor: Arc<ProcessorRoutePolicy>,
+}
+
+impl BoundStanding {
+    /// Hold the exact Persona revision and standing row through one effect. The
+    /// caller already holds current sender authority.
+    fn with_exact_approval(
+        &self,
+        effect: impl FnOnce() -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        let request = &self.request;
+        request.directory.revalidate_standing_persona(
+            &request.record,
+            &self.persona.snapshot,
+            &self.approval,
+            |current| {
+                if !current.permits(
+                    &request.record,
+                    request.admission.member(),
+                    &request.route,
+                    request.purpose.into(),
+                    &self.persona.fields,
+                ) {
+                    return Err(HostError::Revoked);
+                }
+                effect()
+            },
+        )
+    }
+
+    fn is_current(&self) -> bool {
+        self.processor.matches(&self.request)
+            && self
+                .request
+                .with_current_sender(|| self.with_exact_approval(|| Ok(())))
+                .is_ok()
+    }
+
+    fn matches(&self, check: &PersonalPersonaCheck<'_>) -> bool {
+        self.request.matches_turn(&check.turn)
+            && self.request.route == check.processor_route
+            && &self.persona.fields == check.disclosed_fields
+            && self.persona.digest == check.projection_digest
+    }
+}
+
+struct StandingGrant(Arc<BoundStanding>);
+
+impl PersonalPersonaDisclosureAuthority for StandingGrant {
+    fn current_disclosure(
+        &self,
+        check: &PersonalPersonaCheck<'_>,
+    ) -> Option<PersonalPersonaApproval> {
+        if !self.0.matches(check) || !self.0.is_current() {
+            return None;
+        }
+        let bound = Arc::clone(&self.0);
+        Some(PersonalPersonaApproval {
+            allow_canonical_readership: true,
+            revalidate: Arc::new(move || bound.is_current()),
+        })
+    }
+
+    fn commit_gate(
+        &self,
+        check: &PersonalPersonaCheck<'_>,
+    ) -> Option<(PersonalRecallCommitGate, Timestamp)> {
+        if !self.0.matches(check) {
+            return None;
+        }
+        let bound = Arc::clone(&self.0);
+        let gate: PersonalRecallCommitGate = Arc::new(move |append| {
+            // The writer holds sender admission. Do not enter the host again.
+            let mut append_result = Ok(());
+            bound
+                .with_exact_approval(|| {
+                    if !bound.processor.matches(&bound.request) {
+                        return Err(HostError::Revoked);
+                    }
+                    append_result = append();
+                    Ok(())
+                })
+                .map_err(|_| reply_denied())?;
+            append_result
+        });
+        // The approval has no deadline of its own. The send grant keeps its own.
+        Some((gate, self.0.request.admission.expires_at()))
+    }
+
+    fn owner_overrides(&self) -> Option<&harw_runtime::personal_persona::PersonalPersonaOverrides> {
+        Some(&self.0.persona.snapshot.fields)
+    }
+}
+
 #[cfg(test)]
 mod isolated_stores;
 
@@ -659,7 +883,10 @@ mod tests {
                 true,
             ),
         ] {
-            assert!(selection(text).is_ok_and(|s| s.fact == fact && s.persona == persona));
+            assert!(
+                selection(text)
+                    .is_ok_and(|s| s.fact == fact && s.persona == persona && s.directive)
+            );
         }
         for ordinary in [
             "tell me more",
@@ -670,7 +897,9 @@ mod tests {
             "/recall+personality tea here",
             " /recall+persona tea here",
         ] {
-            assert!(selection(ordinary).is_ok_and(|s| s.fact.is_none() && !s.persona));
+            assert!(
+                selection(ordinary).is_ok_and(|s| s.fact.is_none() && !s.persona && !s.directive)
+            );
         }
         for invalid in [
             "/recall",

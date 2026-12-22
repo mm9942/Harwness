@@ -67,6 +67,7 @@ enum Grant {
     Revoked,
     Expired,
     Stale,
+    OwnerRequired,
     Selection,
     History,
     Messages,
@@ -79,6 +80,7 @@ impl Grant {
             Grant::Revoked => "Freigabe widerrufen",
             Grant::Expired => "Freigabe abgelaufen",
             Grant::Stale => "Gerätebindung geändert",
+            Grant::OwnerRequired => "Freigabe ruht (kein aktives Owner-Gerät)",
             Grant::Selection => "Freigabe für Auswahl",
             Grant::History => "Freigabe für Auswahl und Verlauf",
             Grant::Messages => "Freigabe für Auswahl, Verlauf und Nachrichten",
@@ -89,6 +91,7 @@ impl Grant {
         state: Option<&PersonalUiaGrantState>,
         member: &VerifiedUserMembership,
         now: Timestamp,
+        lifetime_allowed: bool,
     ) -> Self {
         let Some(row) = state else {
             return Self::Missing;
@@ -104,6 +107,10 @@ impl Grant {
             Self::Revoked
         } else if row.expires_at <= now {
             Self::Expired
+        } else if !lifetime_allowed {
+            // The entry stays stored and is usable again once the device is
+            // an Owner device.
+            Self::OwnerRequired
         } else if !has(AssistantCapability::Discover) {
             Self::Missing
         } else if !has(AssistantCapability::ReadConversation) {
@@ -190,15 +197,33 @@ pub(crate) async fn inspect(home: &Path, device: &DeviceId) -> Result<DeviceSetu
                             || row
                                 .capabilities
                                 .contains(&AssistantCapability::ManageLifecycle)
+                            || row
+                                .capabilities
+                                .contains(&AssistantCapability::ManageDevices)
                     })
                 }) && crate::personal_uia_grant::require_delegate_owner(&path, &member).is_ok();
-            snapshot = Some((first, delegate_owner));
+            // A grant until revocation gives no access without the Owner tier.
+            let lifetimes: Vec<bool> = first
+                .slots
+                .iter()
+                .map(|(_, grant)| {
+                    grant.as_ref().is_none_or(|row| {
+                        crate::personal_uia_grant::require_permanent_owner(
+                            &path,
+                            &member,
+                            row.expires_at,
+                        )
+                        .is_ok()
+                    })
+                })
+                .collect();
+            snapshot = Some((first, delegate_owner, lifetimes));
             Ok(())
         })
         .map_err(
             |_| "Einrichtung nicht eindeutig. Profil, Mitgliedschaft und Gateway-Schlüssel prüfen.",
         )?;
-    let (inventory, delegate_owner) = snapshot.ok_or(STORAGE_ERROR)?;
+    let (inventory, delegate_owner, lifetimes) = snapshot.ok_or(STORAGE_ERROR)?;
     let Inventory {
         profile_has_capacity,
         slots,
@@ -210,8 +235,9 @@ pub(crate) async fn inspect(home: &Path, device: &DeviceId) -> Result<DeviceSetu
     let now = Timestamp::now();
     let instances: Vec<_> = slots
         .into_iter()
-        .map(|(record, grant)| {
-            let device_grant = Grant::inspect(grant.as_ref(), &member, now);
+        .zip(lifetimes)
+        .map(|((record, grant), lifetime_allowed)| {
+            let device_grant = Grant::inspect(grant.as_ref(), &member, now, lifetime_allowed);
             let details =
                 detail::Details::new(&record, grant.as_ref(), &device_grant, delegate_owner);
             Instance {
@@ -411,7 +437,7 @@ fn device_grant_expires_and_cannot_follow_reenrollment() -> Result<(), Box<dyn s
         capabilities: vec![AssistantCapability::Discover],
         revoked: false,
     };
-    let inspect = |state: &PersonalUiaGrantState| Grant::inspect(Some(state), &member, now);
+    let inspect = |state: &PersonalUiaGrantState| Grant::inspect(Some(state), &member, now, true);
     assert!(matches!(inspect(&row), Grant::Selection));
     row.capabilities.push(AssistantCapability::ReadConversation);
     assert!(matches!(inspect(&row), Grant::History));
@@ -419,7 +445,7 @@ fn device_grant_expires_and_cannot_follow_reenrollment() -> Result<(), Box<dyn s
     assert!(matches!(inspect(&row), Grant::Messages));
     row.capabilities.push(AssistantCapability::ObserveActivity);
     let details = |state: &PersonalUiaGrantState, at| {
-        let status = Grant::inspect(Some(state), &member, at);
+        let status = Grant::inspect(Some(state), &member, at, true);
         serde_json::to_value(detail::GrantDetails::for_binding(
             Some(state),
             &status,
@@ -490,9 +516,53 @@ fn device_grant_expires_and_cannot_follow_reenrollment() -> Result<(), Box<dyn s
         serde_json::json!({"revision": 1, "expires_at": row.expires_at, "permissions": []})
     );
     assert!(matches!(
-        Grant::inspect(Some(&row), &member, row.expires_at),
+        Grant::inspect(Some(&row), &member, row.expires_at, true),
         Grant::Expired
     ));
+    let mut permanent = row.clone();
+    permanent.expires_at = harw_session_host::uia_grants::UNTIL_REVOKED;
+    permanent.capabilities.extend([
+        AssistantCapability::Configure,
+        AssistantCapability::ManageLifecycle,
+        AssistantCapability::ReadPersonaRevision,
+    ]);
+    assert!(matches!(inspect(&permanent), Grant::Messages));
+    let without = details(&permanent, now)?;
+    permanent
+        .capabilities
+        .push(AssistantCapability::ManageDevices);
+    let managed = details(&permanent, now)?;
+    assert_eq!(
+        managed["permissions"].as_array().and_then(|all| all.last()),
+        Some(&serde_json::json!("manage_devices"))
+    );
+    let ineligible = detail::GrantDetails::for_binding(Some(&permanent), &Grant::Messages, false);
+    assert!(
+        !serde_json::to_string(&ineligible)?.contains("manage_devices")
+            && !without.to_string().contains("manage_devices")
+    );
+    let dormant = |state: &PersonalUiaGrantState| Grant::inspect(Some(state), &member, now, false);
+    let status = dormant(&permanent);
+    assert!(matches!(status, Grant::OwnerRequired));
+    assert_eq!(serde_json::to_value(&status)?, "owner_required");
+    assert_eq!(
+        serde_json::to_value(detail::GrantDetails::for_binding(
+            Some(&permanent),
+            &status,
+            true,
+        ))?,
+        serde_json::json!({
+            "revision": 1,
+            "expires_at": null,
+            "until_revoked": true,
+            "permissions": [],
+        })
+    );
+    permanent.revoked = true;
+    assert!(matches!(dormant(&permanent), Grant::Revoked));
+    permanent.revoked = false;
+    permanent.membership_revision += 1;
+    assert!(matches!(dormant(&permanent), Grant::Stale));
     row.membership_revision += 1;
     assert!(matches!(inspect(&row), Grant::Stale));
     assert!(details(&row, now)?.is_null());

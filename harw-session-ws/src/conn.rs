@@ -9,7 +9,8 @@
 //!    [`WsLimits::attachment_buffer`] frames in the shared outbound channel,
 //!    so a delta flood on one session cannot starve another session or an
 //!    RPC response — WS-06, WS-07),
-//! 5. keep-alive ping and idle timeout.
+//! 5. keep-alive ping, idle timeout and the hard connection limit of
+//!    [`WsLimits::renewal`], which ends a long-lived connection as draining.
 //!
 //! Hello gate: until a `session.hello` succeeds, every other method gets
 //! `HELLO_REQUIRED` without reaching the port, and the connection closes
@@ -23,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -43,9 +45,9 @@ use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::codec::{CloseReason, Inbound, decode, encode_response, error_response};
+use crate::codec::{CloseReason, CodecError, Inbound, decode, encode_response, error_response};
 use crate::dispatch::{Dispatched, Ports, dispatch_ports_with_background_results, is_hello, wake};
-use crate::limits::WsLimits;
+use crate::limits::{WsLimits, application_bytes};
 use crate::response_guard::PrivateResponseGuard;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -358,8 +360,26 @@ where
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     ping.reset();
 
+    // The hard connection limit counts application payload in both directions.
+    let traffic = AtomicU64::new(0);
+    let retire_at = limits
+        .renewal
+        .and_then(|renewal| Instant::now().checked_add(renewal.max_age));
+    let metered = |message: Result<Message, CodecError>| {
+        if let Ok(message) = &message {
+            traffic.fetch_add(application_bytes(message), Ordering::Relaxed);
+        }
+        message
+    };
+
     let mut arbitration = Arbitration::default();
     let end = loop {
+        if limits
+            .renewal
+            .is_some_and(|renewal| traffic.load(Ordering::Relaxed) >= renewal.max_bytes)
+        {
+            break close(&mut ws, CloseReason::Draining, &denial_tx).await;
+        }
         let idle_deadline = last_inbound + limits.idle_timeout;
         let ready = tokio::select! {
             biased;
@@ -374,6 +394,10 @@ where
                 break close(&mut ws, CloseReason::IdleTimeout, &denial_tx).await;
             }
 
+            () = sleep_until(retire_at.unwrap_or(idle_deadline)), if retire_at.is_some() => {
+                break close(&mut ws, CloseReason::Draining, &denial_tx).await;
+            }
+
             event = arbitration.next(&mut ws, &mut done_rx, &mut frame_rx, &mut ping) => event,
         };
         match ready {
@@ -386,6 +410,7 @@ where
                     Err(error) => break ConnectionEnd::Transport(error.to_string()),
                 };
                 last_inbound = Instant::now();
+                traffic.fetch_add(application_bytes(&message), Ordering::Relaxed);
                 match decode(message, &limits) {
                     Ok(Inbound::Request(request)) => {
                         if let Err(reason) = admit_carrier(&denial_tx, || {
@@ -431,7 +456,7 @@ where
                             );
                             if let Err(end) = send(
                                 &mut ws,
-                                encode_response(&error),
+                                metered(encode_response(&error)),
                                 WRITE_TIMEOUT,
                                 admission.as_deref(),
                                 &denial_tx,
@@ -451,7 +476,7 @@ where
                             );
                             if let Err(end) = send(
                                 &mut ws,
-                                encode_response(&busy),
+                                metered(encode_response(&busy)),
                                 WRITE_TIMEOUT,
                                 admission.as_deref(),
                                 &denial_tx,
@@ -477,7 +502,7 @@ where
                             );
                             if let Err(end) = send(
                                 &mut ws,
-                                encode_response(&denied),
+                                metered(encode_response(&denied)),
                                 WRITE_TIMEOUT,
                                 admission.as_deref(),
                                 &denial_tx,
@@ -497,7 +522,7 @@ where
                             );
                             if let Err(end) = send(
                                 &mut ws,
-                                encode_response(&busy),
+                                metered(encode_response(&busy)),
                                 WRITE_TIMEOUT,
                                 admission.as_deref(),
                                 &denial_tx,
@@ -545,7 +570,7 @@ where
                         if let Some(response) = outcome
                             && let Err(end) = send(
                                 &mut ws,
-                                encode_response(&response),
+                                metered(encode_response(&response)),
                                 WRITE_TIMEOUT,
                                 admission.as_deref(),
                                 &denial_tx,
@@ -632,7 +657,7 @@ where
                         };
                         send(
                             &mut ws,
-                            Ok(message),
+                            metered(Ok(message)),
                             limits.idle_timeout.min(FILE_WRITE_TIMEOUT),
                             admission.as_deref(),
                             &denial_tx,
@@ -643,7 +668,7 @@ where
                     Dispatched::Response(response) => {
                         send(
                             &mut ws,
-                            encode_response(&response),
+                            metered(encode_response(&response)),
                             WRITE_TIMEOUT,
                             admission.as_deref(),
                             &denial_tx,
@@ -654,7 +679,7 @@ where
                     Dispatched::GuardedResponse { response, guard } => {
                         send_with_guard(
                             &mut ws,
-                            encode_response(&response),
+                            metered(encode_response(&response)),
                             WRITE_TIMEOUT,
                             admission.as_deref(),
                             &denial_tx,
@@ -670,7 +695,7 @@ where
                     } => {
                         let sent = send(
                             &mut ws,
-                            encode_response(&response),
+                            metered(encode_response(&response)),
                             WRITE_TIMEOUT,
                             admission.as_deref(),
                             &denial_tx,
@@ -706,7 +731,7 @@ where
                         }
                         send(
                             &mut ws,
-                            encode_response(&response),
+                            metered(encode_response(&response)),
                             WRITE_TIMEOUT,
                             admission.as_deref(),
                             &denial_tx,
@@ -739,7 +764,7 @@ where
                 };
                 if let Err(end) = send(
                     &mut ws,
-                    Ok(message),
+                    metered(Ok(message)),
                     WRITE_TIMEOUT,
                     admission.as_deref(),
                     &denial_tx,
@@ -1128,3 +1153,130 @@ where
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod renewal_tests {
+    use super::*;
+    use crate::codec::encode_request;
+    use crate::limits::RenewalLimits;
+    use futures_util::StreamExt as _;
+    use harw_protocol::session_wire::{
+        ApprovalRespondParams, AttachAck, AttachParams, CreateParams, HelloParams, HistoryParams,
+        InterruptParams, RespondResult, SessionSummary, SetEffortParams, SetModeParams,
+        SetModelParams, SubmitParams, SubmitResult,
+    };
+    use harw_protocol::{FrameEnvelope, FrameSource, PortError, PortFuture, ProtocolVersion};
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Acknowledges hello and refuses everything else.
+    struct HelloPort;
+
+    macro_rules! refused {
+        ($($name:ident: $params:ty => $reply:ty,)+) => {
+            $(fn $name(&self, _: $params) -> PortFuture<'_, $reply> {
+                Box::pin(async { Err(PortError::NotFound) })
+            })+
+        };
+    }
+
+    impl SessionPort for HelloPort {
+        fn hello(&self, params: HelloParams) -> PortFuture<'_, HelloAck> {
+            Box::pin(async move {
+                Ok(HelloAck {
+                    wire_minor: params.wire_minor,
+                    features: Vec::new(),
+                    host_epoch: 1,
+                    granted: ClientCaps::OBSERVE,
+                })
+            })
+        }
+        fn list(&self) -> PortFuture<'_, Vec<SessionSummary>> {
+            Box::pin(async { Err(PortError::NotFound) })
+        }
+        refused! {
+            create: CreateParams => SessionSummary,
+            attach: AttachParams => (AttachAck, Box<dyn FrameSource>),
+            detach: SessionId => (),
+            history: HistoryParams => Vec<FrameEnvelope>,
+            submit: SubmitParams => SubmitResult,
+            interrupt: InterruptParams => (),
+            resume: SessionId => (),
+            close: SessionId => (),
+            respond: ApprovalRespondParams => RespondResult,
+            set_model: SetModelParams => (),
+            set_mode: SetModeParams => (),
+            set_effort: SetEffortParams => (),
+        }
+    }
+
+    /// Timers other than the hard limit stay out of the way.
+    fn limited(renewal: RenewalLimits) -> WsLimits {
+        let quiet = Duration::from_secs(24 * 60 * 60);
+        WsLimits {
+            hello_timeout: quiet,
+            ping_interval: quiet,
+            idle_timeout: quiet,
+            renewal: Some(renewal),
+            ..WsLimits::default()
+        }
+    }
+
+    async fn pair() -> (
+        WebSocketStream<tokio::io::DuplexStream>,
+        WebSocketStream<tokio::io::DuplexStream>,
+    ) {
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        (
+            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            WebSocketStream::from_raw_socket(server, Role::Server, None).await,
+        )
+    }
+
+    fn is_draining(message: &Message) -> bool {
+        matches!(message, Message::Close(Some(frame))
+            if u16::from(frame.code) == CloseReason::Draining.code())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn maximum_age_closes_the_connection_as_draining() -> TestResult {
+        let (mut client, server) = pair().await;
+        let (_shutdown, shutdown) = watch::channel(false);
+        let limits = limited(RenewalLimits::DEFAULT);
+        let opened = Instant::now();
+        let end = serve_connection(server, Arc::new(HelloPort), limits, shutdown).await;
+        assert_eq!(end, ConnectionEnd::Closed(CloseReason::Draining));
+        assert!(opened.elapsed() >= RenewalLimits::DEFAULT.max_age);
+        let closed = client.next().await.ok_or("missing close")??;
+        assert!(is_draining(&closed));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn traffic_in_both_directions_reaches_the_byte_limit() -> TestResult {
+        let (mut client, server) = pair().await;
+        let (_shutdown, shutdown) = watch::channel(false);
+        let hello = encode_request(&RequestEnvelope {
+            jsonrpc: "2.0".into(),
+            id: "h".into(),
+            method: harw_protocol::methods::METHOD_SESSION_HELLO.into(),
+            params: serde_json::json!({"client_label": "t", "wire_minor": 1}),
+            protocol: ProtocolVersion::default(),
+        })
+        .map_err(|_| "encode hello")?;
+        // The request alone stays below the limit, its reply crosses it.
+        let limits = limited(RenewalLimits {
+            max_bytes: application_bytes(&hello) + 1,
+            ..RenewalLimits::DEFAULT
+        });
+        client.send(hello).await?;
+        let end = serve_connection(server, Arc::new(HelloPort), limits, shutdown).await;
+        assert_eq!(end, ConnectionEnd::Closed(CloseReason::Draining));
+        let reply = client.next().await.ok_or("missing hello reply")??;
+        assert!(matches!(reply, Message::Text(_)));
+        let closed = client.next().await.ok_or("missing close")??;
+        assert!(is_draining(&closed));
+        Ok(())
+    }
+}

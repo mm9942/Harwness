@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="personal_uia_settings_hub">UIA auf diesem Gerät oder einem Server auswählen. Servermodell und Denkaufwand prüfen.</string>
     <string name="personal_uia_settings_title">Servermodell und Denkaufwand</string>
     <string name="personal_uia_settings_applied">Modellwechsel bestätigt. Öffne diese UIA erneut, um die neuen Einstellungen zu verwenden.</string>
     <string name="personal_uia_settings_unsupported">Dieser Koordinator unterstützt keine Modelleinstellungen.</string>

@@ -15,7 +15,7 @@ use harw_session_store::{JobListQuery, JobStore};
 use harw_types::{ContentDigest, NodeId, TenantId};
 use jiff::{SignedDuration, Timestamp};
 
-use super::super::open_private;
+use super::super::{RecordStore, open_private};
 use super::{grant::Purpose, journal::Binding, *};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -62,6 +62,7 @@ fn grant() -> TestResult<Grant> {
                 digest: ContentDigest::of(TEXT),
                 max_bytes: NonZeroU32::new(64).ok_or("bytes")?,
             },
+            work: None,
         },
         source: Endpoint {
             node: NodeId::from_str("first-service"),
@@ -117,6 +118,16 @@ fn run(journal: &mut Journal, index: usize, action: Action) -> TestResult<Receip
     Ok(jobs::handle(journal, index, action, None, &|| true)?)
 }
 
+/// Set the stored switch directly. The reviewed command has its own test.
+fn pause_work(target: &Target, paused: bool) -> TestResult {
+    let epoch = RecordStore::new(&target.remote_dir().join("host")).durable_epoch()?;
+    target.with_current_catalog(|catalog, record| {
+        let current = catalog.work_intake(record)?;
+        catalog.change_work_intake(record, current, paused, epoch, None)
+    })?;
+    Ok(())
+}
+
 pub(crate) fn recipient_receipt_fixture(
     home: &Path,
     target: &Target,
@@ -141,9 +152,22 @@ pub(crate) fn recipient_receipt_fixture(
             from,
         },
     };
-    local.run_local()?;
-    let mut journal = Journal::open(target, false)?;
     let ticket = grant.ticket()?;
+    let check = |action| {
+        with_owner(home, target, None, false, false, |owner, journal| {
+            let index = journal.index(&ticket, Side::Recipient)?;
+            owner.check_new_work(journal.entry(index)?, action)
+        })
+    };
+    // Paused new work keeps the grant, observation and cancellation available.
+    pause_work(target, true)?;
+    local.run_local()?;
+    check(Action::Inspect)?;
+    check(Action::Cancel)?;
+    assert!(matches!(check(Action::Admit), Err(TeamError::Denied)));
+    pause_work(target, false)?;
+    check(Action::Admit)?;
+    let mut journal = Journal::open(target, false)?;
     let index = journal.index(&ticket, Side::Recipient)?;
     assert!(workbench::summary(&journal, journal.for_work(&ticket.work_id)?).is_err());
     let placement = run(&mut journal, index, Action::Admit)?
@@ -151,7 +175,14 @@ pub(crate) fn recipient_receipt_fixture(
         .placement()
         .ok_or("lease")?;
     run(&mut journal, index, Action::Execute { placement })?;
-    Ok(JobStore::new(&journal.root).get(&ticket.work_id)?)
+    let job = JobStore::new(&journal.root).get(&ticket.work_id)?;
+    // `with_owner` opens and locks the journal itself.
+    drop(journal);
+    // The settled occurrence is only reported again.
+    pause_work(target, true)?;
+    check(Action::Admit)?;
+    pause_work(target, false)?;
+    Ok(job)
 }
 
 #[test]
@@ -441,6 +472,21 @@ fn no_reexecution_after_interruption_at_read_boundary() -> TestResult {
         State::Cancelled { started: true, .. }
     ));
     assert_eq!(journal.entry(index)?.charged(), 64);
+    Ok(())
+}
+
+#[test]
+fn a_remote_grant_never_covers_two_instances_on_one_coordinator() -> TestResult {
+    let mut grant = grant()?;
+    grant.validate()?;
+    let issuer = grant.request.issuer.instance.clone();
+    let recipient = &mut grant.request.recipient.instance;
+    recipient.key.scope = issuer.key.scope;
+    recipient.coordinator = issuer.coordinator;
+    recipient.validate()?;
+    assert!(recipient.key.instance_id != issuer.key.instance_id);
+    assert!(matches!(grant.validate(), Err(TeamError::Denied)));
+    assert!(matches!(grant.ticket(), Err(TeamError::Denied)));
     Ok(())
 }
 

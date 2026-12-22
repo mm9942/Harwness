@@ -39,10 +39,8 @@ pub(crate) fn launcher(home: &Path, profile: String, cwd: &Path) -> harw_tui::Wo
     if let Err(error) = std::thread::Builder::new()
         .name("harw-workdriver-recovery".to_owned())
         .spawn(move || {
-            let result = harw_home::profile_dir(&recover_home, &recover_profile)
-                .map_err(|error| error.to_string())
-                .and_then(|root| {
-                    let jobs = JobStore::new(&root);
+            let result =
+                profile_ledger(&recover_home, &recover_profile, &recover_cwd).and_then(|jobs| {
                     recover_ready(&jobs, &recover_cwd, |id| {
                         launch(
                             &jobs,
@@ -75,6 +73,14 @@ pub(crate) fn personal_launcher(
     scoped_launcher(home, profile, cwd, true)
 }
 
+/// The ledger of the profile. The driver works on no other one, so it refuses a
+/// workspace whose project has its own memory before it opens anything.
+fn profile_ledger(home: &Path, profile: &str, cwd: &Path) -> Result<JobStore, String> {
+    crate::runtime_entry::refuse_isolated(home, cwd, "Der lokale Work-Driver")?;
+    let root = harw_home::profile_dir(home, profile).map_err(|error| error.to_string())?;
+    Ok(JobStore::new(&root))
+}
+
 fn scoped_launcher(
     home: &Path,
     profile: String,
@@ -85,8 +91,7 @@ fn scoped_launcher(
     let cwd = cwd.to_path_buf();
     Arc::new(move |work_id, phase| {
         validate_proposal_id(work_id.as_str())?;
-        let root = harw_home::profile_dir(&home, &profile).map_err(|error| error.to_string())?;
-        let jobs = JobStore::new(&root);
+        let jobs = profile_ledger(&home, &profile, &cwd)?;
         match phase {
             WorkDriverLaunchPhase::Prepare => prepare(&jobs, &cwd, work_id, personal),
             WorkDriverLaunchPhase::Launch => {
@@ -166,8 +171,7 @@ pub(crate) fn recover_personal_ready(
     cwd: &Path,
     eligible: impl Fn(&WorkId, &[u8]) -> bool,
 ) -> Result<(), String> {
-    let root = harw_home::profile_dir(home, profile).map_err(|error| error.to_string())?;
-    let jobs = JobStore::new(&root);
+    let jobs = profile_ledger(home, profile, cwd)?;
     recover_ready_matching(
         &jobs,
         cwd,
@@ -317,6 +321,11 @@ fn launch(
         Err(StoreError::Contended { .. }) => return Ok(()),
         Err(error) => return Err(error.to_string()),
     }
+    // Report a job which can never fit before starting a process for it.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    if let Some(owner) = budget_owner(jobs, route.as_deref())? {
+        owner.preflight(&record)?;
+    }
 
     let log_path = harw_home::paths::logs_dir(home).join("work-driver.log");
     let log = open_worker_log(&log_path)?;
@@ -355,9 +364,7 @@ pub(crate) fn run_detached(home: Option<PathBuf>, raw_work_id: &str) -> Result<(
         .and_then(std::fs::canonicalize)
         .map_err(|error| error.to_string())?;
     let profile = harw_home::active_profile_name(&home);
-    let profile_root =
-        harw_home::profile_dir(&home, &profile).map_err(|error| error.to_string())?;
-    let jobs = Arc::new(JobStore::new(&profile_root));
+    let jobs = Arc::new(profile_ledger(&home, &profile, &cwd)?);
     let metadata = launch_store(&jobs)?;
     // The local owner lock suppresses duplicate subprocesses for this ID.
     // The actual job claim remains fenced even against another worker that
@@ -467,7 +474,83 @@ fn drive_detached(
     }
 }
 
+/// Owner of the shared budget for a personal job. `None` for ordinary jobs
+/// and without any budget directory. The route is bound to the launch.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn budget_owner(
+    jobs: &JobStore,
+    route: Option<&[u8]>,
+) -> Result<Option<crate::personal_uia_budget::WorkOwner>, String> {
+    let Some(route) = route else {
+        return Ok(None);
+    };
+    let profile = jobs.root().parent().ok_or("Invalid active job profile.")?;
+    crate::personal_uia_budget::WorkOwner::from_route(profile, route)
+}
+
+/// A personal job first waits for the owner's shared budget, before any
+/// configuration, secret or lane. A paused round settles its measured part,
+/// and the next round reserves only what is left.
 fn run_detached_claim(
+    home: PathBuf,
+    cwd: PathBuf,
+    jobs: Arc<JobStore>,
+    record: StoredJob,
+    profile_owner: RecordLock,
+    launch: DetachedLaunch,
+    personal_route: Option<&[u8]>,
+) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    if let Some(owner) = budget_owner(&jobs, personal_route)? {
+        let current = || -> Result<(), String> {
+            launch.check(&jobs, &cwd, &record)?;
+            if jobs
+                .get(&record.job.id)
+                .map_err(|error| error.to_string())?
+                != record
+            {
+                return Err("WorkDriver job changed while awaiting the owner budget.".to_owned());
+            }
+            Ok(())
+        };
+        let budget = match owner.admit(&jobs, &record, current) {
+            Ok(budget) => budget,
+            // The exact job was cancelled or claimed in the meantime.
+            Err(_)
+                if jobs
+                    .get(&record.job.id)
+                    .is_ok_and(|row| row.job.state != JobState::Ready) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let result = run_admitted_claim(
+            home,
+            cwd,
+            Arc::clone(&jobs),
+            record,
+            profile_owner,
+            launch,
+            personal_route,
+        );
+        if let Some(permit) = budget {
+            permit.settle(&jobs);
+        }
+        return result;
+    }
+    run_admitted_claim(
+        home,
+        cwd,
+        jobs,
+        record,
+        profile_owner,
+        launch,
+        personal_route,
+    )
+}
+
+fn run_admitted_claim(
     home: PathBuf,
     cwd: PathBuf,
     jobs: Arc<JobStore>,
@@ -1827,6 +1910,37 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr),
             )));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_driver_refuses_an_isolated_project_and_creates_no_ledger() -> TestResult {
+        use crate::runtime_entry::memory_fixture::{World, tree};
+        use harw_tui::WorkDriverLaunchPhase;
+
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let shop = world.folder("shop")?;
+        let before = (tree(&world.home)?, tree(&garden)?);
+        let work = WorkId::from_str(format!(
+            "work-driver-{}",
+            ContentDigest::of(b"isolated project work")
+        ));
+        for personal in [false, true] {
+            let launcher =
+                super::scoped_launcher(&world.home, "default".to_owned(), &garden, personal);
+            for phase in [WorkDriverLaunchPhase::Prepare, WorkDriverLaunchPhase::Launch] {
+                let error = some_or(launcher(&work, phase).err(), "launcher refusal")?;
+                assert!(error.starts_with("Der lokale Work-Driver ist"), "{error}");
+            }
+        }
+        // `run_detached` öffnet sein Ledger auf demselben Weg.
+        assert!(super::profile_ledger(&world.home, "default", &garden).is_err());
+        assert_eq!((tree(&world.home)?, tree(&garden)?), before);
+
+        let jobs = super::profile_ledger(&world.home, "default", &shop)
+            .map_err(TestError::Unexpected)?;
+        assert_eq!(jobs.root(), world.profile_dir().join("jobs"));
         Ok(())
     }
 }

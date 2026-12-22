@@ -19,10 +19,15 @@ enum QueryKind {
     FreezeReceiptV1,
     ThawReceiptV1,
     TimedFreezeStatusV1,
+    IsolateReceiptV1,
+    LiftReceiptV1,
+    KillReceiptV1,
 }
 
-/// Query the recorded disposition of one already submitted Freeze approval.
-/// The unsigned body here is lookup material only.
+/// Query the recorded disposition of one already submitted approval: Freeze,
+/// Thaw, isolation, its lift or a process-tree kill. The name is historical.
+/// The unsigned body here is lookup material only. A lookup never executes,
+/// repeats or authorizes an action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FreezeReceiptQuery {
@@ -47,14 +52,18 @@ impl FreezeReceiptQuery {
     /// Builds a lookup with every signed field of the original request.
     #[must_use]
     pub fn new(expected: AuthorizationBody) -> Self {
-        Self {
-            query: if matches!(expected.action, WardenAction::ThawCgroup { .. }) {
-                QueryKind::ThawReceiptV1
-            } else {
+        let query = match &expected.action {
+            WardenAction::ThawCgroup { .. } => QueryKind::ThawReceiptV1,
+            WardenAction::IsolateNetwork { .. } => QueryKind::IsolateReceiptV1,
+            WardenAction::LiftIsolation { .. } => QueryKind::LiftReceiptV1,
+            WardenAction::KillProcessTree { .. } => QueryKind::KillReceiptV1,
+            // The retired ReleaseCgroup keeps this kind and is refused by `expected`.
+            #[allow(deprecated)]
+            WardenAction::FreezeCgroup { .. } | WardenAction::ReleaseCgroup { .. } => {
                 QueryKind::FreezeReceiptV1
-            },
-            expected,
-        }
+            }
+        };
+        Self { query, expected }
     }
 
     /// Queries whether the exact executed Freeze still owns its timed hold.
@@ -72,7 +81,9 @@ impl FreezeReceiptQuery {
         self.query == QueryKind::TimedFreezeStatusV1
     }
 
-    /// Returns the exact scope of a timed Freeze or its independently approved early Thaw.
+    /// Returns the exact scope of a timed Freeze, its independently approved early
+    /// Thaw, an isolation, its lift or a kill. Every kind matches its own action
+    /// only, and only a Freeze has a timed status.
     #[must_use]
     pub fn expected(&self) -> Option<&AuthorizationBody> {
         let body = &self.expected;
@@ -86,10 +97,17 @@ impl FreezeReceiptQuery {
                     && matches!(&body.approver, ApprovalActor::Operator { id }
                     if crate::thaw_binding::original_nonce(id).is_some())
             }
+            (WardenAction::IsolateNetwork { .. }, QueryKind::IsolateReceiptV1)
+            | (WardenAction::LiftIsolation { .. }, QueryKind::LiftReceiptV1)
+            | (WardenAction::KillProcessTree { .. }, QueryKind::KillReceiptV1) => {
+                body.hold_secs.is_none()
+            }
             _ => false,
         };
-        (valid && body.action.cgroup() == &body.target.path && !body.irreversible_ack)
-            .then_some(body)
+        (valid
+            && body.action.cgroup() == &body.target.path
+            && body.irreversible_ack == body.action.requires_irreversible_ack())
+        .then_some(body)
     }
 }
 
@@ -170,4 +188,244 @@ fn check_length(bytes: &[u8]) -> io::Result<()> {
 
 fn invalid(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FreezeReceipt, FreezeReceiptQuery, QueryKind, ReceiptResponse};
+    use crate::test_support::{TestError, TestResult, ctx};
+    use crate::{
+        AuthorizationBody, CgroupKernelId, CgroupTarget, Denial, EscalationStage, WardenAction,
+        WardenReply, WardenRequest, WardenResponse,
+    };
+    use harw_types::{ApprovalActor, CgroupId, FindingId};
+    use jiff::Timestamp;
+
+    const JOB: &str = "harw.slice/job-1";
+
+    fn cgroup(id: &str) -> TestResult<CgroupId> {
+        CgroupId::try_from_str(id).map_err(ctx("cgroup id"))
+    }
+
+    fn at(second: i64) -> TestResult<Timestamp> {
+        Timestamp::from_second(second).map_err(ctx("timestamp"))
+    }
+
+    fn body(action: WardenAction, hold_secs: Option<u32>) -> TestResult<AuthorizationBody> {
+        Ok(AuthorizationBody {
+            finding_id: FindingId::try_from_str("finding-1").map_err(ctx("finding id"))?,
+            approver: ApprovalActor::Operator {
+                id: "operator-1".to_owned(),
+            },
+            irreversible_ack: action.requires_irreversible_ack(),
+            action,
+            stage: EscalationStage::Escalated,
+            target: CgroupTarget::new(
+                cgroup(JOB)?,
+                CgroupKernelId::new(4242).map_err(ctx("kernel id"))?,
+                at(1_799_000_000)?,
+            ),
+            hold_secs,
+            nonce: [0x42; 16],
+            issued_at: at(1_800_000_000)?,
+            expires_at: at(1_800_000_015)?,
+        })
+    }
+
+    fn freeze() -> TestResult<AuthorizationBody> {
+        body(
+            WardenAction::FreezeCgroup {
+                cgroup: cgroup(JOB)?,
+            },
+            Some(30),
+        )
+    }
+
+    fn thaw() -> TestResult<AuthorizationBody> {
+        let mut release = body(
+            WardenAction::ThawCgroup {
+                cgroup: cgroup(JOB)?,
+            },
+            None,
+        )?;
+        let id = crate::thaw_binding::operator_id(1002, &"2a".repeat(16), &"ab".repeat(32))
+            .ok_or(TestError::Missing("early thaw binding"))?;
+        release.approver = ApprovalActor::Operator { id };
+        Ok(release)
+    }
+
+    // The actions without a timer, each with its own kind and wire name.
+    fn untimed() -> TestResult<[(AuthorizationBody, QueryKind, &'static str); 3]> {
+        Ok([
+            (
+                body(
+                    WardenAction::IsolateNetwork {
+                        cgroup: cgroup(JOB)?,
+                    },
+                    None,
+                )?,
+                QueryKind::IsolateReceiptV1,
+                "isolate_receipt_v1",
+            ),
+            (
+                body(
+                    WardenAction::LiftIsolation {
+                        cgroup: cgroup(JOB)?,
+                    },
+                    None,
+                )?,
+                QueryKind::LiftReceiptV1,
+                "lift_receipt_v1",
+            ),
+            (
+                body(
+                    WardenAction::KillProcessTree {
+                        cgroup: cgroup(JOB)?,
+                    },
+                    None,
+                )?,
+                QueryKind::KillReceiptV1,
+                "kill_receipt_v1",
+            ),
+        ])
+    }
+
+    // Refused by the builder's own check and again when read from the wire.
+    fn assert_refused(query: &FreezeReceiptQuery) -> TestResult {
+        assert_eq!(query.expected(), None);
+        let bytes = serde_json::to_vec(query).map_err(ctx("serialize query"))?;
+        assert_eq!(
+            FreezeReceiptQuery::decode(&bytes)
+                .err()
+                .map(|error| error.to_string()),
+            Some("invalid Warden receipt scope".to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_isolate_lift_and_kill_queries_roundtrip_with_their_own_kind() -> TestResult {
+        for (expected, _, name) in untimed()? {
+            let bytes = serde_json::to_vec(&FreezeReceiptQuery::new(expected.clone()))
+                .map_err(ctx("serialize query"))?;
+            let prefix = format!(r#"{{"query":"{name}","expected":{{"#);
+            assert!(bytes.starts_with(prefix.as_bytes()));
+            let decoded = FreezeReceiptQuery::decode(&bytes).map_err(ctx("decode query"))?;
+            assert_eq!(decoded.expected(), Some(&expected));
+            assert!(!decoded.wants_timed_status());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_freeze_thaw_and_timed_status_bytes_are_unchanged() -> TestResult {
+        for (query, expected, name) in [
+            (
+                FreezeReceiptQuery::new(freeze()?),
+                freeze()?,
+                "freeze_receipt_v1",
+            ),
+            (FreezeReceiptQuery::new(thaw()?), thaw()?, "thaw_receipt_v1"),
+            (
+                FreezeReceiptQuery::timed_status(freeze()?),
+                freeze()?,
+                "timed_freeze_status_v1",
+            ),
+        ] {
+            let scope = serde_json::to_string(&expected).map_err(ctx("serialize body"))?;
+            let wire = serde_json::to_string(&query).map_err(ctx("serialize query"))?;
+            assert_eq!(wire, format!(r#"{{"query":"{name}","expected":{scope}}}"#));
+            let decoded =
+                FreezeReceiptQuery::decode(wire.as_bytes()).map_err(ctx("decode query"))?;
+            assert_eq!(decoded.expected(), Some(&expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_queries_with_a_hold_a_wrong_ack_or_another_target_are_refused() -> TestResult {
+        for (expected, ..) in untimed()? {
+            let mut held = expected.clone();
+            held.hold_secs = Some(30);
+            assert_refused(&FreezeReceiptQuery::new(held))?;
+            assert_refused(&FreezeReceiptQuery::timed_status(expected))?;
+        }
+        let mut all = vec![freeze()?, thaw()?];
+        all.extend(untimed()?.into_iter().map(|(expected, ..)| expected));
+        for expected in all {
+            let mut flipped = expected.clone();
+            flipped.irreversible_ack = !flipped.irreversible_ack;
+            assert_refused(&FreezeReceiptQuery::new(flipped))?;
+            let mut moved = expected;
+            moved.target.path = cgroup("harw.slice/job-2")?;
+            assert_refused(&FreezeReceiptQuery::new(moved))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_every_kind_matches_its_own_action_only() -> TestResult {
+        for (expected, own, _) in untimed()? {
+            for query in [
+                QueryKind::FreezeReceiptV1,
+                QueryKind::ThawReceiptV1,
+                QueryKind::TimedFreezeStatusV1,
+                QueryKind::IsolateReceiptV1,
+                QueryKind::LiftReceiptV1,
+                QueryKind::KillReceiptV1,
+            ] {
+                if query != own {
+                    assert_refused(&FreezeReceiptQuery {
+                        query,
+                        expected: expected.clone(),
+                    })?;
+                }
+            }
+            for original in [freeze()?, thaw()?] {
+                assert_refused(&FreezeReceiptQuery {
+                    query: own,
+                    expected: original,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_retired_release_cannot_be_queried() -> TestResult {
+        let release = WardenAction::ReleaseCgroup {
+            cgroup: cgroup(JOB)?,
+        };
+        assert_refused(&FreezeReceiptQuery::new(body(release.clone(), None)?))?;
+        assert_refused(&FreezeReceiptQuery::new(body(release, Some(30))?))
+    }
+
+    #[test]
+    fn test_older_peers_refuse_the_new_kinds_cleanly() -> TestResult {
+        for (expected, _, name) in untimed()? {
+            let wire = serde_json::to_string(&FreezeReceiptQuery::new(expected))
+                .map_err(ctx("serialize query"))?;
+            // An older Warden falls through to its action path, which reads no
+            // authorization from these bytes.
+            assert_eq!(
+                WardenRequest::decode(wire.as_bytes())
+                    .err()
+                    .map(|error| error.as_denial()),
+                Some(Denial::Malformed)
+            );
+            let unknown = wire.replacen(name, "future_receipt_v1", 1);
+            assert_ne!(unknown, wire);
+            assert!(FreezeReceiptQuery::decode(unknown.as_bytes()).is_err());
+        }
+        let refusal = serde_json::to_vec(&WardenReply::new(WardenResponse::Denied {
+            reason: Denial::Malformed,
+        }))
+        .map_err(ctx("serialize refusal"))?;
+        assert_eq!(
+            FreezeReceipt::decode_reply(&refusal).map_err(ctx("decode refusal"))?,
+            ReceiptResponse::Unavailable(Denial::Malformed)
+        );
+        Ok(())
+    }
 }

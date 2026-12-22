@@ -18,6 +18,12 @@ pub enum ManagementCommand {
         note: Option<String>,
     },
     Outreach {},
+    /// Memory shared between assistants. It continues a memory visit whose
+    /// connection acknowledged it.
+    Shared {},
+    SharedSpace {
+        handle: String,
+    },
     More {
         cursor: String,
     },
@@ -36,6 +42,21 @@ pub enum MemoryRight {
     Read,
     Inference,
     Outreach,
+}
+
+/// Neither right implies the other.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedRight {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedPurpose {
+    Conversation,
+    Lessons,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -110,6 +131,21 @@ pub enum ManagedChange {
     BlockTask {
         handle: String,
     },
+    ShareCreate {
+        space: String,
+    },
+    ShareGrant {
+        space: String,
+        recipient: String,
+        right: SharedRight,
+        purpose: SharedPurpose,
+        /// Null lasts until revoked. A missing field must never mean that.
+        #[serde(deserialize_with = "Option::deserialize")]
+        days: Option<u16>,
+    },
+    ShareWithdraw {
+        handle: String,
+    },
 }
 
 impl ManagedChange {
@@ -176,5 +212,51 @@ mod tests {
         assert!(
             serde_json::from_value::<ManagementCommand>(edit).is_ok_and(|op| !op.needs_device())
         );
+    }
+
+    #[test]
+    fn shared_memory_changes_need_the_device_and_an_explicit_duration() {
+        let parse = |change: serde_json::Value| {
+            serde_json::from_value::<ManagementCommand>(
+                json!({"op":"apply", "review":"once", "change":change}),
+            )
+        };
+        let grant = json!({"kind":"share_grant","space":"known","recipient":"known",
+            "right":"read","purpose":"conversation","days":null});
+        for change in [
+            json!({"kind":"share_create","space":"house"}),
+            json!({"kind":"share_withdraw","handle":"known"}),
+            grant.clone(),
+        ] {
+            assert!(parse(change).is_ok_and(|op| op.needs_device()));
+        }
+        let mut limited = grant.clone();
+        limited["days"] = json!(7);
+        assert!(matches!(
+            parse(limited),
+            Ok(ManagementCommand::Apply {
+                change: ManagedChange::ShareGrant { days: Some(7), .. },
+                ..
+            })
+        ));
+        let mut open = grant.clone();
+        if let Some(fields) = open.as_object_mut() {
+            fields.remove("days");
+        }
+        assert!(parse(open).is_err());
+        for extra in ["expires_at", "proof", "instance"] {
+            let mut change = grant.clone();
+            change[extra] = json!("foreign");
+            assert!(parse(change).is_err());
+        }
+        for read in [
+            json!({"op":"shared"}),
+            json!({"op":"shared_space","handle":"known"}),
+        ] {
+            assert!(
+                serde_json::from_value::<ManagementCommand>(read)
+                    .is_ok_and(|op| !op.needs_device())
+            );
+        }
     }
 }

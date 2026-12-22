@@ -1552,7 +1552,9 @@ esac
             "config"
                 if matches!(
                     entry.name.as_str(),
-                    "config.toml.example" | "escalator.toml.example"
+                    "config.toml.example"
+                        | "escalator.toml.example"
+                        | "warden-isolation.conf.example"
                 ) =>
             {
                 paths.sysconfdir.as_str()

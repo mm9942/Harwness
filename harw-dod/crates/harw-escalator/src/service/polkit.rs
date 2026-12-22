@@ -34,6 +34,9 @@ pub(super) fn authorize(
             match proposal.action {
                 Action::Freeze => "org.harw.dod.freeze",
                 Action::Thaw => "org.harw.dod.early-thaw",
+                Action::IsolateNetwork => "org.harw.dod.isolate-network",
+                Action::LiftIsolation => "org.harw.dod.lift-isolation",
+                Action::KillProcessTree => "org.harw.dod.kill-process-tree",
             },
             "--process",
             &subject,
@@ -58,6 +61,18 @@ pub(super) fn authorize(
     if let Some(original) = &proposal.original {
         process.args(["-d", "original_approval", &original.approval_digest]);
         process.args(["-d", "original_thaw_at", &original.thaw_at.to_string()]);
+    }
+    if let Some(isolation) = &proposal.original_isolation {
+        process.args([
+            "-d",
+            "original_isolation_approval",
+            &isolation.approval_digest,
+        ]);
+        process.args([
+            "-d",
+            "isolation_issued_at",
+            &isolation.issued_at.to_string(),
+        ]);
     }
     let mut child = process.spawn()?;
     let start = Instant::now();

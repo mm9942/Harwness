@@ -11,6 +11,11 @@ use crate::{
     context::{ChildBrokerDeployment, OFFLINE_ECHO_ENV},
 };
 
+// Fixed status lines for the parent. They never contain task or answer text.
+const TURN_STARTED: &str = "Remote worker: the model turn has started.";
+const TURN_ENDED: &str =
+    "Remote worker: the model turn has ended. The result is being handed over.";
+
 fn stopped() -> RunnerError {
     RunnerError::Transport(RuntimeError::Config {
         detail: "native worker lost its owner, exceeded its grant or failed to acknowledge handoff"
@@ -106,7 +111,9 @@ async fn execute(
         .build()
         .map_err(|_| stopped())?;
     let mut session = runtime.session().map_err(|_| stopped())?;
-    let report = session.send(prompt).await.map_err(|_| stopped())?;
+    // The turn starts without waiting for the status line.
+    let (report, ()) = tokio::join!(session.send(prompt), worker.progress(TURN_STARTED));
+    let report = report.map_err(|_| stopped())?;
     if report.tool_calls != 0 || report.approvals != 0 {
         return Err(stopped());
     }
@@ -116,6 +123,9 @@ async fn execute(
         .checked_add(report.usage.output_tokens)
         .ok_or_else(stopped)?;
     let completed = report.status.is_completed();
+    if completed {
+        worker.progress(TURN_ENDED).await;
+    }
     worker
         .handoff(
             report.text.as_deref().unwrap_or_default(),

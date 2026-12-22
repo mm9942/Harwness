@@ -22,6 +22,7 @@
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crypt_guard::sign::SignAlgorithm;
 use crypt_guard::sign::ml_dsa::{MlDsa44Impl, MlDsa65Impl, MlDsa87Impl, MlDsaSignature};
@@ -35,6 +36,7 @@ use crypt_guard_service::{
 use super::format::{Purpose, bind_info, decode_frame, encode_frame};
 use super::store::{KeyTable, Material, StoreFile};
 use super::{Kek, SealedStoreError};
+use crate::server::log_gate::{LogGate, LogStep};
 
 /// Persistent key provider whose seeds are sealed at rest under a [`Kek`].
 ///
@@ -47,6 +49,8 @@ pub struct SealedProvider {
     /// Stable epoch of this store, persisted at `<path>.epoch`. See
     /// [`Self::store_epoch`].
     epoch: String,
+    /// Limits the log lines of a store that cannot be written.
+    persist_log: LogGate,
 }
 
 impl fmt::Debug for SealedProvider {
@@ -129,6 +133,24 @@ fn read_epoch_file(path: &Path) -> Result<String, SealedStoreError> {
         .map_err(|_| SealedStoreError::Corrupt("store epoch is not a valid epoch"))
 }
 
+/// Why persisting failed, without the store path.
+fn persist_cause(error: &SealedStoreError) -> String {
+    match error {
+        SealedStoreError::Io {
+            context, source, ..
+        } => format!("{context}: {}", source.kind()),
+        SealedStoreError::TooLarge { len, .. } => format!("store is too large ({len} bytes)"),
+        SealedStoreError::Locked(_) => "store is locked by another process".to_owned(),
+        SealedStoreError::NotFound(_) => "store does not exist".to_owned(),
+        SealedStoreError::AlreadyExists(_) => "store already exists".to_owned(),
+        SealedStoreError::Kek(_)
+        | SealedStoreError::UnsupportedFormat(_)
+        | SealedStoreError::Authentication
+        | SealedStoreError::Corrupt(_)
+        | SealedStoreError::Crypto(_) => error.to_string(),
+    }
+}
+
 impl SealedProvider {
     /// Open an existing store at `path` (fail closed on any error).
     ///
@@ -144,7 +166,12 @@ impl SealedProvider {
     pub fn open(path: &Path, kek: &Kek) -> Result<Self, SealedStoreError> {
         let (file, table) = StoreFile::open(path, kek)?;
         let epoch = read_epoch_file(path)?;
-        Ok(Self { table, file, epoch })
+        Ok(Self {
+            table,
+            file,
+            epoch,
+            persist_log: LogGate::new(),
+        })
     }
 
     /// Create a new, empty store at `path` (mode `0600`).
@@ -163,7 +190,12 @@ impl SealedProvider {
         let epoch = crate::meta::generate_store_epoch();
         write_epoch_file(path, &epoch)?;
         let (file, table) = StoreFile::create(path, kek)?;
-        Ok(Self { table, file, epoch })
+        Ok(Self {
+            table,
+            file,
+            epoch,
+            persist_log: LogGate::new(),
+        })
     }
 
     /// [`Self::open`] if `path` exists, else [`Self::create`].
@@ -197,14 +229,33 @@ impl SealedProvider {
     /// Write the current table; on failure log and report `Unavailable`
     /// (the caller rolls its in-memory change back).
     fn persist(&mut self) -> Result<(), CryptoServiceError> {
-        self.file.save(&self.table).map_err(|error| {
-            tracing::error!(
-                store = %self.file.path().display(),
-                %error,
-                "sealed key store: persisting a key mutation failed; change rolled back"
-            );
-            CryptoServiceError::Unavailable
-        })
+        match self.file.save(&self.table) {
+            Ok(()) => {
+                if let Some(unlogged) = self.persist_log.recovered() {
+                    tracing::info!(
+                        unlogged,
+                        "sealed key store: key mutations are persisted again"
+                    );
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let step = self.persist_log.hit(Instant::now());
+                if step != LogStep::Quiet {
+                    tracing::error!(
+                        cause = %persist_cause(&error),
+                        occurrences = step.occurrences(),
+                        "sealed key store: persisting a key mutation failed; change rolled back"
+                    );
+                }
+                tracing::debug!(
+                    store = %self.file.path().display(),
+                    %error,
+                    "sealed key store: key mutation not persisted"
+                );
+                Err(CryptoServiceError::Unavailable)
+            }
+        }
     }
 
     fn created(&self, key: KeyRef) -> Result<CryptoResponse, CryptoServiceError> {
@@ -516,4 +567,30 @@ fn verify(
         Ok(()) => VerificationResult::Valid,
         Err(_) => VerificationResult::Invalid,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_persist_cause_names_the_step_but_not_the_path() {
+        let path = PathBuf::from("/secret/dir/keys.sealed");
+        let cause = persist_cause(&SealedStoreError::Io {
+            context: "write store",
+            path: path.clone(),
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        });
+        assert!(cause.contains("write store"), "{cause}");
+        assert!(!cause.contains("secret"), "{cause}");
+        for error in [
+            SealedStoreError::Locked(path.clone()),
+            SealedStoreError::NotFound(path.clone()),
+            SealedStoreError::AlreadyExists(path.clone()),
+            SealedStoreError::TooLarge { path, len: 7 },
+        ] {
+            let cause = persist_cause(&error);
+            assert!(!cause.contains("secret"), "{cause}");
+        }
+    }
 }

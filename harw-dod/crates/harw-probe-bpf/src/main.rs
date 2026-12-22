@@ -244,6 +244,12 @@ mod cli;
 mod collect;
 mod error;
 mod landlock;
+#[allow(
+    dead_code,
+    reason = "shared with harw-sentinel; not every binary uses every method"
+)]
+#[path = "../../harw-sentinel/src/log_gate.rs"]
+mod log_gate;
 mod profile;
 mod real_loader;
 mod scope_rescan;
@@ -274,6 +280,7 @@ use crate::landlock::FsRoot;
 use cli::{Cli, LogLevel};
 use collect::WireSource;
 use error::ProbeError;
+use log_gate::{LogGate, LogStep};
 use profile::{ProbeScope, SensorSelection};
 use scope_rescan::{SCOPE_RESCAN_INTERVAL, ScopeRescan};
 use sensors::{ObjectUnavailable, ResolvedBpfObject, UnavailableSensor, UnresolvedPair};
@@ -1174,21 +1181,29 @@ fn collect_forever(
         tracing::warn!("no bpf sensor registered; nothing to collect");
         return Ok(());
     }
+    // Je Aufruf ein eigenes Tor: ein Erfolg des einen beendet nicht die
+    // Störung des anderen.
+    let mut degraded_log = LogGate::new();
+    let mut rescan_log = LogGate::new();
+    let mut drain_log = LogGate::new();
     loop {
         if !degraded.is_empty() {
-            retry_transient(collect::run_once(degraded, sink, Timestamp::now()))?;
+            retry_transient(
+                collect::run_once(degraded, sink, Timestamp::now()),
+                &mut degraded_log,
+            )?;
         }
         if !sources.is_empty() {
             if let Some(rescan) = rescan.as_deref_mut() {
-                retry_transient(collect::rescan_scope_once(
-                    rescan,
-                    loader,
-                    sources,
-                    sink,
-                    Instant::now(),
-                ))?;
+                retry_transient(
+                    collect::rescan_scope_once(rescan, loader, sources, sink, Instant::now()),
+                    &mut rescan_log,
+                )?;
             }
-            retry_transient(collect::drain_wire_once(loader, sources, sink))?;
+            retry_transient(
+                collect::drain_wire_once(loader, sources, sink),
+                &mut drain_log,
+            )?;
         }
     }
 }
@@ -1197,18 +1212,35 @@ fn collect_forever(
 ///
 /// # Arguments
 /// - `result` (`Result<usize, ProbeError>`): das Ergebnis einer Runde.
+/// - `log` (`&mut LogGate`): begrenzt die Zeilen dieses Aufrufs über alle
+///   Runden: die erste Störung, dann höchstens stündlich eine Anzahl, dann
+///   das Ende.
 ///
 /// # Returns
 /// `Ok(())` bei Erfolg oder bei `ProbeError::Sensor` mit
-/// `Permanence::Transient` (dann geloggt).
+/// `Permanence::Transient`.
 ///
 /// # Errors
 /// Jeder andere Fehler, unverändert.
-fn retry_transient(result: Result<usize, ProbeError>) -> Result<(), ProbeError> {
+fn retry_transient(result: Result<usize, ProbeError>, log: &mut LogGate) -> Result<(), ProbeError> {
     match result {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            if let Some(unlogged) = log.recovered() {
+                tracing::info!(unlogged, "transient sensor error is over");
+            }
+            Ok(())
+        }
         Err(ProbeError::Sensor(err)) if err.permanence() == Permanence::Transient => {
-            tracing::warn!(error = %err, "transient sensor error; retrying");
+            let step = log.hit(Instant::now());
+            if step == LogStep::Quiet {
+                tracing::debug!(error = %err, "transient sensor error persists; retrying");
+            } else {
+                tracing::warn!(
+                    error = %err,
+                    occurrences = step.occurrences(),
+                    "transient sensor error; retrying"
+                );
+            }
             Ok(())
         }
         Err(err) => Err(err),
@@ -1299,6 +1331,7 @@ mod tests {
     use std::ffi::OsString;
     use std::io::ErrorKind;
     use std::path::{Path, PathBuf};
+    use std::time::Instant;
 
     use clap::Parser as _;
     use harw_dod_bpf::cgroup_walk::{HostCgroupFs, WalkLimits};
@@ -1322,6 +1355,7 @@ mod tests {
     use crate::cli::Cli;
     use crate::error::ProbeError;
     use crate::landlock::{FsRoot, RootAccess};
+    use crate::log_gate::{LogGate, LogStep};
     use crate::profile::test_tree::{FakeTree, cgroup_scope};
     use crate::profile::{ProbeScope, SensorSelection, resolve_scope};
     use crate::sensors::{
@@ -1847,6 +1881,9 @@ mod tests {
         let directive = format!("RestartPreventExitStatus={EXIT_INTEGRITY_REFUSED}");
         assert!(unit.lines().any(|line| line == directive), "{directive}");
         assert!(unit.lines().any(|line| line == "Restart=on-failure"));
+        for required in ["LogRateLimitIntervalSec=600", "LogRateLimitBurst=300"] {
+            assert!(unit.lines().any(|line| line == required), "{required}");
+        }
         assert!(unit.lines().any(|line| {
             line.starts_with("ExecStart=")
                 && line.contains(" --bpf-manifest @BPFDIR@/manifest.json")
@@ -2450,19 +2487,43 @@ mod tests {
 
     #[test]
     fn test_retry_transient_passes_success_and_transient_sensor_errors() -> TestResult {
-        retry_transient(Ok(3)).map_err(ctx("success passes"))?;
-        retry_transient(Err(ProbeError::Sensor(SensorError::MalformedSource)))
+        let mut log = LogGate::new();
+        retry_transient(Ok(3), &mut log).map_err(ctx("success passes"))?;
+        retry_transient(
+            Err(ProbeError::Sensor(SensorError::MalformedSource)),
+            &mut log,
+        )
+        .map_err(ctx("transient sensor error passes"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_retry_transient_keeps_a_persisting_error_out_of_the_log() -> TestResult {
+        let mut log = LogGate::new();
+        for _ in 0..1_000 {
+            retry_transient(
+                Err(ProbeError::Sensor(SensorError::MalformedSource)),
+                &mut log,
+            )
             .map_err(ctx("transient sensor error passes"))?;
+        }
+        assert_eq!(log.hit(Instant::now()), LogStep::Quiet);
+        retry_transient(Ok(0), &mut log).map_err(ctx("success passes"))?;
+        assert_eq!(log.recovered(), None, "the recovery was already reported");
         Ok(())
     }
 
     #[test]
     fn test_retry_transient_returns_permanent_and_non_sensor_errors() -> TestResult {
-        match retry_transient(Err(ProbeError::Sensor(SensorError::OutsideScope))) {
+        let mut log = LogGate::new();
+        match retry_transient(
+            Err(ProbeError::Sensor(SensorError::OutsideScope)),
+            &mut log,
+        ) {
             Err(ProbeError::Sensor(SensorError::OutsideScope)) => {}
             other => return Err(TestError::Unexpected(format!("{other:?}"))),
         }
-        match retry_transient(Err(ProbeError::SentinelSendFailed)) {
+        match retry_transient(Err(ProbeError::SentinelSendFailed), &mut log) {
             Err(ProbeError::SentinelSendFailed) => Ok(()),
             other => Err(TestError::Unexpected(format!("{other:?}"))),
         }

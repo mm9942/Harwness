@@ -407,8 +407,7 @@ impl ConfiguredAgentTools {
                     || agent_keys.contains(key)
             })
             || devices
-                .records
-                .iter()
+                .known()
                 .any(|record| agent_nodes.contains(&&record.node_id))
         {
             return Err(

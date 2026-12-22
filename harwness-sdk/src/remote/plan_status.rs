@@ -88,12 +88,15 @@ impl RemoteSession {
     }
 
     /// Bind and read an explicitly released snapshot for this ready attachment.
-    /// No model or command runs. There is no automatic rebind or retry.
+    /// No model or command runs. There is no automatic rebind or retry. Right
+    /// after a renewed connection the new attachment may not be ready yet; that
+    /// call fails closed and a later one succeeds.
     ///
     /// # Errors
     /// Requires [`crate::RemoteBuilder::with_plan_status`], a live attachment
     /// and a currently authorized provider. A changed head or grant fails closed.
     pub async fn plan_status_v1(&mut self) -> Result<PlanStatusSnapshotV1> {
+        self.follow().await;
         let head = self.observation_head()?;
         let bind = PlanStatusRequest {
             session_id: self.wire_id.clone(),

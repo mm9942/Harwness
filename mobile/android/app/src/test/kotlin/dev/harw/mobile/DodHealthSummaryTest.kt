@@ -50,6 +50,18 @@ class DodHealthSummaryTest {
         assertNull(dodReportedSensors("unreadable", rows, false))
     }
 
+    @Test fun missingHardwareNeedsNoAttentionButAFaultStillDoes() {
+        val rows = listOf(
+            MobileDodSensor("cpu-0", "bound", null, null, null, null),
+            MobileDodSensor("thermal-0", "not_present", null, null, null, "virtual_machine"),
+        )
+        assertEquals(0, dodReportedSensors("readable", rows, false)?.attention)
+        for (state in listOf("degraded", "unknown")) {
+            val fault = MobileDodSensor("gpu-0", state, null, null, null, null)
+            assertEquals(1, dodReportedSensors("readable", rows + fault, false)?.attention)
+        }
+    }
+
     @Test fun producerSeveritiesCoverExactlyTheVisibleRowsIncludingUnrecognizedValues() {
         val rows = listOf("critical", "high", "high", "medium", "low", "info", "future-value")
         val page = dodFindingSummary("system", "readable", false, false, rows)

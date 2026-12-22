@@ -22,6 +22,7 @@ export function Preferences({ session, state, busy, run }: Props): JSX.Element {
   const view = session.view!;
   const selected = state.settings?.choices[index];
   const canEdit = view.capabilities.includes("configure");
+  const work = state.lifecycle?.work;
   return (
     <section className="assistant-details">
       <h2>Profil von {view.name}</h2>
@@ -29,9 +30,10 @@ export function Preferences({ session, state, busy, run }: Props): JSX.Element {
       {view.description && <p>{view.description}</p>}
       <h3>Zugriff dieses Geräts</h3>
       <p>{view.capabilities.map(capability => grants[capability] ?? "Unbekanntes Recht").join(" · ")}</p>
-      {view.grant_expires_at && <p>Freigabe gültig bis <time dateTime={view.grant_expires_at}>
-        {new Date(view.grant_expires_at).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "medium" })}
-      </time></p>}
+      {view.grant_until_revoked ? <p>Freigabe gültig bis zum Widerruf</p>
+        : view.grant_expires_at && <p>Freigabe gültig bis <time dateTime={view.grant_expires_at}>
+          {new Date(view.grant_expires_at).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "medium" })}
+        </time></p>}
       {view.capabilities.includes("manage_lifecycle") && <>
         <h3>Betrieb</h3>
         <button disabled={busy || session.pending} onClick={() => void run({ action: "lifecycle" })}>Betriebszustand prüfen</button>
@@ -40,6 +42,14 @@ export function Preferences({ session, state, busy, run }: Props): JSX.Element {
           <CodeForm key={state.lifecycle.review} review={state.lifecycle.review} host={session.host}
             disabled={busy} label={state.lifecycle.paused ? "Fortsetzen" : "Pausieren"}
             onCode={code => void run({ action: "apply_lifecycle", review: state.lifecycle!.review }, code)} />
+          <h4>Neue Arbeit</h4>
+          {work ? <>
+            <p>{work.paused ? "Pausiert" : "Wird angenommen"}</p>
+            <p>Gespräch und laufende Arbeit gehen weiter.</p>
+            <CodeForm key={work.review} review={work.review} host={session.host}
+              disabled={busy} label={work.paused ? "Neue Arbeit fortsetzen" : "Neue Arbeit pausieren"}
+              onCode={code => void run({ action: "apply_lifecycle", review: work.review }, code)} />
+          </> : <p>Der Server meldet nicht, ob neue Arbeit pausiert ist.</p>}
         </>}
       </>}
       {session.permissions_supported && view.capabilities.includes("send_message")

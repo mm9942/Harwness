@@ -262,6 +262,28 @@ impl RunnerCapabilities {
         .then(|| "it does not read typed UIA persona metadata".to_owned())
     }
 
+    /// Check the decoder capability required by artifacts whose persona
+    /// carries values per language or reflection bindings.
+    pub(crate) fn persona_fields_problem(&self, required: bool) -> Option<String> {
+        (required
+            && !self
+                .features
+                .iter()
+                .any(|feature| feature == harw_agent_dsl::ir_v2::PERSONA_FIELDS_IR_CAPABILITY))
+        .then(|| "it does not read persona values per language or reflection bindings".to_owned())
+    }
+
+    /// Check the decoder capability required by artifacts that use the
+    /// selection or pass-on fields.
+    pub(crate) fn selection_problem(&self, required: bool) -> Option<String> {
+        (required
+            && !self
+                .features
+                .iter()
+                .any(|feature| feature == harw_agent_dsl::ir_v2::SELECTION_IR_CAPABILITY))
+        .then(|| "it does not read the agent selection and pass-on fields".to_owned())
+    }
+
     /// Checks the additional contract required by a profiled bundle.
     #[must_use]
     pub fn transport_problem(
@@ -444,6 +466,45 @@ mod tests {
         assert!(capabilities.version_note().is_none());
         assert!(RunnerCapabilities::parse("{\"schema\":\"other\"}").is_err());
         assert!(RunnerCapabilities::parse("not json").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_selection_fields_need_the_announced_capability() -> Result<(), String> {
+        let text = format!(
+            r#"{{"schema":"{CAPABILITIES_SCHEMA}","runner_version":"{HARW_VERSION}","target":"x","artifact_formats":[1],"ir_schema":"harwness.agent-ir/v2","interfaces":["cli"],"features":["core"]}}"#
+        );
+        let mut capabilities = RunnerCapabilities::parse(&text)?;
+        assert_eq!(capabilities.selection_problem(false), None);
+        assert_eq!(
+            capabilities.selection_problem(true).as_deref(),
+            Some("it does not read the agent selection and pass-on fields")
+        );
+        capabilities
+            .features
+            .push(harw_agent_dsl::ir_v2::SELECTION_IR_CAPABILITY.to_owned());
+        assert_eq!(capabilities.selection_problem(true), None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_persona_fields_need_the_announced_capability() -> Result<(), String> {
+        let text = format!(
+            r#"{{"schema":"{CAPABILITIES_SCHEMA}","runner_version":"{HARW_VERSION}","target":"x","artifact_formats":[1],"ir_schema":"harwness.agent-ir/v2","interfaces":["cli"],"features":["core","{}"]}}"#,
+            harw_agent_dsl::ir_v2::PERSONA_IR_CAPABILITY
+        );
+        let mut capabilities = RunnerCapabilities::parse(&text)?;
+        assert_eq!(capabilities.persona_fields_problem(false), None);
+        // The older persona capability does not cover these fields.
+        assert_eq!(capabilities.persona_problem(true), None);
+        assert_eq!(
+            capabilities.persona_fields_problem(true).as_deref(),
+            Some("it does not read persona values per language or reflection bindings")
+        );
+        capabilities
+            .features
+            .push(harw_agent_dsl::ir_v2::PERSONA_FIELDS_IR_CAPABILITY.to_owned());
+        assert_eq!(capabilities.persona_fields_problem(true), None);
         Ok(())
     }
 }

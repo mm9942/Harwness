@@ -4,7 +4,7 @@
 //! assignment and read grant. The dispatcher and mandatory operator notices
 //! operate independently. The policy returns evidence for orientation.
 
-use std::{fmt, num::NonZeroU64};
+use std::{collections::BTreeSet, fmt, num::NonZeroU64};
 
 use harw_dod_client::findings::{MAX_RULE_ID_BYTES, VerifiedFindingsExport};
 use harw_dod_client::{FindingsCursor, MAX_TAIL_BYTES, is_uuid_v4};
@@ -222,6 +222,51 @@ pub fn valid_rule(rule: &str) -> bool {
         && rule
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
+}
+
+/// Named groups of the rules shipped with the installed Sentinel. They mirror
+/// the triage routes. An unknown rule belongs to no class.
+pub const FINDING_CLASSES: [(&str, &[&str]); 5] = [
+    ("egress", &["egress-flow", "listener-new"]),
+    ("endpoint", &["exec-writable-path", "persistence-write"]),
+    ("structure", &["structure-drift", "advisory-correlate"]),
+    ("baseline", &["baseline-deviation"]),
+    (
+        "sensor-health",
+        &["sensor-degraded", "spool-degraded", "dispatch-starved"],
+    ),
+];
+
+/// Rules of one class. None for an unknown class.
+#[must_use]
+pub fn class_rules(class: &str) -> Option<&'static [&'static str]> {
+    FINDING_CLASSES
+        .iter()
+        .find(|(name, _)| *name == class)
+        .map(|(_, rules)| *rules)
+}
+
+/// Sorted, distinct. None for an unknown class or an invalid rule.
+#[must_use]
+pub fn covered_rules(rules: &[String], classes: &[String]) -> Option<Vec<String>> {
+    let mut covered = BTreeSet::new();
+    for rule in rules {
+        if !valid_rule(rule) {
+            return None;
+        }
+        covered.insert(rule.clone());
+    }
+    for class in classes {
+        covered.extend(class_rules(class)?.iter().map(|rule| (*rule).to_owned()));
+    }
+    Some(covered.into_iter().collect())
+}
+
+/// Finding coordinates for a policy check. A sensor of None is unknown.
+#[derive(Clone, Copy)]
+pub struct DodFinding<'a> {
+    pub rule: &'a str,
+    pub sensor: Option<&'a str>,
 }
 
 #[cfg(test)]

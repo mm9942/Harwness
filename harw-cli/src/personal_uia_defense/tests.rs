@@ -17,8 +17,25 @@ struct Command {
     assistant: DodAssistantArgs,
 }
 
+fn parse(arguments: &[&str]) -> std::result::Result<Command, clap::Error> {
+    Command::try_parse_from(
+        [
+            "assistant",
+            "--owner-device",
+            "device",
+            "--instance",
+            "a",
+            "--rule",
+            "exec",
+        ]
+        .into_iter()
+        .chain(arguments.iter().copied()),
+    )
+}
+
 pub(super) fn principal() -> TestResult<Principal> {
     Ok(Principal {
+        scope_key: None,
         assistant: AssistantInstanceRef {
             key: AssistantInstanceKey {
                 scope: AssistantScope {
@@ -42,7 +59,7 @@ pub(super) fn principal() -> TestResult<Principal> {
     })
 }
 
-fn occurrence() -> DodOccurrence {
+pub(super) fn occurrence() -> DodOccurrence {
     DodOccurrence {
         finding_id: "919e0f2a-e61c-4330-b937-2ff06d707dce".into(),
         sentinel: "0b4dac99-8300-42da-bb65-c44740a638d4".into(),
@@ -53,21 +70,6 @@ fn occurrence() -> DodOccurrence {
 
 #[test]
 fn explicit_human_grammar_carries_no_answer_or_privileged_actions() -> TestResult {
-    let parse = |arguments: &[&str]| {
-        Command::try_parse_from(
-            [
-                "assistant",
-                "--owner-device",
-                "device",
-                "--instance",
-                "a",
-                "--rule",
-                "exec",
-            ]
-            .into_iter()
-            .chain(arguments.iter().copied()),
-        )
-    };
     let value = parse(&["grant", "--expires-at", "2026-10-10T12:00:00Z", "--analyze"])?;
     assert!(matches!(
         value.assistant.action,
@@ -80,6 +82,39 @@ fn explicit_human_grammar_carries_no_answer_or_privileged_actions() -> TestResul
             ..
         }
     ));
+    // Without a date both last until revoked.
+    let value = parse(&["assign"])?;
+    assert!(matches!(
+        value.assistant.action,
+        Action::Assign {
+            expires_at: None,
+            ..
+        }
+    ));
+    let value = parse(&["grant", "--orient"])?;
+    assert!(matches!(
+        value.assistant.action,
+        Action::Grant {
+            expires_at: None,
+            orient: true,
+            analyze: false,
+            ..
+        }
+    ));
+    let value = parse(&["preferences", "enable", "--field", "decision-pattern"])?;
+    assert!(matches!(
+        value.assistant.action,
+        Action::Preferences {
+            action: Preference::Enable {
+                expires_at: None,
+                ..
+            }
+        }
+    ));
+    let value = parse(&["incident", "--id", "X"])?;
+    assert!(matches!(value.assistant.action, Action::Incident { id } if id == "X"));
+    assert!(parse(&["incident"]).is_err());
+    assert!(parse(&["incident", "--id", "X", "--confirm", "Y"]).is_err());
     for forbidden in [
         "answer", "freeze", "thaw", "kill", "resume", "isolate", "command", "execute",
     ] {
@@ -87,6 +122,44 @@ fn explicit_human_grammar_carries_no_answer_or_privileged_actions() -> TestResul
     }
     assert!(parse(&["analyze", "--program", "/bin/sh"]).is_err());
     assert!(parse(&["show", "--socket", "/tmp/foreign"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn only_commands_which_take_something_back_count_as_withdrawal() -> TestResult {
+    let withdraws = |line: &str| -> TestResult<bool> {
+        let arguments: Vec<_> = line.split(' ').collect();
+        Ok(withdrawal(&parse(&arguments)?.assistant.action))
+    };
+    for line in [
+        "forget",
+        "unassign",
+        "revoke",
+        "decision --receipt R --usage forget",
+        "preferences disable --field decision-pattern",
+        "preferences clear --field decision-pattern",
+        "share --access off",
+    ] {
+        assert!(withdraws(line)?, "{line}");
+    }
+    for line in [
+        "show",
+        "assign",
+        "grant --orient",
+        "share --access read",
+        "share --access manage",
+        "incident --id X",
+        "decision --receipt R --usage pin",
+        "decision --receipt R --usage normal",
+        "decision --receipt R --usage ignore",
+        "preferences show",
+        "preferences enable --field decision-pattern",
+        "preferences pin --field decision-pattern",
+        "preferences unpin --field decision-pattern",
+    ] {
+        assert!(!withdraws(line)?, "{line}");
+    }
+    assert!(!withdrawal(&Action::Observe(occurrence())));
     Ok(())
 }
 
@@ -134,6 +207,7 @@ fn assignment_and_grant_never_implicitly_enable_other_duties() -> TestResult {
     let principal = principal()?;
     let read = Action::Observe(occurrence());
     let mut assignment = Assignment {
+        terms: None,
         principal: principal.clone(),
         source: Installation {
             host: HostId::try_from_str("host")?,
@@ -148,6 +222,7 @@ fn assignment_and_grant_never_implicitly_enable_other_duties() -> TestResult {
     };
     assert!(assignment.authorize(&principal, &read, 10).is_err());
     assignment.grant = Some(Grant {
+        duties: Vec::new(),
         revision: NonZeroU64::new(2).ok_or("revision")?,
         expires_unix: 90,
         orient: false,
@@ -205,7 +280,37 @@ fn selectors_and_absolute_lifetimes_fail_closed() {
         assert!(exact_incident(&changed).is_err());
     }
     assert!(expiry("1970-01-02T00:00:00Z", 0).is_ok());
-    assert!(expiry("1970-01-02T00:00:01Z", 0).is_err());
+    assert!(expiry("1970-01-02T00:00:01Z", 0).is_ok());
     assert!(expiry("1970-01-01T00:00:01Z", 1).is_err());
     assert!(expiry("forever", 0).is_err());
+    // A date never selects the value reserved for a right until revoked.
+    assert!(expiry("9999-12-30T22:00:00.999999999Z", 0).is_err());
+    assert_eq!(shown_end(unlimited()), None);
+    assert_eq!(shown_end(90), Some(90));
+}
+
+#[test]
+fn a_hint_and_a_confirmation_end_with_their_windows() -> TestResult {
+    let start = 40_000 * WINDOW_SECS;
+    for at in [start, start + 1, start + WINDOW_SECS - 1] {
+        assert_eq!(horizon(at), horizon(start));
+        assert!((WINDOW_SECS + 1..=86_400).contains(&(horizon(at) - at)));
+    }
+    assert!(horizon(start + WINDOW_SECS) > horizon(start));
+
+    let token = |slot: i64| digest(&slot);
+    let given = token(40_000)?.to_string();
+    let until = horizon(start);
+    for (at, accepted) in [
+        (start, true),
+        (start + WINDOW_SECS, true),
+        (until - 1, true),
+        (until, false),
+        // A preview is never confirmed before its own window.
+        (start - 1, false),
+    ] {
+        assert_eq!(confirms(&given, at, token)?, accepted);
+    }
+    assert!(!confirms("other", start, token)?);
+    Ok(())
 }

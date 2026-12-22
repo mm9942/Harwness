@@ -21,8 +21,9 @@ internal value class UiaRoomId private constructor(val wire: String) {
 }
 
 /** Identity-only reference, not an unlock credential. Owner constructs a new instance after each real
- * authorize/open. Core must continue to enforce the vault permission, not trust a Kotlin object. */
-internal class UiaRoomUnlockLease(val roomId: UiaRoomId)
+ * authorize/open. Core must continue to enforce the vault permission, not trust a Kotlin object.
+ * All conversation parts read under one unlock share [unlock]; a new unlock has a new one. */
+internal class UiaRoomUnlockLease(val roomId: UiaRoomId, val unlock: Any = Any())
 
 /** Deliberately not a data class so debug output never includes transcript content. */
 internal class UiaCommittedPair(
@@ -54,10 +55,25 @@ internal class UiaRoomImageDraft(
         state.snapshot.lease === lease && state.snapshot.revision == roomRevision
 }
 
+/** The same selection for the next conversation part, only within one unlock and while its
+ * Library is still open. Null means that the photo must be chosen again. */
+internal fun rebindRoomImage(
+    image: UiaRoomImageDraft, next: UiaRoomSnapshot, libraryActive: Boolean,
+): UiaRoomImageDraft? = when {
+    image.lease === next.lease -> image
+    image.lease.unlock === next.lease.unlock && libraryActive ->
+        UiaRoomImageDraft(next.lease, next.revision, image.selection)
+    else -> null
+}
+
 internal class UiaRoomSnapshot private constructor(
     val lease: UiaRoomUnlockLease,
     val revision: Long,
     val pairs: List<UiaCommittedPair>,
+    /** Conversation part of a UIA room; always 0 in the anonymous room. */
+    val segment: Int,
+    /** A longest message with a longest answer no longer fits. Same rule as the native side. */
+    val needsNextPart: Boolean,
 ) {
     companion object {
         /** Construct only from an authorized native read or durable CAS result, never from drafts. */
@@ -65,8 +81,9 @@ internal class UiaRoomSnapshot private constructor(
             lease: UiaRoomUnlockLease,
             revision: Long,
             pairs: List<UiaCommittedPair>,
+            segment: Int = 0,
         ): UiaRoomSnapshot? {
-            if (revision !in 0L..MAX_TURNS.toLong() || revision != pairs.size.toLong()) return null
+            if (revision !in 0L..MAX_TURNS.toLong() || revision != pairs.size.toLong() || segment < 0) return null
             val frozen = ArrayList(pairs)
             var size = 0
             for (pair in frozen) {
@@ -77,14 +94,36 @@ internal class UiaRoomSnapshot private constructor(
                 size += roomTextBytes(pair.reply, MAX_ANSWER_BYTES) ?: return null
                 if (size > MAX_ROOM_BYTES) return null
             }
-            return UiaRoomSnapshot(lease, revision, Collections.unmodifiableList(frozen))
+            val full = frozen.size >= MAX_TURNS || size + MAX_USER_BYTES + MAX_ANSWER_BYTES > MAX_ROOM_BYTES
+            return UiaRoomSnapshot(lease, revision, Collections.unmodifiableList(frozen), segment, full)
         }
     }
 }
 
 internal enum class UiaRoomIssue { Vault, LocalModel, Reopen, Reconciliation }
 
-internal enum class UiaRoomRetryable { Incomplete, Inference, Busy, Cancelled, PhotoModel, PhotoChanged, PhotoInvalid, Interrupted, AttemptUnknown, ForegroundDenied }
+internal enum class UiaRoomRetryable {
+    Incomplete, Inference, Busy, Cancelled, PhotoModel, PhotoChanged, PhotoInvalid, Interrupted, AttemptUnknown,
+    ForegroundDenied, UiaMissing, ModelChoice, PartFull, ContinueFailed, ContinueUnknown,
+}
+
+internal enum class UiaRoomPersonaNotice { None, Empty, Shortened }
+
+/** Where the next answer comes from. */
+internal sealed interface UiaRoomDestination {
+    /** Still loading or unreadable. */
+    data object Unknown : UiaRoomDestination
+    data object NotChosen : UiaRoomDestination
+    data object OnDevice : UiaRoomDestination
+    class Provider(val name: String) : UiaRoomDestination
+}
+
+/** Who answers in a UIA room. The anonymous room has none. */
+internal class UiaRoomAnswerer(
+    val name: String,
+    val destination: UiaRoomDestination,
+    val persona: UiaRoomPersonaNotice,
+)
 
 /** Distinguishes two attempts even when neither has advanced the sealed revision. */
 internal class UiaRoomAttempt
@@ -92,6 +131,8 @@ internal class UiaRoomAttempt
 internal sealed interface UiaRoomWork {
     data object Idle : UiaRoomWork
     class Processing(val attempt: UiaRoomAttempt) : UiaRoomWork
+    /** The next conversation part is being opened. */
+    data object Continuing : UiaRoomWork
     data class Failed(val issue: UiaRoomRetryable) : UiaRoomWork
 }
 
@@ -102,7 +143,7 @@ internal sealed interface UiaRoomState {
 
     /** A sealed snapshot plus volatile work status. Processing never contains provisional text. */
     class Open(val snapshot: UiaRoomSnapshot, val work: UiaRoomWork) : UiaRoomState {
-        val permitsSend: Boolean get() = work !is UiaRoomWork.Processing
+        val permitsSend: Boolean get() = work !is UiaRoomWork.Processing && work !is UiaRoomWork.Continuing
     }
 }
 

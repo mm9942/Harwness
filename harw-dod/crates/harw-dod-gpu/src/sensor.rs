@@ -6,11 +6,17 @@
 //! warum dieser Sensor `Sensor` von Hand statt über
 //! `#[derive(harw_macros::SensorSource)]` implementiert. Dieses Modul
 //! besitzt ausschließlich [`GpuSensor`] und die private Lese-/
-//! Umrechnungslogik dahinter; kein `std::fs`-Aufruf steht in dieser Datei —
-//! jeder Zugriff läuft über `harw_dod_readfs` (`parse_i64`, `parse_u64`,
-//! `glob::glob`).
+//! Umrechnungslogik dahinter; jeder Lesezugriff läuft über
+//! `harw_dod_readfs` (`parse_i64`, `parse_u64`, `glob::glob`).
+//!
+//! Eine bewusste Ausnahme: `root_entry_names` listet die Bereichswurzel
+//! selbst über `std::fs::read_dir` auf (nach `ReadScope::resolve`, ohne einen
+//! Eintrag zu öffnen). `glob::glob` überspringt ein unlesbares Verzeichnis
+//! still und verwirft Einträge außerhalb des Bereichs; ein leeres
+//! Glob-Ergebnis belegt deshalb nicht, dass es keine Karte gibt.
 
 use std::borrow::Cow;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use harw_dod_cap::{Bound, Capability, ReadScope, SensorError, SensorHandle};
@@ -218,14 +224,17 @@ impl Sensor for GpuSensor {
     /// Liest alle sichtbaren Karten einmal aus.
     ///
     /// # Description
-    /// Ermittelt zuerst die Kartengeräteverzeichnisse unterhalb der ersten
-    /// Bereichswurzel (`card*/device`, siehe [`relative_pattern`] für die
-    /// Begründung, warum das Muster zur Laufzeit gebaut wird), verwirft
+    /// Prüft zuerst über die vollständige Namensliste der ersten
+    /// Bereichswurzel, ob es überhaupt eine Karte gibt (siehe
+    /// [`ensure_card_present`]): keine Karte ist der Normalfall „keine GPU
+    /// auf diesem Gerät" (siehe `lib.rs`-Moduldoku) und ergibt
+    /// [`SensorError::NotPresent`]. Ermittelt danach die
+    /// Kartengeräteverzeichnisse (`card*/device`, siehe
+    /// [`relative_pattern`] für die Begründung, warum das Muster zur
+    /// Laufzeit gebaut wird), verwirft
     /// dabei DRM-Connector-Verzeichnisse wie `card1-HDMI-A-1`
     /// ([`is_card_root_name`], F-203) und kürzt auf [`MAX_CARDS`] echte
-    /// Karten. **Kein** gefundenes Kartenverzeichnis ist der Normalfall
-    /// „keine GPU auf diesem Host" (siehe `lib.rs`-Moduldoku) und ergibt ein
-    /// leeres, erfolgreiches `SensorReading` — keinen Fehler.
+    /// Karten.
     ///
     /// Für jede gefundene Karte liest diese Funktion die vier optionalen
     /// Rohwerte (siehe [`read_card_metrics`]): eine fehlende Datei wird
@@ -245,12 +254,15 @@ impl Sensor for GpuSensor {
     ///
     /// # Returns
     /// Ein `SensorReading` mit bis zu vier `HostSample`s je gefundener
-    /// Karte und keinen Events. **Leer bei `Ok`, wenn keine Karte gefunden
-    /// wurde** — anders als bei den meisten anderen Sensor-Crates dieses
-    /// Ausbauprogramms ist das kein Sonderfall, den ein Aufrufer gesondert
-    /// behandeln müsste.
+    /// Karte und keinen Events. Leer bei `Ok`, wenn es eine Karte gibt, ihr
+    /// Treiber aber keine der vier Dateien exponiert.
     ///
     /// # Errors
+    /// - [`SensorError::NotPresent`]: die Bereichswurzel wurde vollständig
+    ///   aufgelistet und enthält keine Karte.
+    /// - [`SensorError::SourceUnavailable`]: die Bereichswurzel fehlt oder ist
+    ///   nicht auflistbar, oder keine vorhandene Karte liegt im Lesebereich —
+    ///   kein Beleg für fehlende Hardware.
     /// - [`SensorError::MalformedSource`]: eine gefundene Kartendatei ist
     ///   leer oder ihr Inhalt ist nicht als Zahl parsbar. Bricht den
     ///   gesamten Abruf ab, statt die defekte Karte stillschweigend
@@ -281,6 +293,9 @@ impl Sensor for GpuSensor {
     /// ```
     fn poll(&self, now: Timestamp) -> Result<SensorReading, SensorError> {
         let scope = self.handle.scope();
+        // Erst die Namen, dann die Suche: eine dazwischen erschienene Karte
+        // wird dann beim nächsten Abruf gefunden, nie als abwesend gemeldet.
+        ensure_card_present(scope)?;
         let device_dirs = card_device_dirs(scope)?;
 
         let mut samples = Vec::with_capacity(device_dirs.len() * METRICS_PER_CARD);
@@ -356,11 +371,50 @@ fn relative_pattern(base: &Path, suffix: &str) -> Option<String> {
     }
 }
 
+// Listet die Eintragsnamen von `root` vollständig auf. Nur ein `Ok` hiervon
+// taugt als Beleg, dass ein Gerät fehlt: eine fehlende, unlesbare oder nur
+// teilweise lesbare Wurzel ist `SourceUnavailable`. Kein Eintrag wird
+// geöffnet oder verfolgt.
+fn root_entry_names(scope: &ReadScope, root: &Path) -> Result<Vec<OsString>, SensorError> {
+    let dir = scope
+        .resolve(root)
+        .map_err(|_| SensorError::SourceUnavailable)?;
+    std::fs::read_dir(dir)
+        .map_err(|_| SensorError::SourceUnavailable)?
+        .map(|entry| {
+            entry
+                .map(|entry| entry.file_name())
+                .map_err(|_| SensorError::SourceUnavailable)
+        })
+        .collect()
+}
+
+// Prüft, ob es eine lesbare Karte gibt. `NotPresent` nur, wenn die
+// vollständige Namensliste keinen Kartennamen enthält (Connector-Namen zählen
+// nicht, F-203). Gibt es Karten, aber keine davon liegt im Lesebereich, ist
+// das `SourceUnavailable`: die Hardware ist da, nur nicht erreichbar.
+fn ensure_card_present(scope: &ReadScope) -> Result<(), SensorError> {
+    let root = scope.roots().next().ok_or(SensorError::SourceUnavailable)?;
+    let mut cards = root_entry_names(scope, root)?;
+    cards.retain(|name| name.to_str().is_some_and(is_card_root_name));
+    if cards.is_empty() {
+        return Err(SensorError::NotPresent);
+    }
+    if cards
+        .iter()
+        .any(|name| scope.resolve(&root.join(name)).is_ok())
+    {
+        Ok(())
+    } else {
+        Err(SensorError::SourceUnavailable)
+    }
+}
+
 // Findet alle Kartengeräteverzeichnisse innerhalb der ersten Bereichswurzel
 // von `scope`, sortiert (siehe `glob::glob`s eigene Garantie). Ein `scope`
-// ohne Wurzeln, mit nicht-absoluter Wurzel, oder ohne sichtbare Karten
-// liefert eine leere Liste — **kein** Fehler, siehe `lib.rs`-Moduldoku,
-// Abschnitt „Ein Host ohne GPU ist der Normalfall".
+// ohne Wurzeln, mit nicht-absoluter Wurzel, oder ohne sichtbare
+// Gerätedateien liefert eine leere Liste — kein Fehler; ob es überhaupt eine
+// Karte gibt, hat `ensure_card_present` vorher entschieden.
 //
 // F-203: `card*` matcht auch Connector-Verzeichnisse (`card1-HDMI-A-1`, die
 // DRM für jeden Anschluss einer Karte zusätzlich unter `/sys/class/drm`
@@ -570,8 +624,8 @@ fn sanitize_label(raw: &str) -> String {
 mod tests {
     use std::path::PathBuf;
 
-    use harw_dod_cap::{Capability, ReadScope, SensorError, SensorHandle};
-    use harw_dod_signals::Sensor;
+    use harw_dod_cap::{Bound, Capability, ReadScope, SensorError, SensorHandle};
+    use harw_dod_signals::{Sensor, SensorReading};
     use harw_types::SensorId;
     use jiff::Timestamp;
 
@@ -592,16 +646,98 @@ mod tests {
     }
 
     #[test]
-    fn test_host_without_gpu_yields_empty_reading_not_an_error() -> TestResult {
+    fn test_host_without_gpu_is_reported_as_not_present() {
         // Der wichtigste Test dieser Crate (siehe `lib.rs`-Moduldoku): ein
-        // leerer Baum ohne jede Karte darf den Abruf nicht scheitern lassen.
+        // lesbarer Baum mit nur `version` belegt, dass es keine Karte gibt.
         let sensor = build_sensor(fixtures_root().join("empty-host/tree"));
-        let reading = sensor.poll(Timestamp::UNIX_EPOCH).map_err(ctx(
-            "ein Host ohne GPU muss erfolgreich pollen, nicht scheitern",
-        ))?;
+        assert!(matches!(
+            sensor.poll(Timestamp::UNIX_EPOCH),
+            Err(SensorError::NotPresent)
+        ));
+    }
 
+    #[test]
+    fn test_connector_alone_is_not_a_card_and_a_card_added_later_is_found() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let sensor = build_sensor(dir.path().to_path_buf());
+        assert!(matches!(
+            sensor.poll(Timestamp::UNIX_EPOCH),
+            Err(SensorError::NotPresent)
+        ));
+        std::fs::create_dir(dir.path().join("card0-HDMI-A-1")).map_err(ctx("Connector"))?;
+        assert!(matches!(
+            sensor.poll(Timestamp::UNIX_EPOCH),
+            Err(SensorError::NotPresent)
+        ));
+
+        // Eine Karte ohne `device` und ohne Metriken ist trotzdem da.
+        let card = dir.path().join("card0");
+        std::fs::create_dir(&card).map_err(ctx("Karte"))?;
+        let reading = sensor
+            .poll(Timestamp::UNIX_EPOCH)
+            .map_err(ctx("eine Karte ohne Metriken darf nicht scheitern"))?;
         assert!(reading.samples.is_empty());
-        assert!(reading.events.is_empty());
+
+        std::fs::create_dir(card.join("device")).map_err(ctx("Gerät"))?;
+        std::fs::write(card.join("device/gpu_busy_percent"), "5\n")
+            .map_err(ctx("gpu_busy_percent schreiben"))?;
+        let reading = sensor
+            .poll(Timestamp::UNIX_EPOCH)
+            .map_err(ctx("die ergänzte Karte muss lesbar sein"))?;
+        assert_eq!(reading.samples.len(), 1);
+        Ok(())
+    }
+
+    /// Eine fehlende Wurzel oder eine Datei an ihrer Stelle belegt nichts.
+    #[test]
+    fn test_missing_or_unlistable_root_is_source_unavailable() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").map_err(ctx("Datei statt Verzeichnis"))?;
+        for root in [dir.path().join("missing"), file] {
+            assert!(matches!(
+                build_sensor(root).poll(Timestamp::UNIX_EPOCH),
+                Err(SensorError::SourceUnavailable)
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unreadable_root_is_not_evidence_of_absence() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let root = dir.path().join("drm");
+        std::fs::create_dir(&root).map_err(ctx("Wurzel"))?;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000))
+            .map_err(ctx("Rechte entziehen"))?;
+        // Als root bleibt das Verzeichnis trotzdem lesbar.
+        let still_readable = std::fs::read_dir(&root).is_ok();
+        let result = build_sensor(root.clone()).poll(Timestamp::UNIX_EPOCH);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .map_err(ctx("Rechte zurückgeben"))?;
+        if !still_readable {
+            assert!(matches!(result, Err(SensorError::SourceUnavailable)));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_card_pointing_outside_the_scope_is_source_unavailable() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let class = dir.path().join("class");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&class).map_err(ctx("Klassenverzeichnis"))?;
+        std::fs::create_dir_all(outside.join("device")).map_err(ctx("Karte außerhalb"))?;
+        std::os::unix::fs::symlink(&outside, class.join("card0"))
+            .map_err(ctx("Symlink nach außen"))?;
+        assert!(matches!(
+            build_sensor(class).poll(Timestamp::UNIX_EPOCH),
+            Err(SensorError::SourceUnavailable)
+        ));
         Ok(())
     }
 
@@ -859,8 +995,34 @@ mod tests {
         Ok(())
     }
 
+    /// Hülle nur für `sensor_suite!`: deren Fixture `empty-host` und die
+    /// Angabe `EmptySourceIsNormal` verlangen für ein Gerät ohne Karte eine
+    /// leere Messung und kennen den belegten Fall `NotPresent` nicht. Alles
+    /// andere bleibt unverändert; `NotPresent` selbst prüfen die Tests oben.
+    #[derive(Debug)]
+    struct SuiteSensor(GpuSensor);
+
+    impl From<SensorHandle<Bound>> for SuiteSensor {
+        fn from(handle: SensorHandle<Bound>) -> Self {
+            Self(GpuSensor::from(handle))
+        }
+    }
+
+    impl Sensor for SuiteSensor {
+        fn handle(&self) -> &SensorHandle<Bound> {
+            self.0.handle()
+        }
+
+        fn poll(&self, now: Timestamp) -> Result<SensorReading, SensorError> {
+            match self.0.poll(now) {
+                Err(SensorError::NotPresent) => Ok(SensorReading::default()),
+                other => other,
+            }
+        }
+    }
+
     harw_dod_fixtures::sensor_suite! {
-        sensor: GpuSensor,
+        sensor: SuiteSensor,
         capability: Capability::ReadSysfsDrm,
         max_cardinality: crate::sensor::MAX_CARDINALITY,
         fixtures: "fixtures",

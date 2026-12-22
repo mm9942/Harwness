@@ -67,6 +67,16 @@ impl<'a> ResumedRetirement<'a> {
 }
 
 impl Operator {
+    /// Show failed exports in the operator status. Writes only on a change.
+    pub(in crate::onion_rollover) fn exports(&self, pending: Option<String>) -> Result<()> {
+        let mut guard = self.lock()?;
+        if guard.state.pending_exports != pending {
+            guard.state.pending_exports = pending;
+            guard.save()?;
+        }
+        Ok(())
+    }
+
     pub(in crate::onion_rollover) async fn wait_until_ready(&self) -> Result<()> {
         loop {
             let time = now_ms()?;

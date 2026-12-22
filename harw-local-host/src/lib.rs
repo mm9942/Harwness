@@ -71,7 +71,7 @@ use harw_session_host::record::RecordStore;
 use harw_session_host::{
     ClientIdentity, ConnectionId, DurableApprovals, DurableTranscripts, HostConfig, caps_for_tier,
 };
-use harw_session_store::TranscriptStore;
+use harw_session_store::{TranscriptStore, meta};
 use harw_types::{
     ApprovalActor, AuthStrength, IngressSurface, PermissionTier, Principal, PrincipalKind,
     SessionId, ThreadRef, TrustZone,
@@ -84,6 +84,12 @@ pub use harw_session_host::{HostConnection, SessionHost};
 const SESSIONS_DIR_NAME: &str = "sessions";
 /// Host records below the state directory.
 const HOST_DIR_NAME: &str = "host";
+
+/// Refusals of [`session_workdir`]. They reach the client, so they are fixed
+/// texts without paths, project keys or stored values.
+const FOLDER_MISSING: &str = "the folder of this session is missing or cannot be opened; restore it or assign the session to another project";
+const FOLDER_UNAVAILABLE: &str = "the folder of this session is not available on this host; assign the session to an available project";
+const FOLDER_UNKNOWN: &str = "the stored metadata of this session cannot be read, so its project is unknown; nothing was changed";
 
 /// The local owner the hosted sessions belong to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +155,7 @@ impl LocalOwner {
 /// need its own dependencies on the runtime crates.
 pub mod ext {
     pub use harw_extension_api::ToolProvider;
+    pub use harw_runtime::personal_persona::PersonalPersonaProjection;
     pub use harw_runtime::{AssemblyContributor, AssemblyInputs, AssemblyParts, RuntimeResult};
     pub use harw_tools::{
         FunctionToolSpec, JsonSchema, JsonSchemaType, ToolCall, ToolExecutionContext, ToolExecutor,
@@ -226,11 +233,56 @@ pub fn runtime_spec(
     }
 }
 
+/// Working directory a hosted session must run in, or why it must not load.
+///
+/// `resolved` is the answer of the host's [`SessionCwdResolver`]. Without one
+/// the metadata below `sessions_root` decides: a session that never named a
+/// project or folder runs in `default`, one that names a folder is refused
+/// instead of silently running elsewhere. The named folder itself is never
+/// returned, because the resolver did not admit it.
+///
+/// # Errors
+/// [`DriverBridgeError::Runtime`] with a fixed text when the folder is missing,
+/// is not available on this host, or when the metadata cannot be read.
+pub fn session_workdir(
+    sessions_root: &Path,
+    session_id: &SessionId,
+    resolved: Option<PathBuf>,
+    default: &Path,
+) -> Result<PathBuf, DriverBridgeError> {
+    let refuse = |reason: &str| Err(DriverBridgeError::Runtime(reason.to_owned()));
+    if let Some(dir) = resolved {
+        return if dir.is_dir() {
+            Ok(dir)
+        } else {
+            refuse(FOLDER_MISSING)
+        };
+    }
+    match meta::assigned_folder(sessions_root, session_id) {
+        Ok(None) => Ok(default.to_path_buf()),
+        // It names exactly the default workspace: nothing is substituted.
+        Ok(Some(folder)) if same_folder(&folder, default) => Ok(default.to_path_buf()),
+        Ok(Some(folder)) if folder.is_dir() => refuse(FOLDER_UNAVAILABLE),
+        Ok(Some(_)) => refuse(FOLDER_MISSING),
+        Err(_) => refuse(FOLDER_UNKNOWN),
+    }
+}
+
+/// Whether both paths exist and lead to the same place.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
 /// Core session factory over one runtime assembly per hosted session (see
 /// module docs).
 pub struct LocalCoreFactory {
     model: Arc<dyn ModelProvider>,
     store: Arc<dyn StateStore>,
+    /// Root of `store`; its metadata says whether a session names a folder.
+    sessions_root: PathBuf,
     base_spec: RuntimeSpec,
     /// Actor of the local owner; the fallback approval actor.
     owner_actor: ApprovalActor,
@@ -244,12 +296,15 @@ pub struct LocalCoreFactory {
     contributors: Vec<Arc<dyn AssemblyContributor>>,
     /// Model-visible tool surface; `None` = every registered tool.
     surface: Option<ToolSurface>,
-    /// Working directory per session (project folder); `None` answer = `base_spec.cwd`.
+    /// Working directory per session (project folder). Without an answer
+    /// [`session_workdir`] decides between `base_spec.cwd` and a refusal.
     session_cwd: Option<SessionCwdResolver>,
     durable_model_notices: bool,
 }
 
 /// Resolves the working directory of a hosted session (its project folder).
+/// `None` = no folder resolved: a session that names one is then refused, one
+/// that names none keeps the default workspace (see [`session_workdir`]).
 pub type SessionCwdResolver = Arc<dyn Fn(&SessionId) -> Option<PathBuf> + Send + Sync>;
 
 impl std::fmt::Debug for LocalCoreFactory {
@@ -297,6 +352,7 @@ impl LocalCoreFactory {
                 TranscriptStore::new(sessions_root),
                 hosted_thread,
             )),
+            sessions_root: sessions_root.to_path_buf(),
             base_spec,
             owner_actor,
             rights: HostRights::operator(),
@@ -309,7 +365,8 @@ impl LocalCoreFactory {
     }
 
     /// Runs each session in the directory `resolver` names for it (its
-    /// project folder); no answer keeps the default workspace.
+    /// project folder). Without an answer a session that names a folder is
+    /// refused; one that names none keeps the default workspace.
     #[must_use]
     pub fn with_session_cwd(mut self, resolver: SessionCwdResolver) -> Self {
         self.session_cwd = Some(resolver);
@@ -368,13 +425,14 @@ impl LocalCoreFactory {
             principal,
             ..self.base_spec.clone()
         };
-        if let Some(cwd) = self
-            .session_cwd
-            .as_ref()
-            .and_then(|resolve| resolve(session_id))
-        {
-            spec.cwd = cwd;
-        }
+        spec.cwd = session_workdir(
+            &self.sessions_root,
+            session_id,
+            self.session_cwd
+                .as_ref()
+                .and_then(|resolve| resolve(session_id)),
+            &self.base_spec.cwd,
+        )?;
         let mut builder = RuntimeAssembly::builder(spec)
             .model(ModelSource::Override(Arc::clone(&self.model)))
             .stores(RuntimeStores {
@@ -781,6 +839,7 @@ impl LocalHost {
                 config.owner.actor(),
                 factory.base_spec.clone(),
                 factory.session_cwd.clone(),
+                sessions_root.clone(),
             )
         });
         let driver =
@@ -973,6 +1032,131 @@ mod tests {
         Ok(())
     }
 
+    /// The text a session was refused with ([`CoreSession`] has no `Debug`).
+    fn refusal<T>(result: Result<T, DriverBridgeError>) -> TestResult<String> {
+        match result {
+            Err(DriverBridgeError::Runtime(text)) => Ok(text),
+            Err(other) => Err(other.into()),
+            Ok(_) => Err("the session was not refused".into()),
+        }
+    }
+
+    #[test]
+    fn session_workdir_refuses_instead_of_substituting_the_default() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("sessions");
+        let default = temp.path().join("workspace");
+        let project = temp.path().join("demo");
+        let gone = temp.path().join("gone");
+        std::fs::create_dir(&default)?;
+        std::fs::create_dir(&project)?;
+        let named = |name: &str, folder: Option<&Path>| -> TestResult<SessionId> {
+            let id = SessionId::from_str(name);
+            meta::set_project(&root, &id, folder, folder, Some("demo"))?;
+            Ok(id)
+        };
+
+        // Old sessions without metadata and sessions that never named a folder.
+        let old = SessionId::from_str("old");
+        assert_eq!(session_workdir(&root, &old, None, &default)?, default);
+        let unnamed = SessionId::from_str("unnamed");
+        meta::set_project(&root, &unnamed, None, None, None)?;
+        assert_eq!(session_workdir(&root, &unnamed, None, &default)?, default);
+
+        let in_default = named("in-default", Some(&default))?;
+        assert_eq!(
+            session_workdir(&root, &in_default, None, &default)?,
+            default
+        );
+        let deleted = named("deleted", Some(&gone))?;
+        assert_eq!(
+            refusal(session_workdir(&root, &deleted, None, &default))?,
+            FOLDER_MISSING
+        );
+        let outside = named("outside", Some(&project))?;
+        assert_eq!(
+            refusal(session_workdir(&root, &outside, None, &default))?,
+            FOLDER_UNAVAILABLE
+        );
+        let no_folder = named("no-folder", None)?;
+        assert_eq!(
+            refusal(session_workdir(&root, &no_folder, None, &default))?,
+            FOLDER_UNKNOWN
+        );
+        let broken = named("broken", Some(&project))?;
+        let sidecar = meta::meta_path(&root, &broken);
+        std::fs::write(&sidecar, b"{ not json")?;
+        assert_eq!(
+            refusal(session_workdir(&root, &broken, None, &default))?,
+            FOLDER_UNKNOWN
+        );
+        assert_eq!(std::fs::read(&sidecar)?, b"{ not json");
+
+        // The resolver's folder wins, but only while it exists.
+        assert_eq!(
+            session_workdir(&root, &outside, Some(project.clone()), &default)?,
+            project
+        );
+        assert_eq!(
+            refusal(session_workdir(&root, &outside, Some(gone), &default))?,
+            FOLDER_MISSING
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn factory_never_moves_a_project_session_to_the_default_workspace() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let config = config_in(temp.path())?;
+        let sessions_root = config.sessions_root();
+        let projects = temp.path().join("projects");
+        let demo = projects.join("demo");
+        std::fs::create_dir_all(&demo)?;
+        let index = FolderProfileIndex::new(sessions_root.clone(), projects);
+        let resolver: SessionCwdResolver = Arc::new(move |id: &SessionId| {
+            harw_session_host::ProfileIndex::workdir(&index, id)
+                .ok()
+                .flatten()
+        });
+        let factory = config.core_factory(echo_model()).with_session_cwd(resolver);
+        let workspace_of = |id: &SessionId| -> TestResult<PathBuf> {
+            let built = factory.build(id, None, wiring())?;
+            let context = built
+                .session
+                .spawn_context()
+                .ok_or("hosted session has a spawn context")?;
+            Ok(context.sandbox.workspace().canonical_root().to_path_buf())
+        };
+
+        let assigned = SessionId::new();
+        meta::set_project(
+            &sessions_root,
+            &assigned,
+            Some(&demo),
+            Some(&demo),
+            Some("demo"),
+        )?;
+        assert_eq!(workspace_of(&assigned)?, std::fs::canonicalize(&demo)?);
+        std::fs::remove_dir_all(&demo)?;
+        assert_eq!(
+            refusal(factory.build(&assigned, None, wiring()))?,
+            FOLDER_MISSING
+        );
+
+        assert_eq!(
+            workspace_of(&SessionId::new())?,
+            std::fs::canonicalize(&config.workspace)?
+        );
+
+        let broken = SessionId::new();
+        std::fs::write(meta::meta_path(&sessions_root, &broken), b"{ not json")?;
+        assert_eq!(
+            refusal(factory.build(&broken, None, wiring()))?,
+            FOLDER_UNKNOWN
+        );
+        Ok(())
+    }
+
     #[test]
     fn with_tier_observer_is_read_only() -> TestResult {
         let temp = tempfile::tempdir()?;
@@ -1117,14 +1301,18 @@ mod tests {
             SubmitResult::Accepted { .. }
         ));
         tokio::time::timeout(Duration::from_secs(10), async {
+            // The settled head follows the terminal event; an earlier attach
+            // would submit against an outdated one.
+            let mut completed = false;
             while let Some(frame) = startup.next().await? {
                 match frame.frame {
                     SessionFrame::Session(SessionEvent::SessionError { message, .. }) => {
                         return Err::<(), Box<dyn std::error::Error + Send + Sync>>(message.into());
                     }
                     SessionFrame::Turn(harw_protocol::TurnEvent::TurnCompleted { .. }) => {
-                        return Ok(());
+                        completed = true;
                     }
+                    SessionFrame::Heartbeat if completed => return Ok(()),
                     _ => {}
                 }
             }
@@ -1408,10 +1596,10 @@ mod tests {
             expect_head: ack.head,
             client_msg_id: "first-phone-turn".into(),
             files: refs.iter().map(|f| f.file_id.clone()).collect(),
-            images: vec![SubmitImage {
-                mime: "image/png".into(),
-                data_b64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==".into(),
-            }],
+            images: vec![SubmitImage::inline(
+                "image/png",
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==",
+            )],
             force: false,
             rewind_before: None,
         });
@@ -1589,6 +1777,53 @@ mod tests {
                 .iter()
                 .any(|session| session.session_id == id && session.state == HostedState::Idle)
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phone_read_commands_never_fall_back_to_the_default_workspace() -> TestResult {
+        use harw_protocol::PortError;
+        use harw_protocol::session_wire::{CommandRunParams, features};
+
+        let temp = tempfile::tempdir()?;
+        let config = config_in(temp.path())?;
+        let sessions_root = config.sessions_root();
+        let projects = temp.path().join("projects");
+        let demo = projects.join("demo");
+        std::fs::create_dir_all(&demo)?;
+        let host = LocalHost::open_phone_with_projects(
+            config,
+            echo_model(),
+            Vec::new(),
+            Some(ToolSurface::default()),
+            Some(projects),
+        )?;
+        let port = host.connect_owner()?;
+        port.hello(HelloParams {
+            features: vec![features::MANAGE.to_owned()],
+            ..hello()
+        })
+        .await?;
+        let unnamed = port.create(CreateParams::default()).await?.session_id;
+        let id = port.create(CreateParams::default()).await?.session_id;
+        meta::set_project(&sessions_root, &id, Some(&demo), Some(&demo), Some("demo"))?;
+        let show = |id: &SessionId| {
+            port.command_run(CommandRunParams {
+                session_id: Some(id.clone()),
+                line: "/models show".into(),
+                client_msg_id: "read".into(),
+            })
+        };
+
+        show(&unnamed).await?;
+        show(&id).await?;
+        std::fs::remove_dir_all(&demo)?;
+        match show(&id).await {
+            Err(PortError::Denied(reason)) => assert_eq!(reason, FOLDER_MISSING),
+            other => return Err(format!("expected a refusal, got {other:?}").into()),
+        }
+        show(&unnamed).await?;
+        host.shutdown();
         Ok(())
     }
 

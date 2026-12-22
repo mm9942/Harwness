@@ -184,41 +184,56 @@ impl MemorySource {
                     }
                     let member = target.member();
                     require_owner(target.remote_dir(), member)?;
-                    let context = Context {
-                        home: &self.home,
-                        instance: directory,
-                        catalog,
-                        member,
-                        identity: Identity::from_member(member),
-                        send: None,
-                        processor: None,
-                        source_epoch: Some(epoch),
-                        now: Timestamp::now(),
+                    // The ticket has its own 24 hour limit. Hold the device grant,
+                    // because the read grant below it can belong to that grant.
+                    let device = live_device_grant(&target)?;
+                    let respond = || {
+                        let context = Context {
+                            home: &self.home,
+                            instance: directory,
+                            catalog,
+                            member,
+                            identity: Identity::from_member(member),
+                            send: None,
+                            device_grant: device
+                                .as_ref()
+                                .map(|grant| (grant.revision, grant.expires_at)),
+                            processor: None,
+                            source_epoch: Some(epoch),
+                            now: Timestamp::now(),
+                        };
+                        let namespace = Namespace::new(catalog, member, Mode::Hosted)?;
+                        let mut store = store::Store::open(directory, &namespace, false)?;
+                        let state = store.read()?;
+                        let page = state.release(&context, &request, |offer| {
+                            let source = &offer.source;
+                            let publication = proof.publication();
+                            current()
+                                && &offer.reader.node == proof.node_id()
+                                && offer.reader.key_fingerprint.as_bytes()
+                                    == &proof.key_fingerprint()
+                                && &source.identity.node == proof.local_node_id()
+                                && source.identity.key_fingerprint.as_bytes()
+                                    == &proof.local_key_fingerprint()
+                                && source.service == publication.service_id().as_str()
+                                && source.locator_generation.get()
+                                    == publication.locator_generation().get()
+                                && source.locator_digest
+                                    == ContentDigest::of(
+                                        publication.locator().to_string().as_bytes(),
+                                    )
+                        })?;
+                        store.current()?;
+                        require_owner(target.remote_dir(), member)?;
+                        if !current() || !page.current(&request) {
+                            return Err(HostError::Revoked);
+                        }
+                        publish(page).then_some(()).ok_or(HostError::Revoked)
                     };
-                    let namespace = Namespace::new(catalog, member, Mode::Hosted)?;
-                    let mut store = store::Store::open(directory, &namespace, false)?;
-                    let state = store.read()?;
-                    let page = state.release(&context, &request, |offer| {
-                        let source = &offer.source;
-                        let publication = proof.publication();
-                        current()
-                            && &offer.reader.node == proof.node_id()
-                            && offer.reader.key_fingerprint.as_bytes() == &proof.key_fingerprint()
-                            && &source.identity.node == proof.local_node_id()
-                            && source.identity.key_fingerprint.as_bytes()
-                                == &proof.local_key_fingerprint()
-                            && source.service == publication.service_id().as_str()
-                            && source.locator_generation.get()
-                                == publication.locator_generation().get()
-                            && source.locator_digest
-                                == ContentDigest::of(publication.locator().to_string().as_bytes())
-                    })?;
-                    store.current()?;
-                    require_owner(target.remote_dir(), member)?;
-                    if !current() || !page.current(&request) {
-                        return Err(HostError::Revoked);
+                    match &device {
+                        Some(grant) => target.with_current_recall_grant(grant, respond),
+                        None => respond(),
                     }
-                    publish(page).then_some(()).ok_or(HostError::Revoked)
                 })
                 .ok()
         })

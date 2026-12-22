@@ -68,3 +68,49 @@ force recovery. A missing floor, changed authority, unresolved decision,
 withdrawal or suspected compromise requires independent reconciliation or
 verified re-enrollment. Never use the [fixed identity commands](fixed-onion-backups.md)
 to recover a managed publisher.
+
+### Internal service with additional peers
+
+The envelope still holds only the publisher key. When the peer policy names
+[additional required peers](supervised-onion-rollover.md#additional-internal-peers),
+preserve these stores yourself, with the publisher stopped:
+
+- for each peer its authority directory, its journal directory with every
+  `signed-history-v1-*.json` page, and its exchange directory
+- `required-internal-recipients-v1.json` in the primary journal directory
+- the controller configuration and the probe configuration
+
+Set `retained_checkpoint` and remove `provision` and `reconcile` for every
+entry in `recipients`. Backup, restore and the retired-key commands below
+check all of these stores and change nothing in the stores of a peer. They
+refuse as a whole if one is missing, in use, changed, out of step with the
+primary, or if a decision of the group is still open. Start the controller
+once to settle an open decision, stop it and repeat the command. Archives
+made before a peer was added stay usable.
+
+## Archive or delete a retired key
+
+After a confirmed retirement the old private key stays on disk until you
+remove it. Nothing removes it automatically. Stop the publisher first and
+keep the retired publication in the controller inventory until its key is
+removed. For these commands, build the array without `--generation` and
+`--backup-directory`. An Internal service also needs its `--internal-probe`.
+
+```bash
+retired=(harw admin onion-managed-identity --plane client --service harw-session
+         --config "$HARW_ONION_ROLLOVER_CONFIG")
+"${retired[@]}" list-retired --generation "$CLIENT_GENERATION"
+"${retired[@]}" archive-retired --generation "$RETIRED_GENERATION" --backup-directory "$CLIENT_BACKUPS"
+"${retired[@]}" delete-retired --generation "$RETIRED_GENERATION"
+```
+
+`list-retired` takes the active generation. The other two take the exact
+retired generation. Both first print a review value and change nothing.
+Repeat the same command with `--confirm <review>` to act. `archive-retired`
+seals the key, reads the archive back and only then removes the key.
+`delete-retired` creates no archive. Repeat an interrupted command to finish
+it. `list-retired` and `delete-retired` reject `--backup-directory`.
+
+Active, draining and unconfirmed generations are refused. This includes a
+generation that was retired by choice while a confirmation was missing.
+There is no command to restore an archived retired key.

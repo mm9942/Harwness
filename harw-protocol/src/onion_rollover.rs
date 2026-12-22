@@ -2,6 +2,9 @@
 //! data. Role authority, stored generation and pinned publication are checked
 //! by the caller before any transition can affect a route.
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
 use serde::{Deserialize, Serialize};
 
 pub mod hub_observer;
@@ -21,6 +24,22 @@ pub const INTERNAL_STAGE_QUERY: &str = "stage=1";
 pub const INTERNAL_STAGED_QUERY: &str = "staged=1";
 pub const STATE_PATH: &str = "/v1/onion-rollover/state";
 pub const COMMITTED_PATH: &str = "/v1/onion-rollover/committed";
+/// Read-only signed recovery history of one enrolled recipient.
+pub const RECOVERY_PATH: &str = "/v1/onion-rollover/recovery";
+pub const MAX_RECOVERY_BYTES: usize = 2 * 1024 * 1024;
+/// A full frame has 844 characters and fits QR version 16 at level L (854).
+pub const RECOVERY_CHUNK_BYTES: usize = 512;
+pub const MAX_RECOVERY_FRAMES: usize = MAX_RECOVERY_BYTES / RECOVERY_CHUNK_BYTES;
+const RECOVERY_FRAME_MARK: &str = "HARW:ONION-RECOVERY:";
+const RECOVERY_FRAME_VERSION: &str = "1";
+/// Digest, index and total before each chunk.
+const RECOVERY_FRAME_HEADER: usize = 32 + 2 + 2;
+const MAX_RECOVERY_FRAME_TEXT: usize = 844;
+/// RFC 9285, which is also the alphanumeric QR alphabet.
+const BASE45: &[u8; 45] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+/// Announced by a client that can follow a signed rotation. It is an
+/// observation only and grants nothing.
+pub const ROTATION_FEATURE: &str = "onion_rotation_v1";
 
 pub type Digest = [u8; 32];
 pub type RotationId = [u8; 16];
@@ -169,6 +188,57 @@ pub struct HandoverProgress {
     pub committed: u16,
 }
 
+/// Local times at which the controller last saw one enrolled recipient. Never
+/// serialized, and never an input to an admission or cutover decision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecipientObservation {
+    /// First session since the controller started.
+    pub session_since_ms: Option<u64>,
+    /// Latest session.
+    pub session_at_ms: Option<u64>,
+    /// Latest authenticated rotation exchange.
+    pub control_at_ms: Option<u64>,
+    /// Whether a hello carried [`ROTATION_FEATURE`]. `None` means that no
+    /// hello was ever inspected.
+    pub announced: Option<bool>,
+}
+
+/// Local projection of one required recipient for one generation.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecipientProgress {
+    pub scope: RouteScope,
+    pub staged: bool,
+    pub committed: bool,
+    pub observed: RecipientObservation,
+}
+
+impl RecipientObservation {
+    pub fn last_seen_ms(&self) -> Option<u64> {
+        self.session_at_ms.max(self.control_at_ms)
+    }
+
+    /// Released clients poll the signed state without announcing the feature,
+    /// so a rotation exchange counts as well. `None` is unknown and must not
+    /// be reported as incompatible.
+    pub fn rotation_capable(&self, now: u64, fresh_ms: u64) -> Option<bool> {
+        let old = |at: u64| now > at.saturating_add(fresh_ms);
+        if self.announced == Some(true) {
+            return Some(true);
+        }
+        if let Some(control) = self.control_at_ms {
+            // Later sessions without any exchange mean an older client.
+            let downgraded = self
+                .session_at_ms
+                .is_some_and(|at| at > control.saturating_add(fresh_ms) && old(at));
+            return Some(!downgraded);
+        }
+        if self.announced == Some(false) || self.session_since_ms.is_some_and(old) {
+            return Some(false);
+        }
+        None
+    }
+}
+
 /// Exact post-commit acknowledgment carried by the enrolled recipient's
 /// authenticated candidate connection. It is not a signature or route grant.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -271,6 +341,192 @@ pub fn handover_lineage_path(lineage: Digest) -> String {
 
 pub fn handover_lineage(query: &str) -> Option<Digest> {
     digest_parameter(query.strip_prefix("after=")?)
+}
+
+/// Read the signed recovery history of one exact recipient scope.
+pub fn recovery_path(scope: Digest) -> String {
+    format!("{RECOVERY_PATH}?scope={}", blake3::Hash::from_bytes(scope))
+}
+
+pub fn recovery_scope(query: &str) -> Option<Digest> {
+    digest_parameter(query.strip_prefix("scope=")?)
+}
+
+/// Split one recovery bundle into numbered texts for a QR sequence. The
+/// digest in every frame only proves that a scan is complete. It is no
+/// signature, and the bundle keeps its own signed checks.
+///
+/// # Errors
+/// Refuses an empty or oversized bundle.
+pub fn recovery_frames(bundle: &[u8]) -> Result<Vec<String>, ShapeError> {
+    if bundle.is_empty() || bundle.len() > MAX_RECOVERY_BYTES {
+        return Err(ShapeError::Field);
+    }
+    let series = digest(bundle);
+    let total = u16::try_from(bundle.len().div_ceil(RECOVERY_CHUNK_BYTES))
+        .map_err(|_| ShapeError::Field)?;
+    (0..total)
+        .zip(bundle.chunks(RECOVERY_CHUNK_BYTES))
+        .map(|(index, chunk)| {
+            let mut frame = Vec::with_capacity(RECOVERY_FRAME_HEADER + chunk.len());
+            frame.extend(series);
+            frame.extend(index.to_be_bytes());
+            frame.extend(total.to_be_bytes());
+            frame.extend(chunk);
+            Ok(format!(
+                "{RECOVERY_FRAME_MARK}{RECOVERY_FRAME_VERSION}:{}",
+                base45_text(&frame)
+            ))
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecoveryProgress {
+    pub received: u16,
+    pub total: u16,
+}
+
+struct RecoveryFrame {
+    series: Digest,
+    index: u16,
+    total: u16,
+    chunk: Vec<u8>,
+}
+
+impl RecoveryFrame {
+    fn parse(text: &str) -> Result<Self, ShapeError> {
+        let rest = text
+            .strip_prefix(RECOVERY_FRAME_MARK)
+            .ok_or(ShapeError::Field)?;
+        let (version, body) = rest.split_once(':').ok_or(ShapeError::Field)?;
+        if version != RECOVERY_FRAME_VERSION {
+            let numbered = !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit());
+            return Err(if numbered {
+                ShapeError::Version
+            } else {
+                ShapeError::Field
+            });
+        }
+        if text.len() > MAX_RECOVERY_FRAME_TEXT {
+            return Err(ShapeError::Field);
+        }
+        let bytes = base45_bytes(body).ok_or(ShapeError::Field)?;
+        let (series, rest) = bytes.split_first_chunk::<32>().ok_or(ShapeError::Field)?;
+        let (index, rest) = rest.split_first_chunk::<2>().ok_or(ShapeError::Field)?;
+        let (total, chunk) = rest.split_first_chunk::<2>().ok_or(ShapeError::Field)?;
+        let (index, total) = (u16::from_be_bytes(*index), u16::from_be_bytes(*total));
+        let last = index.checked_add(1) == Some(total);
+        if usize::from(total) > MAX_RECOVERY_FRAMES
+            || index >= total
+            || chunk.is_empty()
+            || chunk.len() > RECOVERY_CHUNK_BYTES
+            || (!last && chunk.len() != RECOVERY_CHUNK_BYTES)
+        {
+            return Err(ShapeError::Field);
+        }
+        Ok(Self {
+            series: *series,
+            index,
+            total,
+            chunk: chunk.to_vec(),
+        })
+    }
+}
+
+/// Collect the frames of one bundle in any order. The first valid frame
+/// selects the bundle. Nothing here is trusted: a complete result must still
+/// pass the signature, scope and lineage checks of the enrolled recipient.
+#[derive(Default)]
+pub struct RecoveryFrames {
+    series: Option<(Digest, u16)>,
+    // Sparse, so a claimed total reserves no memory.
+    chunks: BTreeMap<u16, Vec<u8>>,
+}
+
+impl RecoveryFrames {
+    /// Add one scanned text. An identical repetition changes nothing.
+    ///
+    /// # Errors
+    /// Refuses malformed, foreign and contradictory frames and keeps the
+    /// frames collected so far.
+    pub fn add(&mut self, text: &str) -> Result<RecoveryProgress, ShapeError> {
+        let frame = RecoveryFrame::parse(text)?;
+        let series = (frame.series, frame.total);
+        if self.series.is_some_and(|known| known != series) {
+            return Err(ShapeError::Field);
+        }
+        match self.chunks.entry(frame.index) {
+            Entry::Vacant(slot) => {
+                slot.insert(frame.chunk);
+            }
+            Entry::Occupied(known) if *known.get() != frame.chunk => {
+                return Err(ShapeError::Field);
+            }
+            Entry::Occupied(_) => {}
+        }
+        self.series = Some(series);
+        Ok(RecoveryProgress {
+            received: u16::try_from(self.chunks.len()).map_err(|_| ShapeError::Field)?,
+            total: frame.total,
+        })
+    }
+
+    /// The complete, still untrusted bundle, or `None` while frames are missing.
+    ///
+    /// # Errors
+    /// The frames do not add up to the announced bundle.
+    pub fn finish(&self) -> Result<Option<Vec<u8>>, ShapeError> {
+        let Some((series, total)) = self.series else {
+            return Ok(None);
+        };
+        if self.chunks.len() < usize::from(total) {
+            return Ok(None);
+        }
+        let bundle: Vec<u8> = self.chunks.values().flatten().copied().collect();
+        if digest(&bundle) != series {
+            return Err(ShapeError::Field);
+        }
+        Ok(Some(bundle))
+    }
+}
+
+fn base45_text(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(2) * 3);
+    let mut push = |value: usize| out.push(char::from(BASE45[value % 45]));
+    let mut pairs = bytes.chunks_exact(2);
+    for pair in &mut pairs {
+        let value = usize::from(pair[0]) * 256 + usize::from(pair[1]);
+        push(value);
+        push(value / 45);
+        push(value / 2025);
+    }
+    if let [last] = pairs.remainder() {
+        let value = usize::from(*last);
+        push(value);
+        push(value / 45);
+    }
+    out
+}
+
+/// Accepts only the canonical spelling of [`base45_text`].
+fn base45_bytes(text: &str) -> Option<Vec<u8>> {
+    let digit = |byte: u8| {
+        let value = BASE45.iter().position(|known| *known == byte)?;
+        u32::try_from(value).ok()
+    };
+    let mut out = Vec::with_capacity(text.len().div_ceil(3) * 2);
+    let mut triples = text.as_bytes().chunks_exact(3);
+    for triple in &mut triples {
+        let value = digit(triple[0])? + digit(triple[1])? * 45 + digit(triple[2])? * 2025;
+        out.extend(u16::try_from(value).ok()?.to_be_bytes());
+    }
+    match triples.remainder() {
+        [] => {}
+        [low, high] => out.push(u8::try_from(digit(*low)? + digit(*high)? * 45).ok()?),
+        _ => return None,
+    }
+    Some(out)
 }
 
 fn digest_parameter(hex: &str) -> Option<Digest> {
@@ -620,5 +876,183 @@ fn append_text(out: &mut Vec<u8>, value: &str, max: usize) -> Result<(), ShapeEr
     Ok(())
 }
 
+#[cfg(test)]
+mod observation_tests {
+    use super::RecipientObservation;
+
+    const FRESH: u64 = 100;
+
+    #[test]
+    fn an_exchange_or_announcement_proves_the_capability() {
+        let mut seen = RecipientObservation {
+            session_since_ms: Some(1_000),
+            session_at_ms: Some(1_000),
+            ..Default::default()
+        };
+        // Its first poll may still be outstanding.
+        assert_eq!(seen.rotation_capable(1_100, FRESH), None);
+        assert_eq!(seen.rotation_capable(1_101, FRESH), Some(false));
+        seen.control_at_ms = Some(1_050);
+        assert_eq!(seen.rotation_capable(9_000, FRESH), Some(true));
+        seen.session_at_ms = Some(1_151);
+        assert_eq!(seen.rotation_capable(1_251, FRESH), Some(true));
+        assert_eq!(seen.rotation_capable(1_252, FRESH), Some(false));
+        seen.announced = Some(true);
+        assert_eq!(seen.rotation_capable(1_252, FRESH), Some(true));
+    }
+
+    #[test]
+    fn unknown_is_neither_incompatible_nor_zero() {
+        let mut seen = RecipientObservation::default();
+        assert_eq!(seen.last_seen_ms(), None);
+        assert_eq!(seen.rotation_capable(u64::MAX, FRESH), None);
+        seen.announced = Some(false);
+        assert_eq!(seen.rotation_capable(1, FRESH), Some(false));
+        seen.control_at_ms = Some(5);
+        assert_eq!(seen.last_seen_ms(), Some(5));
+        assert_eq!(seen.rotation_capable(6, FRESH), Some(true));
+        seen.session_at_ms = Some(u64::MAX);
+        assert_eq!(seen.last_seen_ms(), Some(u64::MAX));
+        assert_eq!(seen.rotation_capable(u64::MAX, FRESH), Some(true));
+    }
+}
+
+#[cfg(test)]
+mod recovery_frame_tests {
+    use super::*;
+
+    fn bundle(length: usize) -> Vec<u8> {
+        (0_u8..=250).cycle().take(length).collect()
+    }
+
+    fn frame(series: Digest, index: u16, total: u16, chunk: &[u8]) -> String {
+        let mut bytes = series.to_vec();
+        bytes.extend(index.to_be_bytes());
+        bytes.extend(total.to_be_bytes());
+        bytes.extend(chunk);
+        format!("HARW:ONION-RECOVERY:1:{}", base45_text(&bytes))
+    }
+
+    #[test]
+    fn frames_restore_the_bundle_in_any_order_and_with_repetitions() -> Result<(), ShapeError> {
+        for length in [1, 512, 513, 40_000] {
+            let bundle = bundle(length);
+            let frames = recovery_frames(&bundle)?;
+            let total = u16::try_from(length.div_ceil(512)).map_err(|_| ShapeError::Field)?;
+            assert_eq!(frames.len(), usize::from(total));
+            let mut scan = RecoveryFrames::default();
+            assert_eq!(scan.finish()?, None);
+            for (received, text) in (1..=total).zip(frames.iter().rev()) {
+                assert!(text.len() <= MAX_RECOVERY_FRAME_TEXT);
+                assert!(text.bytes().all(|byte| BASE45.contains(&byte)));
+                assert_eq!(scan.finish()?, None);
+                for _ in 0..2 {
+                    assert_eq!(scan.add(text)?, RecoveryProgress { received, total });
+                }
+            }
+            assert_eq!(scan.finish()?, Some(bundle));
+        }
+        assert_eq!(
+            recovery_frames(&bundle(513))?.first().map(String::len),
+            Some(MAX_RECOVERY_FRAME_TEXT)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_nonempty_bundle_within_the_limit_is_split() -> Result<(), ShapeError> {
+        assert_eq!(MAX_RECOVERY_FRAMES, 4096);
+        assert_eq!(
+            RECOVERY_FRAME_HEADER + RECOVERY_CHUNK_BYTES,
+            MAX_RECOVERY_FRAME_TEXT.saturating_sub(22) / 3 * 2
+        );
+        assert_eq!(recovery_frames(&[]), Err(ShapeError::Field));
+        let mut limit = vec![7; MAX_RECOVERY_BYTES];
+        assert_eq!(recovery_frames(&limit)?.len(), MAX_RECOVERY_FRAMES);
+        limit.push(7);
+        assert_eq!(recovery_frames(&limit), Err(ShapeError::Field));
+        Ok(())
+    }
+
+    #[test]
+    fn a_foreign_or_contradictory_frame_keeps_the_collected_ones() -> Result<(), ShapeError> {
+        let first = bundle(1_000);
+        let frames = recovery_frames(&first)?;
+        let [one, two] = frames.as_slice() else {
+            return Err(ShapeError::Field);
+        };
+        let mut scan = RecoveryFrames::default();
+        scan.add(one)?;
+        let series = digest(&first);
+        for foreign in [
+            recovery_frames(&bundle(1_001))?.swap_remove(1),
+            frame(series, 1, 3, &[1; 512]),
+            frame(series, 0, 2, &[9; 512]),
+        ] {
+            assert_eq!(scan.add(&foreign), Err(ShapeError::Field));
+            assert_eq!(scan.finish()?, None);
+        }
+        assert_eq!(
+            scan.add(two)?,
+            RecoveryProgress {
+                received: 2,
+                total: 2
+            }
+        );
+        assert_eq!(scan.finish()?, Some(first));
+
+        // The header is self-consistent, only the content is not.
+        let mut altered = RecoveryFrames::default();
+        altered.add(one)?;
+        altered.add(&frame(series, 1, 2, &[9; 488]))?;
+        assert_eq!(altered.finish(), Err(ShapeError::Field));
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_frames_are_refused() {
+        let series = [1; 32];
+        let mut scan = RecoveryFrames::default();
+        for text in [
+            frame(series, 0, 0, &[1]),
+            frame(series, 2, 2, &[1]),
+            frame(series, 0, 4097, &[1; 512]),
+            frame(series, 0, 2, &[1; 511]),
+            frame(series, 0, 1, &[]),
+            frame(series, 0, 1, &[1; 513]),
+            "HARW:ONION-RECOVERY:1:".into(),
+            "HARW:ONION-RECOVERY:".into(),
+            "HARW:STATUS-HUB:1:00".into(),
+            frame(series, 0, 1, &[1]).to_ascii_lowercase(),
+            // One digit too many, then values above one and two bytes.
+            format!("{}0", frame(series, 0, 1, &[1, 2])),
+            format!("{}::", frame(series, 0, 1, &[1, 2])),
+            format!("{}:::", frame(series, 0, 1, &[1, 2])),
+        ] {
+            assert_eq!(scan.add(&text), Err(ShapeError::Field), "{text}");
+        }
+        let newer = frame(series, 0, 1, &[1]).replacen(":1:", ":2:", 1);
+        assert_eq!(scan.add(&newer), Err(ShapeError::Version));
+        assert_eq!(scan.finish(), Ok(None));
+    }
+
+    #[test]
+    fn a_recovery_request_names_one_canonical_scope() {
+        let path = recovery_path([0xab; 32]);
+        let Some(query) = path.strip_prefix("/v1/onion-rollover/recovery?") else {
+            panic!("unexpected recovery path");
+        };
+        assert_eq!(recovery_scope(query), Some([0xab; 32]));
+        for refused in [
+            query.to_uppercase(),
+            format!("scope={}", "AB".repeat(32)),
+            query[..query.len() - 1].to_owned(),
+            format!("{query}&x=1"),
+            query.replace("scope=", "id="),
+        ] {
+            assert_eq!(recovery_scope(&refused), None);
+        }
+    }
+}
 #[cfg(test)]
 mod tests;

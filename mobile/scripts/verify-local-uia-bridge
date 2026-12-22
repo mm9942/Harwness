@@ -25,6 +25,11 @@ required_symbols=(
     AndroidUiaRoomPinNative_parkRoomNative
     AndroidUiaRoomPinNative_cancelParkedRoomNative
     AndroidUiaRoomPinNative_runRoomNative
+    AndroidUiaRoomPinNative_selectUiaRoomNative
+    AndroidUiaRoomPinNative_uiaSegmentNative
+    AndroidUiaRoomPinNative_readUiaSegmentNative
+    AndroidUiaRoomPinNative_continueUiaRoomNative
+    AndroidUiaRoomPinNative_uiaBookNative
     AndroidUiaRoomPinNative_libraryNative
 )
 for symbol in "${required_symbols[@]}"; do

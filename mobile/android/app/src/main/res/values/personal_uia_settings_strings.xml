@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="personal_uia_settings_hub">Choose a UIA on this device or a server. Review the server model and reasoning effort.</string>
     <string name="personal_uia_settings_title">Server model and reasoning effort</string>
     <string name="personal_uia_settings_applied">Model change confirmed. Reopen this UIA to use its new settings.</string>
     <string name="personal_uia_settings_unsupported">This coordinator does not support model settings.</string>

@@ -178,6 +178,46 @@ private enum class DodInboxFilter(val label: Int) {
     Answered(R.string.dod_inbox_filter_answered),
 }
 
+/** Same severity classes as the page summary. A value without its own class stays reachable under Other. */
+internal enum class DodSeverityFilter(val severity: String?, val label: Int) {
+    All(null, R.string.dod_inbox_filter_all),
+    Critical("critical", R.string.dod_status_critical),
+    High("high", R.string.dod_status_high),
+    Medium("medium", R.string.dod_status_medium),
+    Low("low", R.string.dod_status_low),
+    Info("info", R.string.dod_status_info),
+    Other(null, R.string.dod_findings_severity_other);
+
+    fun accepts(value: String): Boolean = when (this) {
+        All -> true
+        Other -> entries.none { it.severity == value }
+        else -> severity == value
+    }
+}
+
+internal data class DodFindingFilter(
+    val search: String = "", val severity: DodSeverityFilter = DodSeverityFilter.All,
+) {
+    val active: Boolean get() = severity != DodSeverityFilter.All || search.isNotBlank()
+}
+
+private fun dodSearchTerms(search: String): List<String> = search.split(' ', '\t', '\n').filter(String::isNotBlank)
+
+private fun dodTermsMatch(terms: List<String>, vararg fields: String?): Boolean =
+    terms.all { term -> fields.any { field -> field?.contains(term, ignoreCase = true) == true } }
+
+/** Narrows only the rows of the loaded page. It never asks the host for more findings. */
+internal fun dodVisibleFindings(
+    rows: List<MobileDodFinding>, sensor: String?, filter: DodFindingFilter, label: (Int) -> String,
+): List<MobileDodFinding> {
+    val terms = dodSearchTerms(filter.search)
+    return rows.filter {
+        (sensor == null || it.sensor == sensor) && filter.severity.accepts(it.severity) &&
+            dodTermsMatch(terms, it.id, it.rule, it.summary, it.severity, dodStatusLabel(it.severity)?.let(label),
+                it.basis, dodStatusLabel(it.basis)?.let(label), it.sensor, it.recordDigest)
+    }
+}
+
 @Composable
 internal fun DodScreen(
     connection: HarwConnection, state: WorkspaceState, authorization: ApprovalAuthorization,
@@ -197,6 +237,7 @@ internal fun DodScreen(
         mutableStateOf(destination?.section ?: if (route.inbox) DodSection.Inbox else DodSection.Overview)
     }
     var sensorFilter by remember(scope, route.visit) { mutableStateOf<String?>(null) }
+    var findingFilter by remember(scope, route.visit) { mutableStateOf(DodFindingFilter()) }
     var inboxSearch by remember(scope, route.visit) { mutableStateOf("") }
     var inboxFilter by remember(scope, route.visit) {
         mutableStateOf(if (linkedTicket != null) DodInboxFilter.Open else DodInboxFilter.All)
@@ -415,6 +456,10 @@ internal fun DodScreen(
             if (overviewAccess === access) overviewAccess = null
         }
     }
+    var assignmentOpen by remember(route.visit, allowOverview) { mutableStateOf(false) }
+    if (allowOverview && assignmentOpen) {
+        DodAssistantAssignmentDialog(connection, onProtect = {}) { assignmentOpen = false }
+    }
 
     LazyColumn(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item { DodSectionSwitcher(state, section, loading, onRefresh = { refresh++ }) { section = it } }
@@ -429,6 +474,15 @@ internal fun DodScreen(
                 }) { Text(stringResource(R.string.dod_multi_open)) }
                 if (!eligible) Text(stringResource(R.string.dod_multi_required))
                 else if (overviewUnavailable) Text(stringResource(R.string.dod_multi_unverified))
+            }
+        }
+        if (allowOverview) item(key = "dod-assistant-assignment") {
+            DodCard {
+                Text(stringResource(R.string.uia_defense_title))
+                Text(stringResource(R.string.uia_defense_summary))
+                OutlinedButton(enabled = !state.local, onClick = { if (currentRoute()) assignmentOpen = true }) {
+                    Text(stringResource(R.string.uia_defense_open))
+                }
             }
         }
         notificationMute?.let { muted -> item(key = "dod-notification-mute") { DodNotificationMuteNotice(muted) } }
@@ -486,6 +540,9 @@ internal fun DodScreen(
                 DodSection.Findings -> findings(
                     snapshot, ready.value.feedSupported, history, findingAfter, sensorFilter,
                     (focus as? DodAlertDestination.Finding)?.cursor, auditRequestedAt, { sensorFilter = null },
+                    filter = findingFilter,
+                    onFilter = { findingFilter = it },
+                    label = { context.getString(it) },
                 ) { replay, after ->
                     history = replay
                     findingAfter = after
@@ -781,7 +838,27 @@ private fun DodRecentFindings(snapshot: MobileDodSnapshot) {
 }
 
 @Composable
-private fun dodValue(value: Any?): String = value?.toString() ?: stringResource(R.string.dod_status_unknown)
+internal fun dodValue(value: Any?): String = value?.toString() ?: stringResource(R.string.dod_status_unknown)
+
+/** Plan order. A family without its own label follows, and a sensor without a reported family comes last. */
+private val dodSensorGroupOrder = listOf(
+    R.string.dod_detail_family_cpu, R.string.dod_detail_family_memory, R.string.dod_detail_family_thermal,
+    R.string.dod_detail_family_gpu, R.string.dod_detail_family_block_io, R.string.dod_detail_family_process_cgroup,
+    R.string.dod_detail_family_network, R.string.dod_detail_family_integrity, R.string.dod_detail_family_container,
+    R.string.dod_detail_family_advisory, R.string.dod_detail_family_probe, R.string.dod_detail_family_sandbox,
+    R.string.dod_health_family_other, R.string.dod_health_family_unknown,
+)
+
+/** The host sends "unknown" for a family code it does not know. No family at all means nobody reported one. */
+internal fun dodSensorGroupLabel(family: String?): Int = when (family) {
+    null -> R.string.dod_health_family_unknown
+    "unknown" -> R.string.dod_health_family_other
+    else -> dodSensorFamilyLabel(family) ?: R.string.dod_health_family_other
+}
+
+internal fun dodSensorGroups(sensors: List<MobileDodSensor>): List<Pair<Int, List<MobileDodSensor>>> =
+    sensors.groupBy { dodSensorGroupLabel(it.detail?.family) }.toList()
+        .sortedBy { (label, _) -> dodSensorGroupOrder.indexOf(label) }
 
 private fun LazyListScope.sensors(
     snapshot: MobileDodSnapshot, focus: DodCoverageTarget?, onFindings: (String) -> Unit,
@@ -815,23 +892,37 @@ private fun LazyListScope.sensors(
     } }
     if (snapshot.sensorsTruncated) item { DodCard { Text(stringResource(R.string.dod_status_sensor_limit)) } }
     if (snapshot.sensors.isEmpty()) item { DodCard { Text(stringResource(R.string.dod_status_no_sensors, dodStatus(snapshot.health))) } }
-    items(snapshot.sensors.filterNot { it == active }, key = { it.id }) { sensor ->
-        DodSensorCard(sensor, snapshot.healthStale, snapshot.source == "system", onFindings)
+    val inventory = dodSensorInventory(
+        snapshot.source, snapshot.health, snapshot.healthStale, snapshot.sensorsTruncated,
+        snapshot.expectedSensors, snapshot.sensors,
+    )
+    // The focused missing sensor already has its own card above.
+    val missing = inventory?.missing.orEmpty().filterNot { selected?.row == null && it == selected?.id }
+    if (inventory == null) item { DodCard { Text(stringResource(R.string.dod_health_expected_unknown)) } }
+    else if (missing.isNotEmpty()) item { DodCard {
+        missing.forEach { Text(stringResource(R.string.dod_inventory_missing, it), color = MaterialTheme.colorScheme.error) }
+    } }
+    dodSensorGroups(snapshot.sensors.filterNot { it == active }).forEach { (label, rows) ->
+        item { Box(Modifier.padding(horizontal = 16.dp)) { DodHeading(stringResource(label)) } }
+        items(rows, key = { it.id }) { sensor ->
+            DodSensorCard(sensor, snapshot.healthStale, snapshot.source == "system", onFindings)
+        }
     }
 }
 
 private fun LazyListScope.findings(
     snapshot: MobileDodSnapshot, replaySupported: Boolean, history: Boolean, after: MobileDodCursor?,
     sensor: String?, focused: MobileDodCursor?, requestedAt: Long, onClearFilter: () -> Unit,
+    filter: DodFindingFilter, onFilter: (DodFindingFilter) -> Unit, label: (Int) -> String,
     onPage: (Boolean, MobileDodCursor?) -> Unit,
 ) {
     val feed = snapshot.feed.takeIf { history }
     val rows = if (history) feed?.rows.orEmpty() else snapshot.findings
-    val visible = rows.filter { sensor == null || it.sensor == sensor }.sortedByDescending {
+    val visible = dodVisibleFindings(rows, sensor, filter, label).sortedByDescending {
         focused != null && it.instance == focused.instance && it.sequence == focused.sequence
     }
     if (sensor != null) item { DodCard {
-        Text(stringResource(R.string.dod_sensor_filter, sensor, visible.size))
+        Text(stringResource(R.string.dod_sensor_filter, sensor, rows.count { it.sensor == sensor }))
         TextButton(onClick = onClearFilter) { Text(stringResource(R.string.dod_sensor_all)) }
     } }
     val next = feed?.let {
@@ -860,6 +951,23 @@ private fun LazyListScope.findings(
                 }
             }
             if (rows.isEmpty() && feed != null) Text(stringResource(R.string.dod_status_history_empty, dodStatus(snapshot.findingsState)))
+        }
+    }
+    if (rows.isNotEmpty() || filter.active) item(key = "dod-findings-search") {
+        DodCard {
+            DodInboxSearch(
+                filter.search, { onFilter(filter.copy(search = it.take(160))) },
+                DodSeverityFilter.entries, filter.severity, { onFilter(filter.copy(severity = it)) },
+            ) { it.label }
+            val feedback = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+            if (rows.isNotEmpty() && visible.isEmpty()) {
+                Text(stringResource(R.string.dod_findings_filter_hides, rows.size), feedback)
+            } else if (rows.isNotEmpty() && filter.active) {
+                Text(stringResource(R.string.dod_findings_filter_shown, visible.size, rows.size), feedback)
+            }
+            if (filter.active) TextButton(onClick = { onFilter(DodFindingFilter()) }) {
+                Text(stringResource(R.string.dod_findings_filter_reset))
+            }
         }
     }
     items(visible) { DodFindingCard(it, snapshot.asOfUnix, requestedAt) }
@@ -1048,10 +1156,9 @@ private fun LazyListScope.operatorInbox(
     filter: DodInboxFilter, onFilter: (DodInboxFilter) -> Unit, onCheck: (String) -> Unit,
     label: (Int) -> String, onAnswer: (MobileDodQuestion, MobileDodAnswer) -> Unit,
 ) {
-    val terms = search.split(' ', '\t', '\n').filter(String::isNotBlank)
+    val terms = dodSearchTerms(search)
     fun matches(kind: DodInboxFilter, vararg fields: String?): Boolean =
-        (filter == DodInboxFilter.All || filter == kind) &&
-            terms.all { term -> fields.any { field -> field?.contains(term, ignoreCase = true) == true } }
+        (filter == DodInboxFilter.All || filter == kind) && dodTermsMatch(terms, *fields)
 
     val unresolved = answer.unresolved.filter {
         matches(DodInboxFilter.Unconfirmed, it.requestId, it.ticket.findingId, it.ticket.recordDigest)
@@ -1071,7 +1178,7 @@ private fun LazyListScope.operatorInbox(
                 R.string.dod_status_inbox_counts,
                 inbox.pendingTotal.toString(), inbox.queued.toString(), inbox.inFlight.toString(),
             ))
-            DodInboxSearch(search, onSearch, filter, onFilter)
+            DodInboxSearch(search, onSearch, DodInboxFilter.entries, filter, onFilter) { it.label }
             if (!inbox.sourceCurrent) Text(stringResource(R.string.dod_status_source_stale), color = MaterialTheme.colorScheme.error)
             if (inbox.skippedUnattributed > 0uL) Text(stringResource(R.string.dod_status_skipped, inbox.skippedUnattributed.toString()))
             if (inbox.questionGap) Text(stringResource(R.string.dod_status_questions_gap))
@@ -1124,8 +1231,8 @@ private fun LazyListScope.operatorInbox(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DodInboxSearch(
-    search: String, onSearch: (String) -> Unit, filter: DodInboxFilter, onFilter: (DodInboxFilter) -> Unit,
+private fun <T> DodInboxSearch(
+    search: String, onSearch: (String) -> Unit, options: List<T>, selected: T, onSelect: (T) -> Unit, label: (T) -> Int,
 ) {
     OutlinedTextField(
         value = search, onValueChange = onSearch, modifier = Modifier.fillMaxWidth(),
@@ -1133,8 +1240,8 @@ private fun DodInboxSearch(
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
     )
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        DodInboxFilter.entries.forEach { option ->
-            FilterChip(selected = filter == option, onClick = { onFilter(option) }, label = { Text(stringResource(option.label)) })
+        options.forEach { option ->
+            FilterChip(selected = selected == option, onClick = { onSelect(option) }, label = { Text(stringResource(label(option))) })
         }
     }
 }
@@ -1145,7 +1252,7 @@ private fun DodHeading(text: String) {
 }
 
 @Composable
-private fun DodFindingAction(label: Int, findingId: String) {
+internal fun DodFindingAction(label: Int, findingId: String) {
     val text = stringResource(label)
     val description = stringResource(R.string.dod_status_action_finding, text, findingId)
     Text(text, Modifier.clearAndSetSemantics { contentDescription = description })
@@ -1240,6 +1347,9 @@ private fun DodDefenseAuditRow(row: MobileDodDefenseAuditRow) {
         val action = when (row.action) {
             MobileDodDefenseAction.FREEZE -> R.string.dod_defense_freeze
             MobileDodDefenseAction.THAW -> R.string.dod_defense_thaw
+            MobileDodDefenseAction.ISOLATE_NETWORK -> R.string.dod_defense_isolate
+            MobileDodDefenseAction.LIFT_ISOLATION -> R.string.dod_defense_lift
+            MobileDodDefenseAction.KILL_PROCESS_TREE -> R.string.dod_defense_kill
         }
         Text(stringResource(R.string.dod_defense_action_time, stringResource(action), dodTime(row.issuedUnix)))
         Text(stringResource(row.outcome.label))
@@ -1256,6 +1366,9 @@ private val MobileDodDefenseOutcome.label: Int get() = when (this) {
     MobileDodDefenseOutcome.NO_EFFECT -> R.string.dod_defense_no_effect
     MobileDodDefenseOutcome.UNRESOLVED -> R.string.dod_defense_unresolved
     MobileDodDefenseOutcome.RETIRED_UNRESOLVED -> R.string.dod_defense_retired_unresolved
+    MobileDodDefenseOutcome.OBSERVED_ISOLATED -> R.string.dod_defense_observed_isolated
+    MobileDodDefenseOutcome.OBSERVED_ISOLATION_LIFTED -> R.string.dod_defense_observed_isolation_lifted
+    MobileDodDefenseOutcome.OBSERVED_PROCESSES_GONE -> R.string.dod_defense_observed_processes_gone
 }
 
 @Composable
@@ -1273,6 +1386,7 @@ private fun DodSensorCard(sensor: MobileDodSensor, stale: Boolean?, verified: Bo
         Text(stringResource(R.string.dod_status_readings, dodValue(sensor.readings), dodValue(sensor.errors)))
         Text(stringResource(R.string.dod_status_last_reading, dodTime(sensor.lastOkUnix)))
         sensor.reason?.let { Text(it) }
+        DodSensorDetail(sensor)
         if (verified) TextButton(onClick = { onFindings(sensor.id) }) {
             Text(stringResource(R.string.dod_sensor_findings, sensor.id))
         }
@@ -1295,14 +1409,16 @@ private fun DodFindingCard(finding: MobileDodFinding, asOf: Long, requestedAt: L
         finding.recordDigest?.let { Text(stringResource(R.string.dod_status_producer_digest, it), style = MaterialTheme.typography.bodySmall) }
         if (finding.scopeObfuscated) Text(stringResource(R.string.dod_status_withheld), style = MaterialTheme.typography.bodySmall)
         Text(dodTime(finding.observedUnix), style = MaterialTheme.typography.bodySmall)
+        DodFindingAttribution(finding)
         DodLiveContainment(finding.containment, asOf, requestedAt)
     }
 }
 
+internal fun dodInstant(unix: Long?): String? =
+    unix?.let { runCatching { java.time.Instant.ofEpochSecond(it).toString() }.getOrNull() }
+
 @Composable
-internal fun dodTime(unix: Long?): String = dodValue(
-    unix?.let { runCatching { java.time.Instant.ofEpochSecond(it).toString() }.getOrNull() },
-)
+internal fun dodTime(unix: Long?): String = dodValue(dodInstant(unix))
 
 internal fun dodAnswerLabel(answer: MobileDodAnswer): Int = when (answer) {
     MobileDodAnswer.ALLOW_CURRENT -> R.string.dod_answer_allow

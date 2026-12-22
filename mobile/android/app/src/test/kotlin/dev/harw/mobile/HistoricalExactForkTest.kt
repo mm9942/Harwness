@@ -66,7 +66,7 @@ class HistoricalExactForkTest {
         val out = ArchiveForkController(scope, port)
         assertNull(out.forkDisplayed(selection, null) { true })
         assertTrue(port.sent.isEmpty())
-        assertTrue(out.state.value.notice.orEmpty().contains("Mehrere"))
+        assertEquals(R.string.work_panel_archive_fork_ambiguous, out.state.value.notice)
     }
 
     @Test fun missingExactIdOrWrongPredecessorLeavesOriginalAndReportsNotRetained() = runBlocking {
@@ -77,7 +77,7 @@ class HistoricalExactForkTest {
         val out = ArchiveForkController(scope, port)
         assertNull(out.forkDisplayed(selection, null) { true })
         assertTrue(port.sent.isEmpty())
-        assertTrue(out.state.value.notice.orEmpty().contains("nicht erhalten"))
+        assertEquals(R.string.work_panel_archive_not_retained, out.state.value.notice)
     }
 
     @Test fun routeCloseAfterPageBeforeDispatchCannotCreateEvenOnTheSameAttachment() = runBlocking {

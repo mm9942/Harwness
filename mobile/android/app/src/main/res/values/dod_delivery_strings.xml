@@ -21,4 +21,12 @@
         <item quantity="one">Silent update submitted to Android · %1$d repeat in this burst</item>
         <item quantity="other">Silent update submitted to Android · %1$d repeats in this burst</item>
     </plurals>
+    <string name="dod_medium_channel">DoD · Medium findings</string>
+    <string name="dod_medium_title">Harw medium findings</string>
+    <string name="dod_medium_message">Open DoD to review them.</string>
+    <string name="dod_medium_note">One quiet notification with a count. Off by default.</string>
+    <plurals name="dod_medium_count">
+        <item quantity="one">%1$d new medium finding</item>
+        <item quantity="other">%1$d new medium findings</item>
+    </plurals>
 </resources>

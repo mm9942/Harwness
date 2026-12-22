@@ -39,8 +39,25 @@
 //! `onion_dir` defaults to `<profile>/session-host/onion`. The full address is
 //! only written to the locator file; it is never printed or logged.
 //!
+//! # Required transport class (`required_transport`)
+//! The operator can demand a minimum class for accepted connections. It
+//! travels on the [`LocalNode`] shared by the TCP and the Client Onion
+//! ingress, and `harw-node-transport` checks it on each authenticated
+//! connection before the first application byte. A class above remote TLS is
+//! one this listener can never reach and fails [`plan`]. Unset, nothing changes.
+//!
 //! Failure to start is a hard error of `harw gateway` (the option is explicit
 //! and global-only), never a silent fallback.
+//!
+//! # Connection status
+//! On Unix the running listener serves one [`ConnectionSnapshot`] per
+//! connection on `<profile>/session-host/remote/status/connections.sock`
+//! (directory 0700, socket 0600, kernel check of the peer uid). It reads no
+//! input and grants nothing. `harw node connections` prints it. A published
+//! descriptor is Arti's local view and never counts as reachable: only a
+//! request that arrived through the Onion service proves that. A gateway with
+//! only the internal Onion service has no such socket, and a socket that
+//! cannot be opened costs one warning, never the gateway.
 
 #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
 #[path = "session_listener_internal_probe.rs"]
@@ -61,15 +78,16 @@ use std::sync::Arc;
 #[cfg(feature = "onion")]
 use std::time::Duration;
 
-use harw_config::SessionListenerSection;
+use harw_config::{RequiredTransportToml, SessionListenerSection};
 use harw_core::ModelProvider;
 use harw_infra_client::{AuthHubClient, KeyRef};
 use harw_node_transport::{
     AuthHubNodeSigner, AuthHubSign, LocalNode, NodeIdentity, PinnedPeers, SignFuture, SignerError,
-    TranscriptWrappedVerifier,
+    TranscriptWrappedVerifier, TransportClass,
 };
 use harw_session_host::index::ShareMode;
 use harw_types::{DeviceId, NodeId, PermissionTier};
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 
 use crate::session_serve_remote::{
@@ -355,6 +373,8 @@ pub struct ListenerPlan {
     pub onion_dir: Option<PathBuf>,
     /// Sharing of TUI sessions (default off).
     pub share: SharePlan,
+    /// Minimum transport class of accepted connections, if required.
+    pub required_transport: Option<TransportClass>,
 }
 
 impl ListenerPlan {
@@ -363,6 +383,17 @@ impl ListenerPlan {
         config.tier = self.tier;
         config.approval_device = self.approval_device.clone();
         config.provider_link_device = self.provider_link_device.clone();
+    }
+}
+
+/// The transport class named by the operator configuration.
+pub(crate) fn transport_class(required: RequiredTransportToml) -> TransportClass {
+    match required {
+        RequiredTransportToml::InProcess => TransportClass::InProcess,
+        RequiredTransportToml::KernelIpc => TransportClass::KernelIpc,
+        RequiredTransportToml::EncryptedIpc => TransportClass::EncryptedIpc,
+        RequiredTransportToml::RemoteTls => TransportClass::RemoteTls,
+        RequiredTransportToml::RecipientE2ee => TransportClass::RecipientE2ee,
     }
 }
 
@@ -420,6 +451,15 @@ pub fn plan(section: &SessionListenerSection) -> Result<ListenerPlan, String> {
                 .to_owned(),
         );
     }
+    let required_transport = section.required_transport.map(transport_class);
+    if let Some(required) = required_transport
+        && required > TransportClass::RemoteTls
+    {
+        return Err(format!(
+            "[session_listener] required_transport `{required}` cannot be met: the listener \
+             authenticates peers over remote TLS, which is not recipient end-to-end encryption"
+        ));
+    }
     Ok(ListenerPlan {
         addr,
         node,
@@ -434,6 +474,7 @@ pub fn plan(section: &SessionListenerSection) -> Result<ListenerPlan, String> {
         onion: section.onion,
         onion_dir,
         share: plan_share(section)?,
+        required_transport,
     })
 }
 
@@ -609,7 +650,8 @@ pub async fn start_from_config(
             key_ref: format!("{NODE_IDENTITY_NAMESPACE}/{}", plan.node.as_str()),
         },
         Arc::new(signer),
-    );
+    )
+    .with_required_transport(plan.required_transport);
 
     let terminal_config = std::env::var_os("HARW_ONION_TERMINAL_CONFIG");
     if terminal_config.is_some()
@@ -719,6 +761,8 @@ pub async fn start_from_config(
         };
         probe.check_inventory(client_candidate, release.is_some())?;
     }
+    #[cfg(unix)]
+    let status_broker = child_info_broker_config.clone().map(PathBuf::from);
     #[cfg(all(target_os = "linux", feature = "onion-child-info-broker"))]
     if let Some(path) = child_info_broker_config {
         let prepared = internal_probe
@@ -820,6 +864,25 @@ pub async fn start_from_config(
         fixed_client.as_ref(),
     )?;
     let mut ingress = start_remote_ingress(&config, model, local, verifier, listener).await?;
+    // Before the publishers, so a slow first Tor start can be watched.
+    #[cfg(unix)]
+    let board = start_connection_status(
+        &mut ingress,
+        &remote_dir,
+        status_broker,
+        [
+            (CLIENT_SERVICE, plan.onion),
+            (
+                INTERNAL_SERVICE,
+                internal_probe_config.is_some()
+                    || std::env::var_os("HARW_AGENT_INTERNAL_CONFIG").is_some(),
+            ),
+            (FLEET_SERVICE, fleet_worker_config.is_some()),
+            (WORKSPACE_SERVICE, agent_tools_requested),
+        ],
+    );
+    #[cfg(all(unix, not(feature = "onion")))]
+    drop(board);
     #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
     if let Some(probe) = &mut internal_probe
         && let Err(error) = probe.mount_owner_services(
@@ -895,6 +958,7 @@ pub async fn start_from_config(
             internal,
             rollover,
             &remote_dir,
+            &board,
         )
         .await
         {
@@ -908,7 +972,7 @@ pub async fn start_from_config(
     #[cfg(all(unix, not(target_os = "linux"), feature = "onion"))]
     if let Some(internal) = internal {
         if let Err(error) =
-            publish_configured_services(&mut ingress, fixed_client.as_ref(), internal).await
+            publish_configured_services(&mut ingress, fixed_client.as_ref(), internal, &board).await
         {
             ingress.shutdown().await;
             return Err(error);
@@ -928,6 +992,7 @@ pub async fn start_from_config(
                     startup.clone(),
                 )
                 .await?;
+                board.watch_pair(pair.initial_statuses(), true);
                 ingress.attach(Box::new(pair));
                 return Ok(());
             }
@@ -947,6 +1012,7 @@ pub async fn start_from_config(
             let controller = rollover
                 .launch(manager, intake, active, &remote_dir, startup.clone())
                 .await?;
+            board.watch(CLIENT_SERVICE, controller.initial_status(), true);
             ingress.attach_rollover(controller);
             Ok(())
         }
@@ -973,9 +1039,11 @@ pub async fn start_from_config(
                         startup.clone(),
                     )
                     .await?;
+                    board.watch_pair(pair.initial_statuses(), true);
                     ingress.attach(Box::new(pair));
                 } else {
                     let pair = internal_probe::launch_pair(pin, intake, probe).await?;
+                    board.watch_pair(pair.initial_statuses(), false);
                     ingress.attach(Box::new(pair));
                 }
                 return Ok(());
@@ -988,7 +1056,8 @@ pub async fn start_from_config(
             let manager =
                 harw_onion::OnionServiceManager::new(crate::onion_internal::DUAL_LIMITS, [spec])
                     .map_err(|error| error.to_string())?;
-            let publisher = start_onion(pin, intake, &manager, &id, startup.clone()).await?;
+            let publisher =
+                start_onion(pin, intake, &manager, &id, startup.clone(), Some(&board)).await?;
             ingress.attach_onion(publisher);
             Ok(())
         }
@@ -1206,6 +1275,7 @@ async fn publish_configured_services(
     internal: crate::onion_internal::PreparedService,
     #[cfg(target_os = "linux")] rollover: Option<crate::onion_rollover::ConfiguredRollover>,
     #[cfg(target_os = "linux")] remote_dir: &Path,
+    board: &ConnectionBoard,
 ) -> Result<(), String> {
     use harw_onion::OnionServiceManager;
 
@@ -1222,6 +1292,7 @@ async fn publish_configured_services(
         let gate = startup.clone();
         let publisher = internal.start_with_gate(&manager, move || gate.is_open())?;
         let internal_status = publisher.status();
+        board.watch(INTERNAL_SERVICE, internal_status.clone(), false);
         ingress.attach_onion(publisher);
         let controller = start_client_with_initial_peer(
             rollover.launch(manager, ingress.intake(), active, remote_dir, startup),
@@ -1230,6 +1301,7 @@ async fn publish_configured_services(
         )
         .await?;
         let client_status = controller.initial_status();
+        board.watch(CLIENT_SERVICE, client_status.clone(), true);
         ingress.attach_rollover(controller);
         return wait_for_initial_onion_pair(
             Some(release),
@@ -1253,10 +1325,11 @@ async fn publish_configured_services(
     let gate = startup.clone();
     let internal_supervisor = internal.start_with_gate(&manager, move || gate.is_open())?;
     let internal_status = internal_supervisor.status();
+    board.watch(INTERNAL_SERVICE, internal_status.clone(), false);
     ingress.attach_onion(internal_supervisor);
     if let Some((pin, id)) = client {
         let publisher = start_client_with_initial_peer(
-            start_onion(pin, ingress.intake(), &manager, &id, startup),
+            start_onion(pin, ingress.intake(), &manager, &id, startup, Some(board)),
             Some(&internal_status),
             deadline,
         )
@@ -1280,7 +1353,7 @@ pub(crate) async fn start_static_chat_for_workspace_test(
     let id = spec.id.clone();
     let manager = harw_onion::OnionServiceManager::new(crate::onion_internal::DUAL_LIMITS, [spec])
         .map_err(|error| error.to_string())?;
-    start_onion(&pin, intake, &manager, &id, startup).await
+    start_onion(&pin, intake, &manager, &id, startup, None).await
 }
 
 #[cfg(all(test, unix, feature = "onion"))]
@@ -1327,6 +1400,7 @@ async fn start_onion(
     manager: &harw_onion::OnionServiceManager,
     id: &harw_onion::OnionServiceId,
     startup: InitialOnionDispatch,
+    board: Option<&ConnectionBoard>,
 ) -> Result<harw_onion::OnionSupervisor, String> {
     use harw_onion::BootstrapProgress;
 
@@ -1362,6 +1436,9 @@ async fn start_onion(
     let supervisor = manager
         .start(id, on_progress, handler)
         .map_err(|error| error.to_string())?;
+    if let Some(board) = board {
+        board.watch(CLIENT_SERVICE, supervisor.status(), false);
+    }
     let Some(publication) = supervisor.wait_published(ONION_STARTUP_TIMEOUT).await else {
         supervisor.stop_and_join().await;
         return Err("client Onion service could not publish".into());
@@ -1403,6 +1480,498 @@ pub(crate) fn write_locator(path: &Path, locator: &harw_onion::OnionLocator) -> 
         .map_err(fail)?;
     file.sync_all().map_err(fail)?;
     std::fs::rename(&tmp, path).map_err(fail)
+}
+
+/// State of one independent check. `Unknown` means not observed, never fine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CheckState {
+    #[default]
+    Unknown,
+    Pending,
+    Ok,
+    Failed,
+}
+
+/// One check and the time of its last observation. An unknown check keeps the
+/// time of the evidence that no longer counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Check {
+    pub(crate) state: CheckState,
+    pub(crate) observed_at_ms: Option<u64>,
+}
+
+/// The five separate checks of one Onion service, named by its fixed role.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ServiceStatus {
+    pub(crate) service: String,
+    pub(crate) bootstrap: Check,
+    /// Arti's local view of the descriptor. It proves no reachability.
+    pub(crate) descriptor: Check,
+    pub(crate) reachability: Check,
+    pub(crate) admission: Check,
+    pub(crate) application: Check,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct RefusalCounts {
+    pub(crate) admission: u64,
+    pub(crate) capacity: u64,
+    pub(crate) unavailable: u64,
+    pub(crate) unsupported: u64,
+    pub(crate) invalid: u64,
+}
+
+/// Channels of one family. `None` is unknown, never zero. The gateway leaves
+/// `pending_bytes` and `retries` unknown: its WebSocket layer does not measure
+/// buffered bytes, and retries happen on the calling device.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct FamilyStatus {
+    pub(crate) family: String,
+    pub(crate) open: Option<u64>,
+    pub(crate) pending: Option<u64>,
+    pub(crate) pending_bytes: Option<u64>,
+    pub(crate) retries: Option<u64>,
+    pub(crate) refusals: Option<RefusalCounts>,
+}
+
+/// Everything the running listener can say about its connections. It holds no
+/// address, configured service id, node, device, path or key.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ConnectionSnapshot {
+    pub(crate) observed_at_ms: Option<u64>,
+    /// Start of the family counters.
+    pub(crate) counted_since_ms: Option<u64>,
+    pub(crate) services: Vec<ServiceStatus>,
+    pub(crate) families: Vec<FamilyStatus>,
+    /// Queue numbers of the sealed mailboxes, `None` without a readable broker.
+    pub(crate) sealed_broker: Option<serde_json::Value>,
+}
+
+/// Directory of the status socket below the remote state directory.
+#[cfg(unix)]
+pub(crate) const STATUS_DIR: &str = "status";
+#[cfg(unix)]
+pub(crate) const STATUS_SOCKET: &str = "connections.sock";
+#[cfg(unix)]
+pub(crate) const MAX_STATUS_BYTES: u64 = 256 * 1024;
+
+// Fixed role names. A configured service id never enters the status.
+#[cfg(unix)]
+const CLIENT_SERVICE: &str = "client";
+#[cfg(unix)]
+const INTERNAL_SERVICE: &str = "internal";
+#[cfg(unix)]
+const FLEET_SERVICE: &str = "fleet";
+#[cfg(unix)]
+const WORKSPACE_SERVICE: &str = "workspace";
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+struct ServiceRow {
+    role: &'static str,
+    bootstrap: Check,
+    descriptor: Check,
+}
+
+/// Last publisher states of the configured Onion services.
+#[cfg(unix)]
+#[derive(Clone, Default)]
+pub(crate) struct ConnectionBoard(Arc<std::sync::Mutex<Vec<ServiceRow>>>);
+
+#[cfg(unix)]
+impl ConnectionBoard {
+    fn rows(&self) -> std::sync::MutexGuard<'_, Vec<ServiceRow>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Show `role` as configured. Nothing about it is known yet.
+    fn expect(&self, role: &'static str) {
+        let mut rows = self.rows();
+        if rows.iter().all(|row| row.role != role) {
+            rows.push(ServiceRow {
+                role,
+                bootstrap: Check::default(),
+                descriptor: Check::default(),
+            });
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "onion"))]
+impl ConnectionBoard {
+    /// Follow one publisher. `managed` marks a status that only covers the
+    /// first publisher of a service whose successor may be live.
+    fn watch(&self, role: &'static str, mut status: OnionPublicationStatus, managed: bool) {
+        self.expect(role);
+        let board = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            loop {
+                // Retirement needs the watch and its publication, so neither
+                // is held longer than this read.
+                let (checks, ended) = {
+                    let current = status.borrow_and_update();
+                    (
+                        publisher_checks(&current, managed),
+                        publication_failed(&current),
+                    )
+                };
+                let Some(rows) = board.upgrade() else {
+                    return;
+                };
+                Self(rows).record(role, checks);
+                if status.changed().await.is_err() {
+                    if !ended && let Some(rows) = board.upgrade() {
+                        Self(rows).record(role, (CheckState::Unknown, CheckState::Unknown));
+                    }
+                    return;
+                }
+            }
+        });
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    fn watch_pair(
+        &self,
+        (client, internal): (OnionPublicationStatus, OnionPublicationStatus),
+        managed: bool,
+    ) {
+        self.watch(CLIENT_SERVICE, client, managed);
+        self.watch(INTERNAL_SERVICE, internal, managed);
+    }
+
+    fn record(&self, role: &str, (bootstrap, descriptor): (CheckState, CheckState)) {
+        let now = millis(std::time::SystemTime::now());
+        if let Some(row) = self.rows().iter_mut().find(|row| row.role == role) {
+            for (check, state) in [
+                (&mut row.bootstrap, bootstrap),
+                (&mut row.descriptor, descriptor),
+            ] {
+                check.state = state;
+                if state != CheckState::Unknown {
+                    check.observed_at_ms = now;
+                }
+            }
+        }
+    }
+}
+
+/// Bootstrap and descriptor state of one publisher.
+#[cfg(all(unix, feature = "onion"))]
+fn publisher_checks(
+    status: &harw_onion::OnionPublisherStatus,
+    managed: bool,
+) -> (CheckState, CheckState) {
+    use CheckState::{Failed, Ok, Pending, Unknown};
+    use harw_onion::{OnionPublisherStatus as Status, OnionStage};
+
+    match status {
+        // The first publisher ended. A committed successor may be live.
+        Status::Failed(_) | Status::Stopped if managed => (Unknown, Unknown),
+        Status::Starting => (Pending, Unknown),
+        // A launch returns only after the Tor bootstrap.
+        Status::Publishing(_) => (Ok, Pending),
+        Status::Published(publication) if publication.is_live() => (Ok, Ok),
+        Status::Published(_) => (Unknown, Unknown),
+        Status::Failed(OnionStage::Bootstrap | OnionStage::Compatibility) => (Failed, Failed),
+        Status::Recovering | Status::Failed(_) | Status::Stopped => (Unknown, Failed),
+    }
+}
+
+#[cfg(unix)]
+fn millis(at: std::time::SystemTime) -> Option<u64> {
+    let elapsed = at.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(elapsed.as_millis()).ok()
+}
+
+#[cfg(unix)]
+fn observed(succeeded: bool, at: std::time::SystemTime) -> Check {
+    let observed_at_ms = millis(at);
+    Check {
+        state: match (observed_at_ms, succeeded) {
+            (None, _) => CheckState::Unknown,
+            (Some(_), true) => CheckState::Ok,
+            (Some(_), false) => CheckState::Failed,
+        },
+        observed_at_ms,
+    }
+}
+
+/// Combine the publisher view with what the listener observed itself. Only
+/// the client service ends in this listener, so the other inlets stay
+/// unknown. Reachability never follows from the descriptor.
+#[cfg(unix)]
+fn snapshot(
+    board: &ConnectionBoard,
+    activity: &harw_node_listener::ListenerActivity,
+    counted_since_ms: Option<u64>,
+    sealed_broker: Option<serde_json::Value>,
+) -> ConnectionSnapshot {
+    let services = board
+        .rows()
+        .iter()
+        .map(|row| {
+            let mut service = ServiceStatus {
+                service: row.role.to_owned(),
+                bootstrap: row.bootstrap,
+                descriptor: row.descriptor,
+                ..ServiceStatus::default()
+            };
+            if row.role == CLIENT_SERVICE {
+                let interrupted = row.descriptor.observed_at_ms.filter(|_| {
+                    matches!(
+                        row.descriptor.state,
+                        CheckState::Pending | CheckState::Failed
+                    )
+                });
+                // Older evidence says nothing about a service that failed since.
+                let current = |mut check: Check| {
+                    if interrupted > check.observed_at_ms {
+                        check.state = CheckState::Unknown;
+                    }
+                    check
+                };
+                let outcome = |seen: Option<harw_node_listener::Observation>| {
+                    seen.map_or_else(Check::default, |seen| {
+                        current(observed(seen.succeeded, seen.at))
+                    })
+                };
+                service.reachability = activity
+                    .onion_reached
+                    .map_or_else(Check::default, |at| current(observed(true, at)));
+                service.admission = outcome(activity.onion_admission);
+                service.application = outcome(activity.onion_application);
+            }
+            service
+        })
+        .collect();
+    let families = activity
+        .channels
+        .iter()
+        .map(|row| FamilyStatus {
+            family: family_name(row.channel).to_owned(),
+            open: Some(row.open),
+            pending: Some(row.pending),
+            pending_bytes: None,
+            retries: None,
+            refusals: Some(RefusalCounts {
+                admission: row.refusals.admission,
+                capacity: row.refusals.capacity,
+                unavailable: row.refusals.unavailable,
+                unsupported: row.refusals.unsupported,
+                invalid: row.refusals.invalid,
+            }),
+        })
+        .collect();
+    ConnectionSnapshot {
+        observed_at_ms: millis(std::time::SystemTime::now()),
+        counted_since_ms,
+        services,
+        families,
+        sealed_broker,
+    }
+}
+
+#[cfg(unix)]
+fn family_name(channel: harw_protocol::channel::ClientChannel) -> &'static str {
+    use harw_protocol::channel::ClientChannel;
+    match channel {
+        ClientChannel::Control => "control",
+        ClientChannel::Session => "session",
+        ClientChannel::SessionQuery => "session_query",
+        ClientChannel::Files => "files",
+        ClientChannel::Attachments => "attachments",
+        ClientChannel::Terminal => "terminal",
+        ClientChannel::OperatorCommand => "operator_command",
+        ClientChannel::JobControl => "job_control",
+        ClientChannel::JobEvents => "job_events",
+        ClientChannel::Dod => "dod",
+        ClientChannel::DodAction => "dod_action",
+        ClientChannel::Assistant => "assistant",
+        ClientChannel::Endpoint => "endpoint",
+        ClientChannel::Library => "library",
+    }
+}
+
+/// Queue numbers of the sealed mailboxes, read beside their running owner.
+#[cfg(all(target_os = "linux", feature = "onion-child-info-broker"))]
+fn broker_queues(path: Option<&Path>) -> Option<serde_json::Value> {
+    crate::admin::child_info_journal::Operation::Verify
+        .inspect_broker(path?)
+        .ok()
+}
+
+/// This build contains no sealed mailboxes.
+#[cfg(all(
+    unix,
+    not(all(target_os = "linux", feature = "onion-child-info-broker"))
+))]
+fn broker_queues(_path: Option<&Path>) -> Option<serde_json::Value> {
+    None
+}
+
+/// Serve the status of `ingress` for as long as it lives. A failure is
+/// reported and leaves the gateway running.
+#[cfg(unix)]
+fn start_connection_status(
+    ingress: &mut RemoteIngress,
+    remote_dir: &Path,
+    broker: Option<PathBuf>,
+    services: [(&'static str, bool); 4],
+) -> ConnectionBoard {
+    let board = ConnectionBoard::default();
+    for (role, configured) in services {
+        if configured {
+            board.expect(role);
+        }
+    }
+    let rows = board.clone();
+    let intake = ingress.intake();
+    let since = millis(std::time::SystemTime::now());
+    let read = move || {
+        snapshot(
+            &rows,
+            &intake.activity(),
+            since,
+            broker_queues(broker.as_deref()),
+        )
+    };
+    match StatusServer::start(remote_dir, read) {
+        Ok(server) => ingress.attach(Box::new(server)),
+        Err(reason) => tracing::warn!(reason, "connection status is unavailable"),
+    }
+    board
+}
+
+/// Owner-only socket that answers every connection with one snapshot. It
+/// reads nothing from the peer. Dropping it ends the task and the socket.
+#[cfg(unix)]
+pub(crate) struct StatusServer {
+    task: tokio::task::JoinHandle<()>,
+    path: PathBuf,
+    /// Device and inode of the socket this server created.
+    socket: (u64, u64),
+    _lock: std::fs::File,
+}
+
+#[cfg(unix)]
+impl StatusServer {
+    /// Bind below `remote_dir`. Must run inside a Tokio runtime.
+    ///
+    /// # Errors
+    /// A fixed reason without a path.
+    pub(crate) fn start(
+        remote_dir: &Path,
+        snapshot: impl Fn() -> ConnectionSnapshot + Send + Sync + 'static,
+    ) -> Result<Self, &'static str> {
+        use std::os::unix::fs::{
+            FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+        };
+
+        const DIRECTORY: &str = "the status directory is not private";
+        const SOCKET: &str = "the status socket cannot be opened";
+        let uid = rustix::process::geteuid().as_raw();
+        let dir = remote_dir.join(STATUS_DIR);
+        crate::session_serve::private_dir(&dir).map_err(|_| DIRECTORY)?;
+        // Not `metadata`: a symlinked directory could be swapped under us.
+        let meta = std::fs::symlink_metadata(&dir).map_err(|_| DIRECTORY)?;
+        if !meta.file_type().is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+            return Err(DIRECTORY);
+        }
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            // Never follow a planted symlink.
+            .custom_flags(i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits()).unwrap_or(0))
+            .open(dir.join("lock"))
+            .map_err(|_| SOCKET)?;
+        lock.try_lock()
+            .map_err(|_| "another gateway serves the status here")?;
+        let path = dir.join(STATUS_SOCKET);
+        // The lock proves that no server owns a socket left here.
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_socket() && meta.uid() == uid => {
+                std::fs::remove_file(&path).map_err(|_| SOCKET)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(SOCKET),
+        }
+        let listener = tokio::net::UnixListener::bind(&path).map_err(|_| SOCKET)?;
+        let private = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let meta = private
+            .and_then(|()| std::fs::symlink_metadata(&path))
+            .map_err(|_| {
+                let _ = std::fs::remove_file(&path);
+                SOCKET
+            })?;
+        Ok(Self {
+            task: tokio::spawn(serve_status(listener, Arc::new(snapshot))),
+            path,
+            socket: (meta.dev(), meta.ino()),
+            _lock: lock,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StatusServer {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt as _;
+        // The task holds the listener and with it the session host.
+        self.task.abort();
+        if std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|meta| (meta.dev(), meta.ino()) == self.socket)
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn serve_status<F>(listener: tokio::net::UnixListener, snapshot: Arc<F>)
+where
+    F: Fn() -> ConnectionSnapshot + Send + Sync + 'static,
+{
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => answer_status(stream, Arc::clone(&snapshot)).await,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn answer_status<F>(mut stream: tokio::net::UnixStream, snapshot: Arc<F>)
+where
+    F: Fn() -> ConnectionSnapshot + Send + Sync + 'static,
+{
+    use tokio::io::AsyncWriteExt as _;
+
+    let uid = rustix::process::geteuid().as_raw();
+    if !stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) {
+        return;
+    }
+    let read = tokio::task::spawn_blocking(move || serde_json::to_vec(&snapshot()));
+    let Ok(Ok(bytes)) = read.await else {
+        return;
+    };
+    if bytes.len() as u64 > MAX_STATUS_BYTES {
+        return;
+    }
+    let answer = async {
+        stream.write_all(&bytes).await?;
+        stream.shutdown().await
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), answer).await;
 }
 
 #[cfg(test)]
@@ -1519,6 +2088,39 @@ mod tests {
         assert_eq!(plan.tier, PermissionTier::Observer);
         assert_eq!(plan.approval_device, None);
         Ok(())
+    }
+
+    #[test]
+    fn required_transport_is_planned_up_to_remote_tls() -> Result<(), String> {
+        assert_eq!(plan(&section())?.required_transport, None);
+        for (required, class) in [
+            (RequiredTransportToml::InProcess, TransportClass::InProcess),
+            (RequiredTransportToml::KernelIpc, TransportClass::KernelIpc),
+            (
+                RequiredTransportToml::EncryptedIpc,
+                TransportClass::EncryptedIpc,
+            ),
+            (RequiredTransportToml::RemoteTls, TransportClass::RemoteTls),
+        ] {
+            let plan = plan(&SessionListenerSection {
+                required_transport: Some(required),
+                ..section()
+            })?;
+            assert_eq!(plan.required_transport, Some(class));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recipient_encryption_cannot_be_required_of_the_listener() {
+        let error = plan(&SessionListenerSection {
+            required_transport: Some(RequiredTransportToml::RecipientE2ee),
+            ..section()
+        })
+        .err();
+        assert!(error.is_some_and(
+            |error| error.contains("required_transport") && error.contains("recipient_e2ee")
+        ));
     }
 
     #[test]
@@ -1739,6 +2341,281 @@ mod tests {
         let (peers, skipped) = parse_peers(&text);
         assert_eq!(peers.len(), 1, "only the well-formed 1952-byte pin");
         assert_eq!(skipped, 3, "malformed, short key, non-hex key");
+    }
+
+    #[cfg(unix)]
+    fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        Ok(dir)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_socket_answers_one_snapshot_and_has_one_owner()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::AsyncReadExt as _;
+
+        let dir = private_tempdir()?;
+        let expected = ConnectionSnapshot {
+            observed_at_ms: Some(2),
+            counted_since_ms: Some(1),
+            families: vec![FamilyStatus {
+                family: "session".to_owned(),
+                open: Some(0),
+                ..FamilyStatus::default()
+            }],
+            ..ConnectionSnapshot::default()
+        };
+        let answer = expected.clone();
+        let server = StatusServer::start(dir.path(), move || answer.clone())?;
+        let path = dir.path().join(STATUS_DIR).join(STATUS_SOCKET);
+        assert_eq!(
+            std::fs::metadata(&path)?.permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(StatusServer::start(dir.path(), ConnectionSnapshot::default).is_err());
+        // The refused second owner left the first one in service.
+        for _ in 0..2 {
+            let mut bytes = Vec::new();
+            tokio::net::UnixStream::connect(&path)
+                .await?
+                .read_to_end(&mut bytes)
+                .await?;
+            assert_eq!(bytes, serde_json::to_vec(&expected)?);
+        }
+        drop(server);
+        assert!(!path.exists());
+        let next = StatusServer::start(dir.path(), ConnectionSnapshot::default);
+        assert!(next.is_ok());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_socket_needs_a_private_directory() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = private_tempdir()?;
+        let status = dir.path().join(STATUS_DIR);
+        std::fs::create_dir(&status)?;
+        std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o755))?;
+        assert!(StatusServer::start(dir.path(), ConnectionSnapshot::default).is_err());
+        assert!(!status.join(STATUS_SOCKET).exists());
+
+        // Neither a symlink nor a foreign file is replaced.
+        std::fs::remove_dir(&status)?;
+        std::os::unix::fs::symlink(dir.path(), &status)?;
+        assert!(StatusServer::start(dir.path(), ConnectionSnapshot::default).is_err());
+        std::fs::remove_file(&status)?;
+        std::fs::create_dir(&status)?;
+        std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::write(status.join(STATUS_SOCKET), "kept")?;
+        assert!(StatusServer::start(dir.path(), ConnectionSnapshot::default).is_err());
+        assert_eq!(std::fs::read(status.join(STATUS_SOCKET))?, b"kept");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn at(ms: u64) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms)
+    }
+
+    #[cfg(unix)]
+    fn client_status(
+        descriptor: Check,
+        activity: &harw_node_listener::ListenerActivity,
+    ) -> Option<ServiceStatus> {
+        let board = ConnectionBoard::default();
+        board.expect(FLEET_SERVICE);
+        board.expect(CLIENT_SERVICE);
+        board.expect(CLIENT_SERVICE);
+        if let Some(row) = board
+            .rows()
+            .iter_mut()
+            .find(|row| row.role == CLIENT_SERVICE)
+        {
+            row.descriptor = descriptor;
+        }
+        let mut services = snapshot(&board, activity, None, None).services;
+        assert_eq!(services.len(), 2);
+        let fleet = ServiceStatus {
+            service: FLEET_SERVICE.to_owned(),
+            ..ServiceStatus::default()
+        };
+        assert_eq!(services.first(), Some(&fleet));
+        services.pop()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_published_descriptor_is_never_shown_as_reachable() {
+        let published = Check {
+            state: CheckState::Ok,
+            observed_at_ms: Some(10),
+        };
+        let quiet = harw_node_listener::ListenerActivity::default();
+        let service = client_status(published, &quiet);
+        assert_eq!(service.as_ref().map(|row| row.descriptor), Some(published));
+        for check in [
+            service.as_ref().map(|row| row.reachability),
+            service.as_ref().map(|row| row.admission),
+            service.as_ref().map(|row| row.application),
+        ] {
+            assert_eq!(check, Some(Check::default()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evidence_older_than_a_failed_descriptor_is_unknown() {
+        use harw_node_listener::{ListenerActivity, Observation};
+
+        let activity = ListenerActivity {
+            onion_reached: Some(at(30)),
+            onion_admission: Some(Observation {
+                succeeded: false,
+                at: at(30),
+            }),
+            onion_application: Some(Observation {
+                succeeded: true,
+                at: at(10),
+            }),
+            channels: Vec::new(),
+        };
+        let checks = |state| {
+            let descriptor = Check {
+                state,
+                observed_at_ms: Some(20),
+            };
+            client_status(descriptor, &activity)
+                .map(|row| [row.reachability, row.admission, row.application])
+        };
+        let check = |state, ms| Check {
+            state,
+            observed_at_ms: Some(ms),
+        };
+        assert_eq!(
+            checks(CheckState::Ok),
+            Some([
+                check(CheckState::Ok, 30),
+                check(CheckState::Failed, 30),
+                check(CheckState::Ok, 10),
+            ])
+        );
+        for interrupted in [CheckState::Failed, CheckState::Pending] {
+            assert_eq!(
+                checks(interrupted),
+                Some([
+                    check(CheckState::Ok, 30),
+                    check(CheckState::Failed, 30),
+                    check(CheckState::Unknown, 10),
+                ])
+            );
+        }
+        let before_epoch = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
+        assert_eq!(observed(true, before_epoch), Check::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn families_keep_unmeasured_numbers_unknown() {
+        use harw_node_listener::{ChannelActivity, ChannelRefusals, ListenerActivity};
+
+        let activity = ListenerActivity {
+            channels: vec![ChannelActivity {
+                channel: harw_protocol::channel::ClientChannel::JobControl,
+                open: 0,
+                pending: 2,
+                refusals: ChannelRefusals {
+                    capacity: 1,
+                    ..ChannelRefusals::default()
+                },
+            }],
+            ..ListenerActivity::default()
+        };
+        let families = snapshot(&ConnectionBoard::default(), &activity, None, None).families;
+        assert_eq!(
+            families,
+            [FamilyStatus {
+                family: "job_control".to_owned(),
+                open: Some(0),
+                pending: Some(2),
+                pending_bytes: None,
+                retries: None,
+                refusals: Some(RefusalCounts {
+                    capacity: 1,
+                    ..RefusalCounts::default()
+                }),
+            }]
+        );
+    }
+
+    #[cfg(all(unix, feature = "onion"))]
+    #[test]
+    fn a_managed_publisher_that_ended_is_unknown_and_a_fixed_one_failed() {
+        use harw_onion::{
+            OnionPublisherStatus::{Failed, Recovering, Starting, Stopped},
+            OnionStage,
+        };
+        let unknown = (CheckState::Unknown, CheckState::Unknown);
+        assert_eq!(publisher_checks(&Stopped, true), unknown);
+        assert_eq!(
+            publisher_checks(&Failed(OnionStage::Bootstrap), true),
+            unknown
+        );
+        let gone = (CheckState::Unknown, CheckState::Failed);
+        assert_eq!(publisher_checks(&Stopped, false), gone);
+        assert_eq!(publisher_checks(&Recovering, false), gone);
+        assert_eq!(publisher_checks(&Failed(OnionStage::Identity), false), gone);
+        assert_eq!(
+            publisher_checks(&Failed(OnionStage::Compatibility), false),
+            (CheckState::Failed, CheckState::Failed)
+        );
+        assert_eq!(
+            publisher_checks(&Starting, false),
+            (CheckState::Pending, CheckState::Unknown)
+        );
+    }
+
+    #[cfg(all(unix, feature = "onion"))]
+    #[tokio::test]
+    async fn a_lost_publisher_is_unknown_and_never_keeps_its_last_good_state() {
+        use harw_onion::OnionPublisherStatus::{Starting, Stopped};
+
+        let board = ConnectionBoard::default();
+        let bootstrap = |board: &ConnectionBoard| board.rows().first().map(|row| row.bootstrap);
+        let descriptor = |board: &ConnectionBoard| board.rows().first().map(|row| row.descriptor);
+        let (sender, status) = tokio::sync::watch::channel(Starting);
+        board.watch(CLIENT_SERVICE, status, false);
+        let settle = || async {
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+        };
+        settle().await;
+        let started = bootstrap(&board);
+        assert_eq!(started.map(|check| check.state), Some(CheckState::Pending));
+        drop(sender);
+        settle().await;
+        let lost = bootstrap(&board);
+        assert_eq!(lost.map(|check| check.state), Some(CheckState::Unknown));
+        assert_eq!(
+            lost.map(|check| check.observed_at_ms),
+            started.map(|check| check.observed_at_ms)
+        );
+
+        // A publisher that reported its end stays failed.
+        let (sender, status) = tokio::sync::watch::channel(Stopped);
+        board.watch(CLIENT_SERVICE, status, false);
+        drop(sender);
+        settle().await;
+        assert_eq!(
+            descriptor(&board).map(|check| check.state),
+            Some(CheckState::Failed)
+        );
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ use harw_job_runtime::{JobKind, StoredJob};
 use harw_node_listener::internal_probe::InternalPeerAdmission;
 use harw_protocol::internal_probe::runtime::{
     CHUNK_BYTES, Observation, Permit, Reply, Request, ResultBody, Route, Signed, Stage,
+    WorkerOperation,
 };
 use harw_session_driver::HarwCoreRuntime;
 use harw_session_remote::endpoint_credentials::AttemptEndpoints;
@@ -147,8 +148,7 @@ impl Channels {
             .grants
             .get(command.sequence.get() as usize - 1)?;
         if book.policy.worker() {
-            let proof = worker::operation(self, grant, command, current)?;
-            return Some((ResultBody::Receipt { observation: proof }, None));
+            return Some((worker::operation(self, grant, command, current)?, None));
         }
         match permit {
             Permit::ReadEvents { after } => return Some((book.page(*after)?, None)),
@@ -288,7 +288,9 @@ pub(super) fn handle<O: ChildInfoOwner>(
     }
     let response =
         endpoints.sign_reply(peer.channel(), receiver.time()?, Reply { request, body })?;
-    if channel.journal.policy.worker() && request.route == Route::AgentHandoff {
+    if channel.journal.policy.worker()
+        && matches!(request.worker, Some(WorkerOperation::Finish { .. }))
+    {
         receiver.owner.with_live_attempt(&receiver.grant, || {
             worker::finalize(channel, &receiver.grant, request, &current)
         })??;

@@ -179,6 +179,14 @@ class SessionConversationTest {
         assertFalse(rendersMarkdown(TranscriptKind.REASONING))
     }
 
+    @Test
+    fun rejectedImagesNoticeIsTranslatedUntilTheProviderMessageIsKnown() {
+        assertEquals(R.string.chat_image_send_rejected, localFailureLabel(RejectedImagesNotice, null))
+        assertEquals(R.string.chat_image_send_rejected, localFailureLabel(RejectedImagesNotice, ""))
+        assertNull(localFailureLabel(RejectedImagesNotice, "At most 20 images are allowed"))
+        assertNull(localFailureLabel("The agent wrote: $RejectedImagesNotice", null))
+    }
+
     private fun support(
         manage: Boolean = true,
         stepup: Boolean = true,

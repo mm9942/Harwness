@@ -92,12 +92,15 @@
 //! ```
 
 use std::path::Path;
+use std::time::Instant;
 
 use harw_dod_config::ContainerSensorMode;
 use harw_dod_container::MissingRoot;
 use harw_dod_signals::{EventKind, SecurityEvent};
 use harw_types::SensorId;
 use jiff::Timestamp;
+
+use crate::log_gate::{LogGate, LogStep};
 
 /// Wurzel der Laufzeit-Sockets in Produktion.
 pub const DEFAULT_RUN_ROOT: &str = "/run";
@@ -278,11 +281,14 @@ impl UnsupportedLayout {
 
 /// Tracks unsupported layouts across existing Sentinel polls. When a layout
 /// is missing, a second metadata probe verifies that the cgroup root exists.
-/// No recursive walk or additional Landlock roots are needed.
+/// No recursive walk or additional Landlock roots are needed. A gate per
+/// layout limits the log lines only: a runtime may create and remove its
+/// directory on every poll, and each episode is still returned by
+/// [`Self::poll`].
 #[derive(Debug)]
 pub struct UnsupportedLayoutWatch {
     enabled: bool,
-    states: Vec<(UnsupportedLayout, LayoutCoverage)>,
+    states: Vec<(UnsupportedLayout, LayoutCoverage, LogGate)>,
 }
 
 /// Current observation of a potentially unsupported layout.
@@ -308,7 +314,7 @@ impl UnsupportedLayoutWatch {
                     } else {
                         LayoutCoverage::NotDetected
                     };
-                    (layout, state)
+                    (layout, state, LogGate::new())
                 })
                 .collect(),
         }
@@ -322,7 +328,7 @@ impl UnsupportedLayoutWatch {
         }
         self.states
             .iter()
-            .find_map(|(id, state)| (*id == layout).then_some(*state))
+            .find_map(|(id, state, _)| (*id == layout).then_some(*state))
             .unwrap_or(LayoutCoverage::Degraded)
     }
 
@@ -334,7 +340,7 @@ impl UnsupportedLayoutWatch {
             return Vec::new();
         }
         let mut newly_degraded = Vec::new();
-        for (layout, current) in &mut self.states {
+        for (layout, current, log) in &mut self.states {
             let result = layout.probe(cgroup_root);
             let next = match result.as_ref() {
                 Ok(false) => LayoutCoverage::NotDetected,
@@ -342,18 +348,34 @@ impl UnsupportedLayoutWatch {
                 Err(_) => LayoutCoverage::Degraded,
             };
             if *current == LayoutCoverage::NotDetected && next != LayoutCoverage::NotDetected {
+                let step = log.hit(Instant::now());
                 match result {
+                    _ if step == LogStep::Quiet => tracing::debug!(
+                        layout = layout.label(),
+                        state = ?next,
+                        "unsupported container layout returned"
+                    ),
                     Err(error) => tracing::warn!(
                         layout = layout.label(),
                         kind = ?error.kind(),
+                        occurrences = step.occurrences(),
                         "unsupported container layout check unavailable"
                     ),
                     Ok(_) => tracing::warn!(
                         layout = layout.label(),
+                        occurrences = step.occurrences(),
                         "unsupported container layout detected during poll"
                     ),
                 }
                 newly_degraded.push(*layout);
+            } else if next == LayoutCoverage::NotDetected
+                && let Some(unlogged) = log.recovered()
+            {
+                tracing::info!(
+                    layout = layout.label(),
+                    unlogged,
+                    "unsupported container layout is gone"
+                );
             }
             *current = next;
         }

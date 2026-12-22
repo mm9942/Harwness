@@ -13,20 +13,21 @@ use clap::ValueEnum;
 use harw_fsutil::open_dir_at;
 use harw_protocol::{
     items::{ContentPart, TurnItem},
-    uia::is_personal_interaction_item_id,
+    uia::{AssistantNoticeKind, AssistantNoticeSource, is_personal_interaction_item_id},
 };
 use harw_session_host::{
     AssistantInteractionReceipt, HostError, membership::VerifiedUserMembership,
     uia_catalog::PersonalUiaRecord,
 };
 use harw_session_store::{RecordKind, TranscriptReader, TranscriptStore};
-use harw_types::{ContentDigest, MessagePhase, WorkId};
+use harw_types::{ContentDigest, DeviceId, ItemId, MessagePhase, WorkId};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::{
+    notices::{self, Writer},
     owner,
     policy::{Outbox, State},
     storage::{self, Journal, Transaction, invalid},
@@ -47,6 +48,8 @@ const MAX_PLAN: SignedDuration = SignedDuration::from_hours(24 * 366);
 /// Plaintext kept free so that later acknowledgements can still be saved.
 const ACK_RESERVE: usize = 128 * 1024;
 const MAX_DEVICES: usize = 32;
+/// Devices that may read the notices of every device of the owner.
+pub(super) const MAX_SHARES: usize = 32;
 const MAX_PAGE: usize = 16;
 
 #[derive(Clone, Copy, Debug, ValueEnum, Serialize)]
@@ -87,15 +90,70 @@ impl ReadState {
         }
         Ok(self.project(device))
     }
+
+    pub(super) fn read_at(&self) -> Option<Timestamp> {
+        self.read_at
+    }
+
+    /// Mark read for every device of the owner and keep the first time. The
+    /// flag tells whether it was already read. A full device list never blocks
+    /// this.
+    pub(super) fn mark_read(&mut self, device: ContentDigest, now: Timestamp) -> (Timestamp, bool) {
+        if let Some(first) = self.read_at {
+            return (first, true);
+        }
+        self.read_at = Some(now);
+        if self.delivered.len() < MAX_DEVICES {
+            self.delivered.entry(device).or_insert(now);
+        }
+        (now, false)
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Reminders {
-    events: Vec<Reminder>,
+pub(super) struct Reminders {
+    pub(super) events: Vec<Reminder>,
+    /// Advances with every local change of `sharing`.
+    #[serde(default, skip_serializing_if = "never_shared")]
+    pub(super) sharing_revision: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) sharing: Vec<NoticeShare>,
+}
+
+/// One device that may read and acknowledge the notices of every device of the
+/// owner. It lives here because the notices do not depend on the contact policy.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NoticeShare {
+    pub(super) device: DeviceId,
+    pub(super) binding: ContentDigest,
+    pub(super) expires_at: Timestamp,
+    pub(super) revision: NonZeroU64,
+}
+
+fn never_shared(revision: &u64) -> bool {
+    *revision == 0
 }
 
 impl Reminders {
+    pub(super) fn next_sharing_revision(&self) -> Result<NonZeroU64, HostError> {
+        self.sharing_revision
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or_else(invalid)
+    }
+
+    fn valid_sharing(&self) -> bool {
+        self.sharing.len() <= MAX_SHARES
+            && self.sharing.iter().enumerate().all(|(index, row)| {
+                row.revision.get() <= self.sharing_revision
+                    && !self.sharing[..index]
+                        .iter()
+                        .any(|other| other.device == row.device || other.revision == row.revision)
+            })
+    }
+
     fn fits(&self, incoming: &str) -> Result<bool, HostError> {
         let clear = Zeroizing::new(serde_json::to_vec(self).map_err(|_| invalid())?);
         // JSON escaping at most doubles a valid message.
@@ -141,13 +199,20 @@ impl Journal for Reminders {
 
     fn valid(&self) -> bool {
         let mut ids = BTreeSet::new();
-        self.events.len() <= MAX_REMINDERS
+        self.valid_sharing()
+            && self.events.len() <= MAX_REMINDERS
             && self.events.iter().all(|row| {
                 valid_id(&row.id)
                     && ids.insert(row.id.as_str())
                     && row.delivery.valid()
                     && row.body.as_ref().is_none_or(|body| {
-                        valid_message(&body.message) && body.due <= body.created_at
+                        valid_message(&body.message)
+                            && body.due <= body.created_at
+                            && body
+                                .source
+                                .as_ref()
+                                .is_none_or(AssistantNoticeSource::valid)
+                            && body.expires_at.is_none_or(|at| at > body.created_at)
                     })
             })
     }
@@ -155,21 +220,21 @@ impl Journal for Reminders {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Reminder {
-    id: WorkId,
-    owner: ContentDigest,
+pub(super) struct Reminder {
+    pub(super) id: WorkId,
+    pub(super) owner: ContentDigest,
     // None is a durable tombstone, including cancellation before delivery.
-    body: Option<Body>,
-    delivery: ReadState,
+    pub(super) body: Option<Body>,
+    pub(super) delivery: ReadState,
     /// Last instant at which the scheduler may still retry this publication.
     /// Unknown for rows written before retention existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    retry_until: Option<Timestamp>,
+    pub(super) retry_until: Option<Timestamp>,
 }
 
 impl Reminder {
-    /// Whether dropping this row can neither lose an unread reminder nor let
-    /// a retry publish it again.
+    /// Whether dropping this row can neither lose an unread, unexpired notice
+    /// nor let a retry publish it again.
     fn settled(
         &self,
         who: ContentDigest,
@@ -189,17 +254,28 @@ impl Reminder {
             .retry_until
             .and_then(|until| until.checked_add(RETRY_MARGIN).ok())
             .is_some_and(|until| until <= now);
-        unreachable || (retry_over && (self.body.is_none() || !self.delivery.is_empty()))
+        let over = self.body.as_ref().is_none_or(|body| {
+            !self.delivery.is_empty() || body.expires_at.is_some_and(|at| at <= now)
+        });
+        unreachable || (retry_over && over)
     }
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Body {
-    grant_revision: NonZeroU64,
-    message: String,
-    due: Timestamp,
-    created_at: Timestamp,
+pub(super) struct Body {
+    pub(super) grant_revision: NonZeroU64,
+    pub(super) message: String,
+    /// Equals `created_at` for a notice without a due time.
+    pub(super) due: Timestamp,
+    pub(super) created_at: Timestamp,
+    /// None marks a requested reminder stored before other kinds existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) kind: Option<AssistantNoticeKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) source: Option<AssistantNoticeSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) expires_at: Option<Timestamp>,
 }
 
 impl Drop for Body {
@@ -238,6 +314,44 @@ pub(crate) fn enqueue_reminder(
     grant_revision: NonZeroU64,
     deadline: Timestamp,
 ) -> Result<(), HostError> {
+    notices::enqueue(
+        &Writer {
+            dir,
+            record,
+            member,
+            grant_revision,
+            due: Some(due),
+            created_at,
+            retry_until: deadline,
+        },
+        AssistantNoticeKind::Reminder,
+        event_id,
+        None,
+        message,
+        None,
+    )
+}
+
+/// Only [`notices::enqueue`] calls this. A repeated call with the same event ID
+/// changes nothing, and with other content it is refused.
+pub(super) fn publish(
+    writer: &Writer<'_>,
+    kind: AssistantNoticeKind,
+    event_id: &WorkId,
+    source: Option<AssistantNoticeSource>,
+    message: &str,
+    expires_at: Option<Timestamp>,
+) -> Result<(), HostError> {
+    let &Writer {
+        dir,
+        record,
+        member,
+        grant_revision,
+        due,
+        created_at,
+        retry_until: deadline,
+    } = writer;
+    let due = due.unwrap_or(created_at);
     if !record.is_active()
         || Timestamp::now() >= deadline
         || !valid_id(event_id)
@@ -258,7 +372,12 @@ pub(crate) fn enqueue_reminder(
                 if original.grant_revision == grant_revision
                     && original.due == due
                     && original.created_at == created_at
-                    && original.message == message =>
+                    && original.message == message
+                    && original.kind.is_none_or(|stored| {
+                        stored == kind
+                            && original.source == source
+                            && original.expires_at == expires_at
+                    }) =>
             {
                 Ok(())
             }
@@ -266,14 +385,24 @@ pub(crate) fn enqueue_reminder(
             _ => Err(HostError::Revoked),
         };
     }
+    let now = Timestamp::now();
+    if !deliverable(event_id, message)
+        || source.as_ref().is_some_and(|source| !source.valid())
+        || expires_at.is_some_and(|at| at <= created_at.max(now))
+    {
+        return Err(HostError::Revoked);
+    }
     store
         .data
-        .make_room(message, who, Some(grant_revision), Timestamp::now())?;
+        .make_room(message, who, Some(grant_revision), now)?;
     let body = Body {
         grant_revision,
         message: message.to_owned(),
         due,
         created_at,
+        kind: Some(kind),
+        source,
+        expires_at,
     };
     store.data.events.push(Reminder {
         id: event_id.clone(),
@@ -283,6 +412,15 @@ pub(crate) fn enqueue_reminder(
         retry_until: Some(deadline),
     });
     store.save_between(created_at, deadline)
+}
+
+/// The owner's other devices must accept a new row, and its ID must never look
+/// like an opening. Stored rows are not checked with this.
+fn deliverable(id: &WorkId, message: &str) -> bool {
+    !matches!(id.as_str(), "." | "..")
+        && !ItemId::try_from_str(id.as_str())
+            .is_ok_and(|item| is_personal_interaction_item_id(&item))
+        && !message.contains(['\u{2028}', '\u{2029}'])
 }
 
 /// Suppress even a delayed first delivery under this exact occurrence.
@@ -346,7 +484,7 @@ pub(super) fn reconcile_pending(
         .iter()
         .any(|event| matches!(event.state, State::Published { .. }));
     let event = &mut store.data.events[index];
-    let receipt = with_snapshot(target, dir, record, |snapshot| {
+    let receipt = with_snapshot(&target.instance_dir(), dir, record, |snapshot| {
         match snapshot {
             Some(snapshot) => {
                 AssistantInteractionReceipt::recover(record, event.occurrence, snapshot)
@@ -456,8 +594,6 @@ pub(super) fn page(
     }))
 }
 
-// Pull the exact text from the same authorized transcript. A missing row,
-// different record, uncommitted suffix or replacement invalidates the page.
 fn read_canonical(
     target: &Target,
     dir: &File,
@@ -465,13 +601,36 @@ fn read_canonical(
     selected: &[(&AssistantInteractionReceipt, &ReadState)],
     who: ContentDigest,
 ) -> Result<Vec<Value>, HostError> {
+    let receipts: Vec<_> = selected.iter().map(|(receipt, _)| *receipt).collect();
+    let texts = canonical_texts(&target.instance_dir(), dir, record, &receipts)?;
+    Ok(selected
+        .iter()
+        .zip(texts)
+        .map(|((receipt, delivery), text)| {
+            json!({
+                "event": receipt.id, "message": text, "created_at": receipt.recorded_at,
+                "reason": "owner_approved_remembered_topic", "delivery": delivery.project(who),
+            })
+        })
+        .collect())
+}
+
+/// Pull the exact texts from the same authorized transcript. A missing row,
+/// different record, uncommitted suffix or replacement invalidates all of them.
+/// One pass reads the transcript, so `selected` must ascend by `sequence`.
+pub(super) fn canonical_texts(
+    instance: &Path,
+    dir: &File,
+    record: &PersonalUiaRecord,
+    selected: &[&AssistantInteractionReceipt],
+) -> Result<Vec<String>, HostError> {
     if selected.is_empty() {
         return Ok(Vec::new());
     }
-    with_snapshot(target, dir, record, |snapshot| {
+    with_snapshot(instance, dir, record, |snapshot| {
         let snapshot = snapshot.ok_or_else(invalid)?;
         let session = &record.canonical_session;
-        let mut rows = Vec::with_capacity(selected.len());
+        let mut texts = Vec::with_capacity(selected.len());
         for (sequence, entry) in snapshot.by_ref().enumerate() {
             let entry = entry?;
             if &entry.session_id != session
@@ -480,7 +639,7 @@ fn read_canonical(
             {
                 return Err(invalid());
             }
-            let Some((receipt, delivery)) = selected.get(rows.len()) else {
+            let Some(receipt) = selected.get(texts.len()) else {
                 continue;
             };
             if entry.sequence != receipt.sequence {
@@ -505,25 +664,22 @@ fn read_canonical(
             {
                 return Err(invalid());
             }
-            rows.push(json!({
-                "event": item.id, "message": text, "created_at": receipt.recorded_at,
-                "reason": "owner_approved_remembered_topic", "delivery": delivery.project(who),
-            }));
+            texts.push(text.clone());
         }
-        if rows.len() != selected.len() {
+        if texts.len() != selected.len() {
             return Err(invalid());
         }
-        Ok(rows)
+        Ok(texts)
     })
 }
 
 fn with_snapshot<T>(
-    target: &Target,
+    instance: &Path,
     dir: &File,
     record: &PersonalUiaRecord,
     inspect: impl FnOnce(Option<&mut TranscriptReader>) -> Result<T, HostError>,
 ) -> Result<T, HostError> {
-    let path = target.instance_dir().join("transcripts");
+    let path = instance.join("transcripts");
     let pinned = open_dir_at(dir.as_fd(), Path::new("transcripts"))?.metadata()?;
     let same_directory = || -> Result<(), HostError> {
         let actual = open_private(&path)?.metadata()?;

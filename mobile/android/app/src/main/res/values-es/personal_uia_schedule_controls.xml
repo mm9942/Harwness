@@ -17,6 +17,7 @@
     <string name="schedule_id">Nuevo ID de programación</string>
     <string name="schedule_zone">Zona horaria · p. ej. Europe/Madrid</string>
     <string name="schedule_times_hint">Usa AAAA-MM-DD HH:mm en la zona elegida. El vencimiento debe ser posterior al aviso, dentro de 366 días y antes del fin del permiso el %1$s.</string>
+    <string name="schedule_times_hint_permanent">Usa AAAA-MM-DD HH:mm en la zona elegida. El vencimiento debe ser posterior al aviso y dentro de 366 días.</string>
     <string name="schedule_time_rule">Introduce un ID y dos fechas futuras. Elige UTC si hay horas duplicadas u omitidas.</string>
     <string name="schedule_create">¿Crear recordatorio %1$s?</string>
     <string name="schedule_message">Texto exacto del recordatorio</string>

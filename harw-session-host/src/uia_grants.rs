@@ -26,6 +26,10 @@ use crate::{
     AssistantDeviceGrant, AssistantGrantAuthority, HostError, membership::VerifiedUserMembership,
 };
 
+/// The v1 row stores a grant without an end as this upper bound. The operator
+/// adapter issues it only to a reviewed Owner device.
+pub const UNTIL_REVOKED: Timestamp = Timestamp::MAX;
+
 const VERSION: u8 = 1;
 const MAX_RECORD_BYTES: u64 = 8 * 1024;
 const LOCK: &str = ".uia-grants.lock";
@@ -60,6 +64,8 @@ struct GrantRow {
     settings_scope: Option<ContentDigest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lifecycle_scope: Option<ContentDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    devices_scope: Option<ContentDigest>,
     revoked: bool,
 }
 
@@ -107,6 +113,9 @@ impl GrantRow {
                 AssistantCapability::Configure => {
                     self.settings_scope.is_some() && permits_settings(&self.capabilities)
                 }
+                AssistantCapability::ManageDevices => {
+                    self.devices_scope.is_some() && permits_devices(&self.capabilities)
+                }
                 AssistantCapability::ReadPersonaRevision => {
                     permits_persona_revision(&self.capabilities)
                 }
@@ -122,6 +131,7 @@ impl GrantRow {
 struct OwnerScopes {
     settings: Option<ContentDigest>,
     lifecycle: Option<ContentDigest>,
+    devices: Option<ContentDigest>,
 }
 
 enum GrantRead {
@@ -309,7 +319,7 @@ impl PersonalUiaGrantStore {
     }
 
     /// Publish only under the existing locked owner review of this catalog,
-    /// epoch, enrolled owner device and expiring grant. Generic grant helpers
+    /// epoch, enrolled owner device and grant lifetime. Generic grant helpers
     /// cannot grant Configure or copy it to a new policy.
     pub fn try_publish_settings_grant(
         &self,
@@ -330,7 +340,7 @@ impl PersonalUiaGrantStore {
         }
         let scopes = OwnerScopes {
             settings: Some(record.settings_scope()?),
-            lifecycle: None,
+            ..OwnerScopes::default()
         };
         self.publish_grant(member, expected, expires_at, capabilities, scopes, false)
     }
@@ -338,6 +348,8 @@ impl PersonalUiaGrantStore {
     /// Issue only under an exact local Owner review with the catalog,
     /// membership, approval opt-in, epoch and device policy held. A paused
     /// instance can receive only a discovery and lifecycle recovery grant.
+    /// The owner chooses when a timed grant ends. Only [`UNTIL_REVOKED`] has
+    /// no end.
     pub fn try_publish_lifecycle_grant(
         &self,
         member: &VerifiedUserMembership,
@@ -354,7 +366,6 @@ impl PersonalUiaGrantStore {
             || !record.lifecycle.visible_at(epoch)
             || (!record.is_active() && capabilities != [Discover, ManageLifecycle])
             || !permits_lifecycle(capabilities)
-            || expires_at.duration_since(Timestamp::now()) > jiff::SignedDuration::from_secs(86400)
         {
             return Err(denied());
         }
@@ -363,8 +374,147 @@ impl PersonalUiaGrantStore {
             settings: permits_settings(capabilities)
                 .then(|| record.settings_scope())
                 .transpose()?,
+            ..OwnerScopes::default()
         };
         self.publish_grant(member, expected, expires_at, capabilities, scopes, false)
+    }
+
+    /// Issue only under an exact local Owner review of an active instance. The
+    /// right to list and revoke device grants has no timed form, and no other
+    /// publisher can grant it. It never permits giving a right.
+    pub fn try_publish_devices_grant(
+        &self,
+        member: &VerifiedUserMembership,
+        expected: Option<NonZeroU64>,
+        expires_at: Timestamp,
+        capabilities: &[AssistantCapability],
+        record: &crate::uia_catalog::PersonalUiaRecord,
+    ) -> Result<NonZeroU64, HostError> {
+        let epoch = self.live_epoch.ok_or_else(denied)?;
+        if !self.owns_record(record)
+            || !record.lifecycle.visible_at(epoch)
+            || !record.is_active()
+            || !permits_devices(capabilities)
+            || expires_at != UNTIL_REVOKED
+        {
+            return Err(denied());
+        }
+        let scopes = OwnerScopes {
+            settings: permits_settings(capabilities)
+                .then(|| record.settings_scope())
+                .transpose()?,
+            lifecycle: permits_lifecycle(capabilities)
+                .then(|| record.lifecycle_scope())
+                .transpose()?,
+            devices: Some(devices_scope(record)?),
+        };
+        self.publish_grant(member, expected, expires_at, capabilities, scopes, false)
+    }
+
+    /// Whether this exact current grant includes the management of devices for
+    /// this record. It creates nothing, waits for nobody and is safe inside a
+    /// delivery of the same store.
+    ///
+    /// # Errors
+    /// Refuses maintenance stores, foreign records, changed memberships and a
+    /// contended or unreadable store.
+    pub fn manages_devices(
+        &self,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        record: &crate::uia_catalog::PersonalUiaRecord,
+    ) -> Result<bool, HostError> {
+        if self.live_epoch.is_none() || !self.owns_record(record) || !self.valid_member(member) {
+            return Err(denied());
+        }
+        self.with_member(member, || {
+            let _lock = self.read_lock(GrantRead::Delivery)?;
+            self.current_manager(member, revision, expires_at, record)
+        })
+    }
+
+    /// Revoke the grant of another device from inside a delivery to `member`.
+    /// `None` means that the grant is missing, changed or already revoked and
+    /// that nothing was written. An error after the write leaves the outcome
+    /// unknown and must not be retried.
+    ///
+    /// Lock order: the delivery already holds the store lock shared, so
+    /// [`Self::revoke`] would wait for itself. A nested shared lock excludes
+    /// every other writer, and an exclusive lock on the target row orders
+    /// concurrent managers. A delivery of the target that is already running
+    /// can finish. Its next one reads the tombstone.
+    ///
+    /// # Errors
+    /// Refuses the manager's own device, a manager without the current right
+    /// and an unreadable or uncertain store.
+    pub fn revoke_for_manager(
+        &self,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        record: &crate::uia_catalog::PersonalUiaRecord,
+        device: &DeviceId,
+        expected: NonZeroU64,
+    ) -> Result<Option<NonZeroU64>, HostError> {
+        if self.live_epoch.is_none()
+            || !self.owns_record(record)
+            || !self.valid_member(member)
+            || device == &member.device
+        {
+            return Err(denied());
+        }
+        self.with_member(member, || {
+            let _lock = self.read_lock(GrantRead::Delivery)?;
+            if !self.current_manager(member, revision, expires_at, record)? {
+                return Err(HostError::Revoked);
+            }
+            let name = self.record_name(device)?;
+            let path = Path::new(&name);
+            let directory = self.directory.as_fd();
+            let target = match open_beneath(directory, path, OpenMode::read_only()) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            ensure_private_regular(&target)?;
+            // A replacement has another inode, so the loser notices the
+            // change of the winner even when it opened the row before.
+            if target.try_lock().is_err() || !same_file_at(directory, path, &target)? {
+                return Ok(None);
+            }
+            let Some(mut row) = self
+                .read_row(device, path)?
+                .filter(|row| !row.revoked && row.revision == expected)
+            else {
+                return Ok(None);
+            };
+            row.revision = next_revision(Some(expected))?;
+            row.revoked = true;
+            self.write_row(&name, &row)?;
+            Ok(Some(row.revision))
+        })
+    }
+
+    /// The caller holds the membership and a lock of this store.
+    fn current_manager(
+        &self,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        record: &crate::uia_catalog::PersonalUiaRecord,
+    ) -> Result<bool, HostError> {
+        let scope = devices_scope(record)?;
+        Ok(self.current_row(member)?.is_some_and(|row| {
+            row.permits_delivery(revision, expires_at, AssistantCapability::ManageDevices)
+                && row.devices_scope == Some(scope)
+        }))
+    }
+
+    fn owns_record(&self, record: &crate::uia_catalog::PersonalUiaRecord) -> bool {
+        record.instance == self.key
+            && record.coordinator_node == self.coordinator_node
+            && record.coordinator_key == self.coordinator_key
     }
 
     fn publish_grant(
@@ -381,6 +531,8 @@ impl PersonalUiaGrantStore {
             || scopes.settings.is_some() != capabilities.contains(&AssistantCapability::Configure)
             || scopes.lifecycle.is_some()
                 != capabilities.contains(&AssistantCapability::ManageLifecycle)
+            || scopes.devices.is_some()
+                != capabilities.contains(&AssistantCapability::ManageDevices)
             || (self.live_epoch.is_none()
                 && !matches!(capabilities, [AssistantCapability::Discover]))
         {
@@ -413,6 +565,7 @@ impl PersonalUiaGrantStore {
                     capabilities: capabilities.to_vec(),
                     settings_scope: scopes.settings,
                     lifecycle_scope: scopes.lifecycle,
+                    devices_scope: scopes.devices,
                     revoked: false,
                 },
             )?;
@@ -529,6 +682,10 @@ impl PersonalUiaGrantStore {
                 != row
                     .capabilities
                     .contains(&AssistantCapability::ManageLifecycle)
+            || row.devices_scope.is_some()
+                != row
+                    .capabilities
+                    .contains(&AssistantCapability::ManageDevices)
         {
             return Err(corrupt());
         }
@@ -724,7 +881,8 @@ pub fn permits_personal_cycle(capabilities: &[AssistantCapability]) -> bool {
     ];
     let optional = usize::from(capabilities.contains(&ReadPersonaRevision))
         + usize::from(capabilities.contains(&AssistantCapability::Configure))
-        + usize::from(capabilities.contains(&AssistantCapability::ManageLifecycle));
+        + usize::from(capabilities.contains(&AssistantCapability::ManageLifecycle))
+        + usize::from(capabilities.contains(&AssistantCapability::ManageDevices));
     capabilities.len() == required.len() + optional
         && required.iter().all(|cap| capabilities.contains(cap))
 }
@@ -735,6 +893,28 @@ pub(crate) fn permits_lifecycle(capabilities: &[AssistantCapability]) -> bool {
 
 pub(crate) fn permits_settings(capabilities: &[AssistantCapability]) -> bool {
     capabilities.contains(&AssistantCapability::Configure) && valid_capabilities(capabilities)
+}
+
+fn permits_devices(capabilities: &[AssistantCapability]) -> bool {
+    capabilities.contains(&AssistantCapability::ManageDevices) && valid_capabilities(capabilities)
+}
+
+/// The definition is left out on purpose. The right lasts until it is revoked
+/// and survives a new definition, but it ends when another host takes over.
+fn devices_scope(
+    record: &crate::uia_catalog::PersonalUiaRecord,
+) -> Result<ContentDigest, HostError> {
+    let bytes = serde_json::to_vec(&(
+        "harw.personal-uia.device-management/v1",
+        &record.instance,
+        &record.coordinator_node,
+        record.coordinator_key,
+        &record.canonical_session,
+        record.lifecycle.host,
+        record.lifecycle.minimum_epoch,
+    ))
+    .map_err(|_| HostError::Revoked)?;
+    Ok(ContentDigest::of(&bytes))
 }
 
 pub(crate) fn permits_persona_revision(capabilities: &[AssistantCapability]) -> bool {
@@ -759,14 +939,16 @@ fn valid_capabilities(capabilities: &[AssistantCapability]) -> bool {
         ReadPersonaRevision,
         AssistantCapability::Configure,
         AssistantCapability::ManageLifecycle,
+        AssistantCapability::ManageDevices,
     ];
+    let chat = [Discover, ReadConversation, SendMessage]
+        .iter()
+        .all(|cap| capabilities.contains(cap));
     !capabilities.is_empty()
         && (!capabilities.contains(&AssistantCapability::ManageLifecycle)
             || capabilities.contains(&Discover))
-        && (!capabilities.contains(&AssistantCapability::Configure)
-            || [Discover, ReadConversation, SendMessage]
-                .iter()
-                .all(|cap| capabilities.contains(cap)))
+        && (!capabilities.contains(&AssistantCapability::Configure) || chat)
+        && (!capabilities.contains(&AssistantCapability::ManageDevices) || chat)
         && capabilities.len() <= allowed.len()
         && (!capabilities.contains(&ReadPersonaRevision) || capabilities.contains(&Discover))
         && capabilities.iter().enumerate().all(|(index, capability)| {
@@ -863,17 +1045,10 @@ mod tests {
         Ok((directory, instance, member, roster))
     }
 
-    #[test]
-    fn lifecycle_requires_an_exact_owner_review_and_survives_only_its_host() -> TestResult {
-        use crate::uia_catalog::{LifecycleChange, PersonalUiaRecord};
-        use AssistantCapability::{
-            Configure, Discover, ManageLifecycle, ReadConversation, SendMessage,
-        };
-
-        let (directory, instance, member, roster) = fixture()?;
-        let epoch = instance.coordinator.epoch;
-        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
-        let record = PersonalUiaRecord {
+    fn active_record(
+        instance: &AssistantInstanceRef,
+    ) -> TestResult<crate::uia_catalog::PersonalUiaRecord> {
+        Ok(crate::uia_catalog::PersonalUiaRecord {
             instance: instance.key.clone(),
             coordinator_node: instance.coordinator.node.clone(),
             coordinator_key: instance.coordinator.key_fingerprint,
@@ -888,7 +1063,222 @@ mod tests {
             lifecycle: Default::default(),
             profile_policy: None,
             model_route: None,
+        })
+    }
+
+    /// Accepts each listed member and may be entered again, like the registry.
+    struct Roll(Vec<VerifiedUserMembership>);
+
+    impl AssistantMembershipGate for Roll {
+        fn with_current_member(
+            &self,
+            member: &VerifiedUserMembership,
+            operation: &mut dyn FnMut() -> Result<(), HostError>,
+        ) -> Result<(), HostError> {
+            if !self.0.contains(member) {
+                return Err(HostError::Revoked);
+            }
+            operation()
+        }
+    }
+
+    const MANAGER: [AssistantCapability; 4] = [
+        AssistantCapability::Discover,
+        AssistantCapability::ReadConversation,
+        AssistantCapability::SendMessage,
+        AssistantCapability::ManageDevices,
+    ];
+
+    #[test]
+    fn device_management_needs_its_own_permanent_review_of_an_active_instance() -> TestResult {
+        use crate::uia_catalog::LifecycleChange;
+        use AssistantCapability::{
+            Configure, DelegateTasks, ManageDevices, ManageLifecycle, ObserveActivity,
         };
+
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let record = active_record(&instance)?;
+        let expiry = Timestamp::now().checked_add(jiff::SignedDuration::from_hours(1))?;
+        let forever = UNTIL_REVOKED;
+
+        assert!(store.grant(&member, None, forever, &MANAGER).is_err());
+        assert!(
+            store
+                .try_publish_coordinator_grant(&member, None, forever, &MANAGER)
+                .is_err()
+        );
+        let mut configured = MANAGER.to_vec();
+        configured.push(Configure);
+        assert!(
+            store
+                .try_publish_settings_grant(&member, None, forever, &configured, &record)
+                .is_err()
+        );
+        let mut operated = MANAGER.to_vec();
+        operated.push(ManageLifecycle);
+        assert!(
+            store
+                .try_publish_lifecycle_grant(&member, None, forever, &operated, &record)
+                .is_err()
+        );
+        let issue = |expires_at, capabilities: &[AssistantCapability], record: &_| {
+            store.try_publish_devices_grant(&member, None, expires_at, capabilities, record)
+        };
+        assert!(issue(expiry, &MANAGER, &record).is_err());
+        assert!(issue(forever, &MANAGER[..3], &record).is_err());
+        for missing in 0..3 {
+            let mut partial = MANAGER.to_vec();
+            partial.remove(missing);
+            assert!(issue(forever, &partial, &record).is_err());
+        }
+        let paused =
+            record.lifecycle_successor(LifecycleChange::Pause, instance.coordinator.epoch, None)?;
+        assert!(issue(forever, &MANAGER, &paused).is_err());
+
+        let mut all = MANAGER.to_vec();
+        all.extend([ObserveActivity, DelegateTasks, Configure, ManageLifecycle]);
+        assert!(permits_personal_cycle(&all));
+        let revision = issue(forever, &all, &record)?;
+        assert!(store.manages_devices(&member, revision, forever, &record)?);
+        assert!(!store.manages_devices(&member, revision, expiry, &record)?);
+
+        // A new definition leaves the right alone. Another host ends it.
+        let mut redefined = record.clone();
+        redefined.definition.digest = ContentDigest::of(b"other definition");
+        assert!(store.manages_devices(&member, revision, forever, &redefined)?);
+        let mut moved = record.clone();
+        moved.lifecycle.host = Some(ContentDigest::of(b"other host"));
+        moved.lifecycle.minimum_epoch = Some(instance.coordinator.epoch);
+        assert!(!store.manages_devices(&member, revision, forever, &moved)?);
+
+        let retired = store.revoke(&member.device, revision)?;
+        assert!(!store.manages_devices(&member, retired, forever, &record)?);
+        all.retain(|capability| *capability != ManageDevices);
+        let ordinary = store.try_publish_lifecycle_grant(
+            &member,
+            Some(retired),
+            forever,
+            &all,
+            &record,
+        )?;
+        assert!(!store.manages_devices(&member, ordinary, forever, &record)?);
+        Ok(())
+    }
+
+    #[test]
+    fn stored_device_scope_is_optional_but_must_match_the_right() -> TestResult {
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let record = active_record(&instance)?;
+        let path = directory.path().join(store.record_name(&member.device)?);
+
+        let ordinary = store.grant(&member, None, UNTIL_REVOKED, &MANAGER[..3])?;
+        let text = std::fs::read_to_string(&path)?;
+        assert!(!text.contains("devices_scope"));
+        assert!(store.current_grant(&instance, &member)?.is_some());
+
+        store.try_publish_devices_grant(
+            &member,
+            Some(ordinary),
+            UNTIL_REVOKED,
+            &MANAGER,
+            &record,
+        )?;
+        let mut row: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        row.as_object_mut()
+            .and_then(|row| row.remove("devices_scope"))
+            .ok_or("missing scope")?;
+        std::fs::write(&path, serde_json::to_vec(&row)?)?;
+        assert!(store.current_grant(&instance, &member).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_manager_revokes_another_device_inside_its_own_delivery() -> TestResult {
+        let (directory, instance, member, _) = fixture()?;
+        let mut target = member.clone();
+        target.device = DeviceId::try_from_str("tablet")?;
+        target.node = NodeId::try_from_str("tablet-node")?;
+        target.key_fingerprint = [4; 32];
+        let store = PersonalUiaGrantStore::open(
+            directory.path(),
+            instance.clone(),
+            Arc::new(Roll(vec![member.clone(), target.clone()])),
+        )?;
+        let record = active_record(&instance)?;
+        let forever = UNTIL_REVOKED;
+        let plain = store.grant(&target, None, forever, &MANAGER[..3])?;
+        let manager = store.try_publish_devices_grant(&member, None, forever, &MANAGER, &record)?;
+        let missing = DeviceId::try_from_str("absent")?;
+        let wrong = plain.checked_add(1).ok_or("revision")?;
+        let end = |device: &DeviceId, expected| {
+            store.revoke_for_manager(&member, manager, forever, &record, device, expected)
+        };
+
+        // The outer delivery holds the store lock shared the whole time.
+        let mut outcome = None;
+        store.with_current_notebook_delivery(
+            &instance,
+            &member,
+            manager,
+            forever,
+            &mut || {
+                assert_eq!(end(&missing, plain)?, None);
+                assert_eq!(end(&target.device, wrong)?, None);
+                assert!(end(&member.device, manager).is_err());
+                assert!(
+                    store
+                        .revoke_for_manager(
+                            &target,
+                            plain,
+                            forever,
+                            &record,
+                            &member.device,
+                            manager
+                        )
+                        .is_err()
+                );
+                outcome = end(&target.device, plain)?;
+                assert_eq!(end(&target.device, plain)?, None);
+                Ok(())
+            },
+        )?;
+        let tombstone = outcome.ok_or("nothing revoked")?;
+        assert_eq!(tombstone, wrong);
+        assert_eq!(end(&target.device, tombstone)?, None);
+        assert!(store.current_grant(&instance, &target)?.is_none());
+        assert!(store.current_grant(&instance, &member)?.is_some());
+
+        // A new local approval still has to name the tombstone.
+        for stale in [None, Some(plain)] {
+            assert!(
+                store
+                    .grant(&target, stale, forever, &MANAGER[..3])
+                    .is_err()
+            );
+        }
+        store.grant(&target, Some(tombstone), forever, &MANAGER[..3])?;
+
+        store.revoke(&member.device, manager)?;
+        assert!(matches!(
+            end(&target.device, tombstone),
+            Err(HostError::Revoked)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_requires_an_exact_owner_review_and_survives_only_its_host() -> TestResult {
+        use crate::uia_catalog::LifecycleChange;
+        use AssistantCapability::{
+            Configure, Discover, ManageLifecycle, ReadConversation, SendMessage,
+        };
+
+        let (directory, instance, member, roster) = fixture()?;
+        let epoch = instance.coordinator.epoch;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let record = active_record(&instance)?;
         let pause = record.lifecycle_successor(LifecycleChange::Pause, epoch, None)?;
         assert!(record.lifecycle_scope()? == pause.lifecycle_scope()?);
         let mut moved = pause.clone();
@@ -897,6 +1287,8 @@ mod tests {
         assert!(record.lifecycle_scope()? != moved.lifecycle_scope()?);
         let permissions = [Discover, ManageLifecycle];
         let expiry = Timestamp::now().checked_add(jiff::SignedDuration::from_secs(300))?;
+        let past = Timestamp::now().checked_sub(jiff::SignedDuration::from_secs(1))?;
+        let distant = Timestamp::now().checked_add(jiff::SignedDuration::from_hours(30 * 24))?;
         assert!(store.grant(&member, None, expiry, &permissions).is_err());
         assert!(
             store
@@ -910,7 +1302,7 @@ mod tests {
         );
         assert!(
             store
-                .try_publish_lifecycle_grant(&member, None, Timestamp::MAX, &permissions, &record)
+                .try_publish_lifecycle_grant(&member, None, past, &permissions, &record)
                 .is_err()
         );
         assert!(
@@ -945,8 +1337,47 @@ mod tests {
         for other in [ReadConversation, SendMessage, Configure] {
             assert!(deliver(other).is_err());
         }
-        store.revoke(&member.device, revision)?;
+        let retired = store.revoke(&member.device, revision)?;
         assert!(deliver(ManageLifecycle).is_err());
+
+        // The owner chooses the time. There is no upper limit of one day.
+        let long = store.try_publish_lifecycle_grant(
+            &member,
+            Some(retired),
+            distant,
+            &permissions,
+            &record,
+        )?;
+        let retired = store.revoke(&member.device, long)?;
+
+        // A new review can issue the same rights until they are revoked.
+        let permanent = store.try_publish_lifecycle_grant(
+            &member,
+            Some(retired),
+            UNTIL_REVOKED,
+            &permissions,
+            &record,
+        )?;
+        let current = store
+            .current_grant(&instance, &member)?
+            .ok_or("lost permanent lifecycle grant")?;
+        assert_eq!(current.expires_at, UNTIL_REVOKED);
+        assert!(current.lifecycle_scope == Some(record.lifecycle_scope()?));
+        let deliver_until = |expires_at| {
+            store.with_current_delivery(
+                &instance,
+                &member,
+                permanent,
+                expires_at,
+                ManageLifecycle,
+                &mut || Ok(()),
+            )
+        };
+        deliver_until(UNTIL_REVOKED)?;
+        assert!(deliver_until(expiry).is_err());
+        store.revoke(&member.device, permanent)?;
+        assert!(deliver_until(UNTIL_REVOKED).is_err());
+        assert!(store.current_grant(&instance, &member)?.is_none());
         Ok(())
     }
 

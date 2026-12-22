@@ -515,6 +515,13 @@ impl DocReadPdfExecutor {
     /// auditierbare Deklaration für `harw_tools::tool_provider!`.
     pub const PERMISSION: Option<Permission> = Some(Permission::ReadWorkspace);
 
+    /// Knappe Modell-Hilfe; die volle Beschreibung bleibt in [`Self::spec`].
+    pub const MODEL_DESCRIPTION: Option<&'static str> = Some(
+        "Reads a workspace PDF as text/Markdown by 1-based pages (use instead of fs.read; max 50 \
+         MiB, symlinks refused). backend 'auto' may upload the file to Mistral OCR, which can need \
+         user approval; 'native' stays local. Output default 60000, max 200000 chars. Read-only.",
+    );
+
     /// Baut die `ToolSpec` dieses Tools.
     ///
     /// # Returns

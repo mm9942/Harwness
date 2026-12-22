@@ -27,6 +27,9 @@
 //! meta routes: a fresh epoch for an in-memory store, the persisted epoch
 //! for a sealed store.
 //!
+//! Endpoint key purposes stay refused for every operation until the config
+//! records their review ([`HubConfig::reviewed_purposes`]).
+//!
 //! [`KmsGuardProvider`]: crate::guard::KmsGuardProvider
 
 use core::convert::Infallible;
@@ -186,7 +189,8 @@ fn spawn_stack<P: CryptoProvider>(
 ) -> Result<CryptoWorkerHandle, HubError> {
     let provider: HubProvider<P> = AuditProvider::new(PolicyProvider::new(
         KmsGuardProvider::new(keys),
-        HarwUsageAuthorizer::new(config.policy()),
+        HarwUsageAuthorizer::new(config.policy())
+            .with_reviewed_purposes(config.reviewed_purposes.clone()),
     ));
     CryptoWorkerHandle::spawn(provider, config.worker).map_err(HubError::Worker)
 }

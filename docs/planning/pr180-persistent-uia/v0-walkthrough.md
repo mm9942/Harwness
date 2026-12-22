@@ -78,9 +78,9 @@ harw --home "$STAGE_HOME" gateway
 
 ### Verify device access independently
 
-Wait for the intended Client Onion listener and Personal UIA mount. The history, send and activity grants below require the profile's durable coordinator epoch. Check both pinned connections. On each phone open **Personal UIA** (**Persönliche UIA**) from either home tab. Before granting access, verify that the newly provisioned instance is absent from the live list under **On the server** (**Auf dem Server**).
+Wait for the intended Client Onion listener and Personal UIA mount. The history, send and activity grants below require the profile's durable coordinator epoch. Check both pinned connections. On each phone open **Settings → Personal UIA → Cloud** (**Einstellungen → Persönliche UIA → Cloud**). Before granting access, verify that the newly provisioned instance is absent from the live list there.
 
-Choose the start path explicitly. Review the intended device, instance, expiry and **all** permissions before pasting each confirmation. Every grant includes `discover`. With no permission flags, that is the only permission. Replacing a grant replaces its entire scope and changes its revision. For this staging procedure use an absolute future expiry within 24 hours. Keep A's original grant unchanged until the work finishes.
+Choose the start path explicitly. Review the intended device, instance, expiry and **all** permissions before pasting each confirmation. Every grant includes `discover`. With no permission flags, that is the only permission. Replacing a grant replaces its entire scope and changes its revision. On an Owner device a grant without `--expires-at` lasts until it is revoked, for every permission. A device that is not an Owner device needs an absolute expiry within 24 hours. The command below assumes that A is an Owner device. Otherwise add `--expires-at "$SEND_EXPIRES"` with `SEND_EXPIRES=$(date -u -d '2 hours' +%FT%TZ)`. Keep A's original grant unchanged until the work finishes.
 
 Exercise [Owner chat until revocation](../../cli.md#manage-personal-instances-on-the-gateway) in a separate trial. Review one exact instance, device and chat permission set. Check the duration and revision after restarting the gateway. Require search, history and sending to work, with no activity, persona revision or delegation access. Try substituting a timed preview, changing the Owner role before confirmation and replaying the old review after revocation. A fresh chat grant requires a new review. A prior send proof must fail and a separately enrolled observer must keep its own scope.
 
@@ -92,9 +92,7 @@ if [[ "$START_MODE" == phone ]]; then
 elif [[ "$START_MODE" != owner ]]; then
     exit 1
 fi
-SEND_EXPIRES=$(date -u -d '2 hours' +%FT%TZ)
-review uia grant-personal --device "$PHONE_A" --instance "$INSTANCE" \
-    --expires-at "$SEND_EXPIRES" "${RIGHTS[@]}"
+review uia grant-personal --device "$PHONE_A" --instance "$INSTANCE" "${RIGHTS[@]}"
 h uia list --device "$PHONE_A" --instance "$INSTANCE" > "$RUN/grant-a.json"
 jq -e --arg mode "$START_MODE" '
     .grant.permissions == (["discover","read_conversation","send_message"] +
@@ -104,20 +102,21 @@ jq -e --arg mode "$START_MODE" '
 
 For `phone`, the grant preview must include `delegation_scope` limiting the start to previously approved read-only Intent Cycles. The four ordinary permissions together still confer no start right. Check the [instance details](../../setup/personal-uia-inspection.md) even when the summary says `messages`. The inventory describes local policy. Verify access on both devices independently.
 
-Reopen the chooser on both devices. Only A should see the new instance. Next review the independent grant for B.
+Reopen **Settings → Personal UIA → Cloud** on both devices. Only A should see the new instance. Next review the independent grant for B. As a read-only observer it keeps an expiry of its own.
 
 ```bash
+OBSERVE_EXPIRES=$(date -u -d '2 hours' +%FT%TZ)
 review uia grant-personal --device "$PHONE_B" --instance "$INSTANCE" \
-    --expires-at "$SEND_EXPIRES" --read-conversation --observe-activity
+    --expires-at "$OBSERVE_EXPIRES" --read-conversation --observe-activity
 h uia capabilities --device "$PHONE_A" --instance "$INSTANCE" --purpose converse
 ```
 
-### Choose on Android without importing a file
+### Choose the UIA in the Android settings and open it
 
-Exercise **Personal UIA** from both home tabs. If a saved message receipt needs verification, recover its status before changing server selections. Keep the staging gateway running through the later work reference export and submission so its epoch stays current.
+The UIA is a fixed setting of each device, once for **Local** and once for **Cloud**. No file is imported. **Personal UIA** on Home opens the chosen UIA and shows no list. The Local tab opens the one of the phone, the Cloud tab the one of the server. A phone without a server profile always opens its own. If a saved message receipt needs verification, recover its status before changing the server choice. Keep the staging gateway running through the later work reference export and submission so its epoch stays current.
 
-- **On this device** (**Auf diesem Gerät**) lists definitions installed on this phone. With no chat or draft open, tap a local definition. Verify that a new, unsent local draft has that UIA selected, even when starting from the server tab. Check that no message was sent. Leave the draft and return to the chooser.
-- **On the server** (**Auf dem Server**) lists mounted personal instances available to this device. On each phone tap the intended row to verify it again with the pinned gateway. Verify the same approved name and conversation on both devices. Each device authenticates independently. The issuer, tenant, user, instance, coordinator pin and epoch determine the selected scope.
+- **Settings → Personal UIA → Local** (**Einstellungen → Persönliche UIA → Lokal**) lists the definitions installed on this phone. Choose one and tap **Personal UIA** on the Local tab. Its own private chat must open behind the PIN, not a work session. Go back, choose **New work session** (**Neue Arbeits-Session**) and verify a new, unsent local draft with that UIA selected. Check that no message was sent. Leave the draft.
+- **Settings → Personal UIA → Cloud** lists the mounted personal instances available to this device. Choose the intended row on each phone, then tap **Personal UIA** on the Cloud tab. The app verifies the instance again with the pinned gateway and opens its conversation read-only until writing is opened. Verify the same approved name and conversation on both devices. Each device authenticates independently. The issuer, tenant, user, instance, coordinator pin and epoch determine the selected scope.
 - On A choose **Open conversation for writing** and send a plain test message. If the outcome is uncertain, use **Check message status** before sending anything again. Use **Read latest messages** on both devices to confirm the same user message and reply. Verify that B cannot write.
 
 ### Diagnose a missing server choice
@@ -230,7 +229,7 @@ For `phone`, the [confirmed preparation](../../../harw-cli/src/personal_uia_cycl
 
 Skip this section for `owner`. Keep the Owner's terminal available to observe the same Work ID. Never run `submit` or `launch` to complete a handset acceptance run.
 
-1. After the export picker closes, select the same **On the server** entry on A again. Open the latest conversation with **Open conversation for writing**. Require the exact original request and reply as the newest pair. If another turn intervened, the original receipt was lost or the gateway restarted, stop this run. Sending the same words again creates a different receipt.
+1. After the export picker closes, return to the **Personal UIA** page on A. If the visit has ended, open the UIA chosen under **Settings → Personal UIA → Cloud** from the Cloud tab again. Open the latest conversation with **Open conversation for writing**. Require the exact original request and reply as the newest pair. If another turn intervened, the original receipt was lost or the gateway restarted, stop this run. Sending the same words again creates a different receipt.
 2. Open **Job status and work references** and tap **Preview a read-only cycle**. Verify the original message, one read target, one check, a token limit of 2,048, the due time, approval expiry and **Confirm by** time. The workspace and approval decision stay on the gateway. Choose **Cancel** once. Verify zero jobs and worker calls, then request a fresh preview for the same turn.
 3. Keep the dialog in the foreground. Wait for **Start read-only cycle** to become enabled, then tap it once before the displayed deadline. The [one-use preview](../../../harw-node-listener/src/assistant/cycle.rs) requires the same authenticated connection. Android allows at most 120 seconds from its preview request, bounded by the Owner's expiry. Current membership, device permissions, grant, route, workspace trust and approval must still match.
 4. Android saves the status reference before sending the start. If saving fails, require zero start calls. For an accepted or already accepted response, use **Check job status**. If the reply is missing or uncertain, use status and local recovery only. Do not retry the start. Admission alone says nothing about a worker claim or completion.
@@ -295,7 +294,7 @@ jq -e --slurpfile first "$RUN/admission.json" --slurpfile selector "$RUN/activit
 ' "$RUN/status.json"
 ```
 
-Review the result disclosure on the owner CLI. Choose a future expiry no later than A's current SendMessage grant. This action reads the verified metadata report directly from the exact occurrence.
+Review the result disclosure on the owner CLI. Choose a future expiry. If A's current SendMessage grant has an expiry, the disclosure must not outlast it. This action reads the verified metadata report directly from the exact occurrence.
 
 For [optional local reflection on the verified count and attempt](../../design/personal-uia-cycle-reflection.md), use that guide's opt-in grant in place of the block below. Return here for the recall check. Reflection requires a separate Owner confirmation.
 
@@ -376,7 +375,7 @@ Use separate disposable runs for these [AC-01](20a-acceptance.md#ac-01) and [AC-
 - Record the planned and admitted Work IDs, the unchanged workspace fixture, the recovered status revision and final attempt/checkpoint, B's authenticated status projection, and the explicit result disclosure revision. Keep the provider assertions for ordinary chat, named recall and approved result disclosure with the same run. Keep released APK or live deployment evidence separate.
 - Use a copy of the spec with a different objective, an untrusted workspace, a stale confirmation or a source from another device or instance. Submit must refuse the changed request and leave the original occurrence unchanged. A missing or mismatched trigger/Work ID pair must yield no observation or result disclosure.
 - B's activity observation is independent of send rights. An ungranted device or selection must fail even with a copy of the reference. Try a synthetically unknown fact before testing revocation. Confirm the recall refusal without provider dispatch. A previously recorded answer may still be read under existing conversation rights.
-- After checking the result, run `review uia memory --device "$PHONE_A" --instance "$INSTANCE" revoke --fact staging-result`, then repeat that explicit recall on A. Check that B can still read A's previously committed reply with its current conversation grant. Run `review uia revoke-personal --device "$PHONE_B" --instance "$INSTANCE"` and verify B's later status lookup is denied. Reopen the chooser on each phone. A fresh server list must omit the revoked instance on B while A can still select it under its own current grant. Expiration also ends the relevant grant. Neither revocation rolls back replies already committed to the conversation. Restart the gateway again and freshly verify the same pinned selection on A. Repeat the revoked recall on A and attempt to check the original work on B. Both must still fail.
+- After checking the result, run `review uia memory --device "$PHONE_A" --instance "$INSTANCE" revoke --fact staging-result`, then repeat that explicit recall on A. Check that B can still read A's previously committed reply with its current conversation grant. Run `review uia revoke-personal --device "$PHONE_B" --instance "$INSTANCE"` and verify B's later status lookup is denied. Reopen **Settings → Personal UIA → Cloud** on each phone. A fresh server list must omit the revoked instance on B while A can still select it under its own current grant. Expiration also ends the relevant grant. Neither revocation rolls back replies already committed to the conversation. Restart the gateway again and freshly verify the same pinned selection on A. Repeat the revoked recall on A and attempt to check the original work on B. Both must still fail.
 
 ## Source fixtures and evidence limits
 

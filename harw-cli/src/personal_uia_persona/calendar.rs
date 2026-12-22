@@ -30,6 +30,17 @@ pub(super) fn available(age: Option<&PersonaAge>, now: Timestamp) -> bool {
     })
 }
 
+/// The next anniversary on or after the local date. An age without a date, or
+/// outside its calendar, has none.
+pub(super) fn next_anniversary(age: &PersonaAge, now: Timestamp) -> Option<PersonaDate> {
+    let today = civil(age, now).filter(|today| age.age_on(*today).is_some())?;
+    let year = today.date().year();
+    [year, year + 1]
+        .into_iter()
+        .filter_map(|year| age.anniversary_in(year))
+        .find(|&day| day >= today)
+}
+
 pub(super) fn status(age: Option<&PersonaAge>, now: Timestamp) -> Value {
     let (kind, age) = match age {
         None | Some(PersonaAge::Unspecified {}) => return json!({"state": "unspecified"}),
@@ -40,11 +51,7 @@ pub(super) fn status(age: Option<&PersonaAge>, now: Timestamp) -> Value {
     let Some(today) = civil(age, now).filter(|today| age.age_on(*today).is_some()) else {
         return json!({"kind": kind, "state": "outside_supported_calendar"});
     };
-    let year = today.date().year();
-    let next = [year, year + 1]
-        .into_iter()
-        .filter_map(|year| age.anniversary_in(year))
-        .find(|&day| day >= today);
+    let next = next_anniversary(age, now);
     json!({
         "kind": kind, "state": "available", "local_date": today,
         "next_anniversary": next, "anniversary_today": next == Some(today),

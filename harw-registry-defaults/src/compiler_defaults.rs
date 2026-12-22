@@ -127,15 +127,29 @@ impl BuiltinDefaults for RegistryCompilerDefaults {
             generic_child_orchestrator_base: roster::GENERIC_CHILD_ORCHESTRATOR_BASE,
             generic_uia_worker_base: roster::GENERIC_UIA_WORKER_BASE,
             generic_worker_write_tools: roster::GENERIC_WORKER_WRITE_TOOLS,
+            generic_root_orchestrator_base: roster::GENERIC_ROOT_ORCHESTRATOR_BASE,
+            generic_orchestrator_pass_on_tools: roster::GENERIC_CHILD_ORCHESTRATOR_PASS_ON_TOOLS,
+            test_engineer_definition_id: roster::TEST_ENGINEER_DEFINITION_ID,
+            test_engineer_extra_tools: roster::TEST_ENGINEER_EXTRA_TOOLS,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::Path;
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    use harw_agent_compiler::discovery::Target;
+    use harw_agent_compiler::passes::{Pass, RightsCheck};
+    use harw_agent_compiler::unit::RightsFlow;
+    use harw_agent_compiler::{AgentInput, CompileError, Compiler, CompilerEnv, CompilerOptions};
+    use harw_agent_dsl::Diagnostics;
+
+    use super::*;
+    use crate::config_agents::ConfigAgents;
+    use crate::roster::{AgentRoster, RosterSkipReason, RosterWarning};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     #[test]
     fn test_capability_mirrors_the_catalog_row() -> TestResult {
@@ -194,6 +208,13 @@ mod tests {
         let names = defaults.roles();
         assert!(roles.contains_key(names.generic_worker_base));
         assert!(roles.contains_key(names.generic_uia_worker_base));
+        assert!(roles.contains_key(names.generic_root_orchestrator_base));
+        let pass_on = names.generic_orchestrator_pass_on_tools;
+        assert_eq!(pass_on, roster::GENERIC_CHILD_ORCHESTRATOR_PASS_ON_TOOLS);
+        assert!(pass_on.contains(&"shell.exec"));
+        for tool in crate::profile::JOB_TOOLS {
+            assert!(pass_on.contains(tool), "{tool}");
+        }
         let bases = defaults.base_irs(OffsetDateTime::UNIX_EPOCH)?;
         assert!(bases.contains_key(names.worker_base_name));
         assert!(bases.contains_key(names.child_orchestrator_base_name));
@@ -202,6 +223,274 @@ mod tests {
             embedded_agents::BASE_DEFINITION_NAMES
         );
         defaults.context_program_library()?;
+        Ok(())
+    }
+
+    fn compiler_in(home: &Path) -> TestResult<Compiler> {
+        install();
+        let env = CompilerEnv::isolated(home.to_path_buf(), home.to_path_buf());
+        Ok(Compiler::new(env, CompilerOptions::default())?)
+    }
+
+    /// The rights check of the compiler over the definition `name`.
+    fn checked(compiler: &mut Compiler, name: &str) -> TestResult<(Diagnostics, RightsFlow)> {
+        let Target::Entry(entry) = compiler.resolve(&AgentInput::Name(name.to_owned()))? else {
+            return Err(format!("{name} does not parse").into());
+        };
+        let mut unit = compiler.front_end(&entry)?;
+        let diagnostics = RightsCheck {
+            ceilings: compiler.ceilings(),
+            author: None,
+        }
+        .run(&mut unit);
+        Ok((diagnostics, unit.rights.ok_or("rights flow")?))
+    }
+
+    fn definition(name: &str, role: &str, extends: Option<&str>, body: &str) -> String {
+        let extends = extends.map_or_else(String::new, |base| {
+            format!("extends = {{ id = \"harwness.agent.{base}@1\" }}\n")
+        });
+        format!(
+            "schema = \"harwness.agent/v1\"\nid = \"acme.agent.{name}@1\"\nversion = \"1.0.0\"\n{extends}role = \"{role}\"\nspecialization = \"{name}\"\n\n{body}\n"
+        )
+    }
+
+    /// The compiler bounds a definition by the same base role as the roster
+    /// and reports exactly the pass-on tools the roster would remove.
+    #[test]
+    fn test_the_compiler_and_the_roster_agree_on_ceilings_and_pass_on_tools() -> TestResult {
+        /// Base role and removed pass-on tools; `None` without a ceiling.
+        type Expected = Option<(&'static str, &'static [&'static str])>;
+
+        struct Case {
+            name: &'static str,
+            role: &'static str,
+            extends: Option<&'static str>,
+            body: &'static str,
+            expected: Expected,
+        }
+
+        fn root(name: &'static str, extends: &'static str, expected: Expected) -> Case {
+            Case {
+                name,
+                role: "root-orchestrator",
+                extends: Some(extends),
+                body: "",
+                expected,
+            }
+        }
+
+        let cases = [
+            Case {
+                name: "lead-over-base",
+                role: "child-orchestrator",
+                extends: Some("child-orchestrator-base"),
+                body: "[delegation]\npass_on_tools = [\"fs.write\", \"web.fetch\", \"job.status\", \"shell.exec\", \"job.start\", \"agents.commit_proposal\"]",
+                expected: Some(("analysis-orchestrator", &["agents.commit_proposal"])),
+            },
+            // The same base role, but only the list of the real role counts.
+            Case {
+                name: "lead-over-analysis",
+                role: "child-orchestrator",
+                extends: Some("analysis-orchestrator"),
+                body: "[delegation]\npass_on_tools = [\"fs.write\", \"cargo.test_one\", \"shell.exec\"]",
+                expected: Some((
+                    "analysis-orchestrator",
+                    &["cargo.test_one", "fs.write", "shell.exec"],
+                )),
+            },
+            Case {
+                name: "own-root",
+                role: "root-orchestrator",
+                extends: None,
+                body: "[delegation]\npass_on_tools = [\"fs.write\", \"agents.commit_proposal\"]",
+                expected: Some(("root-orchestrator", &["agents.commit_proposal"])),
+            },
+            root(
+                "root-over-base",
+                "child-orchestrator-base",
+                Some(("root-orchestrator", &[])),
+            ),
+            root(
+                "root-over-coding",
+                "coding-orchestrator",
+                Some(("root-orchestrator", &[])),
+            ),
+            root("root-over-explorer", "explorer", None),
+            // It holds `fs.write` but cannot pass it on.
+            Case {
+                name: "writer",
+                role: "worker",
+                extends: Some("worker-base"),
+                body: "[tools]\nadmitted = [\"fs.read\", \"fs.write\"]\n\n[delegation]\npass_on_tools = [\"fs.read\", \"fs.write\"]",
+                expected: Some(("analyst", &["fs.write"])),
+            },
+        ];
+        let home = tempfile::tempdir()?;
+        for case in &cases {
+            let dir = home.path().join("agents").join(case.name);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(
+                dir.join("definition.toml"),
+                definition(case.name, case.role, case.extends, case.body),
+            )?;
+        }
+        let config = harw_config::discover_config(&[home.path().to_path_buf()])?;
+        let started = AgentRoster::from_irs(
+            &embedded_agents::builtin_agent_irs(OffsetDateTime::UNIX_EPOCH)?,
+            &ConfigAgents::from_config(&config)?,
+        )?;
+        let mut compiler = compiler_in(home.path())?;
+        for case in &cases {
+            let name = case.name;
+            let mut skipped = false;
+            let mut removed: Vec<&str> = Vec::new();
+            for warning in started.warnings() {
+                match warning {
+                    RosterWarning::Skipped {
+                        agent,
+                        reason: RosterSkipReason::NoMatchingBaseRole,
+                        ..
+                    } if agent == name => skipped = true,
+                    RosterWarning::PassOnToolsRemoved { agent, tools } if agent == name => {
+                        removed.extend(tools.iter().map(String::as_str));
+                    }
+                    _ => {}
+                }
+            }
+            removed.sort_unstable();
+            let (_, flow) = checked(&mut compiler, name)?;
+            let Some((base_role, over)) = case.expected else {
+                assert!(skipped, "{name}: roster");
+                assert!(flow.base.is_none(), "{name}: compiler");
+                continue;
+            };
+            assert!(!skipped, "{name}");
+            let entry = started.entry(name).ok_or(name)?;
+            assert_eq!(entry.base_role, base_role, "{name}: roster");
+            assert_eq!(removed, over, "{name}: roster");
+            let base = flow.base.ok_or(name)?;
+            assert_eq!(base.base_role, base_role, "{name}: compiler");
+            assert_eq!(flow.over_base.added_pass_on_tools, over, "{name}: compiler");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_the_bundled_orchestrators_stay_within_their_base_role() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let mut compiler = compiler_in(home.path())?;
+        for name in [
+            "debug-orchestrator",
+            "dependency-research-orchestrator",
+            "implementation-orchestrator",
+            "security-inspection-orchestrator",
+            "intel-analysis-orchestrator",
+            "wargaming-orchestrator",
+            "evidence-review-orchestrator",
+        ] {
+            let (diagnostics, _) = checked(&mut compiler, name)?;
+            assert!(!diagnostics.has_errors(), "{name}: {diagnostics}");
+        }
+        for name in [
+            "debug-orchestrator",
+            "dependency-research-orchestrator",
+            "implementation-orchestrator",
+            "security-inspection-orchestrator",
+            "intel-analysis-orchestrator",
+            "wargaming-orchestrator",
+        ] {
+            compiler
+                .compile_input(&AgentInput::Name(name.to_owned()))
+                .map_err(|error| format!("{name}: {error}"))?;
+        }
+        Ok(())
+    }
+
+    /// The `cargo.test_one` exception of the roster: one definition ID only.
+    #[test]
+    fn test_only_the_bundled_test_engineer_may_hold_cargo_test_one() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join("agents").join("tester");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("definition.toml"),
+            definition(
+                "tester",
+                "worker",
+                Some("worker-base"),
+                "[tools]\nadmitted = [\"fs.read\", \"fs.write\", \"cargo.test_one\"]",
+            ),
+        )?;
+        let mut compiler = compiler_in(home.path())?;
+
+        let (diagnostics, flow) = checked(&mut compiler, "test-engineer")?;
+        assert!(!diagnostics.has_errors(), "{diagnostics}");
+        let base = flow.base.ok_or("no ceiling")?;
+        assert_eq!(base.base_role, "analyst");
+        assert!(base.hold_only_tools.contains("cargo.test_one"));
+
+        let (_, flow) = checked(&mut compiler, "tester")?;
+        assert_eq!(flow.over_base.added_tools, ["cargo.test_one"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_the_depth_bound_covers_the_whole_embedded_family() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let top = |name: &str, depth: u32| {
+            definition(
+                name,
+                "root-orchestrator",
+                None,
+                &format!("[delegation]\ntargets = [\"mid\"]\n\n[spawn]\nmax_depth = {depth}"),
+            )
+        };
+        for (name, text) in [
+            ("top", top("top", 1)),
+            ("top2", top("top2", 2)),
+            (
+                "mid",
+                definition(
+                    "mid",
+                    "child-orchestrator",
+                    Some("child-orchestrator-base"),
+                    "[delegation]\ntargets = [\"leaf\"]",
+                ),
+            ),
+            (
+                "leaf",
+                definition(
+                    "leaf",
+                    "worker",
+                    Some("worker-base"),
+                    "[tools]\nadmitted = [\"fs.read\"]\n\n[spawn]\nmax_depth = 0",
+                ),
+            ),
+        ] {
+            let dir = home.path().join("agents").join(name);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("definition.toml"), text)?;
+        }
+        let mut compiler = compiler_in(home.path())?;
+
+        match compiler.compile_input(&AgentInput::Name("top".to_owned())) {
+            Err(CompileError::Diagnostics(diagnostics)) => {
+                assert!(
+                    diagnostics.codes().contains(&"HARW-BUILD-013"),
+                    "{diagnostics}"
+                );
+                assert!(
+                    diagnostics.to_string().contains("2 levels"),
+                    "{diagnostics}"
+                );
+            }
+            Err(other) => return Err(format!("top: {other}").into()),
+            Ok(_) => return Err("top must not build with max_depth 1".into()),
+        }
+        compiler
+            .compile_input(&AgentInput::Name("top2".to_owned()))
+            .map_err(|error| format!("top2: {error}"))?;
         Ok(())
     }
 }

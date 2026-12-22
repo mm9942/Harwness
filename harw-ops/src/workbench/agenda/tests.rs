@@ -64,6 +64,8 @@ fn fixture(action: Action) -> TestResult<(Notebook, Agenda, WorkId)> {
         due_at: at(10),
         timezone: "UTC".into(),
         expires_at: at(86400),
+        recurrence: None,
+        quiet_hours: None,
     };
     let mut agenda = Agenda::default();
     let approval = ContentDigest::of(b"owner confirm");
@@ -428,5 +430,496 @@ fn one_anniversary_per_instance_and_year_even_across_device_changes() -> TestRes
     plan.expires_at = at(12 * 3600);
     plan.due_at = at(7 * 3600);
     assert!(plan.validate(&notes, NOW, at(86400)).is_err());
+    Ok(())
+}
+
+const HOUR: i64 = 3600;
+const DAY: i64 = 86400;
+/// Noon, because an approval may not end inside the quiet hours.
+const HORIZON: i64 = 40 * DAY + 12 * HOUR;
+
+fn daily(wall_time: &str, runs: u16, jitter_seconds: u32) -> TestResult<Recurrence> {
+    Ok(Recurrence {
+        rule: RecurrenceRule::Daily {},
+        wall_time: wall_time.parse().map_err(ctx("wall time"))?,
+        timezone: "UTC".into(),
+        end: RecurrenceEnd::Count { runs },
+        jitter_seconds,
+    })
+}
+
+fn night() -> TestResult<QuietHours> {
+    Ok(QuietHours {
+        from: "22:00".parse().map_err(ctx("from"))?,
+        until: "08:00".parse().map_err(ctx("until"))?,
+    })
+}
+
+fn calendar_research(max_runs: u16) -> Action {
+    Action::Research {
+        url: SOURCE.into(),
+        term: "version".into(),
+        source_turn: None,
+        interval_seconds: 0,
+        max_runs,
+        notify_changes: true,
+    }
+}
+
+/// One registered calendar schedule in an otherwise empty agenda.
+fn recurring(
+    action: Action,
+    recurrence: Recurrence,
+    quiet_hours: Option<QuietHours>,
+) -> TestResult<(Notebook, Agenda, WorkId)> {
+    let (notes, one_shot, id) = fixture(Action::Reminder)?;
+    let mut plan = one_shot
+        .find(&id)
+        .ok_or(TestError::Missing("template"))?
+        .plan
+        .clone();
+    plan.action = action;
+    plan.due_at = recurrence.first(NOW).map_err(ctx("first occurrence"))?;
+    plan.expires_at = at(HORIZON);
+    plan.recurrence = Some(recurrence);
+    plan.quiet_hours = quiet_hours;
+    let mut agenda = Agenda::default();
+    agenda
+        .register(
+            plan,
+            &notes,
+            binding(),
+            ContentDigest::of(b"calendar"),
+            NOW,
+            at(HORIZON),
+        )
+        .map_err(ctx("register recurrence"))?;
+    Ok((notes, agenda, id))
+}
+
+fn entry<'a>(agenda: &'a mut Agenda, id: &WorkId) -> TestResult<&'a mut Entry> {
+    agenda.find_mut(id).ok_or(TestError::Missing("entry"))
+}
+
+/// Reserve and finish the due occurrence at one instant.
+fn run(
+    agenda: &mut Agenda,
+    notes: &Notebook,
+    id: &WorkId,
+    now: Timestamp,
+    observation: Observation,
+) -> TestResult<Run> {
+    let reservation = agenda
+        .reserve(id, &binding(), notes, now)
+        .map_err(ctx("reserve"))?
+        .ok_or(TestError::Missing("due reservation"))?;
+    entry(agenda, id)?
+        .finish(
+            reservation,
+            WorkId::from_str(format!("work-{}", now.as_second())),
+            now,
+            observation,
+            now,
+        )
+        .cloned()
+        .map_err(ctx("finish"))
+}
+
+#[test]
+fn one_recurring_reminder_merges_missed_days_and_counts_only_executed_runs() -> TestResult {
+    let (notes, mut agenda, id) = recurring(Action::Reminder, daily("09:00", 3, 0)?, None)?;
+    let nine = 9 * HOUR;
+    let first = run(&mut agenda, &notes, &id, at(nine), Observation::Reminder)?;
+    assert_eq!(
+        first.occurrence,
+        Some(Occurrence {
+            anchor: at(nine),
+            skipped: 0
+        })
+    );
+    assert_eq!(first.inbox, Notification::Pending);
+    let row = entry(&mut agenda, &id)?;
+    row.suppress_pending();
+    assert_eq!(row.anchor, Some(at(DAY + nine)));
+    assert_eq!(row.next_due, Some(at(DAY + nine)));
+    assert_eq!(row.status, Status::Scheduled);
+
+    let late = at(4 * DAY + 10 * HOUR);
+    let merged = run(&mut agenda, &notes, &id, late, Observation::Reminder)?;
+    assert_eq!(
+        merged.occurrence,
+        Some(Occurrence {
+            anchor: at(DAY + nine),
+            skipped: 3
+        })
+    );
+    assert_eq!(
+        agenda
+            .reserve(&id, &binding(), &notes, late)
+            .map_err(ctx("no burst"))?,
+        None
+    );
+    let row = entry(&mut agenda, &id)?;
+    row.suppress_pending();
+    assert_eq!(row.anchor, Some(at(5 * DAY + nine)));
+    assert_eq!(row.wake(), Some(at(5 * DAY + nine)));
+
+    run(
+        &mut agenda,
+        &notes,
+        &id,
+        at(5 * DAY + nine),
+        Observation::Reminder,
+    )?;
+    let row = entry(&mut agenda, &id)?;
+    assert_eq!(row.status, Status::Finished);
+    assert_eq!((row.next_due, row.anchor), (None, None));
+    assert_eq!(row.runs.len(), 3);
+    assert_eq!(agenda.entries.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_resumed_schedule_runs_an_overdue_occurrence_once() -> TestResult {
+    let (notes, mut agenda, id) = recurring(Action::Reminder, daily("09:00", 5, 0)?, None)?;
+    let row = entry(&mut agenda, &id)?;
+    row.control(1, Control::Pause, NOW).map_err(ctx("pause"))?;
+    let back = at(2 * DAY + 12 * HOUR);
+    row.control(2, Control::Resume, back)
+        .map_err(ctx("resume"))?;
+    let merged = run(&mut agenda, &notes, &id, back, Observation::Reminder)?;
+    assert_eq!(merged.occurrence.map(|seen| seen.skipped), Some(2));
+    let row = entry(&mut agenda, &id)?;
+    assert_eq!(row.next_due, Some(at(3 * DAY + 9 * HOUR)));
+    row.stop(Status::Cancelled);
+    assert_eq!((row.next_due, row.anchor), (None, None));
+    Ok(())
+}
+
+#[test]
+fn background_delay_is_bounded_reproducible_and_never_drifts() -> TestResult {
+    let (notes, mut agenda, id) = recurring(calendar_research(3), daily("09:00", 3, 600)?, None)?;
+    for index in 0..3 {
+        let anchor = at(index * DAY + 9 * HOUR);
+        let row = entry(&mut agenda, &id)?;
+        assert_eq!(row.anchor, Some(anchor));
+        let due = row.next_due.ok_or(TestError::Missing("due"))?;
+        assert!(due >= anchor && due <= anchor + SignedDuration::from_secs(600));
+        assert_eq!(row.plan.due_for(anchor), due);
+        let bytes = serde_json::to_vec(&agenda).map_err(ctx("checkpoint"))?;
+        agenda = serde_json::from_slice(&bytes).map_err(ctx("reopen"))?;
+        let row = entry(&mut agenda, &id)?;
+        assert_eq!(row.next_due, Some(due));
+        assert_eq!(row.plan.due_for(anchor), due);
+        if index == 0 {
+            assert_eq!(row.plan.first_due(), due);
+        }
+        let result = run(&mut agenda, &notes, &id, due, page("version 1", due)?)?;
+        assert_eq!(result.reservation.due_at, due);
+        assert_eq!(result.occurrence.map(|seen| seen.anchor), Some(anchor));
+    }
+    assert_eq!(entry(&mut agenda, &id)?.status, Status::Finished);
+    Ok(())
+}
+
+#[test]
+fn change_notices_wait_for_the_end_of_quiet_hours_without_a_burst() -> TestResult {
+    let (notes, mut agenda, id) =
+        recurring(calendar_research(4), daily("03:00", 4, 0)?, Some(night()?))?;
+    let three = 3 * HOUR;
+    let eight = 8 * HOUR;
+    let baseline = run(
+        &mut agenda,
+        &notes,
+        &id,
+        at(three),
+        page("version 1", at(three))?,
+    )?;
+    assert_eq!(baseline.inbox, Notification::None);
+    assert_eq!(baseline.notice_at, None);
+
+    let time = at(DAY + three);
+    let changed = run(&mut agenda, &notes, &id, time, page("version 2", time)?)?;
+    assert_eq!(changed.inbox, Notification::Pending);
+    let row = entry(&mut agenda, &id)?;
+    assert_eq!(row.wake(), Some(at(DAY + eight)));
+    assert!(!row.notice_due(time));
+    assert!(row.notice_due(at(DAY + eight)));
+    assert!(!row.defer_notice(at(DAY + eight)));
+
+    // The host was down in the morning and returns in the next quiet window.
+    let revision = row.revision;
+    assert!(row.defer_notice(at(DAY + 23 * HOUR)));
+    assert!(!row.defer_notice(at(DAY + 23 * HOUR)));
+    assert_eq!(row.revision, revision);
+    assert!(!row.notice_due(at(DAY + 23 * HOUR)));
+    assert!(row.notice_due(at(2 * DAY + eight)));
+    assert_eq!(row.wake(), Some(at(2 * DAY + three)));
+
+    let time = at(2 * DAY + three);
+    run(&mut agenda, &notes, &id, time, page("version 3", time)?)?;
+    let row = entry(&mut agenda, &id)?;
+    assert_eq!(
+        row.runs.iter().map(|run| run.inbox).collect::<Vec<_>>(),
+        [
+            Notification::None,
+            Notification::Suppressed,
+            Notification::Pending
+        ]
+    );
+    assert_eq!(row.wake(), Some(at(2 * DAY + eight)));
+
+    let (notes, mut agenda, id) = recurring(Action::Reminder, daily("03:00", 2, 0)?, None)?;
+    let exact = run(&mut agenda, &notes, &id, at(three), Observation::Reminder)?;
+    assert_eq!(exact.notice_at, None);
+    let row = entry(&mut agenda, &id)?;
+    assert!(row.notice_due(at(three)));
+    assert!(!row.defer_notice(at(three)));
+    assert_eq!(row.wake(), Some(at(three)));
+    Ok(())
+}
+
+#[test]
+fn a_snooze_stays_before_the_next_anchor_and_keeps_the_occurrence_key() -> TestResult {
+    let nine = 9 * HOUR;
+    let (notes, mut plain, id) = recurring(Action::Reminder, daily("09:00", 3, 0)?, None)?;
+    let mut snoozed = plain.clone();
+    let row = entry(&mut snoozed, &id)?;
+    assert!(row.occurrence_key().is_none());
+    assert!(
+        row.control(1, Control::Snooze(at(DAY + nine)), at(nine))
+            .is_err()
+    );
+    let moved = at(DAY + nine - 60);
+    row.control(1, Control::Snooze(moved), at(nine))
+        .map_err(ctx("snooze"))?;
+    assert_eq!(row.anchor, Some(at(nine)));
+
+    for (agenda, now) in [(&mut plain, at(nine)), (&mut snoozed, moved)] {
+        agenda
+            .reserve(&id, &binding(), &notes, now)
+            .map_err(ctx("reserve"))?
+            .ok_or(TestError::Missing("reservation"))?;
+    }
+    let bytes = serde_json::to_vec(&snoozed).map_err(ctx("checkpoint"))?;
+    let recovered: Agenda = serde_json::from_slice(&bytes).map_err(ctx("reopen"))?;
+    let expected = OccurrenceKey {
+        schedule: &id,
+        anchor: at(nine),
+    };
+    for agenda in [&plain, &snoozed, &recovered] {
+        let row = agenda.find(&id).ok_or(TestError::Missing("entry"))?;
+        assert_eq!(row.occurrence_key(), Some(expected));
+    }
+
+    let result = run(&mut snoozed, &notes, &id, moved, Observation::Reminder)?;
+    assert_eq!(result.occurrence.map(|seen| seen.anchor), Some(at(nine)));
+    let row = entry(&mut snoozed, &id)?;
+    assert_eq!(row.next_due, Some(at(DAY + nine)));
+    assert!(row.occurrence_key().is_none());
+    Ok(())
+}
+
+#[test]
+fn an_inconsistent_calendar_entry_is_refused_before_any_change() -> TestResult {
+    let (notes, mut agenda, id) = recurring(Action::Reminder, daily("09:00", 3, 0)?, None)?;
+    let due = at(9 * HOUR);
+    let reservation = agenda
+        .reserve(&id, &binding(), &notes, due)
+        .map_err(ctx("reserve"))?
+        .ok_or(TestError::Missing("reservation"))?;
+    let row = entry(&mut agenda, &id)?;
+    row.anchor = None;
+    let before = row.clone();
+    assert!(
+        row.finish(
+            reservation,
+            WorkId::from_str("work"),
+            due,
+            Observation::Reminder,
+            due
+        )
+        .is_err()
+    );
+    assert_eq!(*row, before);
+    Ok(())
+}
+
+#[test]
+fn entries_without_a_recurrence_keep_their_stored_form() -> TestResult {
+    let (notes, mut agenda, id) = fixture(Action::Reminder)?;
+    let result = run(&mut agenda, &notes, &id, at(10), Observation::Reminder)?;
+    assert_eq!((result.occurrence, result.notice_at), (None, None));
+    let row = entry(&mut agenda, &id)?;
+    assert_eq!(row.plan.max_runs(), 1);
+    assert_eq!(row.plan.first_due(), row.plan.due_at);
+    assert_eq!(row.wake(), Some(at(10)));
+    let stored = serde_json::to_value(&*row).map_err(ctx("encode"))?;
+    for (part, keys) in [
+        (&stored, ["anchor", "occurrence"]),
+        (&stored["plan"], ["recurrence", "quiet_hours"]),
+        (&stored["runs"][0], ["occurrence", "notice_at"]),
+    ] {
+        assert!(part.is_object());
+        for key in keys {
+            assert!(part.get(key).is_none(), "{key}");
+        }
+    }
+    let loaded: Entry = serde_json::from_value(stored).map_err(ctx("load"))?;
+    assert_eq!(loaded, *row);
+    assert!(loaded.notice_due(at(10)));
+    assert_eq!(loaded.status, Status::Finished);
+    Ok(())
+}
+
+#[test]
+fn a_changed_recurrence_needs_a_new_schedule() -> TestResult {
+    let (notes, mut agenda, id) = recurring(Action::Reminder, daily("09:00", 3, 0)?, None)?;
+    let mut plan = entry(&mut agenda, &id)?.plan.clone();
+    let approval = ContentDigest::of(b"calendar");
+    assert_eq!(
+        agenda.register(plan.clone(), &notes, binding(), approval, NOW, at(HORIZON)),
+        Ok(false)
+    );
+    plan.recurrence = Some(daily("09:00", 4, 0)?);
+    assert!(
+        agenda
+            .register(plan, &notes, binding(), approval, NOW, at(HORIZON))
+            .is_err()
+    );
+    assert_eq!(agenda.entries.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn calendar_plans_are_limited_to_their_reviewed_rule() -> TestResult {
+    let nine = 9 * HOUR;
+    let last = 2 * DAY + nine;
+    let (notes, mut agenda, id) = recurring(Action::Reminder, daily("09:00", 3, 0)?, None)?;
+    let reminder = entry(&mut agenda, &id)?.plan.clone();
+    assert_eq!(reminder.max_runs(), 3);
+    let valid = |plan: &Plan| plan.validate(&notes, NOW, at(HORIZON)).is_ok();
+    let changed = |plan: &Plan, change: &dyn Fn(&mut Plan)| {
+        let mut plan = plan.clone();
+        change(&mut plan);
+        valid(&plan)
+    };
+    let quiet = night()?;
+    assert!(changed(&reminder, &|plan| plan.expires_at = at(last + 1)));
+    assert!(!changed(&reminder, &|plan| plan.expires_at = at(last)));
+    assert!(!changed(&reminder, &|plan| plan.due_at = at(nine + 60)));
+    assert!(!changed(&reminder, &|plan| {
+        plan.timezone = "Europe/Berlin".into();
+    }));
+    assert!(!changed(&reminder, &|plan| plan.quiet_hours = Some(quiet)));
+    let jittered = daily("09:00", 3, 60)?;
+    assert!(!changed(&reminder, &|plan| {
+        plan.recurrence = Some(jittered.clone());
+    }));
+
+    let mut research = reminder.clone();
+    research.action = calendar_research(3);
+    research.recurrence = Some(jittered);
+    assert!(valid(&research));
+    assert!(changed(&research, &|plan| plan.expires_at = at(last + 61)));
+    assert!(!changed(&research, &|plan| plan.expires_at = at(last + 60)));
+    assert!(!changed(&research, &|plan| {
+        plan.action = calendar_research(4);
+    }));
+    assert!(!changed(&research, &|plan| plan.action = action()));
+    assert!(!changed(&research, &|plan| {
+        if let Action::Research {
+            source_turn,
+            max_runs,
+            notify_changes,
+            ..
+        } = &mut plan.action
+        {
+            *source_turn = Some(ContentDigest::of(b"verified turn"));
+            *max_runs = 1;
+            *notify_changes = false;
+        }
+    }));
+    let empty = QuietHours {
+        from: quiet.from,
+        until: quiet.from,
+    };
+    assert!(!changed(&research, &|plan| plan.quiet_hours = Some(empty)));
+
+    // The last notice may be held until the morning after the last check.
+    let mut held = research.clone();
+    held.recurrence = Some(daily("03:00", 3, 0)?);
+    held.due_at = at(3 * HOUR);
+    held.quiet_hours = Some(quiet);
+    held.expires_at = at(2 * DAY + 8 * HOUR);
+    assert!(!valid(&held));
+    held.expires_at = at(2 * DAY + 8 * HOUR + 1);
+    assert!(valid(&held));
+
+    let mut anniversary = reminder.clone();
+    anniversary.action = Action::PersonaAnniversary {
+        calendar_year: 1970,
+        anchor: ContentDigest::of(b"fictional identity"),
+        persona_revision: 3,
+        quiet_from: quiet.from,
+        quiet_until: quiet.until,
+    };
+    anniversary.expires_at = at(15 * HOUR);
+    let rule = anniversary.recurrence.take();
+    assert!(valid(&anniversary));
+    anniversary.recurrence = rule.clone();
+    assert!(!valid(&anniversary));
+
+    let (notes, mut agenda, id) = fixture(Action::SetupHealth {
+        receipt: ContentDigest::of(b"verified bootstrap"),
+        interval_seconds: 3600,
+        max_runs: 3,
+        notify_changes: true,
+    })?;
+    let mut setup = entry(&mut agenda, &id)?.plan.clone();
+    setup.quiet_hours = Some(quiet);
+    setup.expires_at = at(DAY + 12 * HOUR);
+    assert!(setup.validate(&notes, NOW, at(HORIZON)).is_ok());
+    setup.recurrence = rule;
+    assert!(setup.validate(&notes, NOW, at(HORIZON)).is_err());
+    Ok(())
+}
+
+#[test]
+fn an_approval_never_ends_while_a_change_notice_may_still_be_held() -> TestResult {
+    let morning = DAY + 8 * HOUR;
+    let setup = Action::SetupHealth {
+        receipt: ContentDigest::of(b"verified bootstrap"),
+        interval_seconds: 3600,
+        max_runs: 3,
+        notify_changes: true,
+    };
+    for interval in [action(), setup] {
+        let (notes, mut agenda, id) = fixture(interval)?;
+        let mut plan = entry(&mut agenda, &id)?.plan.clone();
+        for (expiry, awake) in [
+            (22 * HOUR, true),
+            (22 * HOUR + 1, false),
+            (DAY + 3 * HOUR, false),
+            // A notice held until the exclusive end is already too late.
+            (morning, false),
+            (morning + 1, true),
+        ] {
+            plan.expires_at = at(expiry);
+            for (quiet_hours, valid) in [(None, true), (Some(night()?), awake)] {
+                plan.quiet_hours = quiet_hours;
+                assert_eq!(
+                    plan.validate(&notes, NOW, at(HORIZON)).is_ok(),
+                    valid,
+                    "{expiry}"
+                );
+            }
+        }
+        // The latest possible result can still be published in time.
+        plan.quiet_hours = Some(night()?);
+        assert_eq!(plan.quiet_until(at(morning - 1)), Some(at(morning)));
+        assert!(at(morning) < plan.expires_at);
+        assert_eq!(plan.quiet_until(at(morning)), None);
+    }
     Ok(())
 }

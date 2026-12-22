@@ -23,6 +23,8 @@ pub(super) struct Work {
 enum Proposal {
     Lifecycle {
         review: Review,
+        /// Present only when the host reported the work state.
+        work: Option<Review>,
         reply: Box<AssistantLifecycleReply>,
     },
     Settings {
@@ -70,12 +72,36 @@ impl Session {
                     id: token()?,
                     summary: format!("{identity} · {purpose}"),
                 };
+                let work = match reply.work_paused {
+                    Some(paused) => {
+                        let purpose = if paused {
+                            "Neue Arbeit fortsetzen"
+                        } else {
+                            "Neue Arbeit pausieren"
+                        };
+                        Some(Review {
+                            id: token()?,
+                            summary: format!("{identity} · {purpose}"),
+                        })
+                    }
+                    None => None,
+                };
+                // Each call replaces the list, so publish both together.
                 self.binding
-                    .reviews(home, vec![review.clone()])
+                    .reviews(
+                        home,
+                        std::iter::once(&review).chain(&work).cloned().collect(),
+                    )
                     .map_err(|_| Failure::Review)?;
-                let data = json!({"paused": reply.paused, "review": review.id});
+                let data = json!({
+                    "paused": reply.paused, "review": review.id,
+                    "work": work.as_ref().map(|review| json!({
+                        "paused": reply.work_paused, "review": review.id,
+                    })),
+                });
                 self.work.review = Some(Proposal::Lifecycle {
                     review,
+                    work,
                     reply: Box::new(reply),
                 });
                 Ok(data)
@@ -83,14 +109,14 @@ impl Session {
             Command::ApplyLifecycle { review } => {
                 let Some(Proposal::Lifecycle {
                     review: expected,
+                    work,
                     reply,
                 }) = &self.work.review
                 else {
                     return Err(Failure::Review);
                 };
-                if expected.id != review {
-                    return Err(Failure::Review);
-                }
+                let action = lifecycle_action(&review, expected, work.as_ref(), reply)?;
+                reply.change_request(action).map_err(|_| Failure::Review)?;
                 self.binding
                     .authorize(
                         home,
@@ -98,11 +124,6 @@ impl Session {
                         access.code.as_deref().ok_or(Failure::Review)?,
                     )
                     .map_err(|_| Failure::Review)?;
-                let action = if reply.paused {
-                    AssistantLifecycleAction::Resume
-                } else {
-                    AssistantLifecycleAction::Pause
-                };
                 let snapshot = reply.clone();
                 self.work.withdraw_reviews();
                 let result = self
@@ -111,7 +132,9 @@ impl Session {
                     .await;
                 self.clear();
                 let applied = result.map_err(|_| Failure::Changed)?;
-                Ok(json!({"applied":true, "paused":applied.paused}))
+                Ok(json!({
+                    "applied":true, "paused":applied.paused, "work_paused":applied.work_paused,
+                }))
             }
             Command::Settings {} => {
                 self.work.withdraw_reviews();
@@ -329,6 +352,30 @@ impl Work {
     }
 }
 
+/// The opaque review id selects the state and thereby exactly one change.
+fn lifecycle_action(
+    id: &str,
+    review: &Review,
+    work: Option<&Review>,
+    reply: &AssistantLifecycleReply,
+) -> Result<AssistantLifecycleAction> {
+    if review.id == id {
+        return Ok(if reply.paused {
+            AssistantLifecycleAction::Resume
+        } else {
+            AssistantLifecycleAction::Pause
+        });
+    }
+    if work.is_none_or(|work| work.id != id) {
+        return Err(Failure::Review);
+    }
+    match reply.work_paused {
+        Some(true) => Ok(AssistantLifecycleAction::ResumeWork),
+        Some(false) => Ok(AssistantLifecycleAction::PauseWork),
+        None => Err(Failure::Review),
+    }
+}
+
 fn state(state: AssistantActivityState) -> &'static str {
     match state {
         AssistantActivityState::Pending => "pending",
@@ -341,5 +388,69 @@ fn state(state: AssistantActivityState) -> &'static str {
         AssistantActivityState::TimedOut => "timed_out",
         AssistantActivityState::Cancelled => "cancelled",
         _ => "unsupported",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn review(id: &str) -> Review {
+        Review {
+            id: id.to_owned(),
+            summary: String::new(),
+        }
+    }
+
+    fn reply(
+        paused: bool,
+        work: Option<bool>,
+    ) -> std::result::Result<AssistantLifecycleReply, serde_json::Error> {
+        let mut reply: AssistantLifecycleReply = serde_json::from_value(json!({
+            "instance": {
+                "key": {
+                    "scope": {"issuer":"hub","issuer_key_fingerprint":vec![1u8;32],
+                              "tenant":"tenant","user_id":"member"},
+                    "instance_id":"first"
+                },
+                "coordinator":{"node":"host","key_fingerprint":vec![2u8;32],"epoch":1}
+            },
+            "definition":{"id":"fixture","revision":1,"digest":"ab".repeat(32)},
+            "config_revision":5, "grant_revision":9, "paused":paused
+        }))?;
+        reply.work_revision = work.map(|_| 4);
+        reply.work_paused = work;
+        Ok(reply)
+    }
+
+    #[test]
+    fn each_review_selects_only_its_own_change() -> std::result::Result<(), serde_json::Error> {
+        use AssistantLifecycleAction::{Pause, PauseWork, Resume, ResumeWork};
+
+        let (instance, work) = (review("instance"), review("work"));
+        let select = |id: &str, reply: &AssistantLifecycleReply| {
+            lifecycle_action(id, &instance, Some(&work), reply)
+        };
+        let state = reply(true, Some(false))?;
+        assert!(matches!(select("instance", &state), Ok(Resume)));
+        assert!(matches!(select("work", &state), Ok(PauseWork)));
+        let state = reply(false, Some(true))?;
+        assert!(matches!(select("instance", &state), Ok(Pause)));
+        assert!(matches!(select("work", &state), Ok(ResumeWork)));
+        assert!(matches!(select("other", &state), Err(Failure::Review)));
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreported_work_state_offers_no_change() -> std::result::Result<(), serde_json::Error> {
+        let (instance, work) = (review("instance"), review("work"));
+        let state = reply(false, None)?;
+        for work in [None, Some(&work)] {
+            assert!(matches!(
+                lifecycle_action("work", &instance, work, &state),
+                Err(Failure::Review)
+            ));
+        }
+        Ok(())
     }
 }

@@ -3,7 +3,7 @@
 //! never change application logging, transcript production or model settings.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -11,8 +11,8 @@ use std::{
 use harw_protocol::{
     HostedState,
     endpoint::{
-        CaptureState, DiagnosticEvent, DiagnosticOperation as Op, DiagnosticResult as Reply,
-        DiagnosticStage as Stage, MAX_PAGE_EVENTS,
+        CaptureBudget, CapturePurpose, CaptureState, DiagnosticEvent, DiagnosticOperation as Op,
+        DiagnosticResult as Reply, DiagnosticStage as Stage, MAX_PAGE_EVENTS,
     },
 };
 use harw_session_host::host::EndpointSessionSample;
@@ -27,6 +27,11 @@ struct Lease {
     deadline: Instant,
     current: Option<Current>,
     state: CaptureState,
+    /// `None` if the viewer did not state it, and for subscriptions.
+    purpose: Option<CapturePurpose>,
+    /// As requested and what is left of it. Only captures have a budget.
+    limits: CaptureBudget,
+    left: CaptureBudget,
 }
 
 impl Lease {
@@ -37,7 +42,17 @@ impl Lease {
             deadline: now + Duration::from_secs(u64::from(duration)),
             current: Some(current),
             state: CaptureState::Active,
+            purpose: None,
+            limits: CaptureBudget::default(),
+            left: CaptureBudget::default(),
         }
+    }
+
+    fn limited(mut self, purpose: Option<CapturePurpose>, limits: CaptureBudget) -> Self {
+        self.purpose = purpose;
+        self.limits = limits;
+        self.left = limits;
+        self
     }
 
     fn expire(&mut self, now: Instant) {
@@ -78,10 +93,13 @@ pub(super) struct Projection {
     last_event: Option<Instant>,
     subscriptions: BTreeMap<u64, Lease>,
     captures: BTreeMap<u64, Lease>,
+    /// The budget of the whole grant, as granted and what is left of it.
+    limits: CaptureBudget,
+    budget: CaptureBudget,
 }
 
 impl Projection {
-    pub(super) fn new(start: Instant) -> Self {
+    pub(super) fn new(start: Instant, budget: CaptureBudget) -> Self {
         Self {
             start,
             recent: VecDeque::new(),
@@ -92,6 +110,8 @@ impl Projection {
             last_event: None,
             subscriptions: BTreeMap::new(),
             captures: BTreeMap::new(),
+            limits: budget,
+            budget,
         }
     }
 
@@ -116,17 +136,63 @@ impl Projection {
             .any(|entry| entry.state == CaptureState::Active)
     }
 
+    /// Local withdrawal of running captures. Subscriptions stay open.
+    pub(super) fn stop_captures(&mut self, now: Instant) {
+        self.active(now);
+        for lease in self.captures.values_mut() {
+            lease.end(CaptureState::Stopped);
+        }
+    }
+
+    pub(super) fn running_captures(&self, now: Instant) -> Vec<u16> {
+        running(&self.captures, now)
+    }
+
+    pub(super) fn running_subscriptions(&self, now: Instant) -> Vec<u16> {
+        running(&self.subscriptions, now)
+    }
+
+    /// Distinct and sorted. `None` stands for an unstated purpose.
+    pub(super) fn running_purposes(&self, now: Instant) -> Vec<Option<CapturePurpose>> {
+        self.captures
+            .values()
+            .filter(|entry| entry.remaining(now) > 0)
+            .map(|entry| entry.purpose)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// An event counts once for the grant and once for each running capture.
+    fn charge(&mut self, event: &DiagnosticEvent) {
+        if !self.tracing() {
+            return;
+        }
+        self.budget.charge(event);
+        let spent = self.budget.spent();
+        for lease in self.captures.values_mut() {
+            if lease.state == CaptureState::Active {
+                lease.left.charge(event);
+                if spent || lease.left.spent() {
+                    lease.end(CaptureState::Exhausted);
+                }
+            }
+        }
+    }
+
     fn event(&mut self, now: Instant, stage: Stage) {
+        let event = DiagnosticEvent {
+            sequence: self.total.saturating_add(1),
+            stage,
+            elapsed_ms: millis(now.saturating_duration_since(self.start)),
+        };
+        self.charge(&event);
         if self.events.len() == RETAINED {
             self.events.pop_front();
             self.dropped = self.dropped.saturating_add(1);
         }
-        self.total = self.total.saturating_add(1);
-        self.events.push_back(DiagnosticEvent {
-            sequence: self.total,
-            stage,
-            elapsed_ms: millis(now.saturating_duration_since(self.start)),
-        });
+        self.total = event.sequence;
+        self.events.push_back(event);
         self.last_event = Some(now);
     }
 
@@ -157,6 +223,15 @@ impl Projection {
                     Stage::Detached
                 },
             );
+        }
+        // Every provider milestone since the last traced sample. An untraced
+        // one has no position, so nothing from before consent is repeated.
+        if let Some(seen) = previous.as_ref().and_then(|p| p.milestone_position) {
+            for (number, stage) in &sample.milestones {
+                if *number > seen && self.tracing() {
+                    self.event(now, *stage);
+                }
+            }
         }
         // Never replay payloads or even stage history from before consent.
         if self.tracing()
@@ -211,6 +286,28 @@ impl Projection {
         true
     }
 
+    /// The same id never restarts or extends a capture, however it ended.
+    fn start_capture(&mut self, now: Instant, id: u64, mut lease: Lease) -> Reply {
+        if let Some(prior) = self.captures.get(&id) {
+            if prior.duration != lease.duration
+                || prior.purpose != lease.purpose
+                || prior.limits != lease.limits
+            {
+                return Reply::Conflict;
+            }
+            return capture(id, prior, now);
+        }
+        if self.captures.len() >= MAX_HANDLES || count(&self.captures) >= 4 {
+            return Reply::Busy;
+        }
+        if self.budget.spent() || lease.left.spent() {
+            lease.end(CaptureState::Exhausted);
+        }
+        let result = capture(id, &lease, now);
+        self.captures.insert(id, lease);
+        result
+    }
+
     pub(super) fn query(&mut self, now: Instant, op: Op, current: Current) -> Reply {
         self.active(now);
         if !current() {
@@ -234,6 +331,16 @@ impl Projection {
                         last_event_age_ms,
                     })
             }
+            Op::InspectV2 { session } => self
+                .previous
+                .as_ref()
+                .filter(|p| p.detail.session == session)
+                .map_or(Reply::Unavailable, |p| Reply::InspectionV2 {
+                    last_event_age_ms,
+                    inspect: Box::new(p.detail.clone()),
+                }),
+            // Answered by the relay from the authorized descriptor.
+            Op::Capabilities => Reply::Unavailable,
             Op::Snapshot { after } => self.page(after, None),
             Op::Subscribe {
                 id,
@@ -270,19 +377,20 @@ impl Projection {
                 Reply::Unsubscribed { id }
             }
             Op::StartCapture { id, duration_secs } => {
-                if let Some(prior) = self.captures.get(&id) {
-                    if prior.duration != duration_secs {
-                        return Reply::Conflict;
-                    }
-                    return capture(id, prior, now);
-                }
-                if self.captures.len() >= MAX_HANDLES || count(&self.captures) >= 4 {
-                    return Reply::Busy;
-                }
-                let lease = Lease::new(now, duration_secs, 0, current);
-                let result = capture(id, &lease, now);
-                self.captures.insert(id, lease);
-                result
+                let lease = Lease::new(now, duration_secs, 0, current).limited(None, self.limits);
+                self.start_capture(now, id, lease)
+            }
+            Op::StartCaptureV2 {
+                id,
+                purpose,
+                duration_secs,
+                max_events,
+                max_bytes,
+            } => {
+                let limits = CaptureBudget::new(max_events, max_bytes);
+                let lease =
+                    Lease::new(now, duration_secs, 0, current).limited(Some(purpose), limits);
+                self.start_capture(now, id, lease)
             }
             Op::StopCapture { id } | Op::CaptureStatus { id } => {
                 let Some(lease) = self.captures.get_mut(&id) else {
@@ -305,6 +413,14 @@ fn capture(id: u64, lease: &Lease, now: Instant) -> Reply {
     }
 }
 
+fn running(leases: &BTreeMap<u64, Lease>, now: Instant) -> Vec<u16> {
+    leases
+        .values()
+        .map(|entry| entry.remaining(now))
+        .filter(|remaining| *remaining > 0)
+        .collect()
+}
+
 fn count(leases: &BTreeMap<u64, Lease>) -> u8 {
     u8::try_from(
         leases
@@ -322,12 +438,254 @@ fn millis(duration: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harw_protocol::endpoint::{
+        MAX_CAPTURE_BYTES, MAX_CAPTURE_EVENTS, Observed, SessionInspect, SessionOwner,
+    };
+    use harw_types::SessionId;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn detail() -> SessionInspect {
+        SessionInspect {
+            session: SessionId::from_str("session"),
+            owner: SessionOwner::Server,
+            observed_at: 1,
+            attached: Observed::Known {
+                value: true,
+                age_ms: 0,
+            },
+            state: Observed::Unknown,
+            stage: Observed::Unknown,
+            approval: Observed::Unknown,
+            workers: Observed::Unknown,
+            jobs: Observed::Unknown,
+            provider_class: Observed::Unknown,
+            provider_stage: Observed::Unknown,
+        }
+    }
+
+    fn projection(start: Instant) -> Projection {
+        Projection::new(
+            start,
+            CaptureBudget::new(MAX_CAPTURE_EVENTS, MAX_CAPTURE_BYTES),
+        )
+    }
+
+    fn limited(id: u64, purpose: CapturePurpose, max_events: u16) -> Op {
+        Op::StartCaptureV2 {
+            id,
+            purpose,
+            duration_secs: 20,
+            max_events,
+            max_bytes: MAX_CAPTURE_BYTES,
+        }
+    }
+
+    fn ended(id: u64, state: CaptureState) -> Reply {
+        Reply::Capture {
+            id,
+            remaining_secs: 0,
+            state,
+        }
+    }
+
+    #[test]
+    fn a_capture_ends_at_its_own_limit_and_all_end_at_the_grant_limit() {
+        use CapturePurpose::{Slow, Stalled};
+        let now = Instant::now();
+        let mut projection = Projection::new(now, CaptureBudget::new(4, MAX_CAPTURE_BYTES));
+        let current: Current = Arc::new(|| true);
+        projection.query(now, limited(1, Slow, 2), current.clone());
+        projection.query(now, limited(2, Stalled, 4), current.clone());
+        projection.query(
+            now,
+            Op::StartCapture {
+                id: 3,
+                duration_secs: 20,
+            },
+            current.clone(),
+        );
+        assert_eq!(
+            projection.running_purposes(now),
+            [None, Some(Stalled), Some(Slow)]
+        );
+        for other in [limited(1, Stalled, 2), limited(1, Slow, 3)] {
+            assert_eq!(
+                projection.query(now, other, current.clone()),
+                Reply::Conflict
+            );
+        }
+        projection.event(now, Stage::Idle);
+        projection.event(now, Stage::Idle);
+        assert_eq!(
+            projection.query(now, limited(1, Slow, 2), current.clone()),
+            ended(1, CaptureState::Exhausted)
+        );
+        assert_eq!(projection.running_purposes(now), [None, Some(Stalled)]);
+        projection.event(now, Stage::Idle);
+        assert!(projection.tracing());
+        projection.event(now, Stage::Idle);
+        assert!(!projection.tracing());
+        for id in [2, 3] {
+            assert_eq!(
+                projection.query(now, Op::CaptureStatus { id }, current.clone()),
+                ended(id, CaptureState::Exhausted)
+            );
+        }
+        assert_eq!(
+            projection.query(now, limited(4, Slow, 1), current.clone()),
+            ended(4, CaptureState::Exhausted)
+        );
+        // Neither a stop nor the deadline changes how it ended.
+        assert_eq!(
+            projection.query(
+                now + Duration::from_secs(30),
+                Op::StopCapture { id: 2 },
+                current
+            ),
+            ended(2, CaptureState::Exhausted)
+        );
+    }
+
+    #[test]
+    fn an_exhausted_capture_gets_no_further_progress() {
+        let now = Instant::now();
+        let mut projection = projection(now);
+        let current: Current = Arc::new(|| true);
+        let sample = |state, live_position| EndpointSessionSample {
+            state,
+            attached: true,
+            live_position,
+            progress: Some(Stage::AnswerProgress),
+            milestones: Vec::new(),
+            milestone_position: None,
+            detail: detail(),
+        };
+        projection.observe(now, sample(HostedState::Running, 1));
+        projection.query(now, limited(1, CapturePurpose::Other, 1), current);
+        // The state change takes the last event of this capture.
+        projection.observe(now, sample(HostedState::Idle, 2));
+        projection.observe(now, sample(HostedState::Idle, 3));
+        assert!(!projection.tracing());
+        assert!(
+            projection
+                .events
+                .iter()
+                .all(|event| event.stage != Stage::AnswerProgress)
+        );
+    }
+
+    fn milestones(kept: &[(u64, Stage)], position: Option<u64>) -> EndpointSessionSample {
+        EndpointSessionSample {
+            state: HostedState::Running,
+            attached: true,
+            live_position: 0,
+            progress: None,
+            milestones: kept.to_vec(),
+            milestone_position: position,
+            detail: detail(),
+        }
+    }
+
+    fn milestones_seen(projection: &Projection) -> Vec<Stage> {
+        projection
+            .events
+            .iter()
+            .map(|event| event.stage)
+            .filter(|stage| stage.requires_v2())
+            .collect()
+    }
+
+    #[test]
+    fn milestones_come_once_in_order_and_only_from_a_running_capture() {
+        let first = (1, Stage::ProviderRequestStarted);
+        let second = (2, Stage::ProviderFirstByte);
+        let third = (3, Stage::ProviderStreamFinished);
+        let now = Instant::now();
+        let mut projection = projection(now);
+        projection.observe(now, milestones(&[], None));
+        projection.query(
+            now,
+            limited(1, CapturePurpose::Slow, 100),
+            Arc::new(|| true),
+        );
+        projection.observe(now, milestones(&[first], Some(1)));
+        assert!(milestones_seen(&projection).is_empty());
+        for _ in 0..2 {
+            projection.observe(now, milestones(&[first, second, third], Some(3)));
+        }
+        assert_eq!(milestones_seen(&projection), [second.1, third.1]);
+        projection.stop_captures(now);
+        projection.observe(now, milestones(&[(4, first.1)], Some(4)));
+        assert_eq!(milestones_seen(&projection), [second.1, third.1]);
+    }
+
+    #[test]
+    fn an_exhausted_capture_gets_no_further_milestone() {
+        let now = Instant::now();
+        let mut projection = projection(now);
+        projection.observe(now, milestones(&[], Some(0)));
+        projection.query(now, limited(1, CapturePurpose::Slow, 1), Arc::new(|| true));
+        projection.observe(
+            now,
+            milestones(
+                &[
+                    (1, Stage::ProviderRequestStarted),
+                    (2, Stage::ProviderFirstByte),
+                ],
+                Some(2),
+            ),
+        );
+        assert!(!projection.tracing());
+        assert_eq!(
+            milestones_seen(&projection),
+            [Stage::ProviderRequestStarted]
+        );
+    }
+
+    #[test]
+    fn a_full_inspection_answers_for_its_own_session_only() {
+        let now = Instant::now();
+        let mut projection = projection(now);
+        let current: Current = Arc::new(|| true);
+        let inspect = |session: &str| Op::InspectV2 {
+            session: SessionId::from_str(session),
+        };
+        assert_eq!(
+            projection.query(now, inspect("session"), current.clone()),
+            Reply::Unavailable
+        );
+        projection.observe(now, milestones(&[], None));
+        assert_eq!(
+            projection.query(now, inspect("other"), current.clone()),
+            Reply::Unavailable
+        );
+        let reply = projection.query(now, inspect("session"), current);
+        assert!(matches!(reply, Reply::InspectionV2 { .. }));
+        assert!(reply.valid_for(&inspect("session")));
+    }
+
+    #[test]
+    fn a_missing_budget_never_permits_a_capture() {
+        let now = Instant::now();
+        let mut projection = Projection::new(now, CaptureBudget::default());
+        assert_eq!(
+            projection.query(
+                now,
+                Op::StartCapture {
+                    id: 1,
+                    duration_secs: 20
+                },
+                Arc::new(|| true)
+            ),
+            ended(1, CaptureState::Exhausted)
+        );
+        assert!(!projection.active(now));
+    }
 
     #[test]
     fn viewer_loss_during_setup_never_arms_a_lease() {
         let start = Instant::now();
-        let mut projection = Projection::new(start);
+        let mut projection = projection(start);
         let gone: Current = Arc::new(|| false);
         for op in [
             Op::StartCapture {
@@ -352,7 +710,7 @@ mod tests {
     #[test]
     fn lost_receipt_reuses_capture_and_subscription_cannot_stop_it() {
         let start = Instant::now();
-        let mut projection = Projection::new(start);
+        let mut projection = projection(start);
         let alive = Arc::new(AtomicBool::new(true));
         let current: Current = {
             let alive = Arc::clone(&alive);
@@ -423,15 +781,67 @@ mod tests {
     }
 
     #[test]
+    fn local_stop_ends_captures_and_keeps_subscriptions() {
+        let start = Instant::now();
+        let mut projection = projection(start);
+        let current: Current = Arc::new(|| true);
+        for id in [1, 2] {
+            projection.query(
+                start,
+                Op::StartCapture {
+                    id,
+                    duration_secs: 20,
+                },
+                current.clone(),
+            );
+        }
+        projection.query(
+            start,
+            Op::Subscribe {
+                id: 3,
+                duration_secs: 30,
+                after: 0,
+            },
+            current.clone(),
+        );
+        let later = start + Duration::from_secs(5);
+        assert_eq!(projection.running_captures(later), [15, 15]);
+        assert_eq!(projection.running_subscriptions(later), [25]);
+        projection.stop_captures(later);
+        assert!(projection.running_captures(later).is_empty());
+        assert_eq!(projection.running_subscriptions(later), [25]);
+        assert!(!projection.tracing() && projection.active(later));
+        // The same request id never restarts a locally stopped capture.
+        assert_eq!(
+            projection.query(
+                later,
+                Op::StartCapture {
+                    id: 1,
+                    duration_secs: 20
+                },
+                current
+            ),
+            Reply::Capture {
+                id: 1,
+                remaining_secs: 0,
+                state: CaptureState::Stopped
+            }
+        );
+    }
+
+    #[test]
     fn bounded_buffer_has_a_gap_and_never_resurrects_pre_consent_progress() {
         let now = Instant::now();
-        let mut projection = Projection::new(now);
+        let mut projection = projection(now);
         let current: Current = Arc::new(|| true);
         let sample = |live_position| EndpointSessionSample {
             state: HostedState::Running,
             attached: true,
             live_position,
             progress: Some(Stage::AnswerProgress),
+            milestones: Vec::new(),
+            milestone_position: None,
+            detail: detail(),
         };
         projection.observe(now, sample(0));
         projection.query(

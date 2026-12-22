@@ -5,12 +5,13 @@
     "TLS terminates at the named processor. The processor can read requests and responses. Its own retention, subprocesses and onward transfers are outside the sender's control.",
     "Private text inference uses an in-process application path. It provides no host-wide network denial, kernel isolation, protection against a compromised runtime or remote attestation.",
     "A loopback transport trusts the local host and the process controlling that socket. Directory custody trusts the local owner and operating system.",
-    "These entries cover selected constructors. They do not establish whole-repository coverage, live transport evidence or release approval."
+    "These entries describe the custody of selected routes. The constructor inventory of the whole repository is xtask/connection-inventory.toml, checked by the xtask gate connections. Neither one is live transport evidence or release approval."
   ],
   "unclassified": [
-    "Mobile, browser and SDK-specific constructors outside the native command paths",
+    "Custody of the mobile, browser and SDK routes outside the native command paths. Their constructors are listed and classified in xtask/connection-inventory.toml.",
     "Provider-controlled processing after delivery, including cloud retention and onward calls",
-    "Independent account login and token enrollment flows, arbitrary plugins and user shell commands"
+    "Custody of independent account login and token enrollment flows, whose constructors are listed there as well",
+    "Traffic of arbitrary plugins and user shell commands, which no source inventory covers"
   ],
   "edges": [
     {

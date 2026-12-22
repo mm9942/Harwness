@@ -92,17 +92,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use harw_config::{DodSection, DodWatchMode};
+use harw_config::{DodSection, DodWatchMode, UiLanguage};
 use harw_dod_client::evidence::{
     MAX_EVENT_KIND_CHARS, MAX_EVENT_KINDS, MAX_EVIDENCE_COMM_CHARS, MAX_EVIDENCE_PATH_CHARS,
 };
 use harw_dod_client::findings::{DEDUP_KEY_HEX_LEN, MAX_ID_BYTES, is_lower_hex};
+use harw_dod_client::health::SensorFamily;
 use harw_dod_client::{
     ActiveProfile, ConfigReport, DodClientContext, DodStatus, EvidenceCard, ExportSource,
     ExportState, FindingHardness, FindingKind, FindingLine, FindingsCursor, FindingsSummary,
-    FindingsTail, HealthReport, InstallState, MAX_TAIL_BYTES, ProfileScope, SensorHealthState,
-    UnitState, UnitStatus, WardenState, is_finding_id, is_uuid_v4, lines_after, read_findings_tail,
-    scope_within,
+    FindingsTail, HealthReport, InstallState, MAX_TAIL_BYTES, ProfileScope, SensorHealthEntry,
+    SensorHealthState, UnitState, UnitStatus, WardenState, is_finding_id, is_uuid_v4, lines_after,
+    read_findings_tail, scope_within,
 };
 pub use harw_dod_client::{JobCgroup, ScopeCount, correlate_counts};
 use harw_macros::operation;
@@ -443,7 +444,7 @@ pub fn dod_service(ctx: &OpContext) -> Result<Arc<DodService>, OpError> {
 
 /// Reads the snapshot of `ctx` off the async worker (the read may wait up
 /// to a few seconds for `systemctl show`).
-async fn fetch(ctx: &OpContext) -> Result<Arc<DodSnapshot>, OpError> {
+pub(crate) async fn fetch(ctx: &OpContext) -> Result<Arc<DodSnapshot>, OpError> {
     let service = dod_service(ctx)?;
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => handle
@@ -474,7 +475,7 @@ fn bounded_path(path: &Path) -> String {
     bounded(&path.to_string_lossy())
 }
 
-fn rfc3339(at: OffsetDateTime) -> String {
+pub(crate) fn rfc3339(at: OffsetDateTime) -> String {
     at.format(&Rfc3339).unwrap_or_else(|_| "?".to_owned())
 }
 
@@ -580,7 +581,7 @@ fn install_dir(install: &InstallState) -> &Path {
     }
 }
 
-fn warden_label(warden: WardenState) -> &'static str {
+pub(crate) fn warden_label(warden: WardenState) -> &'static str {
     match warden {
         WardenState::Disabled => "disabled",
         WardenState::Enabled => "enabled",
@@ -2355,11 +2356,12 @@ pub fn labels_view(dedup_key: &str, source: &dyn DodLabelSource) -> Value {
 
 // ── Sensors ─────────────────────────────────────────────────────────────────
 
-fn sensor_state_label(state: SensorHealthState) -> &'static str {
+pub(crate) fn sensor_state_label(state: SensorHealthState) -> &'static str {
     match state {
         SensorHealthState::Bound => "bound",
         SensorHealthState::Retrying => "retrying",
         SensorHealthState::Degraded => "degraded",
+        SensorHealthState::NotPresent => "not_present",
         SensorHealthState::Unknown => "unknown",
     }
 }
@@ -2380,6 +2382,7 @@ fn health_view(report: &HealthReport, now: OffsetDateTime) -> Value {
             .map(|sensor| {
                 json!({
                     "id": bounded(&sensor.id),
+                    "family": sensor.detail.as_ref().and_then(|detail| detail.family),
                     "health": sensor_state_label(sensor.health),
                     "degrade_reason": sensor.degrade_reason.as_deref().map(bounded),
                     "last_ok_at": sensor.last_ok_at.map(rfc3339),
@@ -2467,17 +2470,25 @@ pub fn sensors_view(snapshot: &DodSnapshot) -> Value {
     with_source_fields(view, source)
 }
 
-/// Human-readable sensor health (`/dod sensors`, `harw dod sensors`).
+/// Human-readable sensor health (`harw dod sensors`) in English.
 #[must_use]
 pub fn sensors_text(snapshot: &DodSnapshot) -> String {
-    let body = sensors_body_text(snapshot);
+    sensors_text_for(snapshot, UiLanguage::English)
+}
+
+/// Human-readable sensor health (`/dod sensors`). The line of a sensor whose
+/// hardware does not exist here is written in `language`; the table keeps its
+/// stable English tokens.
+#[must_use]
+pub fn sensors_text_for(snapshot: &DodSnapshot, language: UiLanguage) -> String {
+    let body = sensors_body_text(snapshot, language);
     match unverified_note(snapshot.status.export_paths.source) {
         Some(note) => format!("{note}\n{body}"),
         None => body,
     }
 }
 
-fn sensor_inventory(snapshot: &DodSnapshot) -> Option<(&[String], Vec<&str>)> {
+pub(crate) fn sensor_inventory(snapshot: &DodSnapshot) -> Option<(&[String], Vec<&str>)> {
     let report = snapshot.status.health.as_ref()?;
     if !snapshot.status.export_verified()
         || report.written_at > snapshot.as_of
@@ -2492,7 +2503,43 @@ fn sensor_inventory(snapshot: &DodSnapshot) -> Option<(&[String], Vec<&str>)> {
     ))
 }
 
-fn sensors_body_text(snapshot: &DodSnapshot) -> String {
+/// The one neutral line of a sensor whose hardware does not exist here. A
+/// virtual machine is named only when the sentinel reported evidence for one;
+/// any other reason is not shown.
+fn not_present_line(sensor: &SensorHealthEntry, language: UiLanguage) -> String {
+    let virtual_machine = sensor.degrade_reason.as_deref() == Some("virtual_machine");
+    let (temperature, absent, machine) = match language {
+        UiLanguage::German => (
+            "Temperatur",
+            ": auf diesem Gerät nicht vorhanden",
+            " (virtuelle Maschine)",
+        ),
+        UiLanguage::Spanish => (
+            "Temperatura",
+            ": no existe en este equipo",
+            " (máquina virtual)",
+        ),
+        UiLanguage::French => (
+            "Température",
+            " : absent de cet appareil",
+            " (machine virtuelle)",
+        ),
+        _ => (
+            "Temperature",
+            ": not present on this machine",
+            " (virtual machine)",
+        ),
+    };
+    let family = match sensor.detail.as_ref().and_then(|detail| detail.family) {
+        Some(SensorFamily::Thermal) => temperature.to_owned(),
+        Some(SensorFamily::Gpu) => "GPU".to_owned(),
+        _ => bounded(&sensor.id),
+    };
+    let machine = if virtual_machine { machine } else { "" };
+    format!("{family}{absent}{machine}")
+}
+
+fn sensors_body_text(snapshot: &DodSnapshot, language: UiLanguage) -> String {
     let Some(report) = &snapshot.status.health else {
         return format!(
             "Sentinel health export {} ({}).",
@@ -2529,14 +2576,18 @@ fn sensors_body_text(snapshot: &DodSnapshot) -> String {
     }
     lines.extend(sentinel_health_warnings(report));
     lines.push(format!(
-        "{:<20} {:<9} {:>10} {:>8}  {:<20}  reason",
+        "{:<20} {:<11} {:>10} {:>8}  {:<20}  reason",
         "sensor", "health", "readings", "errors", "last ok"
     ));
     let count =
         |value: Option<u64>| value.map_or_else(|| "unknown".to_owned(), |value| value.to_string());
     for sensor in &report.sensors {
+        if sensor.health == SensorHealthState::NotPresent {
+            lines.push(not_present_line(sensor, language));
+            continue;
+        }
         lines.push(format!(
-            "{:<20} {:<9} {:>10} {:>8}  {:<20}  {}",
+            "{:<20} {:<11} {:>10} {:>8}  {:<20}  {}",
             bounded(&sensor.id),
             sensor_state_label(sensor.health),
             count(sensor.readings_total),
@@ -3355,7 +3406,7 @@ fn no_command_surface(name: &str) -> OpError {
     ))
 }
 
-fn model_output(value: Value) -> Result<OpOutput, OpError> {
+pub(crate) fn model_output(value: Value) -> Result<OpOutput, OpError> {
     let text = serde_json::to_string(&value)
         .map_err(|error| OpError::Execution(format!("could not encode the result: {error}")))?;
     Ok(OpOutput {
@@ -3516,7 +3567,15 @@ async fn dod_command(ctx: &OpContext, args: DodCommandArgs) -> Result<OpOutput, 
             );
             (findings_text(&selection), findings_view(&selection))
         }
-        DodCommand::Sensors => (sensors_text(&snapshot), sensors_view(&snapshot)),
+        DodCommand::Sensors => {
+            let language = crate::config_util::load_bound_config(ctx, "dod sensors")
+                .map(|config| config.harness.tui.language)
+                .unwrap_or_default();
+            (
+                sensors_text_for(&snapshot, language),
+                sensors_view(&snapshot),
+            )
+        }
         DodCommand::Doctor => {
             let triage = doctor_triage_settings(ctx);
             let report = doctor_with_triage(&DoctorEnv::host(), &snapshot, triage.as_ref());
@@ -3878,9 +3937,7 @@ async fn dod_labels(ctx: &OpContext, args: DodLabelsArgs) -> Result<OpOutput, Op
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use harw_dod_client::{
-        ExportPaths, IpcCounters, SensorHealthEntry, parse_finding_line, summarize,
-    };
+    use harw_dod_client::{ExportPaths, IpcCounters, parse_finding_line, summarize};
     use harw_operations::context::ServiceMap;
     use harw_operations::{
         ApprovalPolicy, CommandVisibility, OpArgsSchema, OpInput, Operation, PermissionTier,
@@ -3990,6 +4047,7 @@ mod tests {
                         last_ok_at: Some(now()),
                         readings_total: Some(42),
                         errors_total: Some(0),
+                        detail: None,
                     },
                     SensorHealthEntry {
                         id: "tcp-connect".to_owned(),
@@ -3998,6 +4056,7 @@ mod tests {
                         last_ok_at: None,
                         readings_total: Some(3),
                         errors_total: Some(7),
+                        detail: None,
                     },
                 ],
                 sensors_truncated: false,
@@ -4563,6 +4622,84 @@ mod tests {
         Ok(())
     }
 
+    /// A virtual machine without a temperature sensor: one neutral line, no
+    /// numbers, no warning and nothing counted as degraded.
+    #[test]
+    fn missing_hardware_is_one_neutral_line_in_the_chosen_language() -> TestResult {
+        let mut snapshot = fixture_snapshot()?;
+        let row = |id: &str, family: SensorFamily, reason: Option<&str>| SensorHealthEntry {
+            id: id.to_owned(),
+            health: SensorHealthState::NotPresent,
+            degrade_reason: reason.map(str::to_owned),
+            last_ok_at: None,
+            readings_total: Some(0),
+            errors_total: Some(0),
+            detail: Some(harw_dod_client::health::SensorDetail {
+                family: Some(family),
+                ..Default::default()
+            }),
+        };
+        snapshot
+            .status
+            .health
+            .as_mut()
+            .ok_or(TestError::Missing("fixture health"))?
+            .sensors = vec![
+            row("thermal-0", SensorFamily::Thermal, Some("virtual_machine")),
+            row("gpu-0", SensorFamily::Gpu, Some("something\u{1b}[31m else")),
+        ];
+
+        for (language, thermal, gpu) in [
+            (
+                UiLanguage::English,
+                "Temperature: not present on this machine (virtual machine)",
+                "GPU: not present on this machine",
+            ),
+            (
+                UiLanguage::German,
+                "Temperatur: auf diesem Gerät nicht vorhanden (virtuelle Maschine)",
+                "GPU: auf diesem Gerät nicht vorhanden",
+            ),
+            (
+                UiLanguage::Spanish,
+                "Temperatura: no existe en este equipo (máquina virtual)",
+                "GPU: no existe en este equipo",
+            ),
+            (
+                UiLanguage::French,
+                "Température : absent de cet appareil (machine virtuelle)",
+                "GPU : absent de cet appareil",
+            ),
+            (
+                UiLanguage::Japanese,
+                "Temperature: not present on this machine (virtual machine)",
+                "GPU: not present on this machine",
+            ),
+        ] {
+            let text = sensors_text_for(&snapshot, language);
+            let lines: Vec<&str> = text.lines().collect();
+            assert!(lines.contains(&thermal), "{text}");
+            assert!(lines.contains(&gpu), "{text}");
+            assert!(!text.contains("thermal-0"), "{text}");
+            assert!(!text.contains("degraded"), "{text}");
+        }
+        assert_eq!(
+            sensors_text(&snapshot),
+            sensors_text_for(&snapshot, UiLanguage::English)
+        );
+
+        let view = sensors_view(&snapshot);
+        assert_eq!(view["warnings"], json!([]));
+        assert_eq!(view["sensors"][0]["health"], json!("not_present"));
+        assert_eq!(view["sensors"][0]["family"], json!("thermal"));
+        assert_eq!(
+            view["sensors"][0]["degrade_reason"],
+            json!("virtual_machine")
+        );
+        assert_eq!(status_view(&snapshot)["health"]["degraded"], json!(0));
+        Ok(())
+    }
+
     #[test]
     fn sentinel_degradation_reaches_sensors_status_and_doctor() -> TestResult {
         let mut snapshot = fixture_snapshot()?;
@@ -5021,7 +5158,10 @@ mod tests {
     fn a_shortened_scope_is_counted_but_never_used_for_job_matching() -> TestResult {
         let mut snapshot = scoped_snapshot()?;
         let scope = format!("/harw.slice/{}", "x".repeat(MAX_FIELD_CHARS));
-        let tail = snapshot.findings.as_mut().ok_or(TestError::Missing("tail"))?;
+        let tail = snapshot
+            .findings
+            .as_mut()
+            .ok_or(TestError::Missing("tail"))?;
         tail.lines = vec![scoped("a", "high", "2026-09-27T09:00:00Z", Some(&scope))?];
         assert_eq!(attention_scopes(&snapshot), (Vec::new(), 1));
         Ok(())

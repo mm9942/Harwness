@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
@@ -24,13 +25,17 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import uniffi.harw_mobile_ffi.MobileException
+import uniffi.harw_mobile_ffi.MobilePersonalUiaChoice
 import uniffi.harw_mobile_ffi.MobilePersonalUiaModelChoice
+import uniffi.harw_mobile_ffi.MobilePersonalUiaSelection
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettings
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as SettingsStatus
 
@@ -163,61 +168,186 @@ internal fun PersonalUiaModelSettings(
     onRetire: (Int) -> Unit,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val jobs = rememberCoroutineScope()
-    val session = remember(connection, source, access, entry.slot, entry.reference) { PersonalUiaSettingsSession() }
     fun current() = lifecycle.currentState == Lifecycle.State.RESUMED && currentVisit() &&
         connection.personalUiaActivityCurrent(source, entry) &&
         connection.personalUiaSelections.value.selected?.reference === entry.reference &&
         access.presentation()?.displayName == displayName
-    fun retireIfNeeded() {
-        val status = session.status ?: return
-        if (current() && personalSettingsRetire(status)) onRetire(personalSettingsNotice(status))
-    }
-    DisposableEffect(session, lifecycle) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) session.clear()
-        }
-        lifecycle.addObserver(observer)
-        onDispose {
-            lifecycle.removeObserver(observer)
-            session.clear()
-        }
-    }
     PersonalUiaOwnerReviews(
         access, entry, displayName, source.profile.serverNodeId, ::current,
-        idle = { idle() && !session.visible && !session.busy },
+        idle = idle,
         canChange = canChange, onProtect = onProtect, onRetire = onRetire,
     )
     PersonalUiaWorkbench(
         access, entry, displayName, source.profile.serverNodeId, ::current,
-        idle = { idle() && !session.visible && !session.busy },
+        idle = idle,
         onProtect = onProtect, onRetire = onRetire,
     )
     PersonalUiaManagement(
         access, entry, displayName, source.profile.serverNodeId, ::current,
-        idle = { idle() && !session.visible && !session.busy },
+        idle = idle,
         canChange = canChange, onProtect = onProtect, onRetire = onRetire,
     )
-    OutlinedButton(enabled = idle() && !session.busy, onClick = {
-        if (idle() && current()) {
+}
+
+/** A visit opened only for the settings dialog. [entry] never joins the saved selections or recovery. */
+private class CloudUiaSettingsVisit(val access: PersonalUiaAccess, val entry: PersonalUiaEntry) {
+    /** The shown name of this UIA may no longer match its configuration. */
+    var dropNames = false
+}
+
+/** Owns the one temporary visit of the dialog and the job that uses it. */
+private class CloudUiaSettingsState(private val connection: HarwConnection) {
+    val session = PersonalUiaSettingsSession()
+    var visit: CloudUiaSettingsVisit? = null
+    var job by mutableStateOf<Job?>(null)
+    val busy get() = job != null || session.busy
+    var pending by mutableStateOf(false)
+
+    fun close() {
+        val closing = visit ?: return
+        visit = null
+        val reference = closing.entry.reference
+        try {
+            if (closing.dropNames) {
+                connection.personalUiaSelections.value.entries.filter { it.reference.sameInstance(reference) }
+                    .forEach { connection.retirePersonalUiaProjection(it.slot) }
+            }
+        } finally {
+            closing.access.retire()
+            reference.close()
+        }
+    }
+
+    fun clear() {
+        session.clear()
+        job?.cancel()
+        job = null
+        close()
+        pending = false
+    }
+
+    /** One action at a time. [clear] cancels it, and a cancelled action touches nothing afterwards. */
+    fun launch(scope: CoroutineScope, action: suspend () -> Unit) {
+        if (busy) return
+        pending = false
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val own = currentCoroutineContext().job
+            job = own
+            try {
+                action()
+            } finally {
+                if (job === own) job = null
+            }
+        }
+    }
+}
+
+/** Model and effort of the UIA chosen for a server. The change belongs to the UIA and
+ * applies to every authorized device; the coordinator checks the right to make it. */
+@Composable
+internal fun CloudUiaModelSettings(
+    connection: HarwConnection,
+    source: PersonalUiaSource,
+    choice: MobilePersonalUiaChoice,
+    onProtect: () -> Unit,
+    onChanged: () -> Unit,
+) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val jobs = rememberCoroutineScope()
+    val state = remember(connection, source, choice) { CloudUiaSettingsState(connection) }
+    val session = state.session
+    fun current() = lifecycle.currentState == Lifecycle.State.RESUMED && connection.personalUiaSourceCurrent(source)
+
+    // After a model change a saved unconfirmed message could no longer be checked.
+    suspend fun allowed(): Boolean = try {
+        connection.canSelectPersonalUia(source)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        false
+    }
+
+    suspend fun fetch(): MobilePersonalUiaSettings? {
+        fun refused(status: SettingsStatus) = MobilePersonalUiaSettings(status, null, null, emptyList(), null)
+        val access = try {
+            connection.openPersonalUiaVisit(source, choice)
+        } catch (_: MobileException.Revoked) {
+            return refused(SettingsStatus.REVOKED)
+        } catch (_: MobileException.Denied) {
+            return refused(SettingsStatus.DENIED)
+        } catch (_: MobileException.Busy) {
+            return refused(SettingsStatus.BUSY)
+        }
+        if (access == null) return null
+        var reference: MobilePersonalUiaSelection? = null
+        var kept = false
+        val visit = try {
+            reference = access.reference()
+            val scope = connection.state.value.personalUiaReceiptScope()
+            if (reference == null || scope == null || !current()) return null
+            CloudUiaSettingsVisit(
+                access, PersonalUiaEntry(scope, reference, source = source, verifiedName = choice.displayName),
+            ).also {
+                // Held before the next suspension, so every way out can release it.
+                state.visit = it
+                kept = true
+            }
+        } finally {
+            if (!kept) {
+                access.retire()
+                reference?.close()
+            }
+        }
+        return access.modelSettings(visit.entry)
+    }
+
+    DisposableEffect(state, lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) state.clear()
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            state.clear()
+        }
+    }
+    OutlinedButton(enabled = !state.busy && !session.visible, onClick = {
+        if (!session.visible && current()) state.launch(jobs) {
+            val free = allowed()
+            if (!current()) return@launch
+            if (!free) {
+                state.pending = true
+                return@launch
+            }
             onProtect()
-            jobs.launch(start = CoroutineStart.UNDISPATCHED) {
-                session.read(::current) { access.modelSettings(entry) }
-                retireIfNeeded()
+            session.read(::current) { fetch() }
+            currentCoroutineContext().ensureActive()
+            if (session.data == null) {
+                state.visit?.dropNames = personalSettingsRetire(session.status)
+                state.close()
             }
         }
     }) { Text(stringResource(R.string.personal_uia_settings_title)) }
+    if (state.pending && !session.visible) Text(stringResource(R.string.personal_uia_settings_pending))
     if (!session.visible || !current()) return
     val data = session.data
     val index = session.selected
     val proposed = index?.let { data?.choices?.getOrNull(it) }
     fun dismiss() {
-        if (session.busy && data != null) return
-        if (index != null) session.choose(null) else session.clear()
+        if (state.busy && session.data != null) return
+        if (session.selected != null) {
+            state.pending = false
+            session.choose(null)
+            return
+        }
+        // The reload replaces this row, so it waits until the result has been read.
+        val retired = personalSettingsRetire(session.status)
+        state.clear()
+        if (retired) onChanged()
     }
     AlertDialog(
         onDismissRequest = ::dismiss,
-        title = { Text(displayName) },
+        title = { Text(choice.displayName) },
         text = {
             Column(
                 Modifier.verticalScroll(rememberScrollState()),
@@ -225,7 +355,19 @@ internal fun PersonalUiaModelSettings(
             ) {
                 Text(stringResource(R.string.personal_uia_settings_coordinator, source.profile.serverNodeId))
                 if (data == null) {
-                    Text(stringResource(session.status?.let(::personalSettingsNotice) ?: R.string.personal_uia_settings_loading))
+                    val status = session.status
+                    Text(stringResource(status?.let(::personalSettingsNotice) ?: R.string.personal_uia_settings_loading))
+                    if (status == SettingsStatus.DENIED || status == SettingsStatus.REVOKED) {
+                        Text(stringResource(R.string.assistant_settings_cloud_grant_hint))
+                        SelectionContainer {
+                            Text(
+                                stringResource(
+                                    R.string.assistant_settings_cloud_grant_command, source.deviceNodeId, choice.instanceId,
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
                 } else {
                     Text(stringResource(R.string.personal_uia_settings_revision, data.configRevision.toString()))
                     Text(stringResource(R.string.personal_uia_settings_current), style = MaterialTheme.typography.titleSmall)
@@ -236,41 +378,56 @@ internal fun PersonalUiaModelSettings(
                         Text(stringResource(R.string.personal_uia_settings_scope))
                     } else {
                         if (data.choices.none { it != data.current }) Text(stringResource(R.string.personal_uia_settings_empty))
-                        data.choices.forEachIndexed { choiceIndex, choice ->
-                            if (choice != data.current) {
+                        data.choices.forEachIndexed { choiceIndex, option ->
+                            if (option != data.current) {
                                 OutlinedButton(
                                     modifier = Modifier.fillMaxWidth(),
-                                    enabled = idle() && canChange() && !session.busy,
+                                    enabled = !state.busy,
                                     onClick = {
-                                        if (current() && idle() && canChange() && data === session.data) session.choose(choiceIndex)
+                                        if (current() && !state.busy && data === session.data) session.choose(choiceIndex)
                                     },
-                                ) { PersonalModelLabel(choice) }
+                                ) { PersonalModelLabel(option) }
                             }
                         }
                     }
-                    if (!canChange()) Text(stringResource(R.string.personal_uia_settings_pending))
+                    if (state.pending) Text(stringResource(R.string.personal_uia_settings_pending))
                 }
             }
         },
         confirmButton = {
             if (proposed != null) TextButton(
-                enabled = idle() && canChange() && !session.busy,
+                enabled = !state.busy,
                 onClick = {
-                    if (idle() && current() && session.selected == index && session.data === data) {
-                        jobs.launch(start = CoroutineStart.UNDISPATCHED) {
-                            session.apply(::current, { idle() && canChange() }) { reviewed, chosen ->
-                                access.applyModelSettings(entry, checkNotNull(reviewed.review), chosen)
-                            }
-                            retireIfNeeded()
+                    fun reviewed() = current() && session.selected == index && session.data === data
+                    if (reviewed()) state.launch(jobs) {
+                        val free = allowed()
+                        val visit = state.visit
+                        if (!reviewed() || visit == null) return@launch
+                        if (!free) {
+                            state.pending = true
+                            return@launch
                         }
+                        // Sent at most once. A lost reply is reported as unconfirmed.
+                        session.apply(::current, { connection.personalUiaReceipts.value.isEmpty() }) { settings, chosen ->
+                            // Set before sending: a pause during the call must drop the old names too.
+                            visit.dropNames = true
+                            visit.access.applyModelSettings(visit.entry, checkNotNull(settings.review), chosen)
+                        }
+                        currentCoroutineContext().ensureActive()
+                        when (session.status) {
+                            SettingsStatus.DENIED, SettingsStatus.UNSUPPORTED,
+                            SettingsStatus.BUSY, SettingsStatus.UNAVAILABLE -> visit.dropNames = false
+                            else -> Unit
+                        }
+                        if (session.data == null && state.visit === visit) state.close()
                     }
                 },
             ) {
-                Text(stringResource(if (session.busy) R.string.personal_uia_settings_saving else R.string.personal_uia_settings_apply))
+                Text(stringResource(if (state.busy) R.string.personal_uia_settings_saving else R.string.personal_uia_settings_apply))
             }
         },
         dismissButton = {
-            TextButton(enabled = !session.busy || data == null, onClick = ::dismiss) {
+            TextButton(enabled = !state.busy || data == null, onClick = ::dismiss) {
                 Text(stringResource(R.string.directory_cancel))
             }
         },

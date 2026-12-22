@@ -326,9 +326,13 @@ fn initial_workspace_baseline(scope: &ReadScope, root: &Path) -> Option<Inventor
         Ok(inventory) => Some(inventory),
         Err(error) => {
             tracing::warn!(
+                "workspace baseline snapshot failed; WorkspaceDriftSensor reports no drift this run"
+            );
+            // Der Pfad des Nutzers, auch im Fehlertext, nur auf `debug`.
+            tracing::debug!(
                 error = %error,
                 root = %root.display(),
-                "workspace baseline snapshot failed; WorkspaceDriftSensor reports no drift this run"
+                "workspace baseline snapshot failure detail"
             );
             None
         }

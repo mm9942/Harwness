@@ -14,12 +14,21 @@ fn run() -> std::io::Result<()> {
         write_frame,
     };
 
+    const USAGE: &str = "usage: harw-dod-approve <spool-id> \
+        [--thaw | --isolate-network | --lift-isolation | --kill-process-tree]";
+
     let mut args = std::env::args().skip(1);
-    let usage = || io::Error::other("usage: harw-dod-approve <spool-id> [--thaw]");
+    let usage = || io::Error::other(USAGE);
     let spool_id = args.next().ok_or_else(usage)?;
     let action = match args.next().as_deref() {
         None => Action::Freeze,
-        Some("--thaw") if args.next().is_none() => Action::Thaw,
+        Some(flag) if args.next().is_none() => match flag {
+            "--thaw" => Action::Thaw,
+            "--isolate-network" => Action::IsolateNetwork,
+            "--lift-isolation" => Action::LiftIsolation,
+            "--kill-process-tree" => Action::KillProcessTree,
+            _ => return Err(usage()),
+        },
         _ => return Err(usage()),
     };
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -49,12 +58,16 @@ fn run() -> std::io::Result<()> {
     {
         return Err(io::Error::other("invalid proposal digest"));
     }
-    match (action, proposal.original.as_ref()) {
-        (Action::Freeze, None) => println!(
+    match (
+        action,
+        proposal.original.as_ref(),
+        proposal.original_isolation.as_ref(),
+    ) {
+        (Action::Freeze, None, None) => println!(
             "Freeze cgroup {:?} (kernel ID {}) for {} seconds.",
             proposal.cgroup, proposal.kernel_id, proposal.hold_secs
         ),
-        (Action::Thaw, Some(original)) if valid_digest(&original.approval_digest) => {
+        (Action::Thaw, Some(original), None) if valid_digest(&original.approval_digest) => {
             println!(
                 "Thaw cgroup {:?} (kernel ID {}) before its timed hold ends.",
                 proposal.cgroup, proposal.kernel_id
@@ -64,7 +77,43 @@ fn run() -> std::io::Result<()> {
                 original.approval_digest, original.thaw_at
             );
         }
-        _ => return Err(io::Error::other("invalid original Freeze scope")),
+        (Action::IsolateNetwork, None, None) => {
+            println!(
+                "Cut all inbound and outbound network traffic of cgroup {:?} (kernel ID {}).",
+                proposal.cgroup, proposal.kernel_id
+            );
+            println!(
+                "The isolation has no timer. It stays until a separately approved \
+                 --lift-isolation request with this spool ID."
+            );
+            println!("Open connections are lost and do not come back after a lift.");
+        }
+        (Action::LiftIsolation, None, Some(original))
+            if valid_digest(&original.approval_digest) =>
+        {
+            println!(
+                "Lift the network isolation of cgroup {:?} (kernel ID {}).",
+                proposal.cgroup, proposal.kernel_id
+            );
+            println!(
+                "Original isolation approval {}, issued {}.",
+                original.approval_digest, original.issued_at
+            );
+            println!("{}", isolation_receipt(original.receipt));
+            if original.target_present {
+                println!("Its processes can use the network again.");
+            } else {
+                println!("The cgroup is gone. Only its remaining network rules are removed.");
+            }
+        }
+        (Action::KillProcessTree, None, None) => {
+            println!(
+                "End every process in cgroup {:?} (kernel ID {}) and in all cgroups below it.",
+                proposal.cgroup, proposal.kernel_id
+            );
+            println!("This is permanent and cannot be undone. Unsaved work is lost.");
+        }
+        _ => return Err(io::Error::other("invalid original approval scope")),
     }
     println!(
         "Finding {:?}, rule {:?}, severity {:?}.",
@@ -81,14 +130,44 @@ fn run() -> std::io::Result<()> {
     if answer.trim() != short {
         return Err(io::Error::other("confirmation cancelled"));
     }
+    // A separate prompt, so that one habitual answer can never cover both.
+    let irreversible_ack = match proposal.acknowledgement() {
+        None => None,
+        Some(phrase) => {
+            print!("Type \"{phrase}\" to accept this consequence: ");
+            io::stdout().flush()?;
+            let mut typed = String::new();
+            io::stdin().read_line(&mut typed)?;
+            if typed.trim() != phrase {
+                return Err(io::Error::other("confirmation cancelled"));
+            }
+            Some(typed.trim().to_owned())
+        }
+    };
     write_frame(
         &mut &stream,
         &Confirmation {
             typed_short_digest: short.into(),
             digest: proposal.digest,
+            irreversible_ack,
         },
     )?;
     show_outcome(read_frame::<Outcome>(&mut input)?)
+}
+
+/// States what is known about the isolation a lift refers to.
+#[cfg(target_os = "linux")]
+fn isolation_receipt(receipt: wire::Outcome) -> &'static str {
+    use wire::Outcome;
+    match receipt {
+        Outcome::ObservedIsolated => {
+            "Isolation receipt: the Warden's native network rules were read back."
+        }
+        Outcome::RecordedExecution => {
+            "Isolation receipt: the Warden recorded successful execution."
+        }
+        _ => "Isolation receipt: it is unknown whether the isolation was applied.",
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -101,6 +180,15 @@ fn show_outcome(outcome: wire::Outcome) -> std::io::Result<()> {
         }
         Outcome::ObservedThawed => {
             println!("Warden acknowledged early Thaw and the target was observed thawed.")
+        }
+        Outcome::ObservedIsolated => {
+            println!("The native rules were read back and isolate this target.");
+        }
+        Outcome::ObservedIsolationLifted => {
+            println!("The native rules were read back and no longer isolate this target.");
+        }
+        Outcome::ObservedProcessesGone => {
+            println!("Warden acknowledged the action. No process was observed in the cgroup.");
         }
         Outcome::RecordedExecution => {
             println!("The Warden recorded successful execution.");

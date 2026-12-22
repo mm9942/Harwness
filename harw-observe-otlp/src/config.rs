@@ -5,7 +5,8 @@
 //! Trägt [`OtlpConfig`] und [`HeaderEntry`]. Reine Werttypen ohne
 //! Verhalten — `endpoint` und `headers` werden von
 //! [`crate::HttpTransport`] gelesen (siehe dessen Moduldoc): `endpoint`
-//! muss mit `http://` beginnen (kein TLS, siehe dort Abschnitt „TLS").
+//! muss mit `http://` beginnen und auf `localhost` oder eine
+//! Loopback-IP-Adresse zeigen (kein TLS, siehe dort Abschnitt „TLS").
 //! [`crate::RecordingTransport`] liest beide Felder nicht.
 //!
 //! # Nebenläufigkeit
@@ -70,7 +71,8 @@ pub struct HeaderEntry {
 #[serde(deny_unknown_fields)]
 pub struct OtlpConfig {
     /// Die Ziel-URL für `POST .../v1/metrics`, z. B.
-    /// `"http://127.0.0.1:4318/v1/metrics"`. Muss mit `http://` beginnen —
+    /// `"http://127.0.0.1:4318/v1/metrics"`. Muss mit `http://` beginnen
+    /// und auf `localhost` oder eine Loopback-IP-Adresse zeigen —
     /// [`crate::HttpTransport::new`] verweigert `https://` (siehe dessen
     /// Moduldoc, Abschnitt „TLS"). Von [`crate::RecordingTransport`] nicht
     /// gelesen (siehe Moduldoc).

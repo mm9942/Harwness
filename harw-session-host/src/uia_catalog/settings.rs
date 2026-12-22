@@ -81,15 +81,16 @@ impl PersonalUiaRecord {
     }
 
     /// Bind one reviewed device permission to the exact definition, canonical
-    /// transcript, coordinator and immutable owner-approved menu. A fixed
-    /// route provides a read-only view limited to the approved revision.
+    /// transcript, coordinator and immutable owner-approved menu. Without a
+    /// menu the right is only a view of the model. It is bound to the fixed
+    /// route or to the followed policy, so pause, resume and a followed model
+    /// change keep it.
     pub(crate) fn settings_scope(&self) -> Result<ContentDigest, HostError> {
         let authority = self.route_authority();
-        let fixed_revision = authority
-            .as_ref()
-            .and_then(|p| p.device_choices.as_ref())
+        let fixed_route = authority
             .is_none()
-            .then_some(self.config_revision);
+            .then_some(self.model_route.as_ref())
+            .flatten();
         let bytes = serde_json::to_vec(&(
             "harw.personal-uia.device-settings/v1",
             &self.instance,
@@ -98,7 +99,7 @@ impl PersonalUiaRecord {
             &self.definition,
             &self.canonical_session,
             authority,
-            fixed_revision,
+            fixed_route,
         ))
         .map_err(|_| HostError::Revoked)?;
         Ok(ContentDigest::of(&bytes))

@@ -19,8 +19,8 @@ use harw_types::{PermissionTier, SessionId, TenantId};
 use super::{HostConfig, HostConnection, SessionHost};
 use crate::approvals::MemoryApprovals;
 use crate::driver::{
-    CancelSignal, DriverFuture, EventSink, ExecutionAdmission, Setting, TurnDriver, TurnInput,
-    TurnOutcome,
+    CancelSignal, DriverFuture, EventSink, ExecutionAdmission, SessionLimitsPatch, Setting,
+    TurnDriver, TurnInput, TurnOutcome,
 };
 use crate::error::HostError;
 use crate::identity::ClientIdentity;
@@ -368,8 +368,12 @@ fn done(text: &str) -> OpsRun {
 }
 
 fn stop_run() -> OpsRun {
+    session_run(SessionAction::Interrupt)
+}
+
+fn session_run(action: SessionAction) -> OpsRun {
     OpsRun::Session {
-        action: SessionAction::Interrupt,
+        action,
         result: CommandRunResult {
             ok: true,
             text: "stopped".into(),
@@ -816,5 +820,72 @@ async fn drop_calls_connection_closed() -> TestResult {
     drop(connection);
     let closed = ops.closed.lock().map_err(|_| "closed poisoned")?;
     assert_eq!(closed.as_slice(), [label]);
+    Ok(())
+}
+
+/// Compaction and limits answer for themselves, check their own capability
+/// and leave no lease behind (the driver of this fixture knows neither).
+#[tokio::test]
+async fn compaction_and_limits_check_their_own_capability() -> TestResult {
+    let actions = [
+        (SessionAction::Compact, PermissionTier::Operator),
+        (SessionAction::ShowBudget, PermissionTier::Observer),
+        (
+            SessionAction::SetBudget(SessionLimitsPatch::default()),
+            PermissionTier::Maintainer,
+        ),
+        (SessionAction::ResetBudget, PermissionTier::Maintainer),
+    ];
+    for (action, needed) in actions {
+        let fx = fixture_with_share(ShareMode::Continue, PermissionTier::Maintainer)?;
+        let ops = FakeOps::new(true, session_run(action.clone()));
+        fx.install(&ops)?;
+        let id = fx.add_row("titel")?;
+        let (owner, _ack) = hello(
+            &fx.host,
+            scoped(1, PermissionTier::Maintainer, &fx.tenant),
+            MANAGE_WIRE_MINOR,
+        )
+        .await?;
+        let refused = owner.command_run(run_params(Some(&id))).await?;
+        assert_eq!(
+            refused.reason_code.as_deref(),
+            Some(harw_protocol::session_wire::refusal_codes::SESSION_NOT_HOSTED)
+        );
+        owner.adopt(id.clone()).await?;
+
+        for tier in [
+            PermissionTier::Observer,
+            PermissionTier::Operator,
+            PermissionTier::Maintainer,
+        ] {
+            let (caller, _ack) = hello(
+                &fx.host,
+                scoped(2, tier, &fx.tenant),
+                MANAGE_WIRE_MINOR,
+            )
+            .await?;
+            let result = caller.command_run(run_params(Some(&id))).await;
+            if tier >= needed {
+                let result = result?;
+                assert_ne!(result.text, "stopped", "{action:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(PortError::Denied(_))),
+                    "{action:?} at {tier:?}: {result:?}"
+                );
+            }
+        }
+
+        let slot = fx.host.inner.loaded_slot(&id).ok_or("no slot")?;
+        for _ in 0..200 {
+            if !slot.lock()?.arbiter.is_running() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let state = slot.lock()?;
+        assert!(!state.arbiter.is_running() && state.lease.is_none());
+    }
     Ok(())
 }

@@ -57,16 +57,22 @@
 //!
 //! # Logging
 //! `warn` und höher tragen keine Pfade, uids oder Inhalte; die Peer-Identität
-//! steht nur auf `info`/`debug`.
+//! steht nur auf `debug`. Was ein Peer wiederholen kann (Abweisung,
+//! gescheiterter Empfang, nicht dekodierbare Anfrage, nicht zustellbare
+//! Antwort, fehlender Thread), erscheint als erste Zeile und danach höchstens
+//! stündlich mit `occurrences` ([`crate::log_gate`]); dazwischen steht es auf
+//! `debug`. Zähler und Antworten bleiben vollständig.
 
+use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use harw_dod_warden::Warden;
 use harw_dod_warden_proto::{Denial, FreezeReceiptQuery, MAX_RECEIPT_MESSAGE_BYTES, WardenReply};
 use harw_macros::HarwError;
 
+use crate::log_gate::{LogGate, LogStep};
 use crate::peer::PeerGate;
 use crate::protocol::{decode_request, encode_reply, reply_for_denial};
 
@@ -77,6 +83,34 @@ const RECV_BUFFER_LEN: usize = MAX_RECEIPT_MESSAGE_BYTES;
 /// Wie lange ein zugelassener Peer nach dem Verbinden Zeit hat, seine Anfrage
 /// zu senden.
 pub const RECV_TIMEOUT: Duration = Duration::from_secs(5);
+
+// Prozessweit, weil ein Gate die einzelne Verbindung überleben muss. Keine
+// Sperre wird während eines Sendens gehalten.
+static REJECTED_PEER_LOG: Mutex<LogGate> = Mutex::new(LogGate::new());
+static NO_THREAD_LOG: Mutex<LogGate> = Mutex::new(LogGate::new());
+static RECEIVE_LOG: Mutex<LogGate> = Mutex::new(LogGate::new());
+static REPLY_LOG: Mutex<LogGate> = Mutex::new(LogGate::new());
+// Ein Gate je festem Ablehnungsgrund; der Peer kann keine Schlüssel anlegen.
+static DECODE_LOGS: Mutex<BTreeMap<String, LogGate>> = Mutex::new(BTreeMap::new());
+
+fn lock_log(gate: &Mutex<LogGate>) -> MutexGuard<'_, LogGate> {
+    gate.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// Zählt ein Vorkommnis und sagt, ob seine Zeile fällig ist.
+fn step(gate: &Mutex<LogGate>) -> LogStep {
+    lock_log(gate).hit(Instant::now())
+}
+
+// Wie `step`, mit einem Gate je Ablehnungsgrund.
+fn decode_step(reason: Denial) -> LogStep {
+    DECODE_LOGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(reason.to_string())
+        .or_default()
+        .hit(Instant::now())
+}
 
 /// Fehler des IPC-Empfangspfads — je Verbindung, nicht prozessfatal (siehe
 /// `crate::error`-Moduldoku für die Abgrenzung zu [`crate::error::WardenBinError`]).
@@ -168,7 +202,7 @@ pub fn serve_forever(listener: OwnedFd, warden: Arc<Warden>, gate: Arc<PeerGate>
             reject_peer(&connection, Some(peer), &gate);
             continue;
         }
-        tracing::info!(
+        tracing::debug!(
             pid = peer.pid,
             uid = peer.uid,
             gid = peer.gid,
@@ -186,10 +220,23 @@ fn spawn_connection_thread(connection: Arc<OwnedFd>, warden: Arc<Warden>) {
     let for_thread = Arc::clone(&connection);
     let spawned =
         std::thread::Builder::new().spawn(move || handle_connection(&for_thread, &warden));
-    if spawned.is_err() {
-        tracing::warn!("no thread for an admitted ipc connection; replied unavailable");
-        reply_without_thread(&connection);
+    if spawned.is_ok() {
+        let recovered = lock_log(&NO_THREAD_LOG).recovered();
+        if let Some(unlogged) = recovered {
+            tracing::info!(unlogged, "threads for ipc connections are available again");
+        }
+        return;
     }
+    let step = step(&NO_THREAD_LOG);
+    if step == LogStep::Quiet {
+        tracing::debug!("still no thread for an admitted ipc connection; replied unavailable");
+    } else {
+        tracing::warn!(
+            occurrences = step.occurrences(),
+            "no thread for an admitted ipc connection; replied unavailable"
+        );
+    }
+    reply_without_thread(&connection);
 }
 
 /// Answers an admitted connection that could not get its own thread.
@@ -215,10 +262,19 @@ fn peer_credentials(connection: &OwnedFd) -> Option<PeerCredentials> {
 
 // Fremder Peer: feste Antwort ohne Lesen, Zähler steht bereits.
 fn reject_peer(connection: &OwnedFd, peer: Option<PeerCredentials>, gate: &PeerGate) {
-    tracing::warn!(
-        rejected_total = gate.rejected_total(),
-        "ipc peer is not the escalator; request not read"
-    );
+    let step = step(&REJECTED_PEER_LOG);
+    if step == LogStep::Quiet {
+        tracing::debug!(
+            rejected_total = gate.rejected_total(),
+            "another ipc peer is not the escalator; request not read"
+        );
+    } else {
+        tracing::warn!(
+            rejected_total = gate.rejected_total(),
+            occurrences = step.occurrences(),
+            "ipc peer is not the escalator; request not read"
+        );
+    }
     tracing::debug!(?peer, "rejected ipc peer identity");
     if let Err(error) = send_reply(connection, &reply_for_denial(Denial::PeerRejected), true) {
         tracing::debug!(error = %error, "could not deliver the peer-rejected reply");
@@ -257,12 +313,33 @@ fn handle_connection(connection: &OwnedFd, warden: &Warden) {
             respond_with_clock(request_bytes, warden, jiff::Timestamp::now)
         }
         Err(error) => {
-            tracing::warn!(error = %error, "failed to receive a well-formed request from the escalator");
+            let step = step(&RECEIVE_LOG);
+            if step == LogStep::Quiet {
+                tracing::debug!(
+                    error = %error,
+                    "another request from the escalator was not received"
+                );
+            } else {
+                tracing::warn!(
+                    error = %error,
+                    occurrences = step.occurrences(),
+                    "failed to receive a well-formed request from the escalator"
+                );
+            }
             reply_for_denial(Denial::Malformed)
         }
     };
     if let Err(error) = send_reply(connection, &reply, false) {
-        tracing::warn!(error = %error, "failed to send the warden reply to the escalator");
+        let step = step(&REPLY_LOG);
+        if step == LogStep::Quiet {
+            tracing::debug!(error = %error, "another warden reply to the escalator was not sent");
+        } else {
+            tracing::warn!(
+                error = %error,
+                occurrences = step.occurrences(),
+                "failed to send the warden reply to the escalator"
+            );
+        }
     }
 }
 
@@ -294,7 +371,21 @@ fn respond_with_clock(
         Ok(request) => warden.handle_with_clock(&request, clock).to_reply(),
         Err(error) => {
             let reason = error.as_denial();
-            tracing::warn!(reason = %reason, error = %error, "warden request refused while decoding");
+            let step = decode_step(reason);
+            if step == LogStep::Quiet {
+                tracing::debug!(
+                    reason = %reason,
+                    error = %error,
+                    "another warden request refused while decoding"
+                );
+            } else {
+                tracing::warn!(
+                    reason = %reason,
+                    error = %error,
+                    occurrences = step.occurrences(),
+                    "warden request refused while decoding"
+                );
+            }
             reply_for_denial(reason)
         }
     }
@@ -369,9 +460,10 @@ mod tests {
     use std::os::fd::OwnedFd;
 
     use super::{
-        IpcError, handle_connection, reject_peer, reply_without_thread, respond,
-        spawn_connection_thread,
+        IpcError, REJECTED_PEER_LOG, decode_step, handle_connection, reject_peer,
+        reply_without_thread, respond, spawn_connection_thread, step,
     };
+    use crate::log_gate::LogStep;
     use crate::peer::PeerGate;
     use crate::test_support::{TestError, TestResult, ctx, private_tempdir};
     use harw_dod_warden::{
@@ -628,6 +720,36 @@ mod tests {
             rustix::net::recv(&server, &mut pending, rustix::net::RecvFlags::DONTWAIT)
                 .map_err(ctx("request still queued"))?;
         assert_eq!(unread, 13);
+        Ok(())
+    }
+
+    // Die Gates sind prozessweit und mit parallelen Tests geteilt: geprüft
+    // wird nur, dass die Zeile nach der Flut still ist, nie `First`.
+    #[test]
+    fn test_rejected_peer_flood_is_counted_but_quiet() -> TestResult {
+        let (server, client) = seqpacket_pair()?;
+        let gate = PeerGate::new(4_000_000);
+        for _ in 0..1000 {
+            assert!(!gate.admits(1000));
+            reject_peer(&server, None, &gate);
+            assert_eq!(reason(&read_reply(&client)?), Some(Denial::PeerRejected));
+        }
+        assert_eq!(gate.rejected_total(), 1000);
+        assert_eq!(step(&REJECTED_PEER_LOG), LogStep::Quiet);
+        Ok(())
+    }
+
+    #[test]
+    fn test_undecodable_request_flood_is_answered_but_quiet() -> TestResult {
+        let dir = private_tempdir()?;
+        let warden = warden(dir.path(), RecordingExecutor::new())?;
+        for _ in 0..1000 {
+            assert_eq!(
+                reason(&respond(b"garbage", &warden, at(1)?)),
+                Some(Denial::Malformed)
+            );
+        }
+        assert_eq!(decode_step(Denial::Malformed), LogStep::Quiet);
         Ok(())
     }
 

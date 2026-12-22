@@ -282,6 +282,7 @@ impl OverviewSummary {
                 readings_reported: false,
                 errors_reported: false,
                 reason: None,
+                detail: None,
             })
             .collect();
         view.expected_sensors = self.expected_sensors;
@@ -325,6 +326,7 @@ impl OverviewSummary {
                 sensor: None,
                 record_digest: Some(row.record_digest.clone()),
                 containment: None,
+                attribution: None,
             });
             view.assignments.push(AssignedIncident {
                 finding_id: row.finding_id,

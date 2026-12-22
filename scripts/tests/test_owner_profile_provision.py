@@ -1,5 +1,7 @@
+import fcntl
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import stat
@@ -7,8 +9,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -107,6 +110,26 @@ class PeerPinPolicyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.provisioner = load_script(SCRIPT.name)
+
+    def test_terminal_limits_keep_installed_values_and_refuse_out_of_bounds(self):
+        with patch.object(self.provisioner, "read_json", return_value={"limits": {"idle_secs": 600}}):
+            self.assertEqual(
+                self.provisioner.terminal_limits(["lifetime_secs=3600"]),
+                {"idle_secs": 600, "lifetime_secs": 3600},
+            )
+            self.assertEqual(self.provisioner.terminal_limits(["idle_secs=default"]), {})
+            for option in (
+                "idle_secs=59",
+                "idle_secs=28801",
+                "sessions_per_node=0",
+                "output_buffer_bytes=1",
+                "max_block_bytes=1",
+                "idle_secs",
+            ):
+                with self.subTest(option=option), self.assertRaises(self.provisioner.Refused):
+                    self.provisioner.terminal_limits([option])
+        with patch.object(self.provisioner, "read_json", side_effect=FileNotFoundError):
+            self.assertEqual(self.provisioner.terminal_limits([]), {})
 
     def test_owner_terminal_prefers_zsh_and_falls_back_only_when_missing(self):
         for missing, name, args, probe_flags in (
@@ -350,3 +373,135 @@ class ProtectedBuildInputTests(unittest.TestCase):
             with patch.object(self.verifier, "git", side_effect=[revision, ""]):
                 with self.assertRaisesRegex(ValueError, "inside"):
                     self.verifier.load_manifest(manifest, root)
+
+
+class DodHandoffTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.provisioner = load_script(SCRIPT.name)
+        cls.paths = sys.modules["owner_profile_input"]
+
+    fixture_tree = ProtectedBuildInputTests.fixture_tree
+
+    @contextmanager
+    def installation(self):
+        with self.fixture_tree() as root:
+            state = b"legacy checkpoint"
+            legacy = root / "legacy"
+            release = root / "release"
+            installed = root / "dod-watch"
+            for directory in (legacy, release, installed, installed / "owner"):
+                directory.mkdir()
+                directory.chmod(0o700)
+            for name, contents in (("owner.lock", b""), ("state.v1", state)):
+                (legacy / name).write_bytes(contents)
+                (legacy / name).chmod(0o600)
+            stand_in = b"stand-in owner binary"
+            (release / "harw-dod-owner").write_bytes(stand_in)
+            (release / "harw-dod-owner").chmod(0o555)
+            manifest = {"sha256": {"harw-dod-owner": hashlib.sha256(stand_in).hexdigest()}}
+            real_protected_dir = self.provisioner.protected_dir
+
+            def owned(path, uid=0, gid=None, mode=None):
+                return real_protected_dir(path, uid=os.getuid(), mode=mode)
+
+            account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+            # No handoff test reaches an installed path, account, lock or child.
+            with (patch.object(self.provisioner, "LEGACY_DOD", legacy),
+                  patch.object(self.provisioner, "DOD_STATE", installed),
+                  patch.object(self.provisioner, "protected_dir", owned),
+                  patch.object(self.provisioner, "protected_parents"),
+                  patch.object(self.provisioner, "check_sentinel_layout"),
+                  patch.object(self.provisioner, "dod_account", return_value=account),
+                  patch.object(self.provisioner, "deploy_lock", return_value=nullcontext()),
+                  patch.object(self.provisioner.grp, "getgrnam",
+                               return_value=SimpleNamespace(gr_gid=4242)),
+                  patch.object(self.provisioner.os, "fchown"),
+                  patch.object(self.provisioner.subprocess, "run") as run):
+                yield SimpleNamespace(legacy=legacy, release=release, manifest=manifest,
+                                      run=run, state=state)
+
+    def hand_over(self, setup, confirm=None):
+        with redirect_stdout(io.StringIO()):
+            self.provisioner.hand_over_dod(setup.manifest, setup.release, confirm)
+
+    def reply(self, state, digest=PIN, returncode=0, stderr=b""):
+        report = json.dumps({"state": state, "digest": digest}).encode()
+        return subprocess.CompletedProcess([], returncode, report, stderr)
+
+    def test_unsafe_legacy_state_is_refused_before_the_child_runs(self):
+        for case, message in {
+            "held lock": "legacy DoD owner is still active",
+            "already handed over": "already handed over",
+            "staged answer": "answer is still staged",
+            "oversized": "exceeds the owner's size limit",
+        }.items():
+            with self.subTest(case=case), self.installation() as setup:
+                mark = setup.legacy / "handed-over.v1"
+                if case == "already handed over":
+                    mark.write_bytes(b"earlier mark")
+                    mark.chmod(0o600)
+                elif case == "staged answer":
+                    (setup.legacy / "answer-prepare.v1").write_bytes(b"staged")
+                limit = 4 if case == "oversized" else self.provisioner.DOD_STATE_MAX
+                with (setup.legacy / "owner.lock").open("rb") as holder:
+                    if case == "held lock":
+                        fcntl.flock(holder, fcntl.LOCK_EX)
+                    with patch.object(self.provisioner, "DOD_STATE_MAX", limit):
+                        with self.assertRaisesRegex(self.provisioner.Refused, message):
+                            self.hand_over(setup, PIN)
+                setup.run.assert_not_called()
+                self.assertEqual((setup.legacy / "state.v1").read_bytes(), setup.state)
+                if case == "already handed over":
+                    self.assertEqual(mark.read_bytes(), b"earlier mark")
+                else:
+                    self.assertFalse(mark.exists())
+
+    def test_confirmed_success_marks_the_unchanged_source(self):
+        for state in ("published", "already-published"):
+            with self.subTest(state=state), self.installation() as setup:
+                setup.run.return_value = self.reply(state)
+                self.hand_over(setup, PIN)
+                mark = setup.legacy / "handed-over.v1"
+                self.assertEqual(json.loads(mark.read_bytes()), {
+                    "format": 1,
+                    "handoff_digest": PIN,
+                    "state_sha256": hashlib.sha256(setup.state).hexdigest(),
+                })
+                self.assertEqual(stat.S_IMODE(mark.stat().st_mode), 0o600)
+                self.assertEqual((setup.legacy / "state.v1").read_bytes(), setup.state)
+                setup.run.assert_called_once()
+                args, kwargs = setup.run.call_args
+                self.assertEqual(args[0], [str(setup.release / "harw-dod-owner"),
+                                           "handoff", "--confirm", PIN])
+                self.assertEqual(kwargs["input"], setup.state)
+                self.assertEqual(kwargs["user"], os.getuid())
+                self.assertEqual(kwargs["group"], os.getgid())
+                self.assertEqual(kwargs["extra_groups"], [4242])
+
+    def test_preview_writes_no_mark(self):
+        for state in ("preview", "already-published"):
+            with self.subTest(state=state), self.installation() as setup:
+                setup.run.return_value = self.reply(state)
+                self.hand_over(setup)
+                self.assertFalse((setup.legacy / "handed-over.v1").exists())
+                self.assertEqual(setup.run.call_args.args[0],
+                                 [str(setup.release / "harw-dod-owner"), "handoff"])
+
+    def test_unconfirmed_child_outcomes_leave_no_mark(self):
+        for case, outcome, message in (
+            ("failed", self.reply("published", returncode=1, stderr=b"refused"),
+             "DoD handoff refused"),
+            ("timed out", subprocess.TimeoutExpired("harw-dod-owner", 120), "outcome unknown"),
+            ("preview reply", self.reply("preview"), "unexpected report"),
+            ("other digest", self.reply("published", digest="cd" * 32), "unexpected report"),
+            ("no report", subprocess.CompletedProcess([], 0, b"not json", b""), "no valid report"),
+        ):
+            with self.subTest(case=case), self.installation() as setup:
+                # A one-item side effect returns a reply or raises the exception.
+                setup.run.side_effect = [outcome]
+                with self.assertRaisesRegex(self.provisioner.Refused, message):
+                    self.hand_over(setup, PIN)
+                setup.run.assert_called_once()
+                self.assertFalse((setup.legacy / "handed-over.v1").exists())
+                self.assertEqual((setup.legacy / "state.v1").read_bytes(), setup.state)

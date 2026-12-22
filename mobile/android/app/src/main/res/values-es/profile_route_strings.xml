@@ -44,4 +44,19 @@
     <string name="harw_onion_recovery_done">Ruta Onion verificada para la generación %1$s.</string>
     <string name="harw_onion_role_import">Importar rol de rotación Onion</string>
     <string name="harw_onion_role_requires_onion">Este perfil inscrito necesita su ruta Onion administrada.</string>
+    <string name="harw_onion_rotation_title">Rotación de la dirección Onion</string>
+    <string name="harw_onion_rotation_generation">Última generación de dirección verificada: %1$s</string>
+    <string name="harw_onion_rotation_generation_unknown">Última generación de dirección verificada: desconocida</string>
+    <string name="harw_onion_rotation_checking">Comprobando el estado guardado de la dirección …</string>
+    <string name="harw_onion_rotation_unknown">No se pudo comprobar el estado guardado de la dirección. Harw lo comprobará de nuevo tras el próximo intento de conexión o al volver a abrir esta pantalla.</string>
+    <string name="harw_onion_rotation_unmanaged">No administrada: este perfil usa una dirección Onion fija.</string>
+    <string name="harw_onion_rotation_current">Actual: no hay ningún cambio de dirección pendiente.</string>
+    <string name="harw_onion_rotation_pending">Cambio de dirección pendiente. Harw lo completa durante una conexión.</string>
+    <string name="harw_onion_rotation_expired">El cambio de dirección pendiente caducó sin una decisión. Conéctate para buscar una decisión o recupera la ruta Onion con un archivo de tu operador.</string>
+    <string name="harw_onion_rotation_committed">Cambio de dirección realizado. La dirección anterior se está retirando o falta la confirmación del servidor.</string>
+    <string name="harw_onion_rotation_recovery">Se necesita recuperación: no se pudo verificar el estado guardado de la dirección o hay una recuperación sin terminar. Conéctate de nuevo o recupera la ruta Onion con un archivo de tu operador.</string>
+    <string name="harw_onion_rotation_channel">Problemas con la dirección Onion</string>
+    <string name="harw_onion_rotation_notice_title">La dirección Onion requiere atención</string>
+    <string name="harw_onion_rotation_notice_recovery">La dirección guardada necesita recuperación. Abre los ajustes de conexión en Harw.</string>
+    <string name="harw_onion_rotation_notice_expired">Un cambio de dirección pendiente caducó. Abre los ajustes de conexión en Harw.</string>
 </resources>

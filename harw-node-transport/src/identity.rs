@@ -18,7 +18,8 @@ use harw_types::{ContentDigest, NodeId};
 use serde::{Deserialize, Serialize};
 
 use crate::authhub_signer::wrap;
-use crate::error::{PinError, SignerError, VerifyError};
+use crate::error::{PinError, SignerError, TransportError, VerifyError};
+use crate::transport_class::{ObservedTransport, TransportClass};
 use harw_dod_encrypt::SignPurpose;
 
 /// Length of a raw (FIPS 204) ML-DSA-65 public key.
@@ -227,13 +228,50 @@ pub struct LocalNode {
     pub identity: NodeIdentity,
     /// Signer for the private key named by `identity.key_ref`.
     pub signer: Arc<dyn NodeSigner>,
+    /// Minimum class of every connection of this node, both directions.
+    required_transport: Option<TransportClass>,
 }
 
 impl LocalNode {
-    /// Bundles an identity with its signer.
+    /// Bundles an identity with its signer. No transport class is required.
     #[must_use]
     pub fn new(identity: NodeIdentity, signer: Arc<dyn NodeSigner>) -> Self {
-        Self { identity, signer }
+        Self {
+            identity,
+            signer,
+            required_transport: None,
+        }
+    }
+
+    /// Requires at least `required` for every connection this node dials or
+    /// accepts. This only ever raises the requirement: a lower class or
+    /// `None` (which sorts below every class) keeps the current one.
+    #[must_use]
+    pub fn with_required_transport(mut self, required: Option<TransportClass>) -> Self {
+        self.required_transport = self.required_transport.max(required);
+        self
+    }
+
+    /// The minimum class of this node's connections, if one is required.
+    #[must_use]
+    pub fn required_transport(&self) -> Option<TransportClass> {
+        self.required_transport
+    }
+
+    /// Checks an authenticated connection against the requirement.
+    pub(crate) fn admit_transport(
+        &self,
+        observed: ObservedTransport,
+    ) -> Result<(), TransportError> {
+        match self.required_transport {
+            Some(required) if observed.class() < required => {
+                Err(TransportError::InsufficientTransport {
+                    required,
+                    observed: observed.class(),
+                })
+            }
+            _ => Ok(()),
+        }
     }
 
     /// This node's id.
@@ -247,6 +285,7 @@ impl fmt::Debug for LocalNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LocalNode")
             .field("identity", &self.identity)
+            .field("required_transport", &self.required_transport)
             .finish_non_exhaustive()
     }
 }

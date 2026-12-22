@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="small_screen_file_fallback_name">File</string>
+    <string name="small_screen_file_no_data">The document provider returned no data.</string>
+    <string name="small_screen_file_over_limit">The file exceeds the size limit.</string>
+    <string name="small_screen_file_cleanup_failed">The private file storage could not be cleaned.</string>
+    <string name="small_screen_file_storage_unavailable">The private file storage is unavailable.</string>
+    <string name="small_screen_file_name_too_long">Shorten the file name to at most %1$d UTF-8 bytes.</string>
+    <string name="small_screen_file_max_size">At most %1$d MiB per file.</string>
+    <string name="small_screen_file_unreadable">The file cannot be read.</string>
+    <string name="small_screen_file_size_changed">The file size changed.</string>
+    <string name="small_screen_media_no_reference">Image without a saved reference</string>
+    <string name="small_screen_archive_images_checking">Checking archived images …</string>
+    <string name="small_screen_archive_images_unconfirmed">Archived images not confirmed · try again</string>
+    <string name="small_screen_archive_images_load">Load images of this version</string>
+    <string name="small_screen_session_fallback">Session %1$s</string>
+    <string name="small_screen_select_session">Select a session to open the chat.</string>
+    <string name="small_screen_download_no_space">Not enough free space</string>
+    <string name="small_screen_download_unknown_model">Unknown model</string>
+    <string name="small_screen_download_failed">Download failed</string>
+    <string name="small_screen_download_service_failed">The download service could not be started.</string>
+    <string name="small_screen_fleet_hub">Fleet Hub</string>
+    <string name="small_screen_fleet_start_denied">Android denied Fleet foreground service startup.</string>
+    <string name="small_screen_fleet_publication_required">Start the pinned Fleet publication to check Worker authority.</string>
+    <string name="small_screen_fleet_role_changed">The Fleet role changed. Review the Worker again.</string>
+    <string name="small_screen_fleet_request_unavailable">Fleet request unavailable.</string>
+    <string name="small_screen_fleet_service_unavailable">The protected Fleet service is unavailable.</string>
+    <string name="small_screen_fleet_checking_authority">Checking current Fleet authority</string>
+</resources>

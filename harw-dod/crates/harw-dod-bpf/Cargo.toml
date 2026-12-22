@@ -27,8 +27,8 @@ rustix = { workspace = true, features = ["time"] }
 # `harw-dod-flow`-Konsument hängt inzwischen an einem Tracepoint statt an
 # `SocketFilter`, was das zuvor dokumentierte Hindernis (ein generischer
 # Lader dürfte keinen bereits offenen Socket besitzen) auflöst. Die hier
-# genutzte Teilmenge (`Ebpf::load`, `TracePoint`/`KProbe` `load`/`attach`,
-# `RingBuf::next`) ist laut gepinnter Quelle (siehe `src/real.rs`-Moduldoku)
+# genutzte Teilmenge (`Ebpf::load`, `BtfTracePoint`/`FEntry`/`KProbe`
+# `load`/`attach`, `RingBuf::next`) ist laut gepinnter Quelle (siehe `src/real.rs`-Moduldoku)
 # durchweg `unsafe`-frei; kein `build.rs`, keine `libbpf`-/`clang`-Abhängigkeit
 # in diesem Crate. Version 0.14.0 über die crates.io-API verifiziert
 # (`GET /api/v1/crates/aya/versions`, neuester, nicht zurückgezogener

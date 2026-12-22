@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="local_uia_open_progress">Abriendo el chat privado con %1$s…</string>
+    <string name="local_uia_open_wait">El host local puede tardar un momento en iniciarse.</string>
+    <string name="local_uia_open_work">Nueva sesión de trabajo</string>
+    <string name="local_uia_open_work_label">Nueva sesión de trabajo con %1$s</string>
+    <string name="local_uia_open_not_included">Esta versión de la aplicación no incluye el asistente privado. Aun así, puedes iniciar una sesión de trabajo.</string>
+    <string name="local_uia_open_host_failed">No se pudo iniciar el host local. El chat privado no se ha abierto.</string>
+    <string name="local_uia_open_unavailable">El asistente privado no está disponible en este teléfono. Aun así, puedes iniciar una sesión de trabajo.</string>
+    <string name="local_uia_open_profile_changed">El perfil local ha cambiado. No se ha abierto nada. Vuelve a intentarlo.</string>
+    <string name="local_uia_open_vault_busy">La bóveda local se está restableciendo. Vuelve a intentarlo cuando termine.</string>
+</resources>

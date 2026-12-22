@@ -10,7 +10,8 @@ use std::{
 
 use harw_protocol::endpoint::{
     CaptureState, DiagnosticEvent, DiagnosticOperation as Op, DiagnosticResult as Reply,
-    EndpointDescriptor as Endpoint, EndpointKind, INVITATION_SECS,
+    EndpointDescriptor as Endpoint, EndpointDescriptorV2 as Detail, EndpointKind, EndpointPresence,
+    INVITATION_SECS, Observed, SessionInspect,
 };
 use harw_types::SessionId;
 use harw_web::assistant::EndpointCommand as Action;
@@ -29,9 +30,26 @@ const IDLE: Duration = Duration::from_secs(30);
 pub(super) struct Monitor {
     visit: Arc<EndpointVisit>,
     heartbeat: watch::Sender<()>,
-    rows: Vec<(String, Endpoint)>,
+    rows: Vec<Row>,
+    truncated: bool,
     invitation: Option<(String, Instant)>,
     selected: Option<Inspection>,
+}
+
+struct Row {
+    key: String,
+    endpoint: Endpoint,
+    /// Missing if the host does not report it.
+    detail: Option<Detail>,
+}
+
+impl Row {
+    /// Any other row is a status only and accepts no operation.
+    fn reachable(&self) -> bool {
+        self.detail
+            .as_ref()
+            .is_none_or(|detail| detail.presence == EndpointPresence::Reachable)
+    }
 }
 
 struct Proposal {
@@ -56,11 +74,38 @@ struct Inspection {
     receipt: Option<Value>,
 }
 
+/// The same grant, also after its endpoint became unreachable.
+fn same_grant(a: &Endpoint, b: &Endpoint) -> bool {
+    a.target == b.target && a.domain == b.domain && a.kind == b.kind
+}
+
 fn same(a: &Endpoint, b: &Endpoint) -> bool {
-    a.target == b.target
-        && a.domain == b.domain
-        && a.kind == b.kind
-        && a.allow_capture == b.allow_capture
+    same_grant(a, b) && a.allow_capture == b.allow_capture
+}
+
+/// Unknown carries neither a value nor an age, so it never reads as zero.
+fn observed<T: serde::Serialize>(observed: &Observed<T>) -> Value {
+    let certainty = match observed {
+        Observed::Known { .. } => "known",
+        Observed::Unknown => "unknown",
+        Observed::Partial { .. } => "partial",
+        Observed::Stale { .. } => "stale",
+    };
+    json!({
+        "certainty":certainty, "value":observed.value(),
+        "age":observed.age_ms().map(|age| age.to_string()),
+    })
+}
+
+fn detailed(inspect: &SessionInspect) -> Value {
+    json!({
+        "owner":inspect.owner, "observed":inspect.observed_at.to_string(),
+        "attached":observed(&inspect.attached), "state":observed(&inspect.state),
+        "stage":observed(&inspect.stage), "approval":observed(&inspect.approval),
+        "workers":observed(&inspect.workers), "jobs":observed(&inspect.jobs),
+        "provider":observed(&inspect.provider_class),
+        "request":observed(&inspect.provider_stage),
+    })
 }
 
 fn new_id() -> Result<u64> {
@@ -134,39 +179,51 @@ impl Monitor {
             visit,
             heartbeat,
             rows: Vec::new(),
+            truncated: false,
             invitation: None,
             selected: None,
         }
     }
 
     async fn refresh(&mut self) -> Result<()> {
-        let endpoints = self.visit.directory().await?;
+        let listing = self.visit.listing().await?;
         if self
             .invitation
             .as_ref()
             .is_some_and(|(_, until)| *until <= Instant::now())
-            || endpoints.iter().any(|e| {
-                e.kind == EndpointKind::Android && !self.rows.iter().any(|(_, row)| same(e, row))
+            || listing.rows.iter().any(|(e, _)| {
+                e.kind == EndpointKind::Android
+                    && !self.rows.iter().any(|row| same_grant(e, &row.endpoint))
             })
         {
             self.invitation = None;
         }
         let mut rows = Vec::new();
-        for row in endpoints {
-            let key = match self.rows.iter().find(|(_, old)| same(old, &row)) {
-                Some((key, _)) => key.clone(),
+        for (endpoint, detail) in listing.rows {
+            let known = self
+                .rows
+                .iter()
+                .find(|old| same_grant(&old.endpoint, &endpoint));
+            let key = match known {
+                Some(old) => old.key.clone(),
                 None => token()?,
             };
-            rows.push((key, row));
+            rows.push(Row {
+                key,
+                endpoint,
+                detail,
+            });
         }
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|selected| !rows.iter().any(|(key, _)| key == &selected.key))
-        {
+        // The subscription and capture of a lost endpoint end with it.
+        if self.selected.as_ref().is_some_and(|selected| {
+            !rows
+                .iter()
+                .any(|row| row.key == selected.key && row.reachable())
+        }) {
             self.selected = None;
         }
         self.rows = rows;
+        self.truncated = listing.truncated;
         Ok(())
     }
 
@@ -186,25 +243,30 @@ impl Monitor {
                 self.invitation = Some((code.to_string(), until));
             }
             Command::Endpoint { target, operation } => {
-                let (_, endpoint) = self
+                let row = self
                     .rows
                     .iter()
-                    .find(|(key, _)| key == &target)
+                    .find(|row| row.key == target)
                     .ok_or(Failure::Changed)?;
-                if matches!(operation, Action::Select {}) && self.selected.is_none() {
-                    self.selected = Some(Inspection {
-                        key: target.clone(),
-                        ..Default::default()
-                    });
+                if row.reachable() {
+                    if matches!(operation, Action::Select {}) && self.selected.is_none() {
+                        self.selected = Some(Inspection {
+                            key: target.clone(),
+                            ..Default::default()
+                        });
+                    }
+                    let selected = self
+                        .selected
+                        .as_mut()
+                        .filter(|s| s.key == target)
+                        .ok_or(Failure::Changed)?;
+                    selected
+                        .perform(&self.visit, row, operation, home, binding, access)
+                        .await?;
+                } else {
+                    // Show the status. Nothing is sent and the visit stays.
+                    self.selected = None;
                 }
-                let selected = self
-                    .selected
-                    .as_mut()
-                    .filter(|s| s.key == target)
-                    .ok_or(Failure::Changed)?;
-                selected
-                    .perform(&self.visit, endpoint, operation, home, binding, access)
-                    .await?;
             }
             _ => return Err(Failure::Invalid),
         }
@@ -215,16 +277,26 @@ impl Monitor {
     }
 
     fn data(&self) -> Value {
-        let rows: Vec<_> = self.rows.iter().map(|(key, endpoint)| json!({
-            "key":key, "node": endpoint.target.node, "kind": endpoint.kind, "domain":endpoint.domain,
-            "seconds": endpoint.remaining_secs, "capture": endpoint.allow_capture,
-        })).collect();
+        let rows: Vec<_> = self.rows.iter().map(|Row { key, endpoint, detail }| {
+            let detail = detail.as_ref();
+            json!({
+                "key":key, "node": endpoint.target.node, "kind": endpoint.kind, "domain":endpoint.domain,
+                "seconds": endpoint.remaining_secs, "capture": endpoint.allow_capture,
+                "presence":detail.map(|d| d.presence),
+                "observed":detail.map(|d| d.observed_at.to_string()),
+                "identity":detail.map(|d| json!({
+                    "tenant":d.tenant, "issuer":d.issuer, "owner":d.owner, "device":d.device,
+                    "protocol":d.protocol, "features":d.features,
+                })),
+                "rights":detail.map(|d| d.rights),
+            })
+        }).collect();
         let invitation = self.invitation.as_ref().map(|(code, until)| {
             json!({
                 "code":code, "seconds":until.saturating_duration_since(Instant::now()).as_secs(),
             })
         });
-        json!({"endpoints":rows, "invitation":invitation, "inspection":self.selected.as_ref().map(Inspection::data)})
+        json!({"endpoints":rows, "truncated":self.truncated, "invitation":invitation, "inspection":self.selected.as_ref().map(Inspection::data)})
     }
 }
 
@@ -245,12 +317,13 @@ impl Inspection {
     async fn perform(
         &mut self,
         visit: &EndpointVisit,
-        endpoint: &Endpoint,
+        row: &Row,
         action: Action,
         home: &Path,
         binding: &Binding,
         access: &BrowserAccess,
     ) -> Result<()> {
+        let endpoint = &row.endpoint;
         self.state = None;
         let op = match action {
             Action::Select {} | Action::Status {} => Op::Status,
@@ -258,7 +331,7 @@ impl Inspection {
                 if let Some(id) = self.subscription {
                     self.request(
                         visit,
-                        endpoint,
+                        row,
                         Op::Next {
                             id,
                             after: self.cursor,
@@ -267,7 +340,7 @@ impl Inspection {
                     .await?;
                 }
                 if let Some(id) = self.capture {
-                    self.request(visit, endpoint, Op::CaptureStatus { id })
+                    self.request(visit, row, Op::CaptureStatus { id })
                         .await?;
                 }
                 return Ok(());
@@ -345,16 +418,31 @@ impl Inspection {
             Action::CaptureStatus {} => Op::CaptureStatus {
                 id: self.capture.ok_or(Failure::Invalid)?,
             },
-            Action::Inspect { session } => Op::Inspect {
-                session: SessionId::try_from_str(session).map_err(|_| Failure::Invalid)?,
-            },
+            Action::Inspect { session } => {
+                let session = SessionId::try_from_str(session).map_err(|_| Failure::Invalid)?;
+                if row.detail.as_ref().is_some_and(|d| d.protocol >= 2) {
+                    Op::InspectV2 { session }
+                } else {
+                    Op::Inspect { session }
+                }
+            }
             _ => return Err(Failure::Invalid),
         };
-        self.request(visit, endpoint, op).await
+        self.request(visit, row, op).await
     }
 
-    async fn request(&mut self, visit: &EndpointVisit, endpoint: &Endpoint, op: Op) -> Result<()> {
-        let result = match visit.query(endpoint, op.clone()).await {
+    async fn request(&mut self, visit: &EndpointVisit, row: &Row, op: Op) -> Result<()> {
+        let endpoint = &row.endpoint;
+        // Only a full inspection needs the verified details.
+        let detail = row
+            .detail
+            .as_ref()
+            .filter(|_| matches!(op, Op::InspectV2 { .. }));
+        let reply = match detail {
+            Some(detail) => visit.query_v2(detail, op.clone()).await,
+            None => visit.query(endpoint, op.clone()).await,
+        };
+        let result = match reply {
             Ok(reply) => reply,
             Err(error) => {
                 let (Op::StartCapture { id, .. } | Op::StopCapture { id }) = op else {
@@ -419,9 +507,22 @@ impl Inspection {
             } => {
                 self.session = Some(json!({
                     "id":session.as_str(),"state":format!("{state:?}"),
-                    "age":last_event_age_ms.map(|v| v.to_string()),
+                    "age":last_event_age_ms.map(|v| v.to_string()), "detail":null,
                 }))
             }
+            Reply::InspectionV2 {
+                last_event_age_ms,
+                inspect,
+            } => {
+                let state = inspect.state.value();
+                self.session = Some(json!({
+                    "id":inspect.session.as_str(),
+                    "state":state.map_or_else(|| "unknown".into(), |state| format!("{state:?}")),
+                    "age":last_event_age_ms.map(|v| v.to_string()), "detail":detailed(&inspect),
+                }))
+            }
+            // Rights arrive with the directory and are never requested here.
+            Reply::Capabilities { .. } => return Err(Failure::Invalid),
             Reply::Unavailable => {
                 if matches!(op, Op::Next { .. } | Op::Unsubscribe { .. }) {
                     self.subscription = None;
@@ -433,7 +534,7 @@ impl Inspection {
                     self.capture = None;
                     self.receipt = None;
                 }
-                if matches!(op, Op::Inspect { .. }) {
+                if matches!(op, Op::Inspect { .. } | Op::InspectV2 { .. }) {
                     self.session = None;
                 }
                 self.state = Some("unavailable");
@@ -449,6 +550,75 @@ impl Inspection {
                 });
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harw_protocol::endpoint::{DiagnosticDomain, EndpointRef, PendingApproval, WorkCounts};
+    use harw_types::NodeId;
+
+    #[test]
+    fn an_unknown_value_has_neither_a_value_nor_an_age() {
+        assert_eq!(
+            observed(&Observed::<WorkCounts>::Unknown),
+            json!({"certainty":"unknown", "value":null, "age":null})
+        );
+        assert_eq!(
+            observed(&Observed::Partial {
+                value: WorkCounts::default(),
+                age_ms: 0,
+            }),
+            json!({
+                "certainty":"partial",
+                "value":{"running":0, "waiting":0, "done":0, "failed":0},
+                "age":"0",
+            })
+        );
+        assert_eq!(
+            observed(&Observed::<Option<PendingApproval>>::Stale {
+                value: None,
+                age_ms: u64::MAX,
+            }),
+            json!({"certainty":"stale", "value":null, "age":u64::MAX.to_string()})
+        );
+    }
+
+    #[test]
+    fn a_lost_capture_right_keeps_the_row_but_not_the_proposal()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let reachable = Endpoint {
+            target: EndpointRef {
+                node: NodeId::try_from_str("phone")?,
+                runtime_epoch: 1,
+                grant_revision: 2,
+                route_epoch: 3,
+            },
+            kind: EndpointKind::Android,
+            domain: DiagnosticDomain::Stream,
+            allow_capture: true,
+            remaining_secs: 60,
+        };
+        let offline = Endpoint {
+            allow_capture: false,
+            remaining_secs: 50,
+            ..reachable.clone()
+        };
+        assert!(same_grant(&reachable, &offline));
+        assert!(!same(&reachable, &offline));
+        let mut replaced = offline.clone();
+        replaced.target.grant_revision += 1;
+        assert!(!same_grant(&reachable, &replaced));
+        assert!(
+            Row {
+                key: "row".into(),
+                endpoint: offline,
+                detail: None,
+            }
+            .reachable()
+        );
         Ok(())
     }
 }

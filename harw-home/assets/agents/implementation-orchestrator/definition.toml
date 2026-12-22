@@ -4,7 +4,8 @@
 #
 # Benutzerdefinierter Child-Orchestrator auf `child-orchestrator-base@1`:
 # die Basis besitzt Werkzeuge, Tiefe (`max_depth = 1`) und Budget; hier
-# stehen nur Identität, Skills und die namentlichen Delegationsziele.
+# stehen nur Identität, Skills, die namentlichen Delegationsziele,
+# Auswahldaten und Weitergabewerkzeuge.
 
 schema = "harwness.agent/v1"
 id = "harwness.agent.implementation-orchestrator@1"
@@ -26,4 +27,28 @@ targets = [
   "test-engineer",
   "explorer",
   "executor",
+]
+# Nur zur Weitergabe an Kinder: der Orchestrator selbst kann diese Werkzeuge nie
+# aufrufen (für seine eigenen Aufrufe gelten nur `admitted` und `forbidden`).
+pass_on_tools = [
+  "fsread.ls", "fsread.stat", "fsread.find", "fsread.du",
+  "fsread.df", "fsread.wc", "fsread.head", "fsread.tail",
+  "fsread.cat", "fsread.file", "fsread.tree", "fsread.readlink",
+  "fsread.realpath", "fsread.hash", "fsread.diff", "fsread.json",
+  "git.status", "git.diff", "git.log", "git.show", "git.branch", "git.blame",
+  "web.search", "web.fetch",
+  "fs.write", "fs.edit",
+  # Ausführung nur durch den Worker, nie hier: `shell.exec` und `job.*` für den
+  # `executor` (`job.status/logs/stop/list` admittiert schon die Basis),
+  # `cargo.test_one` für den `test-engineer`.
+  "shell.exec", "job.start", "job.suspend", "job.resume",
+  "cargo.test_one",
+]
+
+[selection]
+task_kinds = ["implementation"]
+keywords = [
+  "implementierungsplan", "umsetzungsplan", "umsetzen", "umsetzung",
+  "implementation", "arbeitspakete", "packages", "teilaufgaben", "subtasks",
+  "schreibbereiche", "approved", "freigegeben",
 ]

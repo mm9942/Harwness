@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_image_send_to">Bilder gehen an %1$s</string>
+    <string name="chat_image_send_to_chat_model">Bilder gehen an das Modell dieses Chats</string>
+    <string name="chat_image_send_described">Bilder werden zuerst lokal von %1$s beschrieben (Bildmodus dieses Chats)</string>
+    <string name="chat_image_send_unsupported">%1$s kann keine Bilder ansehen</string>
+    <string name="chat_image_send_warning_title">Bilder können nicht angesehen werden</string>
+    <string name="chat_image_send_warning_body">Es wurde noch nichts gesendet. Wähle ein anderes Modell oder starte in den Chat-Einstellungen die separate Bildbeschreibung.</string>
+    <string name="chat_image_send_choose_model">Anderes Modell wählen</string>
+    <string name="chat_image_send_open_settings">Chat-Einstellungen öffnen</string>
+    <string name="chat_image_send_anyway">Trotzdem senden</string>
+    <string name="chat_image_send_progress">Bild %1$d von %2$d wird hochgeladen</string>
+    <string name="chat_image_send_memory_limit">%1$d von %2$d Bildern hinzugefügt. Für weitere reicht der Speicher der App nicht. Bereits angehängte Bilder bleiben.</string>
+    <string name="chat_image_send_rejected">Diese Nachricht wurde mit ihren Bildern abgelehnt. Die Bilder werden nicht erneut mitgeschickt.</string>
+    <string name="chat_image_send_restore">Nachricht mit Bildern zurückholen</string>
+    <string name="chat_image_send_show_more">Weitere Bilder anzeigen (%1$d)</string>
+</resources>

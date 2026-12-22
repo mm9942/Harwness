@@ -3,15 +3,19 @@
 
 mod bootstrap;
 mod flow;
+pub(crate) mod graph;
 mod journal;
 mod local;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod maintenance;
 mod personal;
+mod plan_store;
 mod probe;
 mod selection;
+mod steps;
 
-pub use flow::{PlanArgs, ResumeArgs, VerifyArgs};
+pub use flow::{PlanCommand, ResumeArgs, VerifyArgs};
+pub use graph::{StepId, Topology};
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) use maintenance::scheduled_health;
 
@@ -34,12 +38,22 @@ pub(crate) fn run(
     }
     let home = crate::home::resolve_home(home_override)
         .map_err(|_| "Lokales Home nicht verfügbar. Pfad mit --home angeben.")?;
+    if matches!(action, crate::cli::SetupAction::Progress { text: true }) {
+        return Printer::new(OutputFormat::Text)
+            .value(&progress(&home)?.text(), serde_json::Value::Null);
+    }
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| "Lokale Laufzeit nicht verfügbar.")?
         .block_on(flow::run(&home, action))?;
     Printer::new(OutputFormat::Json).value("", result)
+}
+
+/// The state of the active setup plan from receipts and local reads. No
+/// network, credential, write or approval.
+pub(crate) fn progress(home: &Path) -> Result<graph::Progress, String> {
+    flow::progress(&local::Site::open(home)?)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]

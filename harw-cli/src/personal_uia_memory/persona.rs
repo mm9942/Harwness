@@ -1,6 +1,9 @@
 //! Local owner preview and CAS for the exact compiled persona projection.
 
-use std::path::PathBuf;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use clap::{Args, Subcommand};
 use harw_core::turn_loop::PersonalTurnPurpose;
@@ -8,11 +11,12 @@ use harw_runtime::{
     EntryKind,
     personal_persona::{PersonalPersonaProjection, PreferenceScope},
 };
+use harw_tui::i18n::tr_for;
 use harw_types::{IngressSurface, PermissionTier, Principal, PrincipalKind};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::personal_uia_persona;
+use crate::{output::OutputFormat, personal_uia_grant::active_device, personal_uia_persona};
 
 #[derive(Args, Debug)]
 pub(crate) struct PersonaArgs {
@@ -29,6 +33,14 @@ pub(crate) struct PersonaArgs {
 enum PersonaAction {
     /// Show the installed definition and its effective Persona revision.
     Show,
+    /// List stored revisions with field differences, source, time and receipt.
+    History {
+        /// Continue with revisions older than this one, as shown by the previous page.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        before: Option<u64>,
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u16).range(1..=50))]
+        limit: u16,
+    },
     /// Review preferences, approved work evidence and per-field learning policy.
     Learning(personal_uia_persona::learning::LearningArgs),
     /// Preview or confirm a bounded JSON edit to the current Persona.
@@ -53,10 +65,19 @@ enum PersonaAction {
     /// Preview or grant the exact compiled Persona fields for a named processor.
     Grant {
         /// converse, explain, explore-idea, draft or plan. Fact combinations use converse only.
-        #[arg(long, default_value = "converse", value_parser = personal_uia_persona::learning::parse::<PreferenceScope>)]
+        #[arg(long, default_value = "converse", conflicts_with = "until_revoked", value_parser = personal_uia_persona::learning::parse::<PreferenceScope>)]
         purpose: PreferenceScope,
-        #[arg(long)]
-        expires_at: String,
+        /// Absolute RFC 3339 end. Without it, the approval of an Owner device lasts until its
+        /// device grant ends. Other devices need a time within 24 hours.
+        #[arg(long, conflicts_with = "until_revoked")]
+        expires_at: Option<String>,
+        /// Use the Persona in every message from this device until the approval is revoked.
+        /// Later revisions of the approved field categories are covered. Needs --instance.
+        #[arg(long, requires = "purposes")]
+        until_revoked: bool,
+        /// Comma-separated purposes of the standing approval, for example converse,explain,plan.
+        #[arg(long, value_delimiter = ',', requires = "until_revoked", conflicts_with = "expires_at", value_parser = personal_uia_persona::learning::parse::<PreferenceScope>)]
+        purposes: Vec<PreferenceScope>,
         /// The provider may receive the fields and repeat them in canonical replies.
         #[arg(long)]
         allow_canonical_readership: bool,
@@ -64,19 +85,43 @@ enum PersonaAction {
         confirm: Option<String>,
     },
     /// Preview or revoke future Persona disclosure for this device and instance.
+    /// Covers the timed and the standing approval.
     Revoke {
         #[arg(long)]
         confirm: Option<String>,
     },
 }
 
+/// A change of the approval for a single purpose. A grant without a date lasts
+/// as long as the device grant and is never a withdrawal.
+#[derive(Clone, Copy)]
+enum SingleApproval {
+    Grant(Option<Timestamp>),
+    Revoke,
+}
+
 pub(crate) fn run(global: &GlobalArgs, args: PersonaArgs) -> Result<(), String> {
+    if let PersonaAction::History { before, limit } = &args.action {
+        let (home, _runtime, target) = open(global, &args)?;
+        let page = personal_uia_persona::history(&target, *before, usize::from(*limit))?;
+        // An unreadable language setting must not break machine output.
+        let text = match global.output() {
+            OutputFormat::Text => page.text(crate::onboarding::setup_language(&home)?),
+            OutputFormat::Json => String::new(),
+        };
+        let value = serde_json::to_value(&page).map_err(|error| error.to_string())?;
+        return Printer::new(global.output()).value(&text, value);
+    }
     let value = run_json(global, args)?;
     let text = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
     Printer::new(global.output()).value(&text, value)
 }
 
-pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, String> {
+/// The runtime outlives the target it opened.
+fn open(
+    global: &GlobalArgs,
+    args: &PersonaArgs,
+) -> Result<(PathBuf, tokio::runtime::Runtime, Target), String> {
     let home = crate::home::resolve_home(global.home.clone())?;
     let profile = harw_home::active_profile_name(&home);
     if global
@@ -95,8 +140,13 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
     if target.profile_name() != profile {
         return Err("Das aktive Gateway-Profil hat sich geändert.".into());
     }
+    Ok((home, runtime, target))
+}
+
+pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, String> {
+    let (home, runtime, target) = open(global, &args)?;
     use crate::personal_uia_persona::{Edit, apply};
-    let (expiry, confirmation, purpose) = match &args.action {
+    let (change, confirmation, purpose) = match &args.action {
         PersonaAction::Learning(learning) => {
             if args.instance.is_none() {
                 return Err("Für Lernen ist eine genaue --instance erforderlich.".into());
@@ -109,6 +159,10 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
             );
         }
         PersonaAction::Show => return apply(&home, &target, Edit::Show, false, None),
+        PersonaAction::History { before, limit } => {
+            let page = personal_uia_persona::history(&target, *before, usize::from(*limit))?;
+            return serde_json::to_value(page).map_err(|error| error.to_string());
+        }
         PersonaAction::Edit {
             patch,
             allow_discover_readership,
@@ -139,14 +193,33 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
         PersonaAction::Grant {
             purpose,
             expires_at,
+            until_revoked,
+            purposes,
             allow_canonical_readership,
             confirm,
         } => {
             if !allow_canonical_readership {
                 return Err("Bestätige die Leserschaft des kanonischen Gesprächs mit --allow-canonical-readership.".into());
             }
+            if *until_revoked {
+                if args.instance.is_none() {
+                    return Err(tr_for(
+                        language(&home),
+                        "personal.persona_standing_instance",
+                        "A standing persona approval needs an exact --instance.",
+                    )
+                    .into());
+                }
+                if purposes.contains(&PreferenceScope::Instance) {
+                    return Err("Wähle einen konkreten Gesprächszweck.".into());
+                }
+                let purposes = purposes.iter().copied().collect();
+                return grant_standing(&home, &target, purposes, confirm.as_deref());
+            }
             let expiry = expires_at
-                .parse::<Timestamp>()
+                .as_deref()
+                .map(str::parse::<Timestamp>)
+                .transpose()
                 .map_err(|_| "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.")?;
             let purpose = match purpose {
                 PreferenceScope::Converse => PersonalTurnPurpose::Converse,
@@ -158,45 +231,61 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
                     return Err("Wähle einen konkreten Gesprächszweck.".into());
                 }
             };
-            (Some(expiry), confirm.as_deref(), purpose)
+            (SingleApproval::Grant(expiry), confirm.as_deref(), purpose)
         }
-        PersonaAction::Revoke { confirm } => {
-            (None, confirm.as_deref(), PersonalTurnPurpose::Converse)
-        }
+        PersonaAction::Revoke { confirm } => (
+            SingleApproval::Revoke,
+            confirm.as_deref(),
+            PersonalTurnPurpose::Converse,
+        ),
     };
     target.with_current_work_directory(|directory, catalog| {
-        let projection = expiry.map(|_| installed_projection(&home, &target, directory, catalog, purpose)).transpose()?;
-        let grant = expiry.zip(projection.as_ref()).map(|(expires_at, (projection, processor, snapshot))| {
+        // An unreadable standing row authorizes nothing. It must not keep the
+        // owner from revoking the timed approval.
+        if matches!(change, SingleApproval::Revoke)
+            && let Ok(Some(standing)) = storage::load_standing(directory, &target.member().device)
+            && !standing.revoked
+        {
+            return revoke_all(&home, &target, directory, catalog, &standing, confirmation);
+        }
+        let requested = match change {
+            SingleApproval::Grant(expires_at) => Some((
+                expires_at,
+                installed_projection(&home, &target, directory, catalog, purpose)?,
+            )),
+            SingleApproval::Revoke => None,
+        };
+        let projection = requested.as_ref().map(|(_, projection)| projection);
+        let grant = requested.as_ref().map(|(expires_at, (projection, processor, snapshot))| {
             Ok::<_, HostError>(GrantInput {
                 body: None,
                 processor_route: Some(processor.clone()),
                 digest: personal_uia_persona::purpose_disclosure_digest(
                     purpose, snapshot.revision, projection.digest().map_err(|_| HostError::NotFound)?,
                 ),
-                expires_at,
+                expires_at: *expires_at,
                 result_source: None,
                 allow_corrections: false,
             })
         }).transpose()?;
         let reviewed = || review(&target, directory, catalog, &home, PERSONA_DISCLOSURE_SLOT,
             grant.as_ref(), confirmation);
-        let report = match projection.as_ref() {
+        let report = match projection {
             Some((_, _, snapshot)) => {
                 personal_uia_persona::with_current_snapshot(directory, catalog, snapshot, reviewed)?
             }
             None => reviewed()?,
         };
-        Ok(json!({
+        let row = json!({
             "state": report.state,
             "action": report.action,
             "instance": report.instance,
             "device": report.device,
-            "projection": if report.state == "preview" { projection.as_ref().map(|(fields, _, _)| fields) } else { None },
-            "processor_route": projection.as_ref().map(|(_, route, _)| route),
-            "persona_revision": projection.as_ref().map(|(_, _, snapshot)| snapshot.revision),
+            "projection": if report.state == "preview" { projection.map(|(fields, _, _)| fields) } else { None },
+            "processor_route": projection.map(|(_, route, _)| route),
+            "persona_revision": projection.map(|(_, _, snapshot)| snapshot.revision),
             "disclosure_digest": report.fact_digest,
             "revision": report.revision,
-            "expires_at": report.expires_at,
             "allow_canonical_readership": report.allow_canonical_readership,
             "model_route": report.model_route,
             "confirmation": report.confirmation,
@@ -207,8 +296,200 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
                 PersonalTurnPurpose::Explain => "/persona --purpose=explain <Nachricht>",
                 PersonalTurnPurpose::ExploreIdea => "/persona --purpose=explore-idea <Nachricht>",
             },
-        }))
+        });
+        Ok(with_term(row, report.term.0))
     }).map_err(|error| error.to_string())
+}
+
+/// The messages of a grant must not depend on a readable language setting.
+fn language(home: &Path) -> harw_config::UiLanguage {
+    crate::onboarding::setup_language(home).unwrap_or(harw_config::UiLanguage::English)
+}
+
+/// Preview or confirm the approval that ordinary messages use until it is
+/// revoked. It covers the categories shown here and none that appear later.
+fn grant_standing(
+    home: &Path,
+    target: &Target,
+    purposes: BTreeSet<PreferenceScope>,
+    confirmation: Option<&str>,
+) -> Result<Value, String> {
+    target
+        .with_current_work_directory(|directory, catalog| {
+            let member = target.member();
+            if active_device(target.remote_dir(), member)?.tier != PermissionTier::Owner {
+                return Err(HostError::Denied(
+                    tr_for(
+                        language(home),
+                        "personal.persona_standing_owner",
+                        "A standing persona approval needs an active owner device.",
+                    )
+                    .into(),
+                ));
+            }
+            catalog.require_active()?;
+            let (base, config) = installed_base(home, target, catalog)?;
+            let snapshot = personal_uia_persona::current(directory, catalog)?;
+            let now = Timestamp::now();
+            let mut projections = BTreeMap::new();
+            let mut fields = BTreeSet::new();
+            let mut digests = Vec::new();
+            for scope in &purposes {
+                let projection = base
+                    .at(&snapshot.fields, *scope, now)
+                    .map_err(|_| HostError::NotFound)?;
+                fields.extend(
+                    projection
+                        .disclosed_fields()
+                        .map_err(|_| HostError::NotFound)?,
+                );
+                digests.push((
+                    *scope,
+                    projection.digest().map_err(|_| HostError::NotFound)?,
+                ));
+                projections.insert(*scope, projection);
+            }
+            let processor = installed_processor(&config, catalog)?;
+            let send = target.current_send_grant()?;
+            let current = storage::load_standing(directory, &member.device)?;
+            let next = StandingPersona::grant(
+                catalog,
+                member,
+                processor.clone(),
+                purposes,
+                fields,
+                next_standing_revision(current.as_ref())?,
+            )?;
+            let token = standing_token(
+                target,
+                catalog,
+                current.as_ref(),
+                &next,
+                &(snapshot.revision, digests),
+            )?;
+            if let Some(confirmation) = confirmation {
+                if confirmation != token {
+                    return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
+                }
+                personal_uia_persona::with_current_snapshot(directory, catalog, &snapshot, || {
+                    target.with_current_recall_grant(&send, || {
+                        storage::publish_standing(
+                            directory,
+                            &target.instance_dir(),
+                            current.as_ref(),
+                            &next,
+                        )
+                    })
+                })?;
+            }
+            let preview = confirmation.is_none();
+            Ok(json!({
+                "state": if preview { "preview" } else { "applied" },
+                "action": "grant",
+                "standing": true,
+                "instance": catalog.instance.instance_id,
+                "device": member.device,
+                "purposes": next.purposes,
+                "fields": next.fields,
+                "projections": preview.then_some(projections),
+                "processor_route": processor,
+                "model_route": catalog.model_route,
+                "persona_revision": snapshot.revision,
+                "revision": next.revision,
+                "expires_at": null,
+                "allow_canonical_readership": true,
+                "confirmation": preview.then_some(token),
+            }))
+        })
+        .map_err(|error| error.to_string())
+}
+
+/// End every future Persona disclosure of this device. The standing approval
+/// is withdrawn first, so an interruption leaves only the one for a single purpose.
+fn revoke_all(
+    home: &Path,
+    target: &Target,
+    directory: &File,
+    catalog: &PersonalUiaRecord,
+    standing: &StandingPersona,
+    confirmation: Option<&str>,
+) -> Result<Value, HostError> {
+    let member = target.member();
+    let timed = |confirmation: Option<&str>| {
+        review(
+            target,
+            directory,
+            catalog,
+            home,
+            PERSONA_DISCLOSURE_SLOT,
+            None,
+            confirmation,
+        )
+    };
+    let live = matches!(
+        storage::load_at(directory, &member.device, PERSONA_DISCLOSURE_SLOT),
+        Ok(Some(row)) if !row.revoked
+    );
+    let timed_token = if live {
+        timed(None)?.confirmation
+    } else {
+        None
+    };
+    let next = standing.revoke(next_standing_revision(Some(standing))?);
+    let token = standing_token(target, catalog, Some(standing), &next, &timed_token)?;
+    if let Some(confirmation) = confirmation {
+        if confirmation != token {
+            return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
+        }
+        storage::publish_standing(directory, &target.instance_dir(), Some(standing), &next)?;
+        if let Some(timed_token) = timed_token.as_deref() {
+            timed(Some(timed_token))?;
+        }
+    }
+    let preview = confirmation.is_none();
+    Ok(json!({
+        "state": if preview { "preview" } else { "applied" },
+        "action": "revoke",
+        "standing": true,
+        // In a preview, whether confirming also revokes a timed approval.
+        "timed_revoked": timed_token.is_some(),
+        "instance": catalog.instance.instance_id,
+        "device": member.device,
+        "revision": next.revision,
+        "confirmation": preview.then_some(token),
+    }))
+}
+
+fn next_standing_revision(current: Option<&StandingPersona>) -> Result<NonZeroU64, HostError> {
+    current
+        .map_or(Some(NonZeroU64::MIN), |row| row.revision.checked_add(1))
+        .ok_or_else(|| HostError::Busy("Personal-UIA-Faktrevision ist ausgeschöpft.".into()))
+}
+
+/// Bind the exact transition and everything the owner reviewed with it.
+fn standing_token(
+    target: &Target,
+    catalog: &PersonalUiaRecord,
+    current: Option<&StandingPersona>,
+    next: &StandingPersona,
+    reviewed: &impl Serialize,
+) -> Result<String, HostError> {
+    let member = target.member();
+    let payload = serde_json::to_vec(&(
+        "harw.personal-uia.persona-standing/v1",
+        target.profile_name(),
+        target.directory_identity()?,
+        &member.device,
+        &member.node,
+        member.key_fingerprint,
+        member.issued_revision,
+        catalog,
+        current,
+        next,
+        reviewed,
+    ))
+    .map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?;
+    Ok(ContentDigest::of(&payload).to_string())
 }
 
 pub(crate) fn installed_base(
@@ -265,13 +546,88 @@ fn installed_projection(
     let fields = base
         .at(&current.fields, purpose.into(), Timestamp::now())
         .map_err(|_| HostError::NotFound)?;
+    let processor = installed_processor(&config, record)?;
+    Ok((fields, processor, current))
+}
+
+fn installed_processor(
+    config: &harw_config::ResolvedConfig,
+    record: &PersonalUiaRecord,
+) -> Result<String, HostError> {
     let route = record.model_route.as_ref().ok_or(HostError::NotFound)?;
-    let processor = processor_route_for_config(
-        &config,
+    processor_route_for_config(
+        config,
         &route.provider,
         &route.model,
         record.config_revision,
     )
-    .map_err(|_| HostError::NotFound)?;
-    Ok((fields, processor, current))
+    .map_err(|_| HostError::NotFound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct PersonaCommand {
+        #[command(flatten)]
+        args: PersonaArgs,
+    }
+
+    fn parse(tail: &[&str]) -> Result<PersonaAction, clap::Error> {
+        let base = ["persona", "--device", "device-a", "--instance", "alice"];
+        PersonaCommand::try_parse_from([base.as_slice(), tail].concat())
+            .map(|parsed| parsed.args.action)
+    }
+
+    #[test]
+    fn a_standing_grant_names_its_purposes_and_never_carries_a_deadline() {
+        const DEADLINE: &str = "2026-12-13T23:59:00Z";
+        let readership = "--allow-canonical-readership";
+        assert!(matches!(
+            parse(&["grant", "--expires-at", DEADLINE, readership]),
+            Ok(PersonaAction::Grant {
+                purpose: PreferenceScope::Converse,
+                expires_at: Some(expires_at),
+                until_revoked: false,
+                purposes,
+                allow_canonical_readership: true,
+                confirm: None,
+            }) if expires_at == DEADLINE && purposes.is_empty()
+        ));
+        // Without a date this is still a grant for one purpose, never the
+        // standing approval.
+        assert!(matches!(
+            parse(&["grant", readership]),
+            Ok(PersonaAction::Grant {
+                purpose: PreferenceScope::Converse,
+                expires_at: None,
+                until_revoked: false,
+                purposes,
+                ..
+            }) if purposes.is_empty()
+        ));
+        assert!(matches!(
+            parse(&[
+                "grant",
+                "--until-revoked",
+                "--purposes",
+                "converse,explore-idea",
+                readership,
+            ]),
+            Ok(PersonaAction::Grant { expires_at: None, until_revoked: true, purposes, .. })
+                if purposes == [PreferenceScope::Converse, PreferenceScope::ExploreIdea]
+        ));
+        let standing = ["grant", "--until-revoked", "--purposes", "converse"];
+        for rejected in [
+            vec!["grant", "--until-revoked", readership],
+            vec!["grant", "--expires-at", DEADLINE, "--purposes", "converse"],
+            vec!["grant", "--until-revoked", "--purposes", "everything"],
+            [standing.as_slice(), &["--expires-at", DEADLINE]].concat(),
+            [standing.as_slice(), &["--purpose", "plan"]].concat(),
+        ] {
+            assert!(parse(&rejected).is_err());
+        }
+    }
 }

@@ -1,7 +1,9 @@
 //! Effective device permissions come from the selected presentation. A
 //! discovery row alone cannot read Persona, settings, history or job state.
 
-use harwness_sdk::{AssistantModelChoice, AssistantSettingsReply};
+use harwness_sdk::{
+    AssistantLifecycleAction, AssistantLifecycleReply, AssistantModelChoice, AssistantSettingsReply,
+};
 use serde_json::json;
 
 use super::{
@@ -14,6 +16,37 @@ fn model_name(choice: &AssistantModelChoice) -> String {
         .as_ref()
         .map_or_else(String::new, |effort| format!(" · {effort}"));
     format!("{} · {}{effort}", choice.provider, choice.model)
+}
+
+/// The state one reviewed change concerns. The checksum binds it, so a review
+/// of one state never confirms a change of the other.
+#[derive(Clone, Copy)]
+pub(super) enum LifecycleScope {
+    Instance,
+    Work,
+}
+
+impl LifecycleScope {
+    /// `None` for a no-op and for a work state the host did not report.
+    fn change(
+        self,
+        reply: &AssistantLifecycleReply,
+        pause: bool,
+    ) -> Option<AssistantLifecycleAction> {
+        let paused = match self {
+            Self::Instance => Some(reply.paused),
+            Self::Work => reply.work_paused,
+        };
+        if paused != Some(!pause) {
+            return None;
+        }
+        Some(match (self, pause) {
+            (Self::Instance, true) => AssistantLifecycleAction::Pause,
+            (Self::Instance, false) => AssistantLifecycleAction::Resume,
+            (Self::Work, true) => AssistantLifecycleAction::PauseWork,
+            (Self::Work, false) => AssistantLifecycleAction::ResumeWork,
+        })
+    }
 }
 
 impl Chat {
@@ -134,10 +167,15 @@ impl Chat {
             .map(|permissions| permissions.operator_routes(row))
             .transpose()
             .map_err(|_| CHANGED)?;
+        let until_revoked = self
+            .permissions
+            .as_ref()
+            .map(|p| p.expires_at == jiff::Timestamp::MAX);
         let mut report = self.report(self.label("personal.permissions","Status and access"), json!({
             "operator_routes": routes,
             "checked_at":self.permissions.as_ref().map(|p|p.checked_at),
-            "expires_at":self.permissions.as_ref().map(|p|p.expires_at),
+            "expires_at":self.permissions.as_ref().map(|p|p.expires_at).filter(|_| until_revoked != Some(true)),
+            "until_revoked": until_revoked,
             "model_tools": [], "work_inventory": "requires_local_owner_workspace",
             "capabilities": capabilities, "permissions_verified": self.permissions.is_some(),
             "grant_revision": self.permissions.as_ref().map(|p| p.grant_revision), "last_verified_unix": row.last_verified_unix,
@@ -159,15 +197,27 @@ impl Chat {
             ],
         ));
         if let Some(p) = &self.permissions {
-            report.view.rows.push(self.translated(
-                "personal.grant_time",
-                "Grant {revision} · Checked {time} · Expires {expiry}",
-                &[
-                    ("revision", &p.grant_revision.to_string()),
-                    ("time", &p.checked_at.to_string()),
-                    ("expiry", &p.expires_at.to_string()),
-                ],
-            ));
+            let row = if until_revoked == Some(true) {
+                self.translated(
+                    "personal.grant_until_revoked",
+                    "Grant {revision} · Checked {time} · Valid until revoked",
+                    &[
+                        ("revision", &p.grant_revision.to_string()),
+                        ("time", &p.checked_at.to_string()),
+                    ],
+                )
+            } else {
+                self.translated(
+                    "personal.grant_time",
+                    "Grant {revision} · Checked {time} · Expires {expiry}",
+                    &[
+                        ("revision", &p.grant_revision.to_string()),
+                        ("time", &p.checked_at.to_string()),
+                        ("expiry", &p.expires_at.to_string()),
+                    ],
+                )
+            };
+            report.view.rows.push(row);
         }
         for (capability, label) in [
             (
@@ -240,11 +290,29 @@ impl Chat {
         Ok(report)
     }
 
+    fn lifecycle_review(
+        &self,
+        reply: &AssistantLifecycleReply,
+        scope: LifecycleScope,
+    ) -> Result<String, String> {
+        let domain = match scope {
+            LifecycleScope::Instance => "harw.cli.personal.lifecycle.v1",
+            LifecycleScope::Work => "harw.cli.personal.lifecycle.work.v1",
+        };
+        digest(&(
+            domain,
+            self.store.binding(),
+            selection_review(self.selected()?)?,
+            reply,
+        ))
+    }
+
+    /// `apply` names the direction, the states this caller may change and the
+    /// reviewed checksum, which selects exactly one of them.
     pub(super) async fn lifecycle(
         &mut self,
-        apply: Option<(bool, &str)>,
+        apply: Option<(bool, &[LifecycleScope], &str)>,
     ) -> Result<Report, String> {
-        use harwness_sdk::AssistantLifecycleAction::{Pause, Resume};
         self.require(Capability::ManageLifecycle)?;
         self.verify().await?;
         let mut reply = self
@@ -254,19 +322,17 @@ impl Chat {
             .map_err(|_| UNAVAILABLE)?;
         self.verify().await?;
         self.require_grant(reply.grant_revision)?;
-        let checksum = |chat: &Self, reply: &harwness_sdk::AssistantLifecycleReply| {
-            digest(&(
-                "harw.cli.personal.lifecycle.v1",
-                chat.store.binding(),
-                selection_review(chat.selected()?)?,
-                reply,
-            ))
-        };
-        if let Some((pause, review)) = apply {
-            if checksum(self, &reply)? != review || pause == reply.paused {
-                return Err(CHANGED.into());
+        if let Some((pause, scopes, review)) = apply {
+            let mut reviewed = None;
+            for scope in scopes {
+                if self.lifecycle_review(&reply, *scope)? == review {
+                    reviewed = Some(*scope);
+                    break;
+                }
             }
-            let action = if pause { Pause } else { Resume };
+            let action = reviewed
+                .and_then(|scope| scope.change(&reply, pause))
+                .ok_or(CHANGED)?;
             reply = self
                 .client
                 .apply_lifecycle(&self.selection, &reply, action)
@@ -293,12 +359,22 @@ impl Chat {
             }
         }
         self.require_grant(reply.grant_revision)?;
-        let review = checksum(self, &reply)?;
+        let review = self.lifecycle_review(&reply, LifecycleScope::Instance)?;
+        // Without a reported work state there is nothing to review or change.
+        let work = reply
+            .work_paused
+            .map(|paused| {
+                self.lifecycle_review(&reply, LifecycleScope::Work)
+                    .map(|review| (paused, review))
+            })
+            .transpose()?;
         let mut report = self.report(
             self.label("personal.lifecycle", "Operating state"),
             json!({
                 "paused": reply.paused, "grant_revision": reply.grant_revision,
                 "review": review, "applied": apply.is_some(),
+                "work_paused": reply.work_paused, "work_revision": reply.work_revision,
+                "work_review": work.as_ref().map(|(_, review)| review),
             }),
         )?;
         let (state, operation, label) = if reply.paused {
@@ -314,11 +390,18 @@ impl Chat {
                 self.label("personal.pause", "Pause this assistant"),
             )
         };
+        let work_state = match &work {
+            Some((true, _)) => self.label("personal.paused", "Paused"),
+            Some((false, _)) => self.label("personal.active", "Active"),
+            None => self.label("personal.work_unknown", "Not reported by the host"),
+        };
         report.view.rows.extend([
             format!("{}  ·  {state}",self.label("personal.state","State")),
+            format!("{}  ·  {work_state}",self.label("personal.new_work","New work")),
             format!("{}  ·  {}",self.label("personal.device_grant","Device grant"),reply.grant_revision),
             self.label("personal.pause_effect","Pausing blocks new messages and jobs. Authorized history stays readable.").into(),
-            self.label("personal.revision_effect","A change advances the configuration revision and can invalidate pending receipts or job references.").into(),
+            // Only this action advances the revision. A work change keeps it.
+            format!("{label}  ·  {}",self.label("personal.revision_effect","A change advances the configuration revision and can invalidate pending receipts or job references.")),
         ]);
         report.view.options.push(OptionRow {
             label: label.to_owned(),
@@ -331,6 +414,37 @@ impl Chat {
         report.cli_notes.push(format!(
             "Nach Prüfung übernehmen mit {operation} --review {review}"
         ));
+        if let Some((paused, review)) = work {
+            let (operation, label) = if paused {
+                (
+                    "resume-work",
+                    self.label("personal.work_resume", "Resume new work"),
+                )
+            } else {
+                (
+                    "pause-work",
+                    self.label("personal.work_pause", "Pause new work"),
+                )
+            };
+            report.view.rows.push(
+                self.label(
+                    "personal.work_effect",
+                    "Pausing new work blocks only new jobs. Conversation and running work continue.",
+                )
+                .into(),
+            );
+            report.cli_notes.push(format!(
+                "Nach Prüfung übernehmen mit {operation} --review {review}"
+            ));
+            report.view.options.push(OptionRow {
+                label: label.to_owned(),
+                command: Command::Transition {
+                    pause: !paused,
+                    review,
+                },
+                confirmation: Some(format!("{label}?")),
+            });
+        }
         Ok(report)
     }
 
@@ -485,5 +599,89 @@ impl Chat {
                 .into();
         }
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use clap::Parser as _;
+
+    use super::super::projection_deadline;
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn reply(paused: bool, work: Option<bool>) -> TestResult<AssistantLifecycleReply> {
+        let mut reply: AssistantLifecycleReply = serde_json::from_value(json!({
+            "instance": {
+                "key": {
+                    "scope": {"issuer":"hub","issuer_key_fingerprint":vec![1u8;32],
+                              "tenant":"tenant","user_id":"member"},
+                    "instance_id":"first"
+                },
+                "coordinator":{"node":"host","key_fingerprint":vec![2u8;32],"epoch":1}
+            },
+            "definition":{"id":"fixture","revision":1,"digest":"ab".repeat(32)},
+            "config_revision":5, "grant_revision":9, "paused":paused
+        }))?;
+        reply.work_revision = work.map(|_| 4);
+        reply.work_paused = work;
+        Ok(reply)
+    }
+
+    #[test]
+    fn a_reviewed_change_compares_only_its_own_state() -> TestResult {
+        use AssistantLifecycleAction::{Pause, PauseWork, Resume, ResumeWork};
+        use LifecycleScope::{Instance, Work};
+
+        // Both states differ, so a comparison with the wrong one is visible.
+        let state = reply(true, Some(false))?;
+        assert!(matches!(Work.change(&state, true), Some(PauseWork)));
+        assert!(Work.change(&state, false).is_none());
+        assert!(matches!(Instance.change(&state, false), Some(Resume)));
+        assert!(Instance.change(&state, true).is_none());
+
+        let state = reply(false, Some(true))?;
+        assert!(matches!(Work.change(&state, false), Some(ResumeWork)));
+        assert!(Work.change(&state, true).is_none());
+        assert!(matches!(Instance.change(&state, true), Some(Pause)));
+        assert!(Instance.change(&state, false).is_none());
+
+        for paused in [true, false] {
+            let state = reply(paused, None)?;
+            assert!(Work.change(&state, true).is_none());
+            assert!(Work.change(&state, false).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_grant_until_revoked_never_ends_locally_and_a_timed_one_keeps_its_end() -> TestResult {
+        let day = Duration::from_secs(24 * 3_600);
+        let checked = jiff::Timestamp::from_second(1_900_000_000)?;
+        let start = Instant::now();
+        assert!(projection_deadline(start, checked, jiff::Timestamp::MAX)? > start + 30 * day);
+        let timed = jiff::Timestamp::from_second(1_900_000_000 + 48 * 3_600)?;
+        assert_eq!(projection_deadline(start, checked, timed)?, start + 2 * day);
+        let ended = jiff::Timestamp::from_second(1_899_999_999)?;
+        assert!(projection_deadline(start, checked, ended).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_work_change_requires_its_review() {
+        let parse = |args: &[&str]| {
+            crate::cli::Cli::try_parse_from(
+                ["harw", "uia", "chat", "--host", "studio"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        for action in ["pause-work", "resume-work"] {
+            assert!(parse(&[action]).is_err());
+            assert!(parse(&[action, "--review", "token"]).is_ok());
+        }
     }
 }

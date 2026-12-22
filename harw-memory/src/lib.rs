@@ -16,6 +16,8 @@
 //!   Signal-Promotion-Auswertung (Track A, `docs/design/
 //!   docs/design/memory-promotion.md`); bewusst nicht in `FileMemoryStore::maintain`
 //!   verdrahtet, siehe die Moduldoku von [`promote`].
+//! - [`project_part::ProjectPartStore`], [`project_part::Origin`] — Anteile
+//!   isolierter Projekte (`part.v1`) und die Herkunft von Einträgen.
 //!
 //! # Nebenläufigkeit
 //! `FileMemoryStore` ist `Send + Sync`. `record()` und `maintain()` serialisieren
@@ -71,6 +73,7 @@ pub mod learning;
 pub mod learning_gate;
 pub mod llm_extract;
 pub mod outcome_tracker;
+pub mod project_part;
 pub mod promote;
 pub mod routing;
 pub mod short_term;
@@ -93,6 +96,10 @@ pub use extraction::{
 pub use facts::{Fact, FactLimits, FactScope, FactStore, FactType, redact, slugify};
 pub use file_index::{FileKnowledge, FileKnowledgeIndex};
 pub use file_store::FileMemoryStore;
+pub use project_part::{
+    Origin, OriginLabel, PartId, PartRecord, PartState, ProjectId, ProjectPartError,
+    ProjectPartStore, ReaderSession, TierOrigins,
+};
 pub use promote::{
     PromotionCandidate, PromotionOutcome, SignalOccurrence, apply_promotion, evaluate_signals,
 };

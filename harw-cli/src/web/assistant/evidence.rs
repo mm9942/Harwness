@@ -1,6 +1,6 @@
 //! Explicitly requested owner setup observations and separately authenticated
 //! DoD assignments. Neither surface offers a write or an answer operation.
-use harwness_sdk::{AssignedIncident, DodError, DodQuestion};
+use harwness_sdk::{AssignedIncident, AssistantSetupProposal, DodError, DodQuestion};
 
 use super::*;
 
@@ -49,6 +49,40 @@ fn display_until(start: Instant, as_of: i64, expires: i64) -> Option<Instant> {
         .filter(|limit| *limit > Instant::now())
 }
 
+/// The host ends a reply together with the proposal it carries. Any other
+/// difference from the grant means that the grant has changed.
+fn setup_expiry(
+    grant: jiff::Timestamp,
+    proposal: Option<AssistantSetupProposal>,
+) -> jiff::Timestamp {
+    proposal.map_or(grant, |proposal| grant.min(proposal.expires_at()))
+}
+
+/// A comparison for the local operator, never an approval. A proposal that
+/// ran out in transit is left out, as the host would on the next read.
+fn proposal_view(
+    proposal: AssistantSetupProposal,
+    definition: &str,
+    start: Instant,
+    checked: jiff::Timestamp,
+) -> Option<Value> {
+    let AssistantSetupProposal::SelectUia {
+        expires_at,
+        replaces_selection,
+        personal_context_on_next_start,
+        ..
+    } = proposal;
+    let until = display_until(start, checked.as_second(), expires_at.as_second())?;
+    Some(json!({
+        "definition":definition,
+        "review_key":proposal.review_key(),
+        "expires_at":expires_at.to_string(),
+        "valid_ms":until.saturating_duration_since(Instant::now()).as_millis(),
+        "replaces_selection":replaces_selection,
+        "personal_context_on_next_start":personal_context_on_next_start,
+    }))
+}
+
 fn unavailable() -> Value {
     json!({"status":"unavailable"})
 }
@@ -69,7 +103,7 @@ impl Session {
             return Ok(unavailable());
         }
         let start = Instant::now();
-        let reply = match self.client.setup(&self.selection).await {
+        let reply = match self.client.setup_with_proposal(&self.selection).await {
             Ok(reply) => reply,
             Err(error) => {
                 match Failure::from(error) {
@@ -83,20 +117,27 @@ impl Session {
                 }
             }
         };
-        let until = grant_deadline(start, reply.checked_at, reply.expires_at)?;
+        let proposal = reply.handoff.as_ref().and_then(|handoff| handoff.proposal);
+        // A proposal may end earlier than the grant. Its deadline limits only
+        // its own display and must not end the session.
+        let until = grant_deadline(start, reply.checked_at, grant.expires_at)?;
         if reply.instance != grant.instance
             || reply.definition != grant.definition
             || reply.config_revision != grant.config_revision
             || reply.grant_revision != grant.grant_revision
-            || reply.expires_at != grant.expires_at
+            || reply.expires_at != setup_expiry(grant.expires_at, proposal)
         {
             return Err(Failure::Changed);
         }
         self.grant_until = Some(until.min(self.grant_until.ok_or(Failure::Changed)?));
+        let proposal = proposal.and_then(|proposal| {
+            proposal_view(proposal, &reply.definition.id, start, reply.checked_at)
+        });
         Ok(json!({
             "status":"ready",
             "handoff":reply.handoff.map(|handoff| json!({
                 "handed_off_at":handoff.handed_off_at.to_string(),
+                "proposal":proposal,
                 "health":handoff.health.map(|h| json!({
                     "observed_at":h.observed_at.to_string(),
                     "local_configuration_valid":h.local_configuration_valid,
@@ -208,6 +249,60 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn second(value: i64) -> std::result::Result<jiff::Timestamp, &'static str> {
+        jiff::Timestamp::from_second(value).map_err(|_| "valid timestamp")
+    }
+
+    fn proposal(expires: i64) -> std::result::Result<AssistantSetupProposal, &'static str> {
+        Ok(AssistantSetupProposal::SelectUia {
+            reference: harw_types::ContentDigest::of(b"reviewed"),
+            expires_at: second(expires)?,
+            replaces_selection: true,
+            personal_context_on_next_start: false,
+        })
+    }
+
+    #[test]
+    fn setup_reply_ends_with_the_earlier_of_grant_and_proposal()
+    -> std::result::Result<(), &'static str> {
+        let grant = second(2_000)?;
+        assert_eq!(setup_expiry(grant, None), grant);
+        assert_eq!(setup_expiry(grant, Some(proposal(1_600)?)), second(1_600)?);
+        assert_eq!(setup_expiry(grant, Some(proposal(2_400)?)), grant);
+        Ok(())
+    }
+
+    #[test]
+    fn proposal_view_carries_the_comparison_and_drops_an_elapsed_proposal()
+    -> std::result::Result<(), &'static str> {
+        let checked = second(1_000)?;
+        let offer = proposal(1_600)?;
+        let view =
+            proposal_view(offer, "personal", Instant::now(), checked).ok_or("current proposal")?;
+        assert_eq!(view.get("definition"), Some(&json!("personal")));
+        assert_eq!(view.get("review_key"), Some(&json!(offer.review_key())));
+        assert_eq!(
+            view.get("expires_at"),
+            Some(&json!(second(1_600)?.to_string()))
+        );
+        assert_eq!(view.get("replaces_selection"), Some(&json!(true)));
+        assert_eq!(
+            view.get("personal_context_on_next_start"),
+            Some(&json!(false))
+        );
+        let valid = view
+            .get("valid_ms")
+            .and_then(Value::as_u64)
+            .ok_or("display lifetime")?;
+        assert!(valid > 0 && valid <= DISPLAY_SECONDS * 1_000);
+        for expires in [1_001, 1_000] {
+            assert!(
+                proposal_view(proposal(expires)?, "personal", Instant::now(), checked).is_none()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn question_handles_are_one_use_even_on_mismatch_and_expire_independently()

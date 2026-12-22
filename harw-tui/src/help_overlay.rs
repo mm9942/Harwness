@@ -63,7 +63,7 @@ const FOOTER_SCROLL: &str = "Tab: tab · j/k: scroll · Esc: close";
 
 /// Feste (nicht umbelegbare) Tasten, die der Reiter „Tasten“ nach den
 /// umbelegbaren Aktionen zeigt.
-fn fixed_keys() -> [(&'static str, &'static str); 19] {
+fn fixed_keys() -> [(&'static str, &'static str); 22] {
     [
         (
             tr("help.fixed.agent_select", "Agent panel (focused): select"),
@@ -206,6 +206,27 @@ fn fixed_keys() -> [(&'static str, &'static str); 19] {
                 "help.fixed.wheel_desc",
                 "Scrolls the dialog, agent, Jobs, Finished, LIVE window (landscape) or history under the pointer",
             ),
+        ),
+        (
+            tr(
+                "help.fixed.assistant_views",
+                "Assistant pane (focused): inbox, choose, chat, activity",
+            ),
+            "F1, F2, F5, F8",
+        ),
+        (
+            tr(
+                "help.fixed.assistant_close",
+                "Assistant pane (focused): close and disconnect",
+            ),
+            "Ctrl+Q",
+        ),
+        (
+            tr(
+                "help.fixed.assistant_switch",
+                "Assistant pane: focus by mouse",
+            ),
+            tr("help.fixed.assistant_switch_chords", "Left click"),
         ),
     ]
 }

@@ -255,13 +255,26 @@ impl From<(bool, Option<std::time::Instant>)> for ReviewedOperation {
 
 #[cfg(feature = "onion")]
 macro_rules! reviewed_exchange {
-    ($name:ident, $request:ty, $response:ty, $dial:ident, $method:ident) => {
+    // An exchange can also return one fact about its connection.
+    (@reply $reply:ty) => {
+        $reply
+    };
+    (@reply $reply:ty, $shared:ident) => {
+        ($reply, bool)
+    };
+    (@value $reply:ident) => {
+        $reply
+    };
+    (@value $reply:ident, $shared:ident) => {
+        ($reply, $shared)
+    };
+    ($name:ident, $request:ty, $response:ty, $dial:ident, $method:ident $(, $shared:ident)?) => {
         impl MobilePersonalUiaVisit {
             pub(super) async fn $name(
                 &self,
                 request: $request,
                 operation: impl Into<ReviewedOperation>,
-            ) -> Result<$response, Status> {
+            ) -> Result<reviewed_exchange!(@reply $response $(, $shared)?), Status> {
                 self.reader
                     .$name(request, operation, PersonalUiaLane::Activity)
                     .await
@@ -274,7 +287,7 @@ macro_rules! reviewed_exchange {
                 request: $request,
                 operation: impl Into<ReviewedOperation>,
                 lane: PersonalUiaLane,
-            ) -> Result<$response, Status> {
+            ) -> Result<reviewed_exchange!(@reply $response $(, $shared)?), Status> {
                 let ReviewedOperation {
                     writing,
                     until,
@@ -328,13 +341,16 @@ macro_rules! reviewed_exchange {
                             {
                                 return Ok(Err(Status::RefreshRequired));
                             }
+                            // Read from this connection before its only
+                            // request, which consumes it.
+                            $(let $shared = connection.$shared();)?
                             let reply = connection
                                 .$method(request.clone(), &cancellation)
                                 .await
                                 .map_err(|error| operation_failure(&error, writing))
                                 .and_then(|reply| {
                                     reply.validate_for(&request).map_err(|_| unverified)?;
-                                    Ok(reply)
+                                    Ok(reviewed_exchange!(@value reply $(, $shared)?))
                                 });
                             Ok(reply)
                         },
@@ -407,7 +423,8 @@ reviewed_exchange!(
     harw_protocol::uia::AssistantMemoryRequest,
     harw_protocol::uia::AssistantMemoryReply,
     connect_assistant_memory,
-    memory
+    memory,
+    shared_spaces
 );
 #[cfg(feature = "onion")]
 reviewed_exchange!(

@@ -61,6 +61,8 @@ mod assistant_cycle_start;
 #[cfg(feature = "onion")]
 mod assistant_history;
 #[cfg(feature = "onion")]
+mod assistant_live;
+#[cfg(feature = "onion")]
 mod assistant_presentation;
 #[cfg(feature = "onion")]
 mod assistant_submit_receipt;
@@ -134,8 +136,10 @@ pub use assistant_artifact::{AssistantArtifactDraft, AssistantArtifactKind};
 #[cfg(feature = "onion")]
 pub use assistant_conversation::{
     AssistantConversation, AssistantConversationObservation, AssistantConversationPage,
-    AssistantConversationPageWithParts, AssistantSubmissionError, AssistantSubmitOutcome,
-    MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
+    AssistantConversationPageWithParts, AssistantConversationV2, AssistantConversationV2Page,
+    AssistantHistoryV2Cursor, AssistantHistoryV2Part, AssistantHistoryV2PartCursor,
+    AssistantSubmissionError, AssistantSubmitOutcome, AssistantSubmitStop, AssistantSubmitV2Intent,
+    AssistantTurnOptions, MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
 #[cfg(feature = "onion")]
 pub use assistant_cycle_start::AssistantCycleConfirmation;
@@ -147,7 +151,16 @@ pub use assistant_history::{
     AssistantHistoryVisit, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
 };
 #[cfg(feature = "onion")]
-pub use assistant_presentation::{AssistantPresentationClient, DodReader, EndpointVisit};
+pub use assistant_live::{
+    AssistantLiveCursor, AssistantLiveEnd, AssistantLiveEvent, AssistantLiveFrame,
+    AssistantLiveProgress, AssistantLiveQueue, AssistantQueuedMessage, AssistantStopOutcome,
+    AssistantWithdrawOutcome, LiveTurn,
+};
+#[cfg(feature = "onion")]
+pub use assistant_presentation::{
+    AssistantCooperationView, AssistantPresentationClient, DodReader, EndpointListing,
+    EndpointVisit,
+};
 #[cfg(feature = "onion")]
 pub use assistant_submit_receipt::{
     AssistantSubmitIntent, AssistantSubmitReceipt, AssistantSubmitStatus,
@@ -174,34 +187,168 @@ pub use event::{
 };
 #[cfg(feature = "onion")]
 pub use harw_protocol::endpoint::{
-    CaptureState, DiagnosticDomain, DiagnosticEvent, DiagnosticOperation, DiagnosticResult,
-    DiagnosticStage, DiagnosticViewer, EndpointDescriptor, EndpointKind, EndpointRef,
+    CapturePurpose, CaptureState, DiagnosticDestination, DiagnosticDomain, DiagnosticEvent,
+    DiagnosticOperation, DiagnosticResult, DiagnosticRights, DiagnosticSensitivity,
+    DiagnosticStage, DiagnosticViewer, EndpointDescriptor, EndpointDescriptorV2, EndpointFeature,
+    EndpointKind, EndpointPresence, EndpointRef, GrantTerms,
 };
 #[cfg(feature = "onion")]
 pub use harw_protocol::uia::{
-    ASSISTANT_LEARNING_MAX_ROWS, ASSISTANT_MEMORY_BYTES, ASSISTANT_MEMORY_PAGE,
-    ASSISTANT_NOTE_BYTES, ASSISTANT_OUTREACH_MAX_CONTACTS, ASSISTANT_OUTREACH_PAUSE_HOURS,
-    ASSISTANT_OUTREACH_REVIEW_SECS, ASSISTANT_PLANNING_PAGE, ASSISTANT_PLANNING_REVIEW_SECS,
-    ASSISTANT_PLANNING_TEXT_BYTES, ASSISTANT_REMINDER_BYTES, ASSISTANT_SCHEDULING_PAGE,
-    ASSISTANT_SCHEDULING_REVIEW_SECS, ASSISTANT_WORKBENCH_PAGE, AssistantGoalRow,
-    AssistantInboxReply, AssistantLearningAction, AssistantLearningField,
-    AssistantLearningProposal, AssistantLearningReply, AssistantLearningRequest,
-    AssistantLearningResult, AssistantLearningScope, AssistantLearningValue,
-    AssistantLifecycleAction, AssistantLifecycleChange, AssistantLifecycleReply,
-    AssistantLifecycleRequest, AssistantMemoryAccess, AssistantMemoryAction, AssistantMemoryReply,
+    ASSISTANT_APPROVAL_NOTE_BYTES, ASSISTANT_APPROVAL_QUESTION_BYTES,
+    ASSISTANT_APPROVAL_SCOPE_BYTES, ASSISTANT_APPROVALS_PAGE, ASSISTANT_APPROVALS_PAGE_TEXT_BYTES,
+    ASSISTANT_AUTOMATION_PAGE, ASSISTANT_CAPABILITIES_PAGE, ASSISTANT_CONTACT_MAX_HOURS,
+    ASSISTANT_CONTACT_MIN_HOURS, ASSISTANT_CONTACT_TOPICS, ASSISTANT_DECISION_HISTORY,
+    ASSISTANT_DECISION_NOTE_BYTES, ASSISTANT_DEFENSE_ASSIGNMENTS, ASSISTANT_DEFENSE_HOURS,
+    ASSISTANT_DEFENSE_SCOPE_ROWS, ASSISTANT_DEFINITIONS_PAGE, ASSISTANT_DEVICES_PAGE,
+    ASSISTANT_DOMAIN_REVIEW_SECS, ASSISTANT_INTENT_TEXT_BYTES, ASSISTANT_INTENTS_PAGE,
+    ASSISTANT_JITTER_SECS, ASSISTANT_LEARNING_ACTIVITY_PAGE, ASSISTANT_LEARNING_MAX_ROWS,
+    ASSISTANT_LEARNING_MAX_SLOTS, ASSISTANT_MAX_WATCHES, ASSISTANT_MEMORY_BYTES,
+    ASSISTANT_MEMORY_PAGE, ASSISTANT_NOTE_BYTES, ASSISTANT_NOTE_CHECKLIST, ASSISTANT_NOTE_LINKS,
+    ASSISTANT_NOTE_SCHEDULES, ASSISTANT_NOTE_TAGS, ASSISTANT_NOTEBOOK2_PAGE,
+    ASSISTANT_NOTICE_TEXT_BYTES, ASSISTANT_NOTICES_PAGE, ASSISTANT_NOTICES_PAGE_TEXT_BYTES,
+    ASSISTANT_OCCURRENCE_PREVIEW, ASSISTANT_OUTREACH_MAX_CONTACTS, ASSISTANT_OUTREACH_PAUSE_HOURS,
+    ASSISTANT_OUTREACH_REVIEW_SECS, ASSISTANT_PERSONA_DOCUMENT_BYTES,
+    ASSISTANT_PERSONA_HISTORY_PAGE, ASSISTANT_PERSONA_UNMAPPED_BYTES, ASSISTANT_PLANNING_PAGE,
+    ASSISTANT_PLANNING_REVIEW_SECS, ASSISTANT_PLANNING_TEXT_BYTES, ASSISTANT_REMINDER_BYTES,
+    ASSISTANT_RETIREMENT_WORK, ASSISTANT_REVIEW_SECS, ASSISTANT_RUNS_PAGE,
+    ASSISTANT_SCHEDULING_PAGE, ASSISTANT_SCHEDULING_REVIEW_SECS, ASSISTANT_SESSION_CONTROL_HOURS,
+    ASSISTANT_SESSION_MESSAGES_PAGE, ASSISTANT_SESSION_SELECTION, ASSISTANT_SESSION_TEXT_BYTES,
+    ASSISTANT_SESSIONS_PAGE, ASSISTANT_THREADS_PAGE, ASSISTANT_TOPIC_EVIDENCE,
+    ASSISTANT_TOPIC_EVIDENCE_PAGE, ASSISTANT_TOPIC_GAPS, ASSISTANT_TOPIC_HISTORY,
+    ASSISTANT_TOPIC_HYPOTHESES, ASSISTANT_TOPIC_QUESTIONS, ASSISTANT_TOPIC_STOPPING,
+    ASSISTANT_TOPICS, ASSISTANT_TOPICS_PAGE, ASSISTANT_WATCH_MIN_POLL_SECS, ASSISTANT_WATCHES_PAGE,
+    ASSISTANT_WORK_EVIDENCE, ASSISTANT_WORK_HISTORY, ASSISTANT_WORK_INSTRUCTION_BYTES,
+    ASSISTANT_WORK_PAGE, ASSISTANT_WORK_SUMMARY_BYTES, ASSISTANT_WORKBENCH_PAGE,
+    AssistantApprovalDecision, AssistantApprovalEffect, AssistantApprovalKind,
+    AssistantApprovalLocalReason, AssistantApprovalNotice, AssistantApprovalRow,
+    AssistantApprovalState, AssistantApprovalsAction, AssistantApprovalsReply,
+    AssistantApprovalsRequest, AssistantApprovalsResult, AssistantAttachmentId,
+    AssistantAttachmentInfo, AssistantAttachmentMissing, AssistantAttachmentRef,
+    AssistantAttachmentRefusal, AssistantAutomationAccess, AssistantAutomationAction,
+    AssistantAutomationChange, AssistantAutomationEdit, AssistantAutomationKind,
+    AssistantAutomationReply, AssistantAutomationRequest, AssistantAutomationResult,
+    AssistantAutomationRow, AssistantAutomationSource, AssistantAutomationStatus,
+    AssistantAutomationTiming, AssistantBackgroundMode, AssistantBudgetResource,
+    AssistantCapabilitiesAction, AssistantCapabilitiesReply, AssistantCapabilitiesRequest,
+    AssistantCapabilitiesResult, AssistantCapabilitySurface, AssistantChatBudget,
+    AssistantChatBudgetResource, AssistantChatBudgetRow, AssistantChatDisclosure,
+    AssistantChatDisclosureKind, AssistantChatRoute, AssistantChatSettingsAction,
+    AssistantChatSettingsChange, AssistantChatSettingsRefusal, AssistantChatSettingsReply,
+    AssistantChatSettingsRequest, AssistantChatSettingsResult, AssistantChecklistItem,
+    AssistantContactAction, AssistantContactChange, AssistantContactKind, AssistantContactMode,
+    AssistantContactQuiet, AssistantContactReason, AssistantContactReply, AssistantContactRequest,
+    AssistantContactResult, AssistantContactRule, AssistantContactSource, AssistantContactTarget,
+    AssistantContactTopic, AssistantContactView, AssistantConversationMemory,
+    AssistantDecisionRecord, AssistantDefenseAction, AssistantDefenseAssignment,
+    AssistantDefenseChange, AssistantDefenseChoices, AssistantDefenseContact, AssistantDefenseDuty,
+    AssistantDefenseGrant, AssistantDefensePolicy, AssistantDefenseProcessor,
+    AssistantDefenseReply, AssistantDefenseRequest, AssistantDefenseResult, AssistantDefenseScope,
+    AssistantDefenseView, AssistantDefinitionChoice, AssistantDeviceRight, AssistantDeviceRow,
+    AssistantDeviceState, AssistantDevicesAction, AssistantDevicesReply, AssistantDevicesRequest,
+    AssistantDevicesResult, AssistantEffectiveTurn, AssistantEvidenceStance,
+    AssistantEvidenceState, AssistantGoalRow, AssistantHistoryAttachment,
+    AssistantHistoryV2Message, AssistantHistoryV2Page, AssistantHistoryV2Request,
+    AssistantHumanAction, AssistantHypothesis, AssistantHypothesisActor,
+    AssistantHypothesisProposal, AssistantHypothesisStatus, AssistantHypothesisStep,
+    AssistantInboxReply, AssistantInstalledDefinition, AssistantIntentBlock, AssistantIntentBody,
+    AssistantIntentCondition, AssistantIntentDecision, AssistantIntentEnd, AssistantIntentQuestion,
+    AssistantIntentReceipt, AssistantIntentRepeat, AssistantIntentRow, AssistantIntentRule,
+    AssistantIntentSource, AssistantIntentState, AssistantIntentTarget, AssistantIntentTargetKind,
+    AssistantIntentWeekday, AssistantIntentWish, AssistantIntentsAction, AssistantIntentsReply,
+    AssistantIntentsRequest, AssistantIntentsResult, AssistantLearnedField,
+    AssistantLearnedPreference, AssistantLearnedValue, AssistantLearningAction,
+    AssistantLearningActivityReason, AssistantLearningActivityRow, AssistantLearningActivityState,
+    AssistantLearningControlAction, AssistantLearningControlChange, AssistantLearningControlReply,
+    AssistantLearningControlRequest, AssistantLearningControlResult, AssistantLearningEvidence,
+    AssistantLearningField, AssistantLearningFieldRow, AssistantLearningMode,
+    AssistantLearningPolicy, AssistantLearningProposal, AssistantLearningRefusal,
+    AssistantLearningReply, AssistantLearningRequest, AssistantLearningResult,
+    AssistantLearningScope, AssistantLearningSlot, AssistantLearningSlotRow,
+    AssistantLearningSource, AssistantLearningValue, AssistantLifecycleAction,
+    AssistantLifecycleChange, AssistantLifecycleReply, AssistantLifecycleRequest,
+    AssistantLinkedSchedule, AssistantMemoryAccess, AssistantMemoryAction, AssistantMemoryReply,
     AssistantMemoryRequest, AssistantMemoryResult, AssistantMemoryRight, AssistantMemoryRow,
-    AssistantMemorySource, AssistantModelChoice, AssistantNoteAuthor, AssistantNoteRow,
-    AssistantNoteSuggestion, AssistantOperatorRoute, AssistantOutreachAction,
+    AssistantMemorySource, AssistantModelChoice, AssistantNoteAuthor, AssistantNoteContent,
+    AssistantNoteLink, AssistantNoteLinkKind, AssistantNoteLinkState, AssistantNoteRow,
+    AssistantNoteSuggestion, AssistantNotebook2Action, AssistantNotebook2Change,
+    AssistantNotebook2Edit, AssistantNotebook2Reply, AssistantNotebook2Request,
+    AssistantNotebook2Result, AssistantNotebook2Row, AssistantNoticeKind, AssistantNoticeRow,
+    AssistantNoticeSource, AssistantNoticesAction, AssistantNoticesReply, AssistantNoticesRequest,
+    AssistantNoticesResult, AssistantOpenWorkDecision, AssistantOpenWorkRow,
+    AssistantOpenWorkState, AssistantOperatorRoute, AssistantOutreachAction,
     AssistantOutreachChange, AssistantOutreachContact, AssistantOutreachReply,
     AssistantOutreachRequest, AssistantOutreachResult, AssistantPermissionsReply,
-    AssistantPersonaRevisionReply, AssistantPlanRow, AssistantPlanningAction,
-    AssistantPlanningChange, AssistantPlanningReply, AssistantPlanningRequest,
-    AssistantPlanningResult, AssistantRouteInput, AssistantRouteStatus, AssistantScheduleChange,
-    AssistantScheduleKind, AssistantScheduleRow, AssistantScheduleStatus,
-    AssistantSchedulingAction, AssistantSchedulingReply, AssistantSchedulingRequest,
-    AssistantSchedulingResult, AssistantSettingsReply, AssistantSetupHandoff, AssistantSetupHealth,
-    AssistantSetupProposal, AssistantSetupReply, AssistantTaskRow, AssistantWorkbenchAction,
-    AssistantWorkbenchReply, AssistantWorkbenchRequest, AssistantWorkbenchResult,
+    AssistantPersonaAge, AssistantPersonaAnniversary, AssistantPersonaChange,
+    AssistantPersonaDifference, AssistantPersonaDocument, AssistantPersonaEdit,
+    AssistantPersonaEditorAction, AssistantPersonaEditorReply, AssistantPersonaEditorRequest,
+    AssistantPersonaEditorResult, AssistantPersonaField, AssistantPersonaFieldEdit,
+    AssistantPersonaFieldRow, AssistantPersonaHistoryRow, AssistantPersonaInitiative,
+    AssistantPersonaLeapDay, AssistantPersonaLearnedDifference, AssistantPersonaMonthDay,
+    AssistantPersonaOrigin, AssistantPersonaRefusal, AssistantPersonaRevisionReply,
+    AssistantPersonaSource, AssistantPersonaUnmapped, AssistantPersonaValue, AssistantPlanRow,
+    AssistantPlanningAction, AssistantPlanningChange, AssistantPlanningReply,
+    AssistantPlanningRequest, AssistantPlanningResult, AssistantPolicyAction,
+    AssistantPolicyBudget, AssistantPolicyChange, AssistantPolicyDeletion,
+    AssistantPolicyDifference, AssistantPolicyLimitSource, AssistantPolicyReply,
+    AssistantPolicyRequest, AssistantPolicyResult, AssistantPolicyRetention,
+    AssistantPolicySettings, AssistantPolicyStatus, AssistantPolicyUsage, AssistantPolicyView,
+    AssistantPresence, AssistantPresenceReason, AssistantPresenceState, AssistantProviderError,
+    AssistantProvisioningAction, AssistantProvisioningChange, AssistantProvisioningPreview,
+    AssistantProvisioningRefusal, AssistantProvisioningReply, AssistantProvisioningRequest,
+    AssistantProvisioningResult, AssistantProvisioningStorage, AssistantProvisioningSubject,
+    AssistantQueueChoice, AssistantQuietHours, AssistantRecurrence, AssistantRecurrenceEnd,
+    AssistantRecurrenceRule, AssistantResearchEgress, AssistantResearchFinding,
+    AssistantResearchMethod, AssistantResearchMode, AssistantResearchReport,
+    AssistantResultDecision, AssistantResultDecisionAction, AssistantResultDecisionChange,
+    AssistantResultDecisionReply, AssistantResultDecisionRequest, AssistantResultDecisionResult,
+    AssistantResultReference, AssistantResultTarget, AssistantRetirementArea,
+    AssistantRetirementCount, AssistantRetirementInventory, AssistantRouteInput,
+    AssistantRouteStatus, AssistantRunChange, AssistantRunGap, AssistantRunOutcome,
+    AssistantRunRow, AssistantScheduleChange, AssistantScheduleChoice, AssistantScheduleKind,
+    AssistantScheduleRow, AssistantScheduleStatus, AssistantSchedulingAction,
+    AssistantSchedulingReply, AssistantSchedulingRequest, AssistantSchedulingResult,
+    AssistantSensitivity, AssistantSessionAction, AssistantSessionChange,
+    AssistantSessionControlState, AssistantSessionEvent, AssistantSessionGrant,
+    AssistantSessionMessage, AssistantSessionReceipt, AssistantSessionReply,
+    AssistantSessionRequest, AssistantSessionResult, AssistantSessionRight, AssistantSessionRow,
+    AssistantSessionScope, AssistantSessionState, AssistantSettingsReply, AssistantSetupHandoff,
+    AssistantSetupHealth, AssistantSetupProposal, AssistantSetupReply, AssistantSubmitV2Outcome,
+    AssistantSubmitV2Reply, AssistantSubmitV2Request, AssistantTaskRow, AssistantThreadChange,
+    AssistantThreadId, AssistantThreadRefusal, AssistantThreadRow, AssistantThreadsAction,
+    AssistantThreadsReply, AssistantThreadsRequest, AssistantThreadsResult, AssistantToolAccess,
+    AssistantToolParity, AssistantToolRow, AssistantToolUnavailable, AssistantTopic,
+    AssistantTopicChange, AssistantTopicContent, AssistantTopicEdit, AssistantTopicEvidence,
+    AssistantTopicHypothesis, AssistantTopicRow, AssistantTopicState, AssistantTopicsAction,
+    AssistantTopicsReply, AssistantTopicsRequest, AssistantTopicsResult, AssistantTurnPurpose,
+    AssistantTurnRestriction, AssistantWatchChange, AssistantWatchEvent, AssistantWatchField,
+    AssistantWatchFreshness, AssistantWatchGap, AssistantWatchGapReason, AssistantWatchPredicate,
+    AssistantWatchRow, AssistantWatchSource, AssistantWatchStatus, AssistantWatchesAction,
+    AssistantWatchesReply, AssistantWatchesRequest, AssistantWatchesResult, AssistantWeekday,
+    AssistantWorkAttribution, AssistantWorkCause, AssistantWorkChange, AssistantWorkControlAction,
+    AssistantWorkControlReply, AssistantWorkControlRequest, AssistantWorkControlResult,
+    AssistantWorkControlTarget, AssistantWorkDetail, AssistantWorkEvidence, AssistantWorkFilter,
+    AssistantWorkGap, AssistantWorkKind, AssistantWorkListAction, AssistantWorkListReply,
+    AssistantWorkListRequest, AssistantWorkListResult, AssistantWorkOpen, AssistantWorkOperation,
+    AssistantWorkOutcome, AssistantWorkParty, AssistantWorkPlanKind, AssistantWorkPlanRef,
+    AssistantWorkReceipt, AssistantWorkResultRef, AssistantWorkRights, AssistantWorkRow,
+    AssistantWorkState, AssistantWorkTransition, AssistantWorkUsage, AssistantWorkWaiting,
+    AssistantWorkbenchAction, AssistantWorkbenchReply, AssistantWorkbenchRequest,
+    AssistantWorkbenchResult, AssistantWorkingContext, MAX_ASSISTANT_HISTORY_MESSAGE_ATTACHMENTS,
+    MAX_ASSISTANT_PROVIDER_ERROR_CHARS, MAX_ASSISTANT_SUBMIT_V2_MESSAGE_BYTES,
+    MAX_ASSISTANT_TURN_PURPOSES,
+};
+#[cfg(feature = "onion")]
+pub use harw_protocol::uia::{
+    ASSISTANT_BRIEF_BYTES, ASSISTANT_CONTRIBUTION_ARTIFACTS, ASSISTANT_CONTRIBUTION_CRITERIA,
+    ASSISTANT_CONTRIBUTION_DEPENDENCIES, ASSISTANT_CONTRIBUTION_FINDINGS,
+    ASSISTANT_COOPERATION_PAGE, ASSISTANT_COOPERATION_ROWS, ASSISTANT_GROUP_MEMBERS,
+    AssistantBlockedReason, AssistantCheckOutcome, AssistantContribution,
+    AssistantContributionCheck, AssistantContributionKind, AssistantContributionReceipt,
+    AssistantContributionResult, AssistantContributionSpec, AssistantContributionState,
+    AssistantCooperationAction, AssistantCooperationChange, AssistantCooperationGrant,
+    AssistantCooperationReply, AssistantCooperationRequest, AssistantCooperationResult,
+    AssistantGroup, AssistantGroupBudget, AssistantGroupContent, AssistantGroupGoal,
+    AssistantGroupMember, AssistantGroupRole, AssistantSharedItem,
 };
 pub use harw_protocol::uia::{
     AssistantAvailability, AssistantCapability, AssistantInstanceId, AssistantInstanceKey,
@@ -213,6 +360,8 @@ pub use harw_protocol::uia::{
 pub use harw_protocol::uia::{
     AssistantCycleOffer, AssistantCycleStartReply, AssistantCycleStartState,
 };
+#[cfg(feature = "onion")]
+pub use harw_types::{NodeId, ThreadId};
 pub use harwness::Harwness;
 pub use ids::SessionId;
 pub use media::{Image, MAX_IMAGES_PER_MESSAGE};
@@ -233,8 +382,8 @@ pub use node_credentials::{NodeCredentials, NodeSigner, SigningError};
 #[cfg(feature = "remote")]
 pub use remote::{
     AgentGraphV1, AgentNodeV1, ObservationCursorV1, ObservationPageV1, ObservedGoalV1,
-    ObservedKanbanV1, ObservedPlanV1, PlanStatusSnapshotV1, RemoteBuilder, RemoteHarwness,
-    RemoteSession, RemoteSessionInfo, SessionRowV1, WorkspaceV1,
+    ObservedKanbanV1, ObservedPlanV1, OutgoingAttachment, PlanStatusSnapshotV1, RemoteAttachment,
+    RemoteBuilder, RemoteHarwness, RemoteSession, RemoteSessionInfo, SessionRowV1, WorkspaceV1,
 };
 #[cfg(feature = "remote")]
 pub use remote_error::{
@@ -263,7 +412,7 @@ pub use rollover_error::RolloverFailure;
 pub use terminal::{
     PartialInputReceipt, TerminalClient, TerminalConnection, TerminalDisconnect, TerminalError,
     TerminalEvent, TerminalLimits, TerminalOpenIntent, TerminalOutput, TerminalProfile,
-    TerminalRef, TerminalRefusal, TerminalSize, TerminalSnapshot, TerminalState,
+    TerminalRef, TerminalRefusal, TerminalRenewal, TerminalSize, TerminalSnapshot, TerminalState,
 };
 
 /// `serde_json`, in der Fassung, die die SDK-Signaturen verwenden.

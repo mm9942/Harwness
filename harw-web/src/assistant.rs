@@ -3,7 +3,7 @@
 //! Pairing and the pinned SDK client live at the trusted composition root.
 
 mod manage;
-pub use manage::{ManagedChange, ManagementCommand, MemoryRight};
+pub use manage::{ManagedChange, ManagementCommand, MemoryRight, SharedPurpose, SharedRight};
 
 use std::sync::{Arc, OnceLock};
 
@@ -12,7 +12,7 @@ use hyper::{
     HeaderMap,
     header::{CONTENT_TYPE, COOKIE, HeaderValue, ORIGIN, SET_COOKIE},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::PeerCredentials;
 
@@ -34,6 +34,9 @@ pub struct AssistantRequest {
 pub enum AssistantCommand {
     Login {},
     Resume {},
+    /// Read-only name and unread count for the navigation. It needs the same
+    /// proof as `Resume` and changes no session state.
+    Summary {},
     Logout {},
     SessionContext {},
     Discover {},
@@ -98,6 +101,70 @@ pub enum AssistantCommand {
     StartCycle {
         review: String,
     },
+    /// One separately mounted function. The bridge refuses a domain the host
+    /// does not offer, and only that slot parses the operation. It never
+    /// names an RPC method, identity or grant.
+    Domain {
+        domain: AssistantDomain,
+        operation: serde_json::Value,
+    },
+}
+
+/// Closed list of the separately mounted functions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantDomain {
+    Live,
+    Notices,
+    Approvals,
+    WorkList,
+    WorkControl,
+    Policy,
+    ChatSettings,
+    PersonaEditor,
+    LearningControl,
+    Proposals,
+    Threads,
+    Transcript,
+    Attachments,
+    Topics,
+    Watches,
+    Contact,
+    Devices,
+    MemoryProfile,
+    Remember,
+    ResultDecision,
+    Provisioning,
+    Teams,
+    Defense,
+}
+
+impl AssistantDomain {
+    pub const ALL: [Self; 23] = [
+        Self::Live,
+        Self::Notices,
+        Self::Approvals,
+        Self::WorkList,
+        Self::WorkControl,
+        Self::Policy,
+        Self::ChatSettings,
+        Self::PersonaEditor,
+        Self::LearningControl,
+        Self::Proposals,
+        Self::Threads,
+        Self::Transcript,
+        Self::Attachments,
+        Self::Topics,
+        Self::Watches,
+        Self::Contact,
+        Self::Devices,
+        Self::MemoryProfile,
+        Self::Remember,
+        Self::ResultDecision,
+        Self::Provisioning,
+        Self::Teams,
+        Self::Defense,
+    ];
 }
 
 /// Notebook requests only carry observed references or a fresh note id.
@@ -341,3 +408,33 @@ impl BrowserAccess {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod domain_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_domain_command_names_one_known_function() -> serde_json::Result<()> {
+        let mut names = std::collections::BTreeSet::new();
+        for expected in AssistantDomain::ALL {
+            let name = serde_json::to_value(expected)?;
+            let request = json!({"action":"domain","domain":name,"operation":{"op":"open"}});
+            let command: AssistantCommand = serde_json::from_value(request)?;
+            assert!(
+                matches!(command, AssistantCommand::Domain { domain, operation }
+                if domain == expected && operation == json!({"op":"open"}))
+            );
+            assert!(names.insert(name.to_string()), "{name}");
+        }
+        for value in [
+            json!({"action":"domain","domain":"rpc","operation":{"op":"open"}}),
+            json!({"action":"domain","domain":"notices"}),
+            json!({"action":"domain","operation":{"op":"open"}}),
+            json!({"action":"domain","domain":"notices","operation":{},"method":"session.send"}),
+        ] {
+            assert!(serde_json::from_value::<AssistantCommand>(value).is_err());
+        }
+        Ok(())
+    }
+}

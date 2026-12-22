@@ -17,20 +17,31 @@ use harw_protocol::session_wire::{
 use harw_types::{ContentDigest, SessionId, TenantId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
-use super::{HostConnection, HostError, HostedState, Need};
+use super::{
+    HostConnection, HostError, HostedState, INTERRUPTED_DENIED, Need, SESSION_FILE_QUOTA_BYTES_ENV,
+    SESSION_FILE_QUOTA_COUNT_ENV,
+};
 
 mod access;
+mod prompt_images;
 mod submitted;
 mod verified_read;
 use access::Upload;
 
-const MAX_TENANT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-const MAX_TENANT_FILES: usize = 4096;
 const EXCERPT_BYTES: usize = 4096;
 const INCOMPLETE_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// What an upload has left once its image reached the media store.
+const USED_LIFETIME: Duration = Duration::from_secs(60 * 60);
 static WORKERS: Semaphore = Semaphore::const_new(4);
+
+/// Most session files of one tenant ([`super::HostConfig`]).
+#[derive(Clone, Copy)]
+struct Quota {
+    bytes: u64,
+    count: usize,
+}
 
 #[derive(Serialize, Deserialize)]
 struct Manifest {
@@ -168,7 +179,7 @@ fn data_path(root: &Path, file: &SessionFileRef) -> PathBuf {
     root.join(format!("{}.data", file.file_id))
 }
 
-fn check_quota(root: &Path, new_bytes: u64) -> Result<(), HostError> {
+fn check_quota(root: &Path, new_bytes: u64, quota: Quota) -> Result<(), HostError> {
     let mut count = 1;
     let mut total = new_bytes;
     for dirent in fs::read_dir(root)? {
@@ -198,18 +209,63 @@ fn check_quota(root: &Path, new_bytes: u64) -> Result<(), HostError> {
         count += 1;
         total = total.saturating_add(entry.file.size_bytes);
     }
-    if count > MAX_TENANT_FILES || total > MAX_TENANT_BYTES {
-        return Err(HostError::Denied(
-            "session file storage quota reached".into(),
-        ));
+    if count > quota.count {
+        return Err(HostError::Denied(format!(
+            "session file quota reached: {count} files; this host allows {} files \
+             ({SESSION_FILE_QUOTA_COUNT_ENV})",
+            quota.count
+        )));
+    }
+    if total > quota.bytes {
+        return Err(HostError::Denied(format!(
+            "session file storage quota reached: {total} bytes; this host allows {} bytes \
+             ({SESSION_FILE_QUOTA_BYTES_ENV})",
+            quota.bytes
+        )));
     }
     Ok(())
 }
 
+/// Let the upload of a stored prompt image expire in [`USED_LIFETIME`]. A file
+/// that is also attached to a message is never touched.
+fn expire_used(root: &Path, session: &SessionId, id: &str) -> Result<(), HostError> {
+    let _guard = locked(root)?;
+    let entry = session_entry(root, session, id)?;
+    if entry.submitted {
+        return Ok(());
+    }
+    let age = INCOMPLETE_LIFETIME.saturating_sub(USED_LIFETIME);
+    let Some(changed) = std::time::SystemTime::now().checked_sub(age) else {
+        return Ok(());
+    };
+    // `check_quota` goes by the newer of the two.
+    for path in [
+        root.join(format!("{id}.json")),
+        data_path(root, &entry.file),
+    ] {
+        private_file(&path, OpenMode::read_only())?.set_modified(changed)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn begin_bound(
     root: &Path,
     params: FileBeginParams,
     upload: &Upload,
+) -> Result<FileUploadState, HostError> {
+    let quota = Quota {
+        bytes: super::DEFAULT_SESSION_FILE_QUOTA_BYTES,
+        count: super::DEFAULT_SESSION_FILE_QUOTA_COUNT,
+    };
+    begin_within(root, params, upload, quota)
+}
+
+fn begin_within(
+    root: &Path,
+    params: FileBeginParams,
+    upload: &Upload,
+    quota: Quota,
 ) -> Result<FileUploadState, HostError> {
     validate_begin(&params)?;
     private_dir(root)?;
@@ -219,7 +275,7 @@ fn begin_bound(
     let entry = match session_entry(root, &params.session_id, &id) {
         Ok(entry) => entry,
         Err(HostError::NotFound) => {
-            check_quota(root, params.size_bytes)?;
+            check_quota(root, params.size_bytes, quota)?;
             let entry = Manifest {
                 session: params.session_id,
                 binding: upload.binding,
@@ -442,6 +498,25 @@ async fn work<T: Send + 'static>(
     let permit = WORKERS
         .try_acquire()
         .map_err(|_| HostError::Busy("session file workers busy".into()))?;
+    blocking(permit, op).await
+}
+
+/// Like [`work`], but waits for its turn: a small prompt image must not be
+/// refused because uploads keep the workers busy.
+async fn work_waiting<T: Send + 'static>(
+    op: impl FnOnce() -> Result<T, HostError> + Send + 'static,
+) -> Result<T, HostError> {
+    let permit = WORKERS
+        .acquire()
+        .await
+        .map_err(|_| HostError::Storage("session file workers stopped".into()))?;
+    blocking(permit, op).await
+}
+
+async fn blocking<T: Send + 'static>(
+    permit: SemaphorePermit<'static>,
+    op: impl FnOnce() -> Result<T, HostError> + Send + 'static,
+) -> Result<T, HostError> {
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         op()
@@ -491,14 +566,11 @@ impl HostConnection {
         self.files_negotiated()?;
         let slot = self.admitted_slot(id, Need::Steer)?;
         let state = slot.lock()?;
-        if self.host.is_draining()
-            || state.ephemeral
-            || matches!(
-                state.record.state,
-                HostedState::Closed | HostedState::Interrupted
-            )
-        {
+        if self.host.is_draining() || state.ephemeral || state.record.state == HostedState::Closed {
             return Err(HostError::Denied("session is not accepting uploads".into()));
+        }
+        if state.record.state == HostedState::Interrupted {
+            return Err(HostError::Denied(INTERRUPTED_DENIED.into()));
         }
         Ok((
             self.files_root(state.record.tenant.as_ref()),
@@ -516,7 +588,11 @@ impl HostConnection {
             self.adopt_inner(&params.session_id).await?;
         }
         let (root, upload) = self.upload_target(&params.session_id)?;
-        work(move || begin_bound(&root, params, &upload)).await
+        let quota = Quota {
+            bytes: self.host.config.session_file_quota_bytes,
+            count: self.host.config.session_file_quota_count,
+        };
+        work(move || begin_within(&root, params, &upload, quota)).await
     }
 
     pub(super) async fn session_file_chunk(
@@ -901,6 +977,85 @@ mod tests {
             load(root, &file.file_id),
             Err(HostError::NotFound)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_used_image_upload_expires_after_an_hour_unless_it_is_an_attachment()
+    -> Result<(), HostError> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let stored = |name: &str| -> Result<SessionFileRef, HostError> {
+            let params = request(name, b"image");
+            let file_id = begin(root, params.clone())?.file_id;
+            chunk(
+                root,
+                FileChunkParams {
+                    session_id: params.session_id.clone(),
+                    file_id: file_id.clone(),
+                    offset: 0,
+                    data_b64: STANDARD.encode(b"image"),
+                },
+            )?;
+            finish(
+                root,
+                FileFinishParams {
+                    session_id: params.session_id,
+                    file_id,
+                },
+            )
+        };
+        let parts = |file: &SessionFileRef| {
+            [
+                root.join(format!("{}.json", file.file_id)),
+                data_path(root, file),
+            ]
+        };
+        let age = |path: &Path| -> Result<Duration, HostError> {
+            Ok(fs::metadata(path)?
+                .modified()?
+                .elapsed()
+                .unwrap_or_default())
+        };
+        let session = SessionId::from_str("session-one");
+        let minute = Duration::from_secs(60);
+        let used = stored("used.png")?;
+        let attached = stored("attached.png")?;
+        let mut entry = load(root, &attached.file_id)?;
+        entry.submitted = true;
+        save(root, &entry)?;
+
+        for file in [&used, &attached] {
+            expire_used(root, &session, &file.file_id)?;
+        }
+        for path in parts(&used) {
+            let left = INCOMPLETE_LIFETIME.saturating_sub(age(&path)?);
+            assert!(left <= USED_LIFETIME && left + minute > USED_LIFETIME);
+        }
+        for path in parts(&attached) {
+            assert!(age(&path)? < minute);
+        }
+
+        // The same image in the next draft keeps its upload.
+        begin(root, request("used.png", b"image"))?;
+        let [manifest, _] = parts(&used);
+        assert!(age(&manifest)? < minute);
+
+        // An hour after use the next upload reclaims it, but not the attachment.
+        expire_used(root, &session, &used.file_id)?;
+        for path in parts(&used).into_iter().chain(parts(&attached)) {
+            let changed = std::time::SystemTime::now()
+                .checked_sub(INCOMPLETE_LIFETIME + minute)
+                .ok_or(HostError::NotFound)?;
+            File::open(path)?.set_modified(changed)?;
+        }
+        begin(root, request("new.png", b"image"))?;
+        assert!(matches!(
+            load(root, &used.file_id),
+            Err(HostError::NotFound)
+        ));
+        assert!(load(root, &attached.file_id)?.submitted);
+        assert!(data_path(root, &attached).try_exists()?);
         Ok(())
     }
 }

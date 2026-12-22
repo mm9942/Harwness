@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Environment
 import android.os.StatFs
 import android.util.Log
+import androidx.annotation.StringRes
 import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
@@ -90,6 +91,9 @@ internal class ModelStore(context: Context) {
 
     private val documentsRoot: File
         get() = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+
+    /** Text for the user in the app's display language. */
+    fun displayText(@StringRes id: Int, vararg args: Any): String = app.harwDisplayContext().getString(id, *args)
 
     /** Stored choice, otherwise [select]. */
     val location: ModelLocation

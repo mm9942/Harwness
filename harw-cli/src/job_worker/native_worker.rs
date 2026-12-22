@@ -24,6 +24,12 @@ use super::{
     PromptTokenLedger, effective_prompt_budget, prompt_wall_allowance, settle_claim_usage,
 };
 
+#[path = "native_worker/exchange.rs"]
+mod exchange;
+#[cfg(feature = "eop-dual-plane")]
+pub(crate) use exchange::body;
+pub(crate) use exchange::{ChildMailbox, message, open_inbox};
+
 const REFUSED: &str = "native worker owner policy, budget or handoff unavailable";
 const OPEN: &str = "worker_reserved";
 const CLOSED: &str = "worker_result";
@@ -279,7 +285,7 @@ pub(super) async fn execute(
             reason: REFUSED.into(),
         };
     };
-    execute_approved(claim, store, approval, cancellation).await
+    execute_approved(claim, store, approval, cancellation, None).await
 }
 
 /// A gateway-created child uses the private, deployment-pinned selection.
@@ -300,6 +306,7 @@ pub(crate) async fn execute_child(
     store: Arc<JobStore>,
     grant: ChildApproval,
     cancellation: watch::Receiver<bool>,
+    mailbox: ChildMailbox<'_>,
 ) -> Option<JobOutcome> {
     let harw_types::ApprovalActor::Operator { id } = claim.scope.submitter() else {
         return None;
@@ -328,7 +335,7 @@ pub(crate) async fn execute_child(
     if !approval.current() || !approval.selection.matches(&claim, input, id) {
         return None;
     }
-    Some(execute_approved(claim, store, approval, cancellation).await)
+    Some(execute_approved(claim, store, approval, cancellation, Some(mailbox)).await)
 }
 
 async fn execute_approved(
@@ -336,6 +343,7 @@ async fn execute_approved(
     store: Arc<JobStore>,
     approval: Approval,
     cancellation: watch::Receiver<bool>,
+    mailbox: Option<ChildMailbox<'_>>,
 ) -> JobOutcome {
     let refused = || JobOutcome::Failed {
         reason: REFUSED.into(),
@@ -381,6 +389,7 @@ async fn execute_approved(
             &store,
             wall.duration,
             cancellation,
+            mailbox,
         ),
     )
     .await
@@ -397,6 +406,7 @@ async fn wait(
     jobs: &JobStore,
     wall: Duration,
     mut cancellation: watch::Receiver<bool>,
+    mailbox: Option<ChildMailbox<'_>>,
 ) -> Option<JobOutcome> {
     let policy = &approval.selection;
     let permit = &policy.permit;
@@ -447,17 +457,20 @@ async fn wait(
     }
     budget.dispatched();
     write(&store, OPEN, &key, &reservation, &current)?;
+    let mut relay = exchange::Relay::new(mailbox);
     loop {
         tokio::select! {
             biased;
             _ = cancellation.wait_for(|cancel| *cancel) => return Some(JobOutcome::Cancelled {
                 reason: "native worker cancelled by supervisor".into(),
             }),
+            () = relay.answered() => {}
             () = tokio::time::sleep(Duration::from_millis(250)) => {}
         }
         if !current() {
             return None;
         }
+        relay.pump(&store, &key, lease, &current);
         let Some(receipt) = read::<Receipt>(&store, CLOSED, &key)? else {
             continue;
         };
@@ -694,6 +707,7 @@ mod tests {
             &jobs,
             Duration::from_secs(5),
             cancellation,
+            None,
         );
         let (result, ()) =
             tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(work, remote) })
@@ -717,7 +731,8 @@ mod tests {
                 &ledger,
                 &jobs,
                 Duration::from_secs(1),
-                cancellation
+                cancellation,
+                None
             )
             .await
             .is_none()

@@ -37,11 +37,18 @@ fn args(argv: &[&str]) -> TestResult<PlanArgs> {
     let SetupAction::Plan(request) = action(&[&["plan"][..], argv].concat())? else {
         return Err("unexpected plan".into());
     };
-    Ok(request)
+    Ok(request.request)
 }
 
 async fn plan(home: &Path, request: &PlanArgs) -> TestResult<Value> {
-    Ok(run(home, SetupAction::Plan(request.clone())).await?)
+    Ok(run(
+        home,
+        SetupAction::Plan(PlanCommand {
+            request: request.clone(),
+            in_plan: false,
+        }),
+    )
+    .await?)
 }
 
 fn value(result: &Value, field: &str) -> TestResult<String> {
@@ -688,5 +695,259 @@ fn live_approval_is_specific_to_proof_plan_deadline_and_effect_kind() -> TestRes
         )
         .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn identifiers_of_new_steps_neither_change_nor_enter_older_requests() -> TestResult {
+    let request = args(&["--step", "check-gateway"])?;
+    let written = serde_json::to_value(&request)?;
+    for added in ["project", "space", "server"] {
+        assert!(written.get(added).is_none());
+    }
+    for goal in ["bootstrap", "protect-home", "check-gateway"] {
+        assert!(args(&["--step", goal])?.validate().is_ok());
+        for flag in ["--project", "--space", "--server"] {
+            assert!(args(&["--step", goal, flag, "name"])?.validate().is_err());
+        }
+    }
+    for complete in [
+        &["--step", "gateway-service"][..],
+        &["--step", "onion-identity"],
+        &["--step", "web-access"],
+        &["--step", "tools-mcp"],
+        &["--step", "tools-mcp", "--server", "fixture"],
+        &["--step", "enroll-device", "--device", "phone"],
+        &["--step", "device-membership", "--device", "phone"],
+        &[
+            "--step",
+            "provision-assistant",
+            "--definition",
+            "fixture.agent@1",
+            "--device",
+            "phone",
+        ],
+        &[
+            "--step",
+            "memory-space",
+            "--instance",
+            "one",
+            "--device",
+            "phone",
+            "--space",
+            "notes",
+        ],
+    ] {
+        assert!(args(complete)?.validate().is_ok(), "{complete:?}");
+        for foreign in [
+            &["--project", "name"][..],
+            &["--provider", "fixture", "--model-id", "fixture-model"],
+        ] {
+            let mixed = [complete, foreign].concat();
+            assert!(args(&mixed)?.validate().is_err(), "{mixed:?}");
+        }
+    }
+    for incomplete in [
+        "enroll-device",
+        "device-membership",
+        "provision-assistant",
+        "memory-space",
+        "trust-project",
+    ] {
+        assert!(args(&["--step", incomplete])?.validate().is_err());
+    }
+    for bad in ["/etc", "../other", "https://invalid.example", "a b", ""] {
+        for (goal, flag) in [
+            ("trust-project", "--project"),
+            ("tools-mcp", "--server"),
+            ("enroll-device", "--device"),
+        ] {
+            assert!(args(&["--step", goal, flag, bad])?.validate().is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn new_steps_accept_only_their_own_evidence() {
+    for (goal, own) in [
+        (Goal::GatewayService, Evidence::GatewayServiceRunning),
+        (Goal::OnionIdentity, Evidence::OnionIdentityReady),
+        (Goal::EnrollDevice, Evidence::DeviceEnrolled),
+        (Goal::DeviceMembership, Evidence::MembershipIssued),
+        (Goal::ProvisionAssistant, Evidence::AssistantProvisioned),
+        (Goal::MemorySpace, Evidence::MemorySpaceSelected),
+        (Goal::TrustProject, Evidence::ProjectTrusted),
+        (Goal::ToolsMcp, Evidence::McpServerEnabled),
+        (Goal::WebAccess, Evidence::WebAccessReady),
+    ] {
+        let adapter = adapter(goal);
+        assert!(adapter.accepts(Phase::Verified, own));
+        assert!(!adapter.accepts(Phase::Blocked, own));
+        assert!(!adapter.accepts(Phase::Admitted, own));
+        for foreign in [
+            Evidence::BootstrapReady,
+            Evidence::DeviceAuthorized,
+            Evidence::LocalSessionHello,
+            Evidence::NotApplied,
+        ] {
+            assert!(!adapter.accepts(Phase::Verified, foreign));
+        }
+    }
+}
+
+fn trusted(home: &Path, root: &Path) -> bool {
+    harw_home::project_trust_status(home, root)
+        .is_ok_and(|status| status == harw_home::TrustStatus::Trusted)
+}
+
+#[tokio::test]
+async fn project_trust_covers_only_the_reviewed_content_and_replays_read_only() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().join("home");
+    let folder = temp.path().join("private-path-marker");
+    crate::home::ensure_home(&home)?;
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir_all(folder.join(".harw/agents"))?;
+    let config = folder.join(".harw/config.toml");
+    fs::write(&config, "# reviewed content\n")?;
+    let folder = folder.canonicalize()?;
+    let record = harw_home::project_registry::register_ordinary(&home, &folder, "Fixture")?;
+    let id = record.id.to_string();
+    let request = args(&["--step", "trust-project", "--project", &id])?;
+
+    let preview = plan(&home, &request).await?;
+    let step = resume(&home, &request, &preview, None).await?;
+    assert_eq!(step["state"], "awaiting_effect_approval");
+    assert!(!trusted(&home, &folder));
+    fs::write(&config, "# changed after the approval\n")?;
+    assert!(
+        resume(&home, &request, &preview, Some(&step))
+            .await
+            .is_err()
+    );
+    assert!(!trusted(&home, &folder));
+
+    let preview = plan(&home, &request).await?;
+    let step = resume(&home, &request, &preview, None).await?;
+    let done = resume(&home, &request, &preview, Some(&step)).await?;
+    assert_eq!(done["state"], "verified");
+    assert_eq!(done["evidence"], "project_trusted");
+    assert!(trusted(&home, &folder));
+    for output in [&preview, &step, &done] {
+        assert!(!output.to_string().contains("private-path-marker"));
+    }
+    assert_eq!(
+        resume(&home, &request, &preview, None).await?["replayed"],
+        true
+    );
+    assert_eq!(plan(&home, &request).await?["already_satisfied"], true);
+
+    // A replay reads the changed folder and never trusts it again.
+    fs::write(&config, "# changed later\n")?;
+    assert_eq!(verify(&home, &request, &preview).await?["state"], "drift");
+    assert_eq!(
+        resume(&home, &request, &preview, Some(&step)).await?["state"],
+        "drift"
+    );
+    assert!(!trusted(&home, &folder));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_server_is_enabled_in_place_and_a_missing_program_blocks() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let mcps = crate::home::ensure_home(home)?.profile_dir.join("mcps");
+    fs::create_dir_all(&mcps)?;
+    let path = mcps.join("fixture.toml");
+    let text = "# local note\nname = \"fixture\"\nenabled = false # reviewed\ntransport = \"stdio\"\ncommand = \"/private-path-marker/missing\"\n";
+    fs::write(&path, text)?;
+    let request = args(&["--step", "tools-mcp", "--server", "fixture"])?;
+
+    // Neither a link, another name nor a second entry is this server.
+    let other = mcps.join("other.toml");
+    symlink(&path, &other)?;
+    assert!(
+        plan(home, &args(&["--step", "tools-mcp", "--server", "other"])?)
+            .await
+            .is_err()
+    );
+    fs::remove_file(&other)?;
+    fs::write(&other, text)?;
+    for name in ["fixture", "other"] {
+        assert!(
+            plan(home, &args(&["--step", "tools-mcp", "--server", name])?)
+                .await
+                .is_err()
+        );
+    }
+    fs::remove_file(&other)?;
+
+    let preview = plan(home, &request).await?;
+    let step = resume(home, &request, &preview, None).await?;
+    assert_eq!(fs::read_to_string(&path)?, text);
+    let done = resume(home, &request, &preview, Some(&step)).await?;
+    assert_eq!(done["evidence"], "mcp_server_enabled");
+    assert_eq!(
+        fs::read_to_string(&path)?,
+        text.replace("enabled = false", "enabled = true")
+    );
+
+    let request = args(&["--step", "tools-mcp"])?;
+    let check = plan(home, &request).await?;
+    let step = resume(home, &request, &check, None).await?;
+    let blocked = resume(home, &request, &check, Some(&step)).await?;
+    assert_eq!(blocked["state"], "blocked");
+    assert_eq!(blocked["evidence"], "local_tool_missing");
+    for output in [&preview, &done, &check, &blocked] {
+        assert!(!output.to_string().contains("private-path-marker"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_named_mcp_server_is_enabled_and_stays_verified_inside_a_plan() -> TestResult {
+    fn tools(progress: &Value) -> TestResult<&Value> {
+        progress["steps"]
+            .as_array()
+            .and_then(|steps| steps.iter().find(|step| step["id"] == "tools_mcp"))
+            .ok_or_else(|| "missing step".into())
+    }
+
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let mcps = crate::home::ensure_home(home)?.profile_dir.join("mcps");
+    fs::create_dir_all(&mcps)?;
+    let path = mcps.join("fixture.toml");
+    let text = "name = \"fixture\"\nenabled = false\ntransport = \"stdio\"\ncommand = \"/private-path-marker/missing\"\n";
+    fs::write(&path, text)?;
+
+    // The only server is disabled, so there is nothing to check without a name.
+    let started = run(home, action(&["start", "--topology", "this-computer"])?).await?;
+    assert_eq!(tools(&started)?["state"], "awaiting_input");
+    let named = ["--step", "tools-mcp", "--server", "fixture"];
+    let preview = run(
+        home,
+        action(&[&["plan", "--in-plan"][..], &named[..]].concat())?,
+    )
+    .await?;
+    assert_eq!(preview["setup_plan"], started["plan"]);
+    let request = args(&named)?;
+    let step = resume(home, &request, &preview, None).await?;
+    let done = resume(home, &request, &preview, Some(&step)).await?;
+    assert_eq!(done["evidence"], "mcp_server_enabled");
+    assert_eq!(
+        fs::read_to_string(&path)?,
+        text.replace("enabled = false", "enabled = true")
+    );
+
+    let progress = run(home, action(&["progress"])?).await?;
+    let step = tools(&progress)?;
+    assert_eq!(step["state"], "verified");
+    assert_eq!(step["reason"], "receipt_only");
+    assert_eq!(step["evidence"], "mcp_server_enabled");
+    assert_eq!(step["receipt_id"], done["receipt_id"]);
+    assert_eq!(progress["counts"]["optional_verified"], 1);
     Ok(())
 }

@@ -26,7 +26,10 @@
 //! Implementierungsdatei — zuletzt `profile.rs` und `scope_rescan.rs`, die
 //! beide im privilegierten Laufpfad liegen (Konfiguration laden, cgroup-Walk,
 //! Map-Updates), und `bpf_manifest.rs` (Manifest lesen und Objekte prüfen) —
-//! kann so nicht unbemerkt aus der Prüfung fallen.
+//! kann so nicht unbemerkt aus der Prüfung fallen. Quelltext, den diese Crate
+//! mit `#[path]` aus einer anderen übernimmt (`log_gate.rs` aus
+//! `harw-sentinel`), liegt nicht in `src/` und steht deshalb in einer eigenen,
+//! ebenso durchsuchten Liste (`SHARED_FILES`).
 //!
 //! **Diese Datei selbst ist bewusst nicht Teil der durchsuchten Liste:** die
 //! beiden gesuchten Zeichenketten müssen hier als Zeichenkettenliterale
@@ -70,6 +73,13 @@ mod tests {
         ("bpf_manifest.rs", include_str!("bpf_manifest.rs")),
     ];
 
+    /// Source files shared from another crate with `#[path]`. They are not in
+    /// `src/`, so they stay out of [`SOURCE_FILES`], but they are scanned too.
+    const SHARED_FILES: &[(&str, &str)] = &[(
+        "harw-sentinel/src/log_gate.rs",
+        include_str!("../../harw-sentinel/src/log_gate.rs"),
+    )];
+
     /// Files of `src/` that are deliberately not in [`SOURCE_FILES`]: this
     /// guard itself (it must spell the forbidden identifiers) and the
     /// `cfg(test)`-only test error helper.
@@ -83,7 +93,7 @@ mod tests {
 
     #[test]
     fn test_no_socket_receive_path_exists_in_source() {
-        for &(name, contents) in SOURCE_FILES {
+        for &(name, contents) in SOURCE_FILES.iter().chain(SHARED_FILES) {
             for &forbidden in FORBIDDEN_SUBSTRINGS {
                 assert!(
                     !contents.contains(forbidden),

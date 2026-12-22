@@ -48,6 +48,9 @@ struct Settings {
     version: u16,
     scope: RouteScope,
     genesis: RouteVersion,
+    /// Reservation floor from the exported role. Absent means the genesis.
+    #[serde(default)]
+    genesis_high_water: Option<u64>,
     server_public_key_hex: String,
     recipient_public_key_hex: String,
     authority_public_key_hex: String,
@@ -94,7 +97,8 @@ impl Settings {
         let bytes = super::read_settings(&directory, name).map_err(|_| CONFIG)?;
         let settings: Self = serde_json::from_slice(&bytes).map_err(|_| CONFIG)?;
         if settings.version != VERSION
-            || settings.genesis.generation != LocatorGeneration::FIRST.get()
+            || settings.genesis.generation == 0
+            || settings.high_water() < settings.genesis.generation
             || settings.scope.plane != RolloverPlane::Internal
             || settings.scope.service == harw_protocol::channel::CLIENT_ONION_SERVICE
         {
@@ -149,54 +153,101 @@ impl Settings {
         Ok((settings, witness))
     }
 
-    fn enrollment(&self) -> Result<(NodeIdentity, RolloverEnrollment), String> {
-        let decode = |key: &str| {
-            data_encoding::HEXLOWER
-                .decode(key.as_bytes())
-                .map_err(|_| CONFIG)
-        };
-        let profile = ConnectionProfile::from_json(
-            &serde_json::json!({
-                "version":1,"label":"Internal rollover",
-                "server_node_id":self.scope.node,
-                "server_public_key_hex":self.server_public_key_hex,
-                "onion":self.genesis.locator,
-            })
-            .to_string(),
-        )
-        .map_err(|_| CONFIG)?;
-        if profile
-            .onion()
-            .is_none_or(|locator| locator.to_string() != self.genesis.locator)
-        {
-            return Err(CONFIG.into());
-        }
-        let id = NodeId::try_from_str(&self.scope.recipient_node).map_err(|_| CONFIG)?;
-        let recipient = NodeIdentity {
-            key_ref: format!(
-                "{}/{}",
-                AuthHubNodeSigner::service_key_namespace(),
-                id.as_str()
-            ),
-            node_id: id,
-            public_key: decode(&self.recipient_public_key_hex)?,
-        };
-        let authority = LocatorAuthority::from_trusted_key(
-            self.scope.authority_id.clone(),
-            self.scope.authority_version,
-            decode(&self.authority_public_key_hex)?,
-        )
-        .map_err(|_| CONFIG)?;
-        let enrollment = RolloverEnrollment::from_trusted_profile(
-            self.scope.clone(),
-            &profile,
-            &recipient,
-            authority,
-            LocatorGeneration::FIRST,
-        )
-        .map_err(|_| CONFIG)?;
-        Ok((recipient, enrollment))
+    fn high_water(&self) -> u64 {
+        self.genesis_high_water.unwrap_or(self.genesis.generation)
     }
+
+    fn enrollment(&self) -> Result<(NodeIdentity, RolloverEnrollment), String> {
+        enrollment(
+            &self.scope,
+            &self.genesis,
+            self.high_water(),
+            &self.server_public_key_hex,
+            &self.recipient_public_key_hex,
+            &self.authority_public_key_hex,
+        )
+    }
+}
+
+fn enrollment(
+    scope: &RouteScope,
+    genesis: &RouteVersion,
+    genesis_high_water: u64,
+    server_public_key_hex: &str,
+    recipient_public_key_hex: &str,
+    authority_public_key_hex: &str,
+) -> Result<(NodeIdentity, RolloverEnrollment), String> {
+    let decode = |key: &str| {
+        data_encoding::HEXLOWER
+            .decode(key.as_bytes())
+            .map_err(|_| CONFIG)
+    };
+    let profile = ConnectionProfile::from_json(
+        &serde_json::json!({
+            "version":1,"label":"Internal rollover",
+            "server_node_id":scope.node,
+            "server_public_key_hex":server_public_key_hex,
+            "onion":genesis.locator,
+        })
+        .to_string(),
+    )
+    .map_err(|_| CONFIG)?;
+    if profile
+        .onion()
+        .is_none_or(|locator| locator.to_string() != genesis.locator)
+    {
+        return Err(CONFIG.into());
+    }
+    let id = NodeId::try_from_str(&scope.recipient_node).map_err(|_| CONFIG)?;
+    let recipient = NodeIdentity {
+        key_ref: format!(
+            "{}/{}",
+            AuthHubNodeSigner::service_key_namespace(),
+            id.as_str()
+        ),
+        node_id: id,
+        public_key: decode(recipient_public_key_hex)?,
+    };
+    let authority = LocatorAuthority::from_trusted_key(
+        scope.authority_id.clone(),
+        scope.authority_version,
+        decode(authority_public_key_hex)?,
+    )
+    .map_err(|_| CONFIG)?;
+    let generation = LocatorGeneration::new(genesis.generation).map_err(|_| CONFIG)?;
+    let floor = LocatorGeneration::new(genesis_high_water).map_err(|_| CONFIG)?;
+    let enrollment = RolloverEnrollment::from_trusted_profile_at_floor(
+        scope.clone(),
+        &profile,
+        &recipient,
+        authority,
+        generation,
+        floor,
+        generation,
+    )
+    .map_err(|_| CONFIG)?;
+    Ok((recipient, enrollment))
+}
+
+/// Whether the recipient itself could mount this role. The controller asks
+/// before it requires a peer that could otherwise never confirm.
+pub(in crate::onion_rollover) fn can_enroll(
+    scope: &RouteScope,
+    genesis: &RouteVersion,
+    genesis_high_water: u64,
+    server_public_key_hex: &str,
+    recipient_public_key_hex: &str,
+    authority_public_key_hex: &str,
+) -> bool {
+    enrollment(
+        scope,
+        genesis,
+        genesis_high_water,
+        server_public_key_hex,
+        recipient_public_key_hex,
+        authority_public_key_hex,
+    )
+    .is_ok()
 }
 
 fn input(path: &Path, bound: usize) -> Result<Vec<u8>, String> {

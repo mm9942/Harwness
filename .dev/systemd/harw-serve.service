@@ -8,6 +8,8 @@ ExecStart=%h/.harw/bin/harw --home %h/.harw serve --log info
 WorkingDirectory=/srv/dev-shared/projects/rust/Harwness
 Restart=on-failure
 RestartSec=5
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=500
 
 [Install]
 WantedBy=default.target

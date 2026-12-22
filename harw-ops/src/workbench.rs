@@ -8,7 +8,9 @@
 //!   "pinned":[{"path","note","status","pinned_at","preview"}],
 //!   "hypotheses":[{"id","text","status"}],"notes":[{"id","at","text"}],
 //!   "notes_tail":[..]}` für das TUI-Workbench-Pane. `status` ist
-//!   `present|changed|missing|not_a_file`, `preview` die ersten Zeilen.
+//!   `present|changed|missing|not_a_file`, `preview` die ersten Zeilen. Gibt
+//!   es Einträge unter dem früheren Projekt-Scope, steht zusätzlich
+//!   `"legacy":{"scope","pinned","hypotheses","notes"}` darin, ohne Nummern.
 //! - `pin <path> [note]` — heftet eine Datei an; ein relativer Pfad wird
 //!   gegen das Arbeitsverzeichnis des Prozesses aufgelöst (TUI-cwd).
 //! - `unpin <path>` — löst eine angeheftete Datei.
@@ -23,8 +25,16 @@
 //!   Scopes (`harw_knowledge::workbench::Retention`).
 //!
 //! Jeder Subcommand akzeptiert `--scope=`; ohne Angabe gilt die aktive
-//! Sitzung (`ctx.session_id()`). `--scope=project` ohne Slug meint das
-//! Projekt des Arbeitsverzeichnisses (`WorkbenchScope::project_for_path`).
+//! Sitzung (`ctx.session_id()`). `--scope=project` ohne Slug meint das an die
+//! Sitzung gebundene Projekt, ohne Bindung das des Arbeitsverzeichnisses
+//! (`WorkbenchScope::project_for_path`). Dieser Scope trägt einen Schlüssel des
+//! Projektpfads, damit gleichnamige Projekte getrennt bleiben. Einträge unter
+//! dem früheren Scope `project:<slug>` zeigt das Panel als eigenen Abschnitt;
+//! bearbeitet werden sie mit `--scope=project:<slug>`.
+//!
+//! # Isoliertes Projekt
+//! Alle Scopes liegen dann im Wissensspeicher des eigenen Anteils
+//! ([`crate::knowledge_common::knowledge_store`]).
 //!
 //! # Fläche
 //! Nur `Surface::Command` (`channel_reduced`, Vertrag: `note`/`hypothesis`
@@ -46,7 +56,9 @@
 //! `--scope <s>`, an beliebiger Stelle.
 //!
 //! # Fehler
-//! - [`OpError::NotAvailable`] — kein Knowledge-Store im Kontext.
+//! - [`OpError::NotAvailable`] — kein Knowledge-Store im Kontext, oder das
+//!   Projektgedächtnis ist nicht verfügbar, geändert oder darf aus dieser
+//!   Unterhaltung nicht lernen (schreibende Subcommands).
 //! - [`OpError::InvalidArguments`] — Grammatikfehler, ungültige Eingaben,
 //!   unbekannte/bereits entschiedene Hypothese.
 //! - [`OpError::Execution`] — Ein-/Ausgabefehler des Speichers.
@@ -65,8 +77,10 @@ use harw_operations::{OpContext, OpError, OpOutput};
 
 use crate::knowledge_args::{FlagSpec, KnowledgeArgs};
 use crate::knowledge_common::{
-    AREA_WORKBENCH, caller_agent, knowledge_store, map_knowledge_error, publish_knowledge,
+    AREA_WORKBENCH, caller_agent, knowledge_store, labelled_knowledge_store, map_knowledge_error,
+    publish_knowledge,
 };
+use crate::project_memory;
 
 /// Flags von `/workbench`.
 const FLAGS: &[FlagSpec] = &[FlagSpec::value("scope")];
@@ -114,8 +128,28 @@ impl harw_operations::FromRawArgs for WorkbenchArgs {
     )
 )]
 async fn workbench(ctx: &OpContext, args: WorkbenchArgs) -> Result<OpOutput, OpError> {
-    let store = knowledge_store(ctx)?;
+    dispatch(ctx, &args).map_err(|error| project_memory::redact(ctx, error))
+}
+
+/// Wählt Speicher und Projekt der Sitzung und führt den Subcommand aus.
+fn dispatch(ctx: &OpContext, args: &WorkbenchArgs) -> Result<OpOutput, OpError> {
+    let parsed = KnowledgeArgs::parse(&args.tokens, FLAGS)?;
+    let writes = parsed.subcommand().is_some_and(|sub| {
+        WRITE_SUBCOMMANDS.contains(&sub) || (sub == "retention" && !parsed.rest().is_empty())
+    });
+    let (memory, store) = if writes {
+        (
+            project_memory::resolve_learnable(ctx)?,
+            labelled_knowledge_store(ctx)?,
+        )
+    } else {
+        (project_memory::resolve(ctx)?, knowledge_store(ctx)?)
+    };
     let cwd = std::env::current_dir().ok();
+    let project = match &memory {
+        Some(memory) => Some(memory.home().memory.project_root()),
+        None => cwd.as_deref(),
+    };
     let output = run_workbench(
         &store,
         ctx.session_id().as_str(),
@@ -123,13 +157,10 @@ async fn workbench(ctx: &OpContext, args: WorkbenchArgs) -> Result<OpOutput, OpE
         &args.tokens,
         jiff::Timestamp::now(),
         cwd.as_deref(),
+        project,
     )?;
-    let parsed = KnowledgeArgs::parse(&args.tokens, FLAGS)?;
-    let writes = parsed.subcommand().is_some_and(|sub| {
-        WRITE_SUBCOMMANDS.contains(&sub) || (sub == "retention" && !parsed.rest().is_empty())
-    });
     if writes {
-        let scope = resolve_scope(&parsed, ctx.session_id().as_str(), cwd.as_deref())?;
+        let scope = resolve_scope(&parsed, ctx.session_id().as_str(), project)?;
         publish_knowledge(ctx, AREA_WORKBENCH, Some(scope.path_component()));
     }
     Ok(output)
@@ -144,6 +175,7 @@ async fn workbench(ctx: &OpContext, args: WorkbenchArgs) -> Result<OpOutput, OpE
 /// - `tokens` — Kommandotokens.
 /// - `now` — Zeitstempel für Schreibvorgänge.
 /// - `cwd` — Basis für relative `pin`-Pfade.
+/// - `project` — Projektordner für `--scope=project`.
 ///
 /// # Fehler
 /// Siehe Moduldoku.
@@ -154,9 +186,10 @@ pub fn run_workbench(
     tokens: &[String],
     now: jiff::Timestamp,
     cwd: Option<&Path>,
+    project: Option<&Path>,
 ) -> Result<OpOutput, OpError> {
     let args = KnowledgeArgs::parse(tokens, FLAGS)?;
-    let scope = resolve_scope(&args, session_id, cwd)?;
+    let scope = resolve_scope(&args, session_id, project)?;
     let sub = args.subcommand().unwrap_or("show");
     let tail = args.rest();
     match sub {
@@ -211,20 +244,20 @@ pub fn run_workbench(
     }
 }
 
-/// Löst `--scope` auf; ohne Angabe die Sitzung, `project` ohne Slug das
-/// Projekt von `cwd`.
+/// Löst `--scope` auf; ohne Angabe die Sitzung, `project` ohne Slug der Scope
+/// des Projektordners `project`.
 fn resolve_scope(
     args: &KnowledgeArgs,
     session_id: &str,
-    cwd: Option<&Path>,
+    project: Option<&Path>,
 ) -> Result<WorkbenchScope, OpError> {
     match args.value("scope").map(str::trim) {
         None => Ok(WorkbenchScope::Session(session_id.to_owned())),
-        Some("project") => cwd
+        Some("project") => project
             .and_then(WorkbenchScope::project_for_path)
             .ok_or_else(|| {
                 OpError::InvalidArguments(
-                    "--scope=project: kein Projekt aus dem Arbeitsverzeichnis ableitbar \
+                    "--scope=project: kein Projekt aus dem Projektordner ableitbar \
                      (project:<slug> angeben)"
                         .to_owned(),
                 )
@@ -351,7 +384,8 @@ fn run_hypothesis(
 ///
 /// Form: `{"scope", "pinned":[{"path","note"}],
 /// "hypotheses":[{"id","text","status"}], "notes_tail":[..]}`; `id` ist die
-/// Auswahl `#<n>`, die `hypothesis confirm|reject` direkt versteht.
+/// Auswahl `#<n>`, die `hypothesis confirm|reject` direkt versteht. Dazu
+/// `"legacy"` ([`legacy_data`]), falls es frühere Einträge gibt.
 fn panel_data(bench: &Workbench, retention: Retention) -> serde_json::Value {
     let pinned: Vec<serde_json::Value> = bench
         .pinned
@@ -390,14 +424,75 @@ fn panel_data(bench: &Workbench, retention: Retention) -> serde_json::Value {
             })
         })
         .collect();
-    serde_json::json!({
+    let mut data = serde_json::json!({
         "scope": bench.scope.path_component(),
         "pinned": pinned,
         "hypotheses": hypotheses,
         "notes": notes,
         "notes_tail": bench.notes_tail(NOTES_TAIL_LINES),
         "retention": retention.label(),
+    });
+    if let Some(legacy) = &bench.legacy {
+        data["legacy"] = legacy_data(legacy);
+    }
+    data
+}
+
+/// Die früheren Einträge in [`panel_data`]. Ohne `id`: eine Nummer gälte dem
+/// angezeigten Scope.
+fn legacy_data(legacy: &Workbench) -> serde_json::Value {
+    let pinned: Vec<serde_json::Value> = legacy
+        .pinned
+        .iter()
+        .map(|entry| serde_json::json!({ "path": entry.absolute_path, "note": entry.note }))
+        .collect();
+    let hypotheses: Vec<serde_json::Value> = legacy
+        .hypotheses
+        .iter()
+        .map(|hypothesis| {
+            serde_json::json!({
+                "text": hypothesis.text,
+                "status": hypothesis.status.label(),
+            })
+        })
+        .collect();
+    let notes: Vec<serde_json::Value> = legacy
+        .note_entries()
+        .into_iter()
+        .map(|note| serde_json::json!({ "at": note.recorded_at, "text": note.text }))
+        .collect();
+    serde_json::json!({
+        "scope": legacy.scope.path_component(),
+        "pinned": pinned,
+        "hypotheses": hypotheses,
+        "notes": notes,
     })
+}
+
+/// Hängt die früheren Einträge als eigenen Abschnitt an, ohne Nummern.
+fn push_legacy(out: &mut String, legacy: &Workbench) {
+    let scope = legacy.scope.path_component();
+    out.push_str(&format!(
+        "Frühere Einträge ({scope}, evtl. von einem gleichnamigen Projekt):\n"
+    ));
+    for entry in &legacy.pinned {
+        out.push_str(&format!("  · {}", entry.absolute_path));
+        if !entry.note.is_empty() {
+            out.push_str(&format!(" — {}", entry.note));
+        }
+        out.push('\n');
+    }
+    for hypothesis in &legacy.hypotheses {
+        out.push_str(&format!(
+            "  Hypothese [{}] {}\n",
+            hypothesis.status.label(),
+            hypothesis.text
+        ));
+    }
+    for line in legacy.notes_tail(NOTES_TAIL_LINES) {
+        out.push_str(&format!("  {line}\n"));
+    }
+    out.push_str(&format!("  Bearbeiten mit --scope={scope}\n"));
 }
 
 /// Rendert das Panel (§5.2) als Text plus [`panel_data`].
@@ -446,6 +541,9 @@ fn render(bench: &Workbench, retention: Retention) -> Result<OpOutput, OpError> 
     for line in tail {
         out.push_str(&format!("  {line}\n"));
     }
+    if let Some(legacy) = &bench.legacy {
+        push_legacy(&mut out, legacy);
+    }
     Ok(OpOutput { text: out, data })
 }
 
@@ -480,6 +578,7 @@ mod tests {
             &AgentId::new("operator"),
             &toks(tokens),
             jiff::Timestamp::now(),
+            Some(std::path::Path::new("/work/project")),
             Some(std::path::Path::new("/work/project")),
         )
         .map(|output| output.text)
@@ -557,6 +656,7 @@ mod tests {
             &toks(&["show"]),
             jiff::Timestamp::now(),
             None,
+            None,
         )
         .map_err(ctx("show"))?;
         let data = output.data.ok_or(TestError::Missing("show data"))?;
@@ -631,6 +731,7 @@ mod tests {
             &toks(&["show"]),
             jiff::Timestamp::now(),
             None,
+            None,
         )
         .map_err(ctx("show"))?;
         let data = output.data.ok_or(TestError::Missing("show data"))?;
@@ -668,6 +769,7 @@ mod tests {
             &toks(&["show"]),
             jiff::Timestamp::now(),
             None,
+            None,
         )
         .map_err(ctx("show"))?;
         assert!(output.text.contains("nicht.rs [fehlt]"), "{}", output.text);
@@ -682,11 +784,31 @@ mod tests {
     }
 
     #[test]
-    fn project_shorthand_uses_the_working_directory_and_retention_round_trips() -> TestResult {
+    fn project_shorthand_uses_the_project_folder_and_retention_round_trips() -> TestResult {
         let store = temporary_store("project-shorthand")?;
+        run(
+            &store,
+            &["--scope=project:project", "note", "von", "früher"],
+        )
+        .map_err(ctx("earlier note"))?;
+        let shown = run(&store, &["--scope=project"]).map_err(ctx("show earlier"))?;
+        assert!(
+            shown.starts_with("Workbench project:project~"),
+            "the shorthand has its own scope: {shown}"
+        );
+        assert!(
+            shown.contains("Frühere Einträge (project:project,"),
+            "{shown}"
+        );
+        assert!(shown.contains("von früher"), "{shown}");
+
         run(&store, &["--scope=project", "note", "im", "Projekt"]).map_err(ctx("note"))?;
-        let explicit = run(&store, &["--scope=project:project"]).map_err(ctx("show"))?;
-        assert!(explicit.contains("im Projekt"), "{explicit}");
+        let shown = run(&store, &["--scope=project"]).map_err(ctx("show"))?;
+        assert!(shown.contains("im Projekt"), "{shown}");
+        let explicit = run(&store, &["--scope=project:project"]).map_err(ctx("show old scope"))?;
+        assert!(explicit.contains("von früher"), "{explicit}");
+        assert!(!explicit.contains("im Projekt"), "{explicit}");
+        assert!(!explicit.contains("Frühere Einträge"), "{explicit}");
         let shown = run(&store, &["--scope=project", "retention"]).map_err(ctx("retention"))?;
         assert!(shown.ends_with("keep"), "{shown}");
         run(&store, &["retention", "3d"]).map_err(ctx("set retention"))?;
@@ -704,9 +826,75 @@ mod tests {
             &toks(&["--scope=project"]),
             jiff::Timestamp::now(),
             None,
+            None,
         );
         assert!(matches!(no_cwd, Err(OpError::InvalidArguments(_))));
         std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    /// Mit gebundenem Root-Space gilt dessen Projekt, nicht der Ordner des
+    /// Prozesses, und ein isoliertes schreibt nur in seinen Anteil.
+    #[tokio::test]
+    async fn an_isolated_project_keeps_its_workbench_in_its_part() -> TestResult {
+        use crate::project_memory::fixture::{IsolatedProject, Reads};
+        use harw_knowledge::workbench::{WorkbenchScope, load};
+        use std::sync::Arc;
+
+        let project = IsolatedProject::new(Reads::default())?;
+        let shared = harw_home::knowledge_dir(&project.profile_dir());
+        let mut services = project.services();
+        services.insert(Arc::new(KnowledgeStore::new(&shared)));
+        let op = crate::knowledge_test_support::op_context(services)?;
+        super::workbench(
+            &op,
+            WorkbenchArgs {
+                tokens: toks(&["--scope=project", "note", "Beete", "geplant"]),
+            },
+        )
+        .await
+        .map_err(ctx("note"))?;
+        assert!(!shared.exists());
+        let scope = WorkbenchScope::project_for_path(&project.folder)
+            .ok_or(TestError::Missing("project scope"))?;
+        let own = KnowledgeStore::new(&project.layout()?.knowledge);
+        let bench = load(&own, &scope).map_err(ctx("load part workbench"))?;
+        assert!(bench.notes.contains("Beete geplant"));
+        Ok(())
+    }
+
+    /// Ein Speicherfehler nennt den Pfad des Anteils (und damit dessen Kennung)
+    /// nicht.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_isolated_storage_error_hides_the_part() -> TestResult {
+        use crate::project_memory::fixture::{IsolatedProject, Reads};
+        use harw_knowledge::workbench::WorkbenchScope;
+        use std::sync::Arc;
+
+        let project = IsolatedProject::new(Reads::default())?;
+        let mut services = project.services();
+        let shared = harw_home::knowledge_dir(&project.profile_dir());
+        services.insert(Arc::new(KnowledgeStore::new(&shared)));
+        let op = crate::knowledge_test_support::op_context(services)?;
+        let own = crate::knowledge_common::knowledge_store(&op).map_err(ctx("part store"))?;
+        let scope = WorkbenchScope::Session(op.session_id().as_str().to_owned());
+        let dir = own.workbench_dir(&scope.path_component());
+        std::fs::create_dir_all(&dir).map_err(ctx("create scope"))?;
+        std::os::unix::fs::symlink(&project.folder, dir.join(".workbench.lock"))
+            .map_err(ctx("link lock"))?;
+        let result = super::workbench(
+            &op,
+            WorkbenchArgs {
+                tokens: toks(&["note", "hallo"]),
+            },
+        )
+        .await;
+        let Err(OpError::InvalidArguments(message)) = &result else {
+            return Err(TestError::Unexpected(format!("{result:?}")));
+        };
+        assert!(message.contains("knowledge lock is a symlink"), "{message}");
+        assert!(!message.contains(project.part()?.as_str()), "{message}");
         Ok(())
     }
 

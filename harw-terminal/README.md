@@ -8,13 +8,30 @@ From a Linux source checkout, `make install HARW_FEATURES=onion-terminal` builds
 
 The broker configuration is a JSON object with `node`, `state_dir`, `state_dir_identity`, `grant_file` and `profiles`. Each entry in `profiles` supplies `id`, `account` (the displayed OS account), `launcher_uid` and `socket`. Use a distinct non-root UID per profile, separate from the gateway's UID. The gateway state directory must already exist, be canonical, be owned by the gateway UID, and grant no group or other access. Both startup configurations require `state_dir_identity` with integer `device` and `inode` values from their own provisioned directory. Obtain them with `stat -c '{"device":%d,"inode":%i}' /absolute/state/directory`. When upgrading, quiesce the service, preserve the current state directories and journals, and pin the existing directories in the root-owned configuration. Inspect unresolved custody before switching to a new directory. A missing or mismatched identity refuses startup.
 
+The optional `limits` object in the broker configuration sets the session limits. Every field is optional. A missing field, or a missing object, keeps the default. A value outside its bounds refuses startup with an error naming the field and the bounds. Unknown fields and values that are not non-negative integers also refuse startup. Clients cannot change limits and see the effective values in the Ready reply. Restart the gateway to apply a change, which ends its open terminals.
+
+| Field | Default | Bounds | Meaning |
+|---|---|---|---|
+| `lifetime_secs` | 28800 | 60 to 28800 | Total age at which a session closes. The launcher enforces the same eight-hour ceiling. |
+| `idle_secs` | 900 | 60 to 28800 | Time without input, resize or reattachment before an attached session closes. |
+| `detached_grace_secs` | 3600 | 60 to 28800 | Time without output or CPU activity before a detached session closes. |
+| `sessions_per_device` | 2 | 1 to 8 | Live sessions for one device. |
+| `sessions_per_node` | 8 | 1 to 8 | Live sessions for the whole node. |
+| `output_buffer_bytes` | 262144 | 16384 to 1048576 | Output retained in memory per session. |
+
+```json
+"limits": { "lifetime_secs": 14400, "idle_secs": 600 }
+```
+
+The strictest limit wins: a session never outlives `lifetime_secs`, and a device never exceeds `sessions_per_node`. Gateways from before this field refuse a configuration that contains `limits`, so remove it before returning to one.
+
 The separate grant file is a JSON object with increasing `revision` and `grants`. Each grant has `profile`, `expires_unix_secs` and `identity`. The identity contains `tenant`, `device`, `peer_node`, `key_fingerprint` (a JSON array of 32 decoded BLAKE3 key fingerprint bytes) and `node` (the target). Publish a strictly increasing grant revision by atomically replacing the file in its fixed root-owned parent chain. Quiesce the service before changing any ancestor directory. COMMIT watches the selected grant file and its parent chain for changes across the enrollment check and compares exact publication snapshots. It refuses to commit if the watch cannot be established or read. Device enrollment, the device key pin, and grant membership are all required.
 
 Run `harw-terminal-launcher --config <path>` as the selected profile UID. Its JSON configuration has `uid`, `gateway_uid`, `account`, `program`, `args`, `probe_args`, `workspace`, `cgroup_root`, `state_dir`, `state_dir_identity`, `socket` and `trampoline`. The program and trampoline must be canonical, root-owned immutable paths. `harw-job-exec` supplies the trampoline. Both JSON startup files and the grant file require root-owned, non-writable parent directories and regular, non-writable files. The launcher workspace root and state directory each require a canonical directory owned by the launcher UID with private permissions. Each lease receives a fresh private workspace beneath that root. HOME, cwd and TMPDIR point to this directory. The launcher disables default shell history and suppresses Bash startup files. Set `probe_args` to a bounded, side-effect-free invocation of the same configured executable that exits successfully, such as `["-c", "exit 0"]` for Bash. Place the socket in a dedicated directory accessible to the gateway. The socket is mode `0660` and both processes check the configured peer UID with `SO_PEERCRED`.
 
 The launcher requires a delegated cgroup v2 subtree with CPU, memory and process controllers. Place the launcher in a management leaf so it can enable these controllers on the execution subtree. The launcher checks actual child placement, native `cgroup.kill`, pidfd, PTY setup, narrow Landlock ABI V6 enforcement, seccomp and kernel trace-exec confirmation of the configured program before serving. Startup recovery kills independently verified leaves before checking permission to create new leaves or configure controllers. The launcher also probes workspace cleanup by draining a private directory with no permission bits. Cleanup uses a fixed number of descriptors regardless of depth, and restores owner access only to pinned directories in that workspace. It manages a per-job leaf with 512 MiB memory, one CPU and 64 task limits. Each shell has access to its workspace, system executables and its own terminal. It runs with a fixed environment and a restricted syscall set that excludes network sockets and host process control. Linux x86-64 is the kernel-tested target. A launch that cannot prove the required controls fails closed.
 
-An active launcher unit is not proof of readiness: the launcher keeps listening after a failed startup probe and refuses new work. A ready launcher is not proof of an admitted device. For the Owner host services, `harw dod doctor` run as root shows both separately. It probes each configured launcher and counts the profiles that have an unexpired grant for the configured node. It does not check current device enrollment, and its output grants nothing.
+An active launcher unit is not proof of readiness: the launcher keeps listening after a failed startup probe and refuses new work. A ready launcher is not proof of an admitted device. For the Owner host services, `harw dod doctor` run as root shows both separately. It probes each configured launcher and counts the profiles that have an unexpired grant for the configured node. It does not check current device enrollment, and its output grants nothing. The isolated launchers have their own rows. They answer only the gateway account, so run `harw dod doctor` as that account to ask them. For everyone else, root included, their `ready` and `admitted` stay `unknown`, which does not mean no.
 
 ## Terminal links and recovery
 
@@ -72,6 +89,65 @@ The observer creates fresh grants, directories and cgroups. It launches the brok
 
 For commands, the observer witnesses a file written inside the real lease workspace. It interrupts one reply after the final receipt is durable and another while the command is still running. A retry must return only the original receipt, with no second lease. The runner also checks independent output offsets, truncation, cancellation and offline receipt access. Require a zero exit and a final `HARW_ISOLATED` event of `complete`. These checks exercise the local services. Authenticated Onion transport, desktop terminal restoration, Android and explicit sharing still require client exercises.
 
+## Isolated launcher deployment
+
+[`deploy/isolated-launchers/`](../deploy/isolated-launchers/) holds the units, accounts, directories and configuration templates of one isolated Terminal launcher and one isolated Commands launcher. `scripts/provision-isolated-launchers.py` installs them. No package installs or enables them, and the Owner profile stays separate. The unit sandbox and the cgroup setup follow from the source and the kernel's rules and have not been run yet, so try them in a disposable Linux VM first.
+
+| Part | Terminal | Commands |
+|---|---|---|
+| Account and group | `harw-isolated-terminal` | `harw-isolated-commands` |
+| Profile in grants | `isolated-shell`, an interactive Bash | `isolated-command`, one fixed argument vector |
+| Launcher unit | `harw-isolated-terminal.service` | `harw-isolated-commands.service` |
+| Custody unit | `harw-isolated-terminal-cgroup.service` | `harw-isolated-commands-cgroup.service` |
+| Socket directory | `/run/harw-isolated-terminal` | `/run/harw-isolated-commands` |
+| Workspaces | `/srv/harw-isolated/terminal` | `/srv/harw-isolated/commands` |
+
+Configuration, grants and enable markers are in `/etc/harw-isolated-launchers`, journals in `/var/lib/harw-isolated-launchers` and binaries in `/usr/local/lib/harw-isolated-launchers`.
+
+There is no systemd socket unit. The launcher binds its own socket and refuses one that somebody else already listens on. The gateway also requires the launcher's UID as the peer, and a socket created by systemd would report root. Each launcher therefore gets a private runtime directory that only its account and group can enter.
+
+The custody unit holds the delegated cgroup below which every job runs. The launcher records that cgroup's inode, so the cgroup must survive a launcher restart. Stopping the custody unit ends every session and blocks the launcher until the next reboot. Both units share one slice. A job moves itself from the launcher's cgroup into its own leaf, and the kernel allows that only with write access to `cgroup.procs` of the slice. The custody unit gives the launcher account that one file in a single step that runs as root. Neither launcher ever runs as root or holds a capability.
+
+You need cgroup v2, systemd 254 or later, Python 3.11 or later and a gateway that runs as a nonroot account. Create a manifest with `source_revision` (40 hex digits) and `sha256` for exactly `harw-terminal-launcher`, `harw-operator-command-launcher` and `harw-job-exec`. Place it next to these three files with mode `0555`, below `/root` or the protected directory named by `--input-root`. Then run as root from the source checkout, with `manifest`, `gateway` and `node` set to your manifest path, gateway account and node ID:
+
+```sh
+systemd-sysusers "$(pwd)/deploy/isolated-launchers/harw-isolated-launchers.sysusers.conf"
+usermod -aG harw-isolated-terminal,harw-isolated-commands "$gateway"
+python3 -B scripts/provision-isolated-launchers.py --preview \
+  --manifest "$manifest" --gateway-user "$gateway" --node "$node"
+python3 -B scripts/provision-isolated-launchers.py --install \
+  --manifest "$manifest" --gateway-user "$gateway" --node "$node"
+python3 -B scripts/provision-isolated-launchers.py --enable --digest DIGEST
+```
+
+The preview changes nothing. It prints every file and one digest over the files, their modes and the binaries. The identities of the state directories are still `null` there, and enabling checks them against the host. `--command-argv` sets the fixed command as a JSON list, by default `["/usr/bin/id"]`. `--terminal-limit NAME=VALUE` sets a limit from the table above, and later runs keep it. Pass the same options to the preview and the installation.
+
+The installation writes the files, prints a rollback receipt and leaves everything disabled. It refuses while a launcher is active or enabled. Enabling refuses any digest other than that of the installed files. It then starts the launchers and records the custody value of the Commands launcher in `commands-gateway.json`. If a launcher does not start, it is disabled again.
+
+The first grant files hold no grants. To admit a device, write a complete new policy with a higher `revision` and move it into place:
+
+```sh
+install -m 0640 -o root -g "$(id -g "$gateway")" new-grants.json \
+  /etc/harw-isolated-launchers/terminal-grants.json.new
+mv -T /etc/harw-isolated-launchers/terminal-grants.json.new \
+  /etc/harw-isolated-launchers/terminal-grants.json
+```
+
+Then point the gateway at the files, restart it so that it also picks up its new groups, and run `harw dod doctor` as the gateway account:
+
+```text
+HARW_ONION_TERMINAL_CONFIG=/etc/harw-isolated-launchers/terminal-gateway.json
+HARW_ONION_OPERATOR_COMMAND_CONFIG=/etc/harw-isolated-launchers/commands-gateway.json
+```
+
+Each variable names one file, so a gateway uses either the isolated or the Owner profile for that service. Set the Commands variable only after enabling. Without the custody value the gateway refuses the file, and a new installation removes the value until you enable again.
+
+A reboot gives the custody cgroup a new inode, which changes the custody value. The gateway then treats the Commands profile as unavailable. Run `--enable` with the same digest and restart the gateway to renew it. `--only commands` limits this to the Commands launcher, and `--only terminal` works the same way.
+
+To switch off, run `--revoke`. It removes the enable marker, publishes an empty grant policy with the next revision, waits for open sessions to end, disables and stops the launcher and kills whatever still runs in its job cgroups. It attempts every step even if one fails, reports the failures and exits with 1. The custody unit keeps running. `--rollback /absolute/path/to/receipt.json` restores the previous unit and configuration files after a revoke. It keeps grants, journals, workspaces, releases and accounts, and it refuses to overwrite a file that was changed independently.
+
+A launcher that was stopped before it finished a cleanup leaves an unresolved record. In the same boot it refuses new work, and `--enable` refuses to start it. Reboot, and never delete such a record. Every start also adds one record for its probe, and a launcher holds at most 64. [Terminal links and recovery](#terminal-links-and-recovery) describes how to reclaim completed ones. After three starts within five minutes systemd refuses the next one, so that a broken setup does not use them up. This also counts the starts by `--enable`. After fixing such a failure, wait five minutes or run `systemctl reset-failed` for the launcher unit, for example `harw-isolated-commands.service`, before you run `--enable` again.
+
 ## Explicit Owner host execution
 
 Set `"execution_scope": "owner_host"` in the protected gateway startup file, the corresponding launcher startup file and its separate grant policy. Files without this field use `isolated`. Owner host execution needs a current human Owner and an unexpired grant for the exact tenant, device, peer, pinned key, target and profile. Terminal and command grants remain independent.
@@ -79,6 +155,8 @@ Set `"execution_scope": "owner_host"` in the protected gateway startup file, the
 The host terminal profile is `owner-root` with account `root`. Fixed Commands reserve `owner-root` and `owner-root-<suffix>` for account `root` and cwd `/root`. The configuration sets `launcher_uid`, `uid` and `gateway_uid` to `0`. Omit `workspace` from the launcher configuration. Use dedicated canonical state directories and private socket parents with mode `0700`. Socket files use mode `0600`; both sides verify the peer's UID. Provision a separate writable cgroup v2 subtree per launcher and keep its identity stable across launcher restarts.
 
 Owner profile provisioning selects `/bin/zsh`, with `/bin/bash` as the fallback when Zsh is absent, and records the canonical executable path. Interactive Zsh loads the owner startup files, including `/root/.zshrc`. Startup probes and the Bash fallback skip user startup files.
+
+The provisioning script writes the terminal `limits` with a repeatable `--terminal-limit NAME=VALUE`, for example `--terminal-limit idle_secs=600`. It checks the same bounds before installing anything. Later runs keep the installed limits unless the option changes them. `NAME=default` removes one. Pass the same options to `--prepare` and `--apply`.
 
 Both services start the process at `/root` with host-wide UID 0 authority. The launcher leaves the host capabilities and resource policy in effect. It checks the traced process, cwd, stdio and cgroup attachment before releasing the approved image. Lease cleanup acts on the exact tracked process and cgroup. Host files and effects persist after the lease ends. Empty verified cgroup tombstones count toward the existing launcher journal capacity and can be retired during quiesced maintenance.
 

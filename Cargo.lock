@@ -5489,11 +5489,13 @@ dependencies = [
 name = "harw-session-client"
 version = "0.11.0"
 dependencies = [
+ "base64 0.23.1",
  "harw-protocol",
  "harw-test-support",
  "harw-types",
  "jiff 0.2.37",
  "serde_json",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -5549,7 +5551,6 @@ dependencies = [
 name = "harw-session-driver"
 version = "0.11.0"
 dependencies = [
- "base64 0.23.1",
  "harw-core",
  "harw-extension-api",
  "harw-media",

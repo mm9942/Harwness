@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.util.Log
+import androidx.annotation.StringRes
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -106,10 +107,16 @@ internal sealed interface ImportResult {
 
     data object Cancelled : ImportResult
 
-    data class Failed(val message: String) : ImportResult
+    /** [detail] is the core's or system's own wording; without one, [text] is shown. */
+    data class Failed(
+        @StringRes val text: Int = R.string.models_screen_import_failed,
+        val detail: String? = null,
+    ) : ImportResult
 }
 
 private class CopyCancelled : Exception()
+
+private class SourceUnreadable : IOException()
 
 internal class ModelImport(context: Context, private val store: ModelStore) {
     private val appContext = context.applicationContext
@@ -193,25 +200,26 @@ internal class ModelImport(context: Context, private val store: ModelStore) {
 
     suspend fun importDocument(uri: Uri, onProgress: (ImportProgress) -> Unit): ImportResult {
         val (name, size) = withContext(Dispatchers.IO) { queryNameAndSize(uri) }
-        if (name == null) return ImportResult.Failed("file name unavailable")
+        if (name == null) return ImportResult.Failed(R.string.chat_screen_file_name_unreadable)
         return runImport(uri, name, size, null, onProgress)
     }
 
-    /** Copies a picked projector file next to the models and maps it to [modelId]; German message on failure. */
+    /** Copies a picked projector file next to the models and maps it to [modelId]; localized message on failure. */
     suspend fun attachProjector(
         modelId: String,
         uri: Uri,
         onProgress: (ImportProgress) -> Unit,
     ): ProjectorAttach {
+        val display = appContext.harwDisplayContext()
         val (name, size) = withContext(Dispatchers.IO) { queryNameAndSize(uri) }
-        if (name == null) return ProjectorAttach(null, "Dateiname nicht lesbar.")
-        if (!ModelDirLock.mutex.tryLock()) return ProjectorAttach(null, "Ein Download oder Import läuft noch.")
+        if (name == null) return ProjectorAttach(null, display.getString(R.string.chat_screen_file_name_unreadable))
+        if (!ModelDirLock.mutex.tryLock()) return ProjectorAttach(null, display.getString(R.string.chat_screen_transfer_running))
         try {
             return withContext(Dispatchers.IO) {
                 val dir = store.modelsDir()
                 if (size > 0) {
                     val free = store.freeBytes()
-                    if (free < size + StorageMarginBytes) return@withContext ProjectorAttach(null, "Nicht genug freier Speicher.")
+                    if (free < size + StorageMarginBytes) return@withContext ProjectorAttach(null, display.getString(R.string.chat_screen_not_enough_space))
                 }
                 val staged = stagingName(ByteArray(StagingRandomBytes).also { random.nextBytes(it) })
                 try {
@@ -220,13 +228,18 @@ internal class ModelImport(context: Context, private val store: ModelStore) {
                     attachProjectorImport(dir.path, modelId, staged, name)
                 } catch (e: CopyCancelled) {
                     deleteStagedProjector(File(dir, staged))
-                    ProjectorAttach(null, "Abgebrochen.")
+                    ProjectorAttach(null, display.getString(R.string.chat_screen_import_cancelled))
                 } catch (e: CancellationException) {
                     deleteStagedProjector(File(dir, staged))
                     throw e
+                } catch (_: SourceUnreadable) {
+                    deleteStagedProjector(File(dir, staged))
+                    val reason = display.getString(R.string.small_screen_file_unreadable)
+                    ProjectorAttach(null, display.getString(R.string.chat_screen_projector_failed, reason))
                 } catch (e: Exception) {
                     deleteStagedProjector(File(dir, staged))
-                    ProjectorAttach(null, "Projektor konnte nicht übernommen werden: ${e.message ?: "Fehler"}")
+                    val reason = e.message ?: display.getString(R.string.chat_screen_error_generic)
+                    ProjectorAttach(null, display.getString(R.string.chat_screen_projector_failed, reason))
                 }
             }
         } finally {
@@ -320,7 +333,7 @@ internal class ModelImport(context: Context, private val store: ModelStore) {
             val model = commit(dir, staged, check)
             if (model == null) {
                 discard(dir, staged)
-                return ImportResult.Failed(ErrNameInUse)
+                return ImportResult.Failed(R.string.l10n_models_name_in_use)
             }
             onProgress(ImportProgress(ImportPhase.Replacing, 1, 1))
             return ImportResult.Imported(model, check, originalDeleted)
@@ -331,20 +344,23 @@ internal class ModelImport(context: Context, private val store: ModelStore) {
             discard(dir, staged)
             throw e
         } catch (e: MobileException) {
-            val text = e.message ?: "import failed"
+            val text = e.message.orEmpty()
             return when {
                 text.contains(ErrCancelled) -> { discard(dir, staged); ImportResult.Cancelled }
                 text.contains(ErrNotGguf) -> { discard(dir, staged); ImportResult.NotGguf }
-                else -> { discard(dir, staged); ImportResult.Failed(text) }
+                else -> { discard(dir, staged); ImportResult.Failed(detail = e.message) }
             }
+        } catch (_: SourceUnreadable) {
+            discard(dir, staged)
+            return ImportResult.Failed(R.string.small_screen_file_unreadable)
         } catch (e: Exception) {
             discard(dir, staged)
-            return ImportResult.Failed(e.message ?: "import failed")
+            return ImportResult.Failed(detail = e.message)
         }
     }
 
     private suspend fun copyToStaging(uri: Uri, target: File, total: Long, onProgress: (ImportProgress) -> Unit) {
-        val input = resolver.openInputStream(uri) ?: throw IOException("file could not be opened")
+        val input = resolver.openInputStream(uri) ?: throw SourceUnreadable()
         input.use { source ->
             FileOutputStream(target).use { out ->
                 val buffer = ByteArray(ImportCopyBufferBytes)

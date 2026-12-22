@@ -1,6 +1,10 @@
 //! An explicitly selected DualPlane child. Only the authenticated creator
 //! of the named root can use this backend. The owner admits the job before
-//! the independent worker requests a boot. Only its receipt returns to core.
+//! the independent worker requests a boot. Its answer returns to core only
+//! if it matches the signed receipt. Its questions and approval requests
+//! reach the parent through `ChildIo` and never widen the worker's rights.
+//! The parent's messages are plain text the worker fetches, and change no
+//! permit, lease or budget.
 use std::{
     fs::File,
     io::Read as _,
@@ -26,8 +30,10 @@ use harw_core::{
     child_backend::{
         ChildBackend, ChildBackendFuture, ChildIo, ChildRunOutcome, ChildRunSpec, ChildRunStatus,
     },
+    child_comms::RemoteMailbox,
 };
 use harw_job_runtime::{Budget, JobKind, JobOutcome, JobState, RetryPolicy};
+use harw_job_store::RecordStore;
 use harw_node_listener::{DeviceRecord, DeviceRegistry};
 use harw_protocol::internal_probe::runtime::Permit;
 use harw_runtime::{ChildBackendHandle, RuntimeSpec, deployment::network::RemoteChildDispatch};
@@ -44,7 +50,7 @@ use tokio::sync::watch;
 
 use crate::{
     embedded_uia::profiled,
-    job_worker::native_worker::{ChildApproval, WorkerLineage, execute_child},
+    job_worker::native_worker::{self, ChildApproval, ChildMailbox, WorkerLineage, execute_child},
 };
 
 const REFUSED: &str = "remote child admission or worker receipt unavailable";
@@ -416,12 +422,15 @@ struct RemoteChildBackend {
 }
 
 impl RemoteChildBackend {
+    /// The digest and usage of the finished job, and the delivered answer if
+    /// it is exactly the one the receipt names.
     async fn dispatch(
         &self,
         spec: &ChildRunSpec,
         io: &dyn ChildIo,
+        messages: &RemoteMailbox,
         reserved: &mut u64,
-    ) -> Option<(ContentDigest, u64)> {
+    ) -> Option<(ContentDigest, Option<String>, u64)> {
         let config = &self.selection;
         let policy = &config.policy;
         let (tokens, wall) = policy.accepts(spec)?;
@@ -497,6 +506,7 @@ impl RemoteChildBackend {
             )
             .ok()?;
         let token = claim.token.clone();
+        let lease = token.endpoint_commitment();
         let expires = claim.lease.expires_at;
         let approval = ChildApproval {
             path: config.path.clone(),
@@ -517,8 +527,20 @@ impl RemoteChildBackend {
         *reserved = tokens;
         io.on_event(json!({"type": "remote_child", "status": "awaiting_worker"}));
         let (_guard, cancellation) = watch::channel(false);
-        let outcome =
-            execute_child(claim, &record.input, jobs.clone(), approval, cancellation).await?;
+        let mailbox = ChildMailbox {
+            io,
+            tools: &spec.rights.tools,
+            messages: Some(messages),
+        };
+        let outcome = execute_child(
+            claim,
+            &record.input,
+            jobs.clone(),
+            approval,
+            cancellation,
+            mailbox,
+        )
+        .await?;
         let completed_at = Timestamp::now();
         if !current() || completed_at < admitted || completed_at >= stop {
             return None;
@@ -549,7 +571,13 @@ impl RemoteChildBackend {
         {
             return None;
         }
-        Some((digest, used))
+        let text = RecordStore::<()>::create_ambient(jobs.root())
+            .ok()
+            .and_then(|store| {
+                let key = native_worker::slot(&record.job.id, NonZeroU32::MIN)?;
+                native_worker::body(&store, &key, lease, digest)
+            });
+        Some((digest, text, used))
     }
 
     async fn withdrawn(&self) {
@@ -565,6 +593,8 @@ impl ChildBackend for RemoteChildBackend {
             let since = Instant::now();
             let limit = Duration::from_secs(u64::from(self.selection.policy.wall_seconds.get()));
             let mut reserved = 0;
+            // Outlives the select, so every end of the run closes it.
+            let messages = RemoteMailbox::open(&spec.child);
             let (status, report) = tokio::select! {
                 biased;
                 () = spec.cancel.cancelled() => {
@@ -580,19 +610,26 @@ impl ChildBackend for RemoteChildBackend {
                 },
                 () = self.withdrawn() => (ChildRunStatus::Cancelled { reason: "lease_lost".into() }, None),
                 () = tokio::time::sleep(limit) => (ChildRunStatus::BudgetExhausted, None),
-                result = self.dispatch(&spec, io, &mut reserved) => match result {
-                    Some(receipt) => (ChildRunStatus::Completed, Some(receipt)),
+                result = self.dispatch(&spec, io, messages.mailbox(), &mut reserved) => match result {
+                    Some((_, Some(text), used)) => {
+                        (ChildRunStatus::Completed, Some((Some(text), used)))
+                    }
+                    // The worker finished and its usage is known, but there is
+                    // no answer to report.
+                    Some((digest, None, used)) => (
+                        ChildRunStatus::Failed {
+                            reason: format!(
+                                "remote worker finished, but its verified result text is unavailable (digest {digest})"
+                            ),
+                        },
+                        Some((None, used)),
+                    ),
                     None => (ChildRunStatus::Failed { reason: REFUSED.into() }, None),
                 }
             };
             // Failure after publication may leave an unobserved worker
             // turn. Never give its unknown token budget back to a sibling.
-            let (text, tokens) = match report {
-                Some((digest, used)) => {
-                    (Some(format!("Remote worker result digest {digest}")), used)
-                }
-                None => (None, reserved),
-            };
+            let (text, tokens) = report.unwrap_or((None, reserved));
             ChildRunOutcome {
                 status,
                 text,
@@ -610,13 +647,11 @@ impl ChildBackend for RemoteChildBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        job_worker::native_worker,
-        test_support::{TestResult, ctx, some_or},
+    use crate::test_support::{TestResult, ctx, some_or};
+    use harw_core::{
+        admission::idempotent_work_id, child_backend::ChildAnswerFuture, child_comms::ChildComms,
     };
-    use harw_core::{admission::idempotent_work_id, child_backend::ChildAnswerFuture};
-    use harw_job_store::RecordStore;
-    use harw_protocol::internal_probe::runtime::{WorkerOperation, WorkerProfile};
+    use harw_protocol::internal_probe::runtime::{WorkerOperation, WorkerProfile, WorkerText};
     use harw_types::{ApprovalActor, cancel::CancelToken};
     use std::{fs, os::unix::fs::PermissionsExt as _};
 
@@ -815,9 +850,14 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn fenced_handoff_updates_usage_and_cannot_restart_a_new_child() -> TestResult {
-        let (home, backend, spec) = fixture()?;
+    /// Runs the backend against a worker that delivers `body`, if any, and
+    /// then hands off the digest of "private outcome".
+    async fn handoff(
+        home: &Path,
+        backend: &RemoteChildBackend,
+        spec: &ChildRunSpec,
+        body: Option<&str>,
+    ) -> TestResult<(WorkId, ChildRunOutcome)> {
         let policy = &backend.selection.policy;
         let key = some_or(policy.key(), "policy key")?;
         let work = idempotent_work_id(
@@ -827,7 +867,7 @@ mod tests {
             &key,
         );
         let slot = some_or(native_worker::slot(&work, NonZeroU32::MIN), "worker slot")?;
-        let jobs = JobStore::new(home.path());
+        let jobs = JobStore::new(home);
         let store = RecordStore::create_ambient(jobs.root()).map_err(ctx("journal"))?;
         let lineage = WorkerLineage {
             root: spec.parent.clone(),
@@ -837,19 +877,36 @@ mod tests {
             transport: policy.worker_key,
         };
         let digest = ContentDigest::of(b"private outcome");
+        let nonce = ContentDigest::of(b"boot");
         let remote = async {
             loop {
                 if let Ok(job) = jobs.get(&work)
-                    && native_worker::held(&store, &slot, &job, &policy.permit, Some(&lineage))
-                        .is_some()
+                    && let Some(stop_at) =
+                        native_worker::held(&store, &slot, &job, &policy.permit, Some(&lineage))
                 {
                     let lease = job.lease.as_ref()?.token().endpoint_commitment();
+                    if let Some(text) = body {
+                        native_worker::message(
+                            &store,
+                            &slot,
+                            lease,
+                            stop_at,
+                            WorkerOperation::Deliver {
+                                nonce,
+                                outcome: digest,
+                                bytes: NonZeroU32::new(text.len().try_into().ok()?)?,
+                                offset: 0,
+                                text: WorkerText::new(text)?,
+                            },
+                            &|| true,
+                        )?;
+                    }
                     return native_worker::received(
                         &store,
                         &slot,
                         lease,
                         WorkerOperation::Finish {
-                            nonce: ContentDigest::of(b"boot"),
+                            nonce,
                             outcome: digest,
                             tokens: 9,
                             completed: true,
@@ -866,12 +923,24 @@ mod tests {
         .await
         .map_err(ctx("worker handoff"))?;
         some_or(receipt, "durable worker receipt")?;
+        Ok((work, result))
+    }
+
+    #[tokio::test]
+    async fn fenced_handoff_updates_usage_and_cannot_restart_a_new_child() -> TestResult {
+        let (home, backend, spec) = fixture()?;
+        let (work, result) = handoff(home.path(), &backend, &spec, Some("private outcome")).await?;
         assert_eq!(result.status, ChildRunStatus::Completed);
         assert_eq!(result.usage.tokens, 9);
-        assert_eq!(
-            result.text,
-            Some(format!("Remote worker result digest {digest}"))
+        assert_eq!(result.text.as_deref(), Some("private outcome"));
+        // A late message is refused and not left in a mailbox nobody reads.
+        let late = Arc::new(ChildComms::default()).deliver_to_remote_child(
+            &spec.child,
+            "uia",
+            None,
+            "one more thing",
         );
+        assert!(some_or(late, "closed mailbox")?.is_err());
         let replay = backend
             .run(
                 ChildRunSpec {
@@ -883,9 +952,26 @@ mod tests {
             .await;
         assert!(matches!(replay.status, ChildRunStatus::Failed { .. }));
         assert_eq!(replay.usage.tokens, 0);
-        let job = jobs.get(&work).map_err(ctx("terminal job"))?;
+        let job = JobStore::new(home.path())
+            .get(&work)
+            .map_err(ctx("terminal job"))?;
         assert_eq!(job.lease_epoch, 1);
         assert_eq!(job.job.usage.tokens, 9);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handoff_without_its_text_fails_with_the_known_usage() -> TestResult {
+        let (home, backend, spec) = fixture()?;
+        let (_, result) = handoff(home.path(), &backend, &spec, None).await?;
+        let ChildRunStatus::Failed { reason } = &result.status else {
+            return Err(crate::test_support::TestError::Unexpected(
+                "a digest is not an answer".into(),
+            ));
+        };
+        assert!(reason.contains(&ContentDigest::of(b"private outcome").to_string()));
+        assert_eq!(result.text, None);
+        assert_eq!(result.usage.tokens, 9);
         Ok(())
     }
 }

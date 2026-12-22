@@ -29,6 +29,9 @@ internal class PersonalUiaAccess(
 
     fun presentation() = if (current()) visit.presentation() else null
 
+    /** Functions the selected coordinator offers on this visit now. A retired visit offers none. */
+    fun offeredFunctions() = if (current()) visit.offeredFunctions() else emptyList()
+
     fun reference() = if (current()) visit.selection() else null
 
     private fun matchesSelection(entry: PersonalUiaEntry) = current() &&
@@ -85,6 +88,11 @@ internal class PersonalUiaAccess(
 
     suspend fun applyLifecycle(entry: PersonalUiaEntry, review: MobilePersonalUiaLifecycleReview, pause: Boolean) =
         if (matchesSelection(entry)) visit.applyLifecycle(review, pause)
+        else MobilePersonalUiaSettingsStatus.REFRESH_REQUIRED
+
+    /** Only new work. The review is single-use and shared with [applyLifecycle]. */
+    suspend fun applyWorkIntake(entry: PersonalUiaEntry, review: MobilePersonalUiaLifecycleReview, pause: Boolean) =
+        if (matchesSelection(entry)) visit.applyWorkIntake(review, pause)
         else MobilePersonalUiaSettingsStatus.REFRESH_REQUIRED
 
     suspend fun modelSettings(entry: PersonalUiaEntry) =

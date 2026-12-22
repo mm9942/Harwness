@@ -70,7 +70,8 @@ use crate::{
 /// Cancellation of an individual connect attempt. Clones cancel each other.
 pub use tokio_util::sync::CancellationToken as ConnectCancellation;
 
-/// Selects exactly one route for a connection.
+/// Selects exactly one route for a connection. The choice never lowers the
+/// transport class that [`LocalNode::required_transport`] demands of it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RoutePolicy {
@@ -113,6 +114,8 @@ pub enum ConnectFailureKind {
     Unavailable,
     Timeout,
     Cancelled,
+    /// The authenticated connection is below the operator's required transport class.
+    InsufficientTransport,
 }
 
 /// An authenticated connection attempt did not finish. Display omits the
@@ -446,6 +449,23 @@ pub struct OnionConnector {
     client: Arc<OnionClient>,
     budgets: OnionConnectBudgets,
     channels: crate::channel_manager::ChannelManager<RemoteConnection>,
+}
+
+/// One opener per connection type, on the exact pinned Client Onion.
+#[cfg(feature = "onion")]
+macro_rules! assistant_connect {
+    ($method:ident, $connection:ident) => {
+        #[doc = concat!("Open a dedicated visit as [`crate::", stringify!($connection), "`].")]
+        pub async fn $method(
+            &self,
+            profile: &ConnectionProfile,
+            cancellation: &ConnectCancellation,
+        ) -> Result<crate::$connection, ConnectFailure> {
+            self.connect_assistant(profile, crate::$connection::connect_options(), cancellation)
+                .await
+                .map(crate::$connection::new)
+        }
+    };
 }
 
 #[cfg(feature = "onion")]
@@ -891,6 +911,60 @@ impl OnionConnector {
         .await
         .map(AssistantSchedulingConnection::new)
     }
+
+    assistant_connect!(
+        connect_assistant_persona_editor,
+        AssistantPersonaEditorConnection
+    );
+    assistant_connect!(
+        connect_assistant_learning_control,
+        AssistantLearningControlConnection
+    );
+    assistant_connect!(
+        connect_assistant_chat_settings,
+        AssistantChatSettingsConnection
+    );
+    assistant_connect!(connect_assistant_threads, AssistantThreadsConnection);
+    assistant_connect!(connect_assistant_intents, AssistantIntentsConnection);
+    assistant_connect!(
+        connect_assistant_capabilities,
+        AssistantCapabilitiesConnection
+    );
+    assistant_connect!(
+        connect_assistant_provisioning,
+        AssistantProvisioningConnection
+    );
+    assistant_connect!(connect_assistant_notices, AssistantNoticesConnection);
+    assistant_connect!(connect_assistant_approvals, AssistantApprovalsConnection);
+    assistant_connect!(connect_assistant_work_list, AssistantWorkListConnection);
+    assistant_connect!(
+        connect_assistant_work_control,
+        AssistantWorkControlConnection
+    );
+    assistant_connect!(connect_assistant_watches, AssistantWatchesConnection);
+    assistant_connect!(connect_assistant_contact, AssistantContactConnection);
+    assistant_connect!(connect_assistant_policy, AssistantPolicyConnection);
+    assistant_connect!(connect_assistant_devices, AssistantDevicesConnection);
+    assistant_connect!(connect_assistant_notebook2, AssistantNotebook2Connection);
+    assistant_connect!(connect_assistant_automation, AssistantAutomationConnection);
+    assistant_connect!(connect_assistant_topics, AssistantTopicsConnection);
+    assistant_connect!(
+        connect_assistant_result_decision,
+        AssistantResultDecisionConnection
+    );
+    assistant_connect!(
+        connect_assistant_cooperation,
+        AssistantCooperationConnection
+    );
+    assistant_connect!(connect_assistant_defense, AssistantDefenseConnection);
+    assistant_connect!(
+        connect_assistant_session_control,
+        AssistantSessionControlConnection
+    );
+    assistant_connect!(
+        connect_assistant_conversation_v2,
+        AssistantConversationV2Connection
+    );
 
     /// Open a dedicated OBSERVE-only visit for one selected Persona revision.
     pub async fn connect_assistant_persona_revision(
@@ -2106,6 +2180,101 @@ pub async fn connect_assistant_scheduling_over(
     .map(AssistantSchedulingConnection::new)
 }
 
+macro_rules! assistant_connect_over {
+    ($function:ident, $connection:ident) => {
+        #[doc = concat!("Authenticate a platform's sealed stream as [`crate::", stringify!($connection), "`].")]
+        #[cfg(feature = "onion-files")]
+        pub async fn $function(
+            stream: DialedAssistantOnionStream,
+            target: PinnedOnionPublication<'_>,
+            local: &LocalNode,
+            verifier: &dyn NodeVerifier,
+            transport: &ClientOptions,
+            cancellation: &ConnectCancellation,
+            lifetime: crate::ChannelLiveness,
+        ) -> Result<crate::$connection, ConnectFailure> {
+            connect_assistant_over(
+                stream,
+                target,
+                local,
+                verifier,
+                crate::$connection::connect_options(),
+                transport,
+                cancellation,
+                lifetime,
+            )
+            .await
+            .map(crate::$connection::new)
+        }
+    };
+}
+
+assistant_connect_over!(
+    connect_assistant_persona_editor_over,
+    AssistantPersonaEditorConnection
+);
+assistant_connect_over!(
+    connect_assistant_learning_control_over,
+    AssistantLearningControlConnection
+);
+assistant_connect_over!(
+    connect_assistant_chat_settings_over,
+    AssistantChatSettingsConnection
+);
+assistant_connect_over!(connect_assistant_threads_over, AssistantThreadsConnection);
+assistant_connect_over!(connect_assistant_intents_over, AssistantIntentsConnection);
+assistant_connect_over!(
+    connect_assistant_capabilities_over,
+    AssistantCapabilitiesConnection
+);
+assistant_connect_over!(
+    connect_assistant_provisioning_over,
+    AssistantProvisioningConnection
+);
+assistant_connect_over!(connect_assistant_notices_over, AssistantNoticesConnection);
+assistant_connect_over!(
+    connect_assistant_approvals_over,
+    AssistantApprovalsConnection
+);
+assistant_connect_over!(
+    connect_assistant_work_list_over,
+    AssistantWorkListConnection
+);
+assistant_connect_over!(
+    connect_assistant_work_control_over,
+    AssistantWorkControlConnection
+);
+assistant_connect_over!(connect_assistant_watches_over, AssistantWatchesConnection);
+assistant_connect_over!(connect_assistant_contact_over, AssistantContactConnection);
+assistant_connect_over!(connect_assistant_policy_over, AssistantPolicyConnection);
+assistant_connect_over!(connect_assistant_devices_over, AssistantDevicesConnection);
+assistant_connect_over!(
+    connect_assistant_notebook2_over,
+    AssistantNotebook2Connection
+);
+assistant_connect_over!(
+    connect_assistant_automation_over,
+    AssistantAutomationConnection
+);
+assistant_connect_over!(connect_assistant_topics_over, AssistantTopicsConnection);
+assistant_connect_over!(
+    connect_assistant_result_decision_over,
+    AssistantResultDecisionConnection
+);
+assistant_connect_over!(
+    connect_assistant_cooperation_over,
+    AssistantCooperationConnection
+);
+assistant_connect_over!(connect_assistant_defense_over, AssistantDefenseConnection);
+assistant_connect_over!(
+    connect_assistant_session_control_over,
+    AssistantSessionControlConnection
+);
+assistant_connect_over!(
+    connect_assistant_conversation_v2_over,
+    AssistantConversationV2Connection
+);
+
 /// Authenticate a platform's sealed stream for one Persona revision read.
 #[cfg(feature = "onion-files")]
 pub async fn connect_assistant_persona_revision_over(
@@ -2561,6 +2730,7 @@ pub(crate) fn node_failure(error: TransportError) -> ConnectFailure {
             ConnectFailureKind::Configuration
         }
         TransportError::HandshakeTimeout => ConnectFailureKind::Timeout,
+        TransportError::InsufficientTransport { .. } => ConnectFailureKind::InsufficientTransport,
         TransportError::Io(error) => io_failure_kind(error, ConnectFailureKind::Protocol),
         TransportError::Http(error) => http_failure_kind(error),
         _ => ConnectFailureKind::Protocol,
@@ -2658,6 +2828,19 @@ mod tests {
         assert_eq!(error.stage(), ConnectStage::NodeHandshake);
         assert_eq!(error.kind(), ConnectFailureKind::Unavailable);
         assert!(error.is_retryable());
+    }
+
+    #[test]
+    fn a_connection_below_the_required_class_is_not_redialed() {
+        use harw_node_transport::TransportClass;
+
+        let error = node_failure(TransportError::InsufficientTransport {
+            required: TransportClass::RecipientE2ee,
+            observed: TransportClass::RemoteTls,
+        });
+        assert_eq!(error.stage(), ConnectStage::NodeHandshake);
+        assert_eq!(error.kind(), ConnectFailureKind::InsufficientTransport);
+        assert!(!error.is_retryable());
     }
 
     #[cfg(feature = "onion")]

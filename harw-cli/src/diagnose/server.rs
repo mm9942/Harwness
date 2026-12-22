@@ -4,6 +4,7 @@
 
 mod grant;
 mod projection;
+mod watch;
 pub(crate) use grant::allow;
 
 use std::{
@@ -20,7 +21,7 @@ use harw_protocol::{
     PortError, PortFuture,
     endpoint::{
         DiagnosticDomain, DiagnosticOperation as Op, DiagnosticResult, EndpointDescriptor,
-        EndpointKind, EndpointRef, MAX_ENDPOINTS, context,
+        EndpointKind, EndpointRef, GrantTerms, MAX_ENDPOINTS, context,
     },
 };
 use harw_session_host::{SessionHost, membership::VerifiedUserMembership as Member};
@@ -29,6 +30,7 @@ use harw_types::{DeviceId, NodeId};
 use crate::personal_uia_provision::open_private;
 use grant::Grant;
 use projection::{Current, Projection, seconds};
+use watch::{Publisher, Scope, View};
 
 struct Record {
     grant: Grant,
@@ -36,6 +38,10 @@ struct Record {
     deadline: Instant,
     projection: Projection,
     sampling: bool,
+    /// Latest stop request of the local operator that has been applied.
+    stopped: u64,
+    /// Actual state for the operator who holds the grant open.
+    publisher: Publisher,
 }
 
 struct Core {
@@ -70,8 +76,35 @@ impl Record {
     /// policy file must never let this same revision move to another launch.
     fn retire(&mut self, now: Instant) {
         self.route = 0;
-        self.projection = Projection::new(now);
+        self.projection = Projection::new(now, self.grant.budget());
         self.sampling = false;
+        self.publisher = Publisher::default();
+    }
+
+    /// The local operator can end running captures at any time without
+    /// touching the grant. Requests for another grant are never applied.
+    fn stop_captures(&mut self, dir: &File, now: Instant) {
+        if let Some(request) = watch::stop_request(dir, &self.grant)
+            && request > self.stopped
+        {
+            self.projection.stop_captures(now);
+            self.stopped = request;
+        }
+    }
+
+    fn publish(&mut self, dir: &File, now: Instant) {
+        // Context-only grants have neither captures nor subscriptions.
+        if self.grant.context || self.route == 0 {
+            return;
+        }
+        let view = View {
+            scope: Scope::of(&self.grant),
+            stopped: self.stopped,
+            captures: self.projection.running_captures(now),
+            subscriptions: self.projection.running_subscriptions(now),
+            purposes: self.projection.running_purposes(now),
+        };
+        self.publisher.publish(dir, &self.grant.viewer.device, view);
     }
 
     fn descriptor(&self, now: Instant) -> Option<EndpointDescriptor> {
@@ -119,7 +152,7 @@ impl Core {
         viewer: &Member,
         route_epoch: u64,
         context: bool,
-    ) -> Option<EndpointDescriptor> {
+    ) -> Option<(EndpointDescriptor, Grant)> {
         if route_epoch == 0 {
             return None;
         }
@@ -140,7 +173,13 @@ impl Core {
                 record.retire(now);
                 return None;
             }
-            return record.descriptor(now);
+            let row = record.descriptor(now);
+            // While leases run, sampling keeps the state current. Otherwise a
+            // failed first publication is made up for here.
+            if !record.sampling {
+                record.publish(&self.dir, now);
+            }
+            return row.map(|row| (row, grant));
         }
         if records.len() >= MAX_ENDPOINTS && !records.contains_key(&viewer.device) {
             return None;
@@ -148,13 +187,19 @@ impl Core {
         let record = Record {
             route: route_epoch,
             deadline: now + grant.remaining()?,
-            grant,
-            projection: Projection::new(now),
+            projection: Projection::new(now, grant.budget()),
+            grant: grant.clone(),
             sampling: false,
+            stopped: 0,
+            publisher: Publisher::default(),
         };
         let row = record.descriptor(now)?;
+        // Replacing an older record releases its state file first.
         records.insert(viewer.device.clone(), record);
-        Some(row)
+        if let Some(record) = records.get_mut(&viewer.device) {
+            record.publish(&self.dir, now);
+        }
+        Some((row, grant))
     }
 
     fn session_context(
@@ -167,7 +212,7 @@ impl Core {
         if !request.valid() {
             return None;
         }
-        let target = self.descriptor(viewer, route_epoch, true)?.target;
+        let target = self.descriptor(viewer, route_epoch, true)?.0.target;
         let grant = self.authorized(viewer)?;
         let mut records = self.records.try_lock().ok()?;
         let record = records.get_mut(&viewer.device)?;
@@ -207,6 +252,7 @@ impl Core {
             return Err(PortError::Revoked);
         }
         let grant = self.authorized(viewer).ok_or(PortError::NotFound)?;
+        let terms = grant.terms.as_ref().ok_or(PortError::NotFound)?;
         let mut records = self
             .records
             .try_lock()
@@ -217,7 +263,7 @@ impl Core {
         if grant.context
             || record.grant != grant
             || descriptor.target != *target
-            || !descriptor.allows(&operation)
+            || !descriptor.allows_under(terms, &operation)
             || matches!(&operation, Op::Inspect { session } if session != &grant.session)
         {
             return Err(PortError::NotFound);
@@ -225,6 +271,7 @@ impl Core {
         if !record.projection.admit(now) {
             return Ok(DiagnosticResult::Busy);
         }
+        record.stop_captures(&self.dir, now);
         record.projection.active(now);
         let sample = self
             .host
@@ -241,6 +288,7 @@ impl Core {
         }
         record.projection.observe(now, sample);
         let response = record.projection.query(now, operation, current);
+        record.publish(&self.dir, now);
         if record.projection.active(now) && !record.sampling {
             record.sampling = true;
             let source = Arc::downgrade(self);
@@ -270,19 +318,24 @@ impl Core {
             record.retire(now);
             return false;
         }
+        record.stop_captures(&self.dir, now);
         if !record.projection.active(now) {
             record.sampling = false;
+            record.publish(&self.dir, now);
             return false;
         }
         if let Some(sample) =
             self.host
                 .endpoint_session_sample(viewer, &grant.session, record.projection.tracing())
         {
-            if !record.projection.active(Instant::now()) {
+            let sampled = Instant::now();
+            if !record.projection.active(sampled) {
                 record.sampling = false;
+                record.publish(&self.dir, sampled);
                 return false;
             }
             record.projection.observe(now, sample);
+            record.publish(&self.dir, sampled);
         } else {
             record.retire(now);
             return false;
@@ -307,8 +360,13 @@ async fn sample_loop(source: Weak<Core>, viewer: Member, grant: Grant) {
 }
 
 impl ServerDiagnostics for Server {
-    fn descriptor(&self, viewer: &Member, route_epoch: u64) -> Option<EndpointDescriptor> {
-        self.0.descriptor(viewer, route_epoch, false)
+    fn descriptor(
+        &self,
+        viewer: &Member,
+        route_epoch: u64,
+    ) -> Option<(EndpointDescriptor, GrantTerms)> {
+        let (row, grant) = self.0.descriptor(viewer, route_epoch, false)?;
+        Some((row, grant.terms?))
     }
 
     fn session_context(

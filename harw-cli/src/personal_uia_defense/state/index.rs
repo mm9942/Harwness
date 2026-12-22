@@ -19,28 +19,13 @@ fn name(member: ContentDigest) -> String {
 }
 
 fn load(directory: &File, member: ContentDigest) -> Result<Index> {
-    let path = name(member);
-    let path = Path::new(&path);
-    let file = match open_beneath(directory.as_fd(), path, OpenMode::read_only()) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(Index {
-                version: 1,
-                membership: member,
-                slots: Vec::new(),
-            });
-        }
-        other => other?,
+    let Some(index) = files::load::<Index>(directory, &name(member))? else {
+        return Ok(Index {
+            version: 1,
+            membership: member,
+            slots: Vec::new(),
+        });
     };
-    ensure_private_regular(&file)?;
-    let mut bytes = Vec::new();
-    (&file).take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BYTES
-        || file.metadata()?.nlink() != 1
-        || !same_file_at(directory.as_fd(), path, &file)?
-    {
-        return Err(storage());
-    }
-    let index: Index = serde_json::from_slice(&bytes).map_err(|_| storage())?;
     if index.version != 1 || index.membership != member || index.slots.len() > LIMIT {
         return Err(storage());
     }
@@ -57,28 +42,9 @@ pub(super) fn register(directory: &File, assignment: &Assignment) -> Result<()> 
     }
     let principal = &assignment.principal;
     let member = principal.membership;
-    let id = digest(&(
-        "harw.dod.primary.v1",
-        &principal.assistant.key.scope,
-        &principal.rule,
-    ))?;
+    let id = principal.id()?;
     let key = name(member);
-    let guard = format!("{key}.lock");
-    let path = Path::new(&guard);
-    let lock = open_beneath(
-        directory.as_fd(),
-        path,
-        OpenMode {
-            create: true,
-            ..OpenMode::read_write()
-        },
-    )?;
-    ensure_private_regular(&lock)?;
-    lock.try_lock()
-        .map_err(|_| HostError::Busy("DoD-Eintrag ist belegt.".into()))?;
-    if lock.metadata()?.nlink() != 1 || !same_file_at(directory.as_fd(), path, &lock)? {
-        return Err(storage());
-    }
+    let _lock = files::exclusive(directory, &key)?;
     let mut index = load(directory, member)?;
     if index.slots.contains(&(id, grant.expires_unix)) {
         return Ok(());
@@ -90,7 +56,7 @@ pub(super) fn register(directory: &File, assignment: &Assignment) -> Result<()> 
         // Remove stale hints only. Never evict another current grant.
         let mut kept = Vec::new();
         for (slot, until) in index.slots {
-            let state = read(directory, &format!("dod-assignment-{slot}.json"))?;
+            let state = read(directory, &slot_name(slot))?;
             if state.assignment.as_ref().is_some_and(|a| {
                 a.principal.membership == member
                     && a.grant.as_ref().is_some_and(|g| g.expires_unix > at)
@@ -104,41 +70,29 @@ pub(super) fn register(directory: &File, assignment: &Assignment) -> Result<()> 
         return Err(storage());
     }
     index.slots.push((id, grant.expires_unix));
-    let bytes = serde_json::to_vec(&index).map_err(|_| storage())?;
-    if bytes.len() > MAX_BYTES {
-        return Err(storage());
-    }
-    match write_atomic_at_with_outcome(
-        directory.as_fd(),
-        OsStr::new(&key),
-        &bytes,
-        AtomicWriteOptions::private(),
-    )? {
-        AtomicWriteOutcome::Committed => Ok(()),
-        AtomicWriteOutcome::DurabilityUncertain(_) => Err(storage()),
-    }
+    files::save(directory, &key, &index)
 }
 
 pub(super) fn candidates(
     directory: &File,
     member: &VerifiedUserMembership,
-) -> Result<Vec<Principal>> {
+) -> Result<Vec<Assignment>> {
     let identity = Principal::identity(member)?;
     let mut result = Vec::new();
     for (slot, until) in load(directory, identity)?.slots {
         if until <= now() {
             continue;
         }
-        let name = format!("dod-assignment-{slot}.json");
+        let name = slot_name(slot);
         let Some(a) = read(directory, &name)?.assignment else {
             continue;
         };
         if a.principal.membership == identity
             && a.principal.device == member.device
             && a.principal.slot()? == name
-            && a.grant.is_some_and(|g| g.expires_unix > now())
+            && a.grant.as_ref().is_some_and(|g| g.expires_unix > now())
         {
-            result.push(a.principal);
+            result.push(a);
         }
     }
     Ok(result)
@@ -183,19 +137,22 @@ mod tests {
                 analyze: false,
                 recover: false,
                 learn: false,
+                duties: Vec::new(),
             }),
             execution: None,
             decisions: Vec::new(),
+            terms: None,
         };
         // A crash between writing the hint and committing the policy.
         register(&directory, &assignment)?;
         assert!(candidates(&directory, &member)?.is_empty());
-        let mut writer = Locked {
-            principal: target.clone(),
-            remote: &directory,
-            name: name.clone(),
-            current: read(&directory, &name)?,
-        };
+        let mut writer = Locked::at(
+            &directory,
+            target.clone(),
+            read(&directory, &name)?,
+            name.clone(),
+            target.rule.clone(),
+        );
         let mut state = writer.current.clone();
         let mut inactive = assignment.clone();
         inactive.grant = None;
@@ -207,7 +164,8 @@ mod tests {
         state.assignment = Some(assignment);
         writer.store(&state)?;
         writer.current = state.clone();
-        assert!(candidates(&directory, &member)? == [target]);
+        let found = candidates(&directory, &member)?;
+        assert!(found.len() == 1 && found[0].principal == target);
         member.issued_revision += 1;
         assert!(candidates(&directory, &member)?.is_empty());
         member.issued_revision -= 1;

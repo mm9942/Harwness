@@ -1,6 +1,7 @@
 //! Use the same sealed store and preview/confirm path as the CLI. Only the
 //! already authenticated connection and granted catalog are synthetic.
 
+mod assistants;
 mod projects;
 
 use std::{cell::Cell, error::Error};
@@ -15,7 +16,10 @@ const DIRECT: &str = "The preferred color is blue.";
 const HIDDEN: &str = "The other color is violet.";
 
 fn fixture() -> TestResult<Fixture> {
-    let f = Fixture::new(Mode::Hosted)?;
+    prepared(Fixture::new(Mode::Hosted)?)
+}
+
+fn prepared(f: Fixture) -> TestResult<Fixture> {
     f.create("a")?;
     f.select(&["a"], "a", 0)?;
     f.allow("write-a", Right::Write, "a")?;
@@ -29,13 +33,21 @@ fn policy(f: &Fixture, spaces: &[&str], view: bool, change: bool) -> TestResult<
     Ok(Action::Clients(Command::Share {
         spaces: spaces.iter().map(|name| (*name).to_owned()).collect(),
         project_records: vec![],
-        expires_at: expiry.to_string(),
+        expires_at: Some(expiry.to_string()),
         view,
         save: change,
         forget: change,
         select: change,
         revoke: change,
+        manage_shared: false,
     }))
+}
+
+fn ending(mut action: Action, end: Option<Timestamp>) -> Action {
+    if let Action::Clients(Command::Share { expires_at, .. }) = &mut action {
+        *expires_at = end.map(|time| time.to_string());
+    }
+    action
 }
 
 fn request(
@@ -351,5 +363,75 @@ fn device_binding_lease_and_changed_grant_block_old_replies_and_late_revokes() -
     f.change("end", Action::Clients(Command::Revoke), None)?;
     assert!(visit(&f, None, search()).is_err());
     assert!(visit(&f, sharing, revoke(latest)).is_err());
+    Ok(())
+}
+
+#[test]
+fn an_undated_share_ends_with_the_device_grant_and_every_reply_ends_within_a_day() -> TestResult {
+    let day = jiff::SignedDuration::from_secs(24 * 60 * 60);
+    let f = prepared(Fixture::until_revoked(Mode::Hosted)?)?;
+    let share = || policy(&f, &["a"], true, false);
+    let applied = f.change("undated", ending(share()?, None), None)?;
+    assert!(applied["details"]["expires_at"].is_null());
+    assert_eq!(applied["details"]["until_revoked"], true);
+    let overview = visit(&f, None, Request::Overview)?;
+    let read = visit(&f, Some(overview.sharing_revision), get())?;
+    for reply in [overview, read] {
+        assert!(reply.expires_at <= reply.checked_at.checked_add(day)?);
+    }
+
+    // The device is the recipient, so its own grant is the only limit.
+    let later = Timestamp::now().checked_add(day)?.checked_add(day)?;
+    assert!(f.prepare(ending(share()?, Some(later)), None).is_ok());
+    assert!(
+        f.prepare(ending(share()?, Some(Timestamp::UNIX_EPOCH)), None)
+            .is_err()
+    );
+    let timed = fixture()?;
+    let send = timed.context(true).send.ok_or("grant")?.expires_at;
+    let applied = timed.change(
+        "undated",
+        ending(policy(&timed, &["a"], true, false)?, None),
+        None,
+    )?;
+    assert_eq!(applied["details"]["expires_at"], send.to_string());
+    let beyond = ending(policy(&timed, &["a"], true, false)?, Some(later));
+    assert!(timed.prepare(beyond, None).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_share_of_an_earlier_coordinator_epoch_makes_room_for_the_next_one() -> TestResult {
+    let f = prepared(Fixture::until_revoked(Mode::Hosted)?)?;
+    let share = || Ok::<_, Box<dyn Error>>(ending(policy(&f, &["a"], true, false)?, None));
+    f.change("undated", share()?, None)?;
+    let share = share()?;
+    let mut state = f.state()?;
+    let context = f.context(true);
+    let mut member = context.member.clone();
+    member.device = DeviceId::try_from_str("other-device")?;
+    let identity = Identity::from_member(&member);
+    let slot = identity.slot()?;
+    let mut row = state
+        .clients
+        .get(&context.identity.slot()?)
+        .cloned()
+        .ok_or("share")?;
+    row.identity = identity;
+    state.clients.insert(slot.clone(), row);
+    let Action::Clients(command) = &share else {
+        return Err("wrong command".into());
+    };
+    let next = NonZeroU64::new(state.revision + 1).ok_or("revision")?;
+    let binding = digest(context.catalog)?;
+    state.change_clients(&context, command, next, binding, &[])?;
+    assert!(state.clients.contains_key(&slot));
+    let restarted = Context {
+        source_epoch: NonZeroU64::new(2),
+        ..f.context(true)
+    };
+    state.change_clients(&restarted, command, next, binding, &[])?;
+    assert!(!state.clients.contains_key(&slot));
+    assert_eq!(state.clients.len(), 1);
     Ok(())
 }

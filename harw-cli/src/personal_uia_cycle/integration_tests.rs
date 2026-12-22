@@ -42,6 +42,7 @@ use harw_session_store::{
     ApprovalStore, ClaimRequest, JobListQuery, JobStore, RecordKind, SessionStoreError,
     TranscriptRecord, TranscriptStore, TriggerAdmissionStore,
 };
+use harw_tui::WorkDriverLaunchPhase;
 use harw_types::{
     ApprovalActor, AuthStrength, ContentDigest, DeviceId, IngressSurface, ItemId, MessagePhase,
     ModelId, NodeId, PermissionTier, Principal, PrincipalKind, ProviderId, SessionId, TenantId,
@@ -143,6 +144,48 @@ pub(super) fn owner_fixture(root: &Path) -> TestResult<OwnerFixture> {
         registry,
         record,
     })
+}
+
+/// Set the stored switch directly. The reviewed command has its own test.
+fn pause_work(target: &Target, paused: bool) -> TestResult {
+    let epoch = RecordStore::new(&target.remote_dir().join("host")).durable_epoch()?;
+    target.with_current_catalog(|catalog, record| {
+        let current = catalog.work_intake(record)?;
+        catalog.change_work_intake(record, current, paused, epoch, None)
+    })?;
+    Ok(())
+}
+
+#[test]
+fn paused_new_work_refuses_a_further_work_driver_binding() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let owner = owner_fixture(root.path())?;
+    RecordStore::new(&owner.remote.join("host")).next_epoch()?;
+    let device = DeviceId::try_from_str(ORIGIN)?;
+    let target = owner
+        .authhub
+        .block_on(Target::open(&owner.home, &device, Some(INSTANCE)))?;
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace)?;
+    harw_home::trust::trust_project(&owner.home, &workspace)?;
+    let launch =
+        crate::personal_uia_capabilities::launch_fixture(&owner.home, &workspace, &target)?;
+    let (bound, late) = (WorkId::new(), WorkId::new());
+    launch(&bound, WorkDriverLaunchPhase::Prepare)?;
+
+    pause_work(&target, true)?;
+    launch(&bound, WorkDriverLaunchPhase::Launch)?;
+    assert!(matches!(
+        launch(&late, WorkDriverLaunchPhase::Prepare),
+        Err(HostError::Denied(_))
+    ));
+    // The refused job has no link which could authorize a later start.
+    assert!(launch(&late, WorkDriverLaunchPhase::Launch).is_err());
+
+    pause_work(&target, false)?;
+    launch(&late, WorkDriverLaunchPhase::Prepare)?;
+    launch(&late, WorkDriverLaunchPhase::Launch)?;
+    Ok(())
 }
 
 #[test]

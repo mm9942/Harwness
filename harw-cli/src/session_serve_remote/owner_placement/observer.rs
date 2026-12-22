@@ -34,11 +34,14 @@ use serde::Deserialize;
 use super::{ConfiguredOwnerProof, ProofGate, pin_read, unavailable};
 use crate::onion_rollover::PrivateDirectory;
 
+mod genesis_status;
 mod managed_status;
+pub(super) use genesis_status::{confirm_genesis_snapshot, read_genesis_snapshot};
 pub(super) use managed_status::{confirm_managed_snapshot, read_managed_snapshot};
 
 const ENROLLMENT_FILE: &str = "owner-placement-observer.toml";
 const CHECKPOINT_FILE: &str = "owner-placement-observer-checkpoint.json";
+const GENESIS_PROOF_FILE: &str = "owner-placement-observer-genesis.json";
 const ENROLLMENT_LIMIT: u64 = 16 * 1024;
 const CHECKPOINT_LIMIT: u64 = 24 * 1024;
 const OBSERVER_KEY_BYTES: usize = 2592;

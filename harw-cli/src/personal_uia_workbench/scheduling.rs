@@ -1,7 +1,9 @@
 //! Device authority for remote scheduling is separate from sharing notes.
-//! Replacing the underlying share revokes controls and the reminders it
-//! authorized. No change to a research source or budget can be delegated here.
-use harw_ops::workbench::agenda::{Action, Binding, Status};
+//! Replacing the underlying share revokes controls and the schedules it
+//! authorized. The base grant only covers one-shot reminders. Recurring
+//! reminders and unattended research each need their own enrollment on top of
+//! it. Both are off by default and neither implies the other.
+use harw_ops::workbench::agenda::{Action, Binding, Entry, Status};
 use harw_session_host::HostError;
 use harw_types::WorkId;
 use serde::{Deserialize, Serialize};
@@ -20,8 +22,39 @@ enum Access {
     Off,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Enrollment {
+    /// Einmalige und wiederkehrende Erinnerungen anlegen, bearbeiten und fortsetzen.
+    AutomationReminders,
+    /// Unbeaufsichtigte Abrufe genau geprüfter öffentlicher HTTPS-Seiten.
+    AutomationResearch,
+}
+
+impl Enrollment {
+    fn enabled(self, grant: &Grant) -> bool {
+        match self {
+            Self::AutomationReminders => grant.automation_reminders,
+            Self::AutomationResearch => grant.automation_research,
+        }
+    }
+
+    /// Schedules that end with this right. One-shot reminders stay under the
+    /// base grant.
+    fn ends(self, row: &Entry) -> bool {
+        match (self, &row.plan.action) {
+            (Self::AutomationReminders, Action::Reminder) => row.plan.recurrence.is_some(),
+            (Self::AutomationResearch, Action::Research { .. }) => true,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, clap::Args)]
 pub(super) struct Args {
+    /// Gesondertes Automatisierungsrecht zusätzlich zur Grundfreigabe dieses Geräts.
+    #[arg(long, value_enum)]
+    enrollment: Option<Enrollment>,
     /// Ohne Auswahl nur den aktuellen Freigabestand anzeigen.
     #[arg(long, value_enum)]
     access: Option<Access>,
@@ -37,8 +70,14 @@ pub(super) struct Grant {
     pub(super) revision: NonZeroU64,
     pub(super) config_revision: NonZeroU64,
     pub(super) notebook_revision: NonZeroU64,
+    /// Every schedule approved through this device grant. The name is part of
+    /// the stored form, but the list also holds research while that is on.
     pub(super) reminders: Vec<WorkId>,
     pub(super) key: [u8; 32],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) automation_reminders: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) automation_research: bool,
 }
 
 impl Drop for Grant {
@@ -64,7 +103,11 @@ pub(super) fn valid(state: &State, revision: u64) -> bool {
                     !grant.reminders[..position].contains(id)
                         && state.agenda.find(id).is_some_and(|row| {
                             row.binding == grant.binding
-                                && matches!(row.plan.action, Action::Reminder)
+                                && match row.plan.action {
+                                    Action::Reminder => true,
+                                    Action::Research { .. } => grant.automation_research,
+                                    _ => false,
+                                }
                         })
                 })
         })
@@ -105,6 +148,9 @@ pub(super) fn manage(
     binding: &Binding,
     args: Args,
 ) -> Result<Value, HostError> {
+    if let Some(enrollment) = args.enrollment {
+        return enroll(owner, session, binding, enrollment, args);
+    }
     let share = session
         .state
         .sharing
@@ -171,6 +217,8 @@ pub(super) fn manage(
             notebook_revision: share.ok_or(HostError::Revoked)?,
             reminders: Vec::new(),
             key,
+            automation_reminders: false,
+            automation_research: false,
         });
         key.zeroize();
     }
@@ -181,4 +229,260 @@ pub(super) fn manage(
         "state":"applied","enabled":next==Access::On,"sharing_revision":(next==Access::On).then_some(revision),
         "expires_at":owner.grant.expires_at,
     }))
+}
+
+/// Change one automation right of an existing base grant. The new revision
+/// and key invalidate every review that was issued under the previous rights.
+fn enroll(
+    owner: &Owner<'_>,
+    session: &mut Session<'_>,
+    binding: &Binding,
+    enrollment: Enrollment,
+    args: Args,
+) -> Result<Value, HostError> {
+    if args.access.is_none() && args.confirm.is_some() {
+        return Err(denied(
+            "Für die Bestätigung muss eine Änderung ausgewählt sein.",
+        ));
+    }
+    let grant = session
+        .state
+        .scheduling
+        .iter()
+        .find(|row| {
+            &row.binding == binding && row.config_revision == owner.record.config_revision
+        })
+        .ok_or_else(|| {
+            denied("Dieses Gerät zuerst mit scheduling --access on für Termine freigeben.")
+        })?;
+    let answer = |state: &str, grant: &Grant| {
+        json!({
+            "state":state,"automation_reminders":grant.automation_reminders,
+            "automation_research":grant.automation_research,"sharing_revision":grant.revision,
+            "expires_at":owner.grant.expires_at,
+        })
+    };
+    let Some(next) = args
+        .access
+        .filter(|next| (*next == Access::On) != enrollment.enabled(grant))
+    else {
+        return Ok(answer("unchanged", grant));
+    };
+    let ended = if next == Access::On {
+        Vec::new()
+    } else {
+        grant
+            .reminders
+            .iter()
+            .filter(|id| {
+                session
+                    .state
+                    .agenda
+                    .find(id)
+                    .is_some_and(|row| enrollment.ends(row))
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let revision = NonZeroU64::new(session.next_revision()?).ok_or(HostError::Revoked)?;
+    let token = digest(&(
+        "harw.personal-uia.scheduling.enrollment/v1",
+        binding,
+        owner.record,
+        owner.epoch,
+        grant.revision,
+        grant.notebook_revision,
+        revision,
+        enrollment,
+        next,
+    ))?;
+    if !confirmed(args.confirm.as_deref(), token)? {
+        let allowed = match (next, enrollment) {
+            (Access::Off, _) => Vec::new(),
+            (Access::On, Enrollment::AutomationReminders) => vec![
+                "create_one_shot_and_recurring_reminders_from_plain_owner_notes",
+                "edit_or_resume_reminders",
+                "resume_paused_local_checks",
+            ],
+            (Access::On, Enrollment::AutomationResearch) => vec![
+                "unattended_get_of_the_exact_reviewed_https_page",
+                "edit_or_resume_research",
+            ],
+        };
+        let off_revokes = match enrollment {
+            Enrollment::AutomationReminders => {
+                "recurring_reminders_approved_through_this_device_grant"
+            }
+            Enrollment::AutomationResearch => "research_approved_through_this_device_grant",
+        };
+        return Ok(json!({
+            "state":"preview","device":binding.device,"enrollment":enrollment,"access":next,
+            "confirmation":token,"expires_at":owner.grant.expires_at,
+            "allowed":allowed,
+            "independent_of":match enrollment {
+                Enrollment::AutomationReminders => Enrollment::AutomationResearch,
+                Enrollment::AutomationResearch => Enrollment::AutomationReminders,
+            },
+            "switching_off_revokes":off_revokes,
+            "revokes_now":ended,
+            "each_change_requires_device_review":true,
+            "model_access":false,"allow_other_recipients":false,
+        }));
+    }
+    for id in &ended {
+        let row = session
+            .state
+            .agenda
+            .find_mut(id)
+            .ok_or(HostError::Revoked)?;
+        if row.status.active() || row.wake().is_some() || row.reservation.is_some() {
+            scheduler::invalidate(owner, row, Status::Revoked)?;
+        }
+    }
+    let grant = session
+        .state
+        .scheduling
+        .iter_mut()
+        .find(|row| &row.binding == binding)
+        .ok_or(HostError::Revoked)?;
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).map_err(|_| unavailable())?;
+    grant.revision = revision;
+    grant.key = key;
+    key.zeroize();
+    grant.reminders.retain(|id| !ended.contains(id));
+    match enrollment {
+        Enrollment::AutomationReminders => grant.automation_reminders = next == Access::On,
+        Enrollment::AutomationResearch => grant.automation_research = next == Access::On,
+    }
+    let applied = answer("applied", grant);
+    session.save_guarded(owner.grant.expires_at, None, || {
+        owner.require_live(owner.grant.expires_at).is_ok()
+    })?;
+    Ok(applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::store::Sharing;
+    use super::*;
+    use harw_knowledge::workbench::assistant::{
+        AssistantScope, Author, NoteChange, NoteContent, Notebook,
+    };
+    use harw_ops::workbench::agenda::{Agenda, Plan};
+    use harw_types::{ContentDigest, DeviceId};
+    use jiff::{SignedDuration, Timestamp};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn binding() -> Result<Binding, Box<dyn std::error::Error>> {
+        Ok(Binding {
+            device: DeviceId::try_from_str("phone")?,
+            enrollment: 1,
+            grant_revision: NonZeroU64::MIN,
+            digest: ContentDigest::of(b"phone"),
+        })
+    }
+
+    fn grant() -> Result<Grant, Box<dyn std::error::Error>> {
+        Ok(Grant {
+            binding: binding()?,
+            revision: NonZeroU64::new(3).ok_or("revision")?,
+            config_revision: NonZeroU64::MIN,
+            notebook_revision: NonZeroU64::new(2).ok_or("revision")?,
+            reminders: Vec::new(),
+            key: [7; 32],
+            automation_reminders: false,
+            automation_research: false,
+        })
+    }
+
+    #[test]
+    fn a_grant_without_enrollments_keeps_its_stored_bytes() -> TestResult {
+        let stored = serde_json::to_string(&grant()?)?;
+        assert!(!stored.contains("automation"));
+        let loaded: Grant = serde_json::from_str(&stored)?;
+        assert!(!loaded.automation_reminders && !loaded.automation_research);
+        assert_eq!(serde_json::to_string(&loaded)?, stored);
+        let mut enrolled = grant()?;
+        enrolled.automation_research = true;
+        let loaded: Grant = serde_json::from_str(&serde_json::to_string(&enrolled)?)?;
+        assert!(!loaded.automation_reminders && loaded.automation_research);
+        Ok(())
+    }
+
+    #[test]
+    fn a_research_schedule_is_only_listed_with_its_own_right() -> TestResult {
+        let scope = AssistantScope::from_catalog_digest(ContentDigest::of(b"instance"));
+        let now = Timestamp::now();
+        let expires_at = now.checked_add(SignedDuration::from_hours(24))?;
+        let mut notes = Notebook::new(scope);
+        let source = notes
+            .apply(
+                &WorkId::try_from_str("news")?,
+                0,
+                NoteChange::Create {
+                    author: Author::Owner,
+                    content: NoteContent {
+                        title: None,
+                        text: "strike".into(),
+                        tags: Vec::new(),
+                        checklist: Vec::new(),
+                    },
+                },
+                now,
+            )?
+            .note;
+        let id = WorkId::try_from_str("watch")?;
+        let mut agenda = Agenda::default();
+        agenda.register(
+            Plan {
+                id: id.clone(),
+                source,
+                action: Action::Research {
+                    url: "https://example.org/".into(),
+                    term: "strike".into(),
+                    source_turn: None,
+                    interval_seconds: 3600,
+                    max_runs: 2,
+                    notify_changes: true,
+                },
+                due_at: now.checked_add(SignedDuration::from_hours(1))?,
+                timezone: "UTC".into(),
+                expires_at,
+                recurrence: None,
+                quiet_hours: None,
+            },
+            &notes,
+            binding()?,
+            ContentDigest::of(b"approval"),
+            now,
+            expires_at,
+        )?;
+        let mut listed = grant()?;
+        listed.reminders.push(id);
+        let mut state = State {
+            notes,
+            setup_proposal: None,
+            agenda,
+            enrolled: vec![binding()?],
+            sharing: vec![Sharing {
+                binding: binding()?,
+                revision: NonZeroU64::new(2).ok_or("revision")?,
+                writable: false,
+            }],
+            planning: Vec::new(),
+            scheduling: vec![listed],
+            diagnosis: Default::default(),
+        };
+        assert!(!valid(&state, 3));
+        let grant = state.scheduling.first_mut().ok_or("grant")?;
+        grant.automation_reminders = true;
+        assert!(!valid(&state, 3));
+        let grant = state.scheduling.first_mut().ok_or("grant")?;
+        grant.automation_research = true;
+        assert!(valid(&state, 3));
+        assert!(!valid(&state, 2));
+        Ok(())
+    }
 }

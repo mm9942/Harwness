@@ -22,9 +22,16 @@
 //! `crate::ipc`). Diese Implementierung protokolliert deshalb jedes Feld
 //! strukturiert, statt es wie eine Wire-Antwort zu behandeln — mit einer
 //! Grenze (PL-100 Journal-Hygiene): Ereignisse auf `warn` und `error`
-//! nennen nur Aktionsart und festen Grund; der cgroup-Pfad steht auf `info`
-//! bzw. in einem eigenen `debug`-Ereignis. Das dauerhafte, vollständige
-//! Protokoll ist das hash-verkettete Aktions-Ledger im StateDirectory.
+//! nennen wie die auf `info` nur Aktionsart und festen Grund; der
+//! cgroup-Pfad steht nur in einem eigenen `debug`-Ereignis. Das dauerhafte,
+//! vollständige Protokoll ist das hash-verkettete Aktions-Ledger im
+//! StateDirectory.
+//!
+//! # Wiederholungen füllen das Journal nicht
+//! Eine Ablehnung oder Störung kann ein Peer beliebig oft auslösen. Je
+//! Ereignis, Aktionsart und festem Grund erscheint deshalb die erste Zeile
+//! und danach höchstens stündlich eine Zeile mit der Anzahl
+//! ([`crate::log_gate`]); dazwischen steht jedes Ereignis auf `debug`.
 //!
 //! # Ungeprüfte Pfade nur escapet
 //! Eine Ablehnung kann vor der Nachprüfung entstehen; ihr cgroup-Pfad ist
@@ -32,9 +39,8 @@
 //! darf Steuerzeichen oder Zeilenumbrüche enthalten. Die `debug`-Ereignisse
 //! zu [`AuditEvent::Denied`], [`AuditEvent::Unavailable`],
 //! [`AuditEvent::ExecutionFailed`] und den Hold-Ereignissen loggen den Pfad
-//! deshalb mit `Debug` (`?`), das Steuerzeichen escapet. Die `info`-Ereignisse
-//! betreffen nur nachgeprüfte Aktionen, deren Pfad die Deny-Liste als
-//! wohlgeformt angenommen hat.
+//! deshalb mit `Debug` (`?`), das Steuerzeichen escapet; dasselbe gilt für
+//! jeden anderen Pfad in diesem Modul.
 //!
 //! # Nebenläufigkeit
 //! [`TracingAuditSink`] zählt Ledger-Schreibfehler pro Prozess. `record` schreibt
@@ -43,19 +49,30 @@
 //! [`crate::ipc::serve_forever`] gestartete Verbindungs-Thread ruft
 //! potenziell gleichzeitig auf).
 
-use std::sync::Mutex;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use harw_dod_warden::{AuditEvent, AuditLedgerPhase, AuditSink};
 
+use crate::log_gate::{LogGate, LogStep};
+
 const AUDIT_SOURCE: &str = "harw::dod::warden_audit";
+
+// Ereignis, Aktionsart und fester Grund (oder Phase) einer Zeile. Alle drei
+// stammen aus festen Mengen, nie vom Peer: die Karte bleibt klein.
+type GateKey = (&'static str, &'static str, String);
 
 /// Schreibt jeden Audit-Eintrag als strukturiertes `tracing`-Ereignis.
 ///
 /// # Description
 /// Emits process-local ledger failure evidence through the operator journal.
+/// Repeated failures and refusals are counted between two lines (see module
+/// docs).
 #[derive(Debug, Default)]
 pub struct TracingAuditSink {
     ledger_failures: Mutex<u64>,
+    gates: Mutex<BTreeMap<GateKey, LogGate>>,
 }
 
 impl TracingAuditSink {
@@ -67,6 +84,16 @@ impl TracingAuditSink {
     pub fn new() -> Self {
         Self::default()
     }
+
+    // Zählt ein Ereignis und sagt, ob seine Zeile fällig ist.
+    fn step(&self, event: &'static str, kind: &'static str, reason: impl Into<String>) -> LogStep {
+        self.gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry((event, kind, reason.into()))
+            .or_default()
+            .hit(Instant::now())
+    }
 }
 
 impl AuditSink for TracingAuditSink {
@@ -74,16 +101,22 @@ impl AuditSink for TracingAuditSink {
     ///
     /// # Description
     /// Stufenwahl: [`AuditEvent::Attempting`]/[`AuditEvent::Executed`]/
-    /// [`AuditEvent::HoldArmed`] als `info` (Regelbetrieb, mit cgroup-Pfad),
+    /// [`AuditEvent::HoldArmed`] als `info` (Regelbetrieb; der Pfad auf
+    /// `debug`),
     /// [`AuditEvent::ContainmentCleared`]/[`AuditEvent::ContainmentRestored`]
     /// als `info` (Kernel-ID und fester Grund; der Pfad auf `debug`),
     /// [`AuditEvent::Denied`]/[`AuditEvent::HoldDropped`]/
     /// [`AuditEvent::ContainmentDegraded`]/[`AuditEvent::ContainmentCompleted`]/
     /// [`AuditEvent::ContainmentUnresolved`] als `warn`,
     /// [`AuditEvent::ExecutionFailed`]/[`AuditEvent::Unavailable`]/
-    /// [`AuditEvent::HoldAbandoned`] als `error`. Auf `warn` und höher stehen nur die Aktionsart und feste
+    /// [`AuditEvent::HoldAbandoned`] als `error`. Ab `info` stehen nur die Aktionsart und feste
     /// Gründe — der cgroup-Pfad folgt in einem eigenen `debug`-Ereignis
-    /// (keine Pfade ab `warn`), dort mit `Debug` escapet (siehe Moduldoku).
+    /// (keine Pfade ab `info`), dort mit `Debug` escapet (siehe Moduldoku).
+    ///
+    /// [`AuditEvent::ActionLedgerWriteFailed`], [`AuditEvent::Denied`],
+    /// [`AuditEvent::Unavailable`] und [`AuditEvent::ContainmentDegraded`]
+    /// sind je Aktionsart und Grund begrenzt: die erste Zeile, dann höchstens
+    /// stündlich eine mit `occurrences`, dazwischen `debug`.
     ///
     /// # Arguments
     /// - `event` (`AuditEvent`): der aufzuzeichnende Eintrag.
@@ -93,54 +126,85 @@ impl AuditSink for TracingAuditSink {
                 let mut total = self
                     .ledger_failures
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .unwrap_or_else(PoisonError::into_inner);
                 *total = total.saturating_add(1);
                 let (phase, effect) = match phase {
                     AuditLedgerPhase::Attempt => ("attempt", "action_blocked"),
                     AuditLedgerPhase::Outcome => ("outcome", "outcome_not_recorded"),
                 };
-                tracing::error!(
-                    target: AUDIT_SOURCE,
-                    source = %AUDIT_SOURCE,
-                    warden_action_ledger_append_failures_total = *total,
-                    phase,
-                    effect,
-                    kind = action.kind_name(),
-                    "warden action ledger append failed"
-                );
+                let step = self.step("ledger-write-failed", action.kind_name(), phase);
+                if step == LogStep::Quiet {
+                    tracing::debug!(
+                        warden_action_ledger_append_failures_total = *total,
+                        phase,
+                        effect,
+                        kind = action.kind_name(),
+                        "warden action ledger append still failing"
+                    );
+                } else {
+                    tracing::error!(
+                        target: AUDIT_SOURCE,
+                        source = %AUDIT_SOURCE,
+                        warden_action_ledger_append_failures_total = *total,
+                        phase,
+                        effect,
+                        kind = action.kind_name(),
+                        occurrences = step.occurrences(),
+                        "warden action ledger append failed"
+                    );
+                }
             }
             AuditEvent::Attempting { action } => {
-                tracing::info!(
-                    kind = action.kind_name(),
-                    cgroup = %action.cgroup(),
-                    "warden attempting action"
-                );
+                tracing::info!(kind = action.kind_name(), "warden attempting action");
+                tracing::debug!(cgroup = ?action.cgroup(), "attempted action target");
             }
             AuditEvent::Executed { audit } => {
-                tracing::info!(
-                    audit_name = %audit.audit_name,
-                    cgroup = %audit.action.cgroup(),
-                    "warden executed action"
-                );
+                tracing::info!(audit_name = %audit.audit_name, "warden executed action");
+                tracing::debug!(cgroup = ?audit.action.cgroup(), "executed action target");
             }
             AuditEvent::ExecutionFailed { action } => {
                 tracing::error!(kind = action.kind_name(), "warden action execution failed");
                 tracing::debug!(cgroup = ?action.cgroup(), "failed action target");
             }
             AuditEvent::Denied { action, reason } => {
-                tracing::warn!(kind = action.kind_name(), reason = %reason, "warden denied action");
+                let step = self.step("denied", action.kind_name(), reason.to_string());
+                if step == LogStep::Quiet {
+                    tracing::debug!(
+                        kind = action.kind_name(),
+                        reason = %reason,
+                        "warden denied action again"
+                    );
+                } else {
+                    tracing::warn!(
+                        kind = action.kind_name(),
+                        reason = %reason,
+                        occurrences = step.occurrences(),
+                        "warden denied action"
+                    );
+                }
                 tracing::debug!(cgroup = ?action.cgroup(), "denied action target");
             }
             AuditEvent::Unavailable { action, reason } => {
-                tracing::error!(
-                    kind = action.kind_name(),
-                    reason,
-                    "warden could not act (fail closed)"
-                );
+                let step = self.step("unavailable", action.kind_name(), reason);
+                if step == LogStep::Quiet {
+                    tracing::debug!(
+                        kind = action.kind_name(),
+                        reason,
+                        "warden still cannot act (fail closed)"
+                    );
+                } else {
+                    tracing::error!(
+                        kind = action.kind_name(),
+                        reason,
+                        occurrences = step.occurrences(),
+                        "warden could not act (fail closed)"
+                    );
+                }
                 tracing::debug!(cgroup = ?action.cgroup(), "unavailable action target");
             }
             AuditEvent::HoldArmed { cgroup, thaw_at } => {
-                tracing::info!(cgroup = %cgroup, thaw_at = %thaw_at, "warden hold armed; expiry only thaws");
+                tracing::info!(thaw_at = %thaw_at, "warden hold armed; expiry only thaws");
+                tracing::debug!(cgroup = ?cgroup, "armed hold target");
             }
             AuditEvent::HoldDropped { cgroup } => {
                 tracing::warn!(
@@ -158,11 +222,21 @@ impl AuditSink for TracingAuditSink {
             AuditEvent::ContainmentDegraded { action, reason } => {
                 // Ob die Aktion selbst gelang, sagen `Executed` bzw.
                 // `ExecutionFailed`; hier nur der Schritt des Protokolls.
-                tracing::warn!(
-                    kind = action.kind_name(),
-                    reason,
-                    "warden containment marker protocol step failed"
-                );
+                let step = self.step("containment-degraded", action.kind_name(), reason);
+                if step == LogStep::Quiet {
+                    tracing::debug!(
+                        kind = action.kind_name(),
+                        reason,
+                        "warden containment marker protocol step still failing"
+                    );
+                } else {
+                    tracing::warn!(
+                        kind = action.kind_name(),
+                        reason,
+                        occurrences = step.occurrences(),
+                        "warden containment marker protocol step failed"
+                    );
+                }
                 tracing::debug!(cgroup = ?action.cgroup(), "degraded containment target");
             }
             AuditEvent::ContainmentCleared {
@@ -323,6 +397,39 @@ mod tests {
             assert!(!line.contains("warden_unaudited_actions"), "{line}");
             assert!(!line.contains("private-workload"), "{line}");
         }
+        Ok(())
+    }
+
+    /// Eine Flut gleicher Ablehnungen ergibt eine Zeile; ein anderer Grund
+    /// bekommt seine eigene.
+    #[test]
+    fn test_repeated_denials_are_counted_instead_of_logged() -> TestResult {
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let action = WardenAction::FreezeCgroup {
+            cgroup: cgroup("harw.slice/private-workload")?,
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let sink = TracingAuditSink::new();
+            for _ in 0..1_000 {
+                sink.record(AuditEvent::Denied {
+                    action: action.clone(),
+                    reason: Denial::ProofMismatch,
+                });
+            }
+            sink.record(AuditEvent::Denied {
+                action,
+                reason: Denial::Malformed,
+            });
+        });
+        let text = capture.text()?;
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(!text.contains("private-workload"), "{text}");
         Ok(())
     }
 

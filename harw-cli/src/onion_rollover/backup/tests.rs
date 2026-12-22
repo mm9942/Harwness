@@ -8,9 +8,12 @@ use crate::{
 use clap::Parser as _;
 use std::fs;
 
-type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+#[cfg(feature = "onion-internal-probe")]
+mod group;
 
-fn publication(root: &Path, nickname: &str) -> TestResult<Storage> {
+pub(super) type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+pub(super) fn publication(root: &Path, nickname: &str) -> TestResult<Storage> {
     let path = root.join(nickname);
     let mut config = OnionServerConfig::new(path.join("state"), path.join("cache"));
     config.nickname = nickname.into();
@@ -97,8 +100,9 @@ fn exercise(plane: RolloverPlane, service: &str) -> TestResult {
         },
         service: service.into(),
         generation: 1,
-        backup_directory: backup.clone(),
+        backup_directory: Some(backup.clone()),
         initialize: true,
+        confirm: None,
         operation: Operation::Backup,
     };
     let apply = |options: &Arguments, checkpoint| -> Result<()> {
@@ -202,5 +206,37 @@ fn managed_identity_cli_selects_exact_generation_and_operation() -> TestResult {
     assert_eq!(options.plane, Plane::Internal);
     assert_eq!(options.generation, 3);
     assert!(!options.initialize);
+    Ok(())
+}
+
+#[test]
+fn retired_key_choices_need_an_exact_generation_and_no_unused_options() -> TestResult {
+    let parse = |extra: &[&str]| {
+        let mut argv = vec![
+            "harw",
+            "admin",
+            "onion-managed-identity",
+            "--config",
+            "/fixture/settings.json",
+            "--plane",
+            "client",
+            "--service",
+            CLIENT_ONION_SERVICE,
+        ];
+        argv.extend(extra);
+        Cli::try_parse_from(argv)
+    };
+    assert!(parse(&["delete-retired"]).is_err());
+    let parsed = parse(&["--generation", "1", "delete-retired", "--confirm", "review"])?;
+    let Some(Command::Admin {
+        action: AdminAction::OnionManagedIdentity { options },
+    }) = parsed.command
+    else {
+        return Err("wrong command".into());
+    };
+    assert_eq!(options.operation, Operation::DeleteRetired);
+    assert_eq!(options.generation, 1);
+    assert_eq!(options.confirm.as_deref(), Some("review"));
+    assert!(options.backup_directory.is_none());
     Ok(())
 }

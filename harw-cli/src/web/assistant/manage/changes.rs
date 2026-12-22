@@ -2,6 +2,23 @@
 //! The client supplies only form values and opaque one-visit choices.
 use super::*;
 
+/// Longest end a browser can request. No end lasts until the owner withdraws.
+const MAX_SHARE_DAYS: u16 = 90;
+
+pub(super) fn right_name(right: ShareRight) -> &'static str {
+    match right {
+        ShareRight::Read => "Lesen",
+        ShareRight::Write => "Schreiben",
+    }
+}
+
+pub(super) fn purpose_name(purpose: Use) -> &'static str {
+    match purpose {
+        Use::Conversation => "Gespräche",
+        Use::Lessons => "Lehren",
+    }
+}
+
 impl Visit {
     pub(super) fn change(
         &self,
@@ -9,7 +26,14 @@ impl Visit {
         grant: &AssistantPermissionsReply,
         approval: Option<(String, Timestamp)>,
     ) -> Result<(Call, Option<String>)> {
-        if !self.writable || self.until <= Instant::now() || self.grant != grant.grant_revision {
+        // `writable` covers only the private facts of this device. The host
+        // decides about shared memory from its own enrollment.
+        let sharing = matches!(
+            change,
+            Change::ShareCreate { .. } | Change::ShareGrant { .. } | Change::ShareWithdraw { .. }
+        );
+        let permitted = if sharing { self.shared } else { self.writable };
+        if !permitted || self.until <= Instant::now() || self.grant != grant.grant_revision {
             return Err(Failure::Review);
         }
         let (call, summary) = match change {
@@ -32,8 +56,15 @@ impl Visit {
             | Change::Create { .. }
             | Change::Correct { .. }
             | Change::Forget { .. }
-            | Change::Revoke { .. } => {
-                let (action, summary) = self.memory_change(change)?;
+            | Change::Revoke { .. }
+            | Change::ShareCreate { .. }
+            | Change::ShareGrant { .. }
+            | Change::ShareWithdraw { .. } => {
+                let (action, summary) = if sharing {
+                    self.share_change(change)?
+                } else {
+                    self.memory_change(change)?
+                };
                 let checked = harw_protocol::uia::AssistantMemoryRequest {
                     instance: grant.instance.clone(),
                     definition: grant.definition.clone(),
@@ -210,6 +241,117 @@ impl Visit {
         }
     }
 
+    /// A grant is a host preview first. Only its saved offer can be applied.
+    pub(super) fn share_change(&self, change: &Change) -> Result<(Memory, String)> {
+        let target = |handle: &str| self.target(handle).map_err(|_| Failure::Review);
+        let (action, summary) = match change {
+            Change::ShareCreate { space } => {
+                let taken = self
+                    .handles
+                    .iter()
+                    .any(|(_, item)| matches!(item, Target::Space(name) if name == space));
+                if self.shared_at.is_none() || taken {
+                    return Err(Failure::Review);
+                }
+                (
+                    Shared::Create {
+                        space: space.clone(),
+                    },
+                    format!("Geteiltes Gedächtnis {space} anlegen · ohne Zugriffe"),
+                )
+            }
+            Change::ShareGrant {
+                space,
+                recipient,
+                right,
+                purpose,
+                days,
+            } => {
+                let right = match right {
+                    SharedRight::Read => ShareRight::Read,
+                    SharedRight::Write => ShareRight::Write,
+                };
+                let purpose = match purpose {
+                    SharedPurpose::Conversation => Use::Conversation,
+                    SharedPurpose::Lessons => Use::Lessons,
+                };
+                // The review shows the summary of the host's preview instead.
+                let summary = format!(
+                    "Geteiltes Gedächtnis · {} für {} freigeben",
+                    right_name(right),
+                    purpose_name(purpose)
+                );
+                if let Some(offer) = &self.offer {
+                    return Ok((
+                        Memory::Shared {
+                            action: offer.clone(),
+                        },
+                        summary,
+                    ));
+                }
+                let checked = self.shared_at.ok_or(Failure::Review)?;
+                let (Target::Space(space), Target::Recipient(row)) =
+                    (target(space)?, target(recipient)?)
+                else {
+                    return Err(Failure::Review);
+                };
+                // A read right names the exact model that gets the records.
+                if !row.active
+                    || right == ShareRight::Read
+                        && (purpose != Use::Conversation
+                            || row.provider.is_none()
+                            || row.model.is_none())
+                {
+                    return Err(Failure::Review);
+                }
+                let expires_at = days
+                    .map(|days| {
+                        if !(1..=MAX_SHARE_DAYS).contains(&days) {
+                            return Err(Failure::Review);
+                        }
+                        checked
+                            .checked_add(jiff::SignedDuration::from_hours(24 * i64::from(days)))
+                            .map_err(|_| Failure::Review)
+                    })
+                    .transpose()?;
+                (
+                    Shared::Preview {
+                        space: space.clone(),
+                        instance: row.instance.clone(),
+                        right,
+                        purpose,
+                        expires_at,
+                    },
+                    summary,
+                )
+            }
+            Change::ShareWithdraw { handle } => {
+                // Also for an expired, paused or unavailable grant.
+                let Target::Share { space, row } = target(handle)? else {
+                    return Err(Failure::Review);
+                };
+                (
+                    Shared::Revoke {
+                        space: space.clone(),
+                        instance: row.instance.clone(),
+                        right: row.right,
+                        purpose: row.purpose,
+                        expected: row.revision,
+                    },
+                    format!(
+                        "Geteiltes Gedächtnis {space} · Assistent {} · {} für {} Revision {} zurücknehmen",
+                        row.instance.as_str(),
+                        right_name(row.right),
+                        purpose_name(row.purpose),
+                        row.revision
+                    ),
+                )
+            }
+            _ => return Err(Failure::Review),
+        };
+        Ok((Memory::Shared { action }, summary))
+    }
+
     pub(super) fn plan_change(&self, change: &Change) -> Result<(Edit, Option<String>)> {
         let (handle, goal) = match change {
             Change::EditGoal { handle, .. } | Change::BlockGoal { handle } => (handle, true),
@@ -251,5 +393,259 @@ impl Visit {
             )),
             _ => Err(Failure::Review),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harw_protocol::uia::{
+        AssistantInstanceId, AssistantSharedMemorySpace, AssistantSharedMemoryState as State,
+    };
+    use harw_types::ContentDigest;
+
+    fn at(second: i64) -> Result<Timestamp> {
+        Timestamp::new(second, 0).map_err(|_| Failure::Invalid)
+    }
+
+    fn instance(id: &str) -> Result<AssistantInstanceId> {
+        AssistantInstanceId::parse(id).map_err(|_| Failure::Invalid)
+    }
+
+    fn house(records: u32) -> AssistantSharedMemorySpace {
+        AssistantSharedMemorySpace {
+            space: "house".into(),
+            records,
+            readers: 0,
+            writers: 0,
+        }
+    }
+
+    fn assistant(id: &str, active: bool, routed: bool) -> Result<Recipient> {
+        Ok(Recipient {
+            instance: instance(id)?,
+            active,
+            provider: routed.then(|| "local".into()),
+            model: routed.then(|| "small".into()),
+        })
+    }
+
+    fn handle(row: &Value) -> Result<String> {
+        row["handle"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(Failure::Page)
+    }
+
+    /// The listing with a ready, an unrouted and an inactive assistant.
+    fn listing(checked: Timestamp) -> Result<(Visit, Value)> {
+        let mut visit = Visit::new(NonZeroU64::MIN, Instant::now() + BUDGET);
+        visit.shared = true;
+        let page = visit.shared_projection(
+            Read::Shared,
+            SharedView::Spaces {
+                revision: 3,
+                rows: vec![house(0)],
+                assistants: vec![
+                    assistant("research", true, true)?,
+                    assistant("unrouted", true, false)?,
+                    assistant("resting", false, true)?,
+                ],
+            },
+            checked,
+        )?;
+        Ok((visit, page))
+    }
+
+    fn grant(
+        page: &Value,
+        row: usize,
+        right: SharedRight,
+        purpose: SharedPurpose,
+        days: Option<u16>,
+    ) -> Result<Change> {
+        Ok(Change::ShareGrant {
+            space: handle(&page["spaces"][0])?,
+            recipient: handle(&page["assistants"][row])?,
+            right,
+            purpose,
+            days,
+        })
+    }
+
+    fn record(fact: &str) -> Result<SharedRecord> {
+        Ok(SharedRecord {
+            fact: fact.into(),
+            revision: 2,
+            updated: at(50)?,
+            author: instance("personal")?,
+            purpose: Use::Conversation,
+            digest: ContentDigest::of(fact.as_bytes()),
+        })
+    }
+
+    #[test]
+    fn a_grant_previews_an_observed_recipient_with_an_end_in_host_time() -> Result<()> {
+        let (visit, page) = listing(at(100)?)?;
+        for (days, end) in [(Some(7), Some(at(100 + 7 * 24 * 3600)?)), (None, None)] {
+            let change = grant(
+                &page,
+                0,
+                SharedRight::Read,
+                SharedPurpose::Conversation,
+                days,
+            )?;
+            assert!(matches!(
+                visit.share_change(&change),
+                Ok((
+                    Memory::Shared {
+                        action: Shared::Preview { space, instance, right: ShareRight::Read, expires_at, .. }
+                    },
+                    _
+                )) if space == "house" && instance.as_str() == "research" && expires_at == end
+            ));
+        }
+        let read = SharedRight::Read;
+        let talk = SharedPurpose::Conversation;
+        for refused in [
+            grant(&page, 0, read, talk, Some(0))?,
+            grant(&page, 0, read, talk, Some(MAX_SHARE_DAYS + 1))?,
+            grant(&page, 0, read, SharedPurpose::Lessons, None)?,
+            grant(&page, 1, read, talk, None)?,
+            grant(&page, 2, read, talk, None)?,
+        ] {
+            assert!(visit.share_change(&refused).is_err());
+        }
+        let write = grant(&page, 1, SharedRight::Write, SharedPurpose::Lessons, None)?;
+        assert!(visit.share_change(&write).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_exact_previewed_grant_is_applied_and_its_proof_stays_here() -> Result<()> {
+        let (mut visit, page) = listing(at(100)?)?;
+        let change = grant(
+            &page,
+            0,
+            SharedRight::Read,
+            SharedPurpose::Conversation,
+            Some(1),
+        )?;
+        let proof = ContentDigest::of(b"proof");
+        let end = at(100 + 24 * 3600)?;
+        let (effect, summary) = visit.share_effect(Facts::Shared {
+            result: SharedView::Preview {
+                space: "house".into(),
+                instance: instance("research")?,
+                right: ShareRight::Read,
+                purpose: Use::Conversation,
+                expires_at: Some(end),
+                provider: Some("local".into()),
+                model: Some("small".into()),
+                records: vec![record("heating")?, record("garden")?],
+                current_revision: Some(u64::MAX - 2),
+                proof,
+            },
+        })?;
+        assert_eq!(effect["records"].as_array().map(Vec::len), Some(2));
+        assert_eq!(effect["records"][1]["fact"], "garden");
+        assert_eq!(effect["replaces"], (u64::MAX - 2).to_string());
+        for hidden in [proof, ContentDigest::of(b"heating")] {
+            assert!(!effect.to_string().contains(&hidden.to_string()));
+        }
+        assert!(summary.contains("research") && summary.contains("local/small"));
+        let expected = Shared::Grant {
+            space: "house".into(),
+            instance: instance("research")?,
+            right: ShareRight::Read,
+            purpose: Use::Conversation,
+            expires_at: Some(end),
+            proof,
+        };
+        assert!(matches!(
+            visit.share_change(&change),
+            Ok((Memory::Shared { action }, _)) if action == expected
+        ));
+        assert!(
+            visit
+                .share_effect(Facts::Changed {
+                    revision: 1,
+                    replay: false,
+                })
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_expired_grant_is_withdrawn_with_its_own_revision() -> Result<()> {
+        let (mut visit, _) = listing(at(100)?)?;
+        let opened = |records| -> Result<SharedView> {
+            Ok(SharedView::Space {
+                space: house(records),
+                grants: vec![Share {
+                    instance: instance("research")?,
+                    right: ShareRight::Write,
+                    purpose: Use::Lessons,
+                    revision: 8,
+                    expires_at: Some(at(90)?),
+                    state: State::Expired,
+                    provider: None,
+                    model: None,
+                }],
+                records: vec![record("heating")?],
+            })
+        };
+        let read = || Read::SharedSpace("house".into());
+        assert!(
+            visit
+                .shared_projection(read(), opened(2)?, at(100)?)
+                .is_err()
+        );
+        let page = visit.shared_projection(read(), opened(1)?, at(100)?)?;
+        assert_eq!(page["grants"][0]["state"], "expired");
+        assert!(page["records"][0].get("digest").is_none());
+        let change = Change::ShareWithdraw {
+            handle: handle(&page["grants"][0])?,
+        };
+        assert!(matches!(
+            visit.share_change(&change),
+            Ok((
+                Memory::Shared {
+                    action: Shared::Revoke {
+                        right: ShareRight::Write,
+                        purpose: Use::Lessons,
+                        expected: 8,
+                        ..
+                    }
+                },
+                _
+            ))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_changes_need_the_current_listing_and_the_acknowledgement() -> Result<()> {
+        let (mut visit, page) = listing(at(100)?)?;
+        let create = |space: &str| Change::ShareCreate {
+            space: space.into(),
+        };
+        assert!(visit.share_change(&create("house")).is_err());
+        assert!(visit.share_change(&create("garden")).is_ok());
+        assert!(matches!(visit.read(Op::Shared {}), Ok(Read::Shared)));
+        assert!(matches!(
+            visit.read(Op::SharedSpace { handle: handle(&page["spaces"][0])? }),
+            Ok(Read::SharedSpace(space)) if space == "house"
+        ));
+        let recipient = handle(&page["assistants"][0])?;
+        assert!(visit.read(Op::SharedSpace { handle: recipient }).is_err());
+        visit.shared_at = None;
+        let write = grant(&page, 0, SharedRight::Write, SharedPurpose::Lessons, None)?;
+        assert!(visit.share_change(&write).is_err());
+        assert!(visit.share_change(&create("garden")).is_err());
+        visit.shared = false;
+        assert!(visit.read(Op::Shared {}).is_err());
+        Ok(())
     }
 }

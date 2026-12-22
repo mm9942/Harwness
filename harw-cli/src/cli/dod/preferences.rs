@@ -39,11 +39,12 @@ pub struct DodPreferenceControl {
 pub enum DodPreferenceAction {
     /// Zeigt die aktiven Felder und die freigegebenen lokalen Beobachtungen.
     Show,
-    /// Erlaubt dieses Feld bis zum angegebenen Zeitpunkt innerhalb der Lernfreigabe.
+    /// Erlaubt dieses Feld innerhalb der Lernfreigabe.
     Enable {
-        /// Ende der Feldfreigabe als RFC-3339-Zeitstempel.
+        /// Optionales Ende nach RFC 3339, höchstens bis zum Ende der Lernfreigabe.
+        /// Ohne Angabe gilt das Feld genauso lange wie die Lernfreigabe.
         #[arg(long)]
-        expires_at: String,
+        expires_at: Option<String>,
         #[command(flatten)]
         control: DodPreferenceControl,
     },

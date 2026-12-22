@@ -36,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -119,7 +120,7 @@ internal fun QrScanner(modifier: Modifier = Modifier, onScanned: (ScannedProfile
                 p.unbindAll()
                 p.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
             } catch (_: Exception) {
-                currentOnRejected("The camera could not be started. You can import the profile file instead.")
+                currentOnRejected(context.getString(R.string.fleet_screen_qr_camera_failed))
             }
         }, ContextCompat.getMainExecutor(context))
 
@@ -148,21 +149,21 @@ internal fun QrScanDialog(onDismiss: () -> Unit, onImport: (ScannedProfile) -> U
     ) {
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-                HarwHeader("Mit Server koppeln", onBack = onDismiss) {}
+                HarwHeader(stringResource(R.string.fleet_screen_qr_title), onBack = onDismiss) {}
                 StepRow(phase)
                 when (val current = scanned) {
                     null -> Column(
                         Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp, vertical = 17.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Text("Kopplungscode scannen", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(R.string.fleet_screen_qr_scan_heading), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
                         QrScanner(
                             modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(22.dp)),
                             onScanned = { scanned = it; lastRejection = null },
                             onRejected = { lastRejection = it },
                         )
-                        StatusMessage("Richte die Kamera auf den QR-Code deines harw-Servers.")
-                        lastRejection?.let { StatusMessage("Kein gültiger Kopplungscode: $it", error = true) }
+                        StatusMessage(stringResource(R.string.fleet_screen_qr_scan_hint))
+                        lastRejection?.let { StatusMessage(stringResource(R.string.fleet_screen_qr_invalid, it), error = true) }
                     }
                     else -> ConfirmContent(
                         scanned = current,
@@ -178,7 +179,12 @@ internal fun QrScanDialog(onDismiss: () -> Unit, onImport: (ScannedProfile) -> U
 
 @Composable
 private fun StepRow(phase: ScanPhase) {
-    val steps = listOf("1 Scan", "2 Confirm", "3 Import", "4 Connect")
+    val steps = listOf(
+        stringResource(R.string.fleet_screen_qr_step_scan),
+        stringResource(R.string.fleet_screen_qr_step_confirm),
+        stringResource(R.string.fleet_screen_qr_step_import),
+        stringResource(R.string.fleet_screen_qr_step_connect),
+    )
     val active = if (phase == ScanPhase.Scan) 0 else 1
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
@@ -205,14 +211,14 @@ private fun ConfirmContent(scanned: ScannedProfile, modifier: Modifier, onRescan
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 17.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item { Text("Server bestätigen", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold) }
-        item { Field("Bezeichnung", serverProfileLabel(profile.label)) }
-        item { Field("Endpunkt", profile.endpoint, mono = true) }
-        profile.onion?.let { onion -> item { Field("Onion", onion, mono = true) } }
-        item { Field("Server-Knoten-ID", profile.serverNodeId, mono = true) }
+        item { Text(stringResource(R.string.fleet_screen_qr_confirm_heading), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold) }
+        item { Field(stringResource(R.string.fleet_screen_qr_label), serverProfileLabel(profile.label)) }
+        item { Field(stringResource(R.string.fleet_screen_qr_endpoint), profile.endpoint, mono = true) }
+        profile.onion?.let { onion -> item { Field(stringResource(R.string.connection_setup_badge_route_onion), onion, mono = true) } }
+        item { Field(stringResource(R.string.fleet_screen_qr_node_id), profile.serverNodeId, mono = true) }
         item {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Fingerabdruck", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmall)
+                Text(stringResource(R.string.fleet_screen_qr_fingerprint), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmall)
                 Text(
                     scanned.fingerprint,
                     style = MaterialTheme.typography.headlineSmall,
@@ -221,11 +227,11 @@ private fun ConfirmContent(scanned: ScannedProfile, modifier: Modifier, onRescan
                 )
             }
         }
-        item { StatusMessage("Vergleiche diesen Fingerabdruck mit dem auf deinem Server.") }
+        item { StatusMessage(stringResource(R.string.fleet_screen_qr_compare)) }
         item {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(onClick = onRescan, modifier = Modifier.weight(1f)) { Text("Erneut scannen") }
-                Button(onClick = onImport, modifier = Modifier.weight(1f)) { Text("Importieren") }
+                OutlinedButton(onClick = onRescan, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.fleet_screen_qr_rescan)) }
+                Button(onClick = onImport, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.fleet_screen_qr_import)) }
             }
         }
     }

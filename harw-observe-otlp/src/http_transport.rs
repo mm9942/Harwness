@@ -47,8 +47,9 @@
 //! damit ein `build.rs` voraussetzt, verboten unter Doktrin **D3**). Beides
 //! ist eine schwere neue Abhängigkeit, die dieser Knoten nicht rechtfertigt,
 //! solange kein Aufrufer sie tatsächlich braucht — der Regelfall ist ein
-//! Collector auf `localhost` oder im selben Vertrauensnetz. [`HttpTransport`]
-//! akzeptiert deshalb **ausschließlich** `http://`-Endpunkte;
+//! Collector auf `localhost`. [`HttpTransport`] akzeptiert deshalb
+//! **ausschließlich** `http://`-Endpunkte auf Loopback (siehe Abschnitt
+//! „Klartext nur auf Loopback");
 //! [`HttpTransport::new`] verweigert eine `https://`-Konfiguration mit
 //! [`crate::OtlpError::Send`] statt eine unsichere Verbindung stillschweigend
 //! auf Klartext herunterzustufen oder zu versuchen, sie doch aufzubauen und
@@ -57,6 +58,15 @@
 //! Reverse-Proxy (z. B. auf demselben Host über `http://127.0.0.1:<port>`)
 //! oder eine künftige bewusste Erweiterung dieser Crate um eine
 //! TLS-Bibliothek — das ist die hier gemeldete Lücke, keine übersehene.
+//!
+//! # Klartext nur auf Loopback
+//! Stapel und Header (mögliche Zugangsdaten) gehen unverschlüsselt über die
+//! Leitung. [`HttpTransport::new`] verlangt deshalb als Host `localhost` oder
+//! eine Loopback-IP-Adresse und verweigert jeden anderen, bevor ein Client
+//! existiert — dieselbe Regel wie bei den Provider- und Kubernetes-Clients
+//! (deren Prüfungen liegen in Crates, von denen diese nicht abhängt).
+//! Redirects folgt der zugrunde liegende `hyper`-Client nie: eine
+//! `3xx`-Antwort ist ein Zustellfehler, der Stapel erreicht kein zweites Ziel.
 //!
 //! # Fehlschlag
 //! Jeder Fehlschlag — eine ungültige `endpoint`-Konfiguration, ein ungültiger
@@ -110,8 +120,9 @@
 //! sind nach der Konstruktion unveränderlich. `Debug` ist handgeschrieben
 //! (weder `hyper_util::client::legacy::Client` noch
 //! `tokio::runtime::Runtime` implementieren `Debug` durchgängig) und zeigt
-//! nur den Endpunkt und die Headerzahl, nie Headerwerte (mögliche
-//! Authentifizierungsdaten, siehe [`crate::HeaderEntry`]-Doku).
+//! nur Host und Port des Endpunkts und die Headerzahl, nie Benutzerteil, Pfad
+//! oder Query der URI und nie Headerwerte (mögliche Authentifizierungsdaten,
+//! siehe [`crate::HeaderEntry`]-Doku).
 //!
 //! # Tests ohne echtes Netz
 //! Jeder Test dieses Moduls, der eine tatsächliche Zustellung prüft, startet
@@ -142,6 +153,7 @@
 //! ```
 
 use std::fmt;
+use std::net::IpAddr;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -173,12 +185,13 @@ pub struct HttpTransport {
 impl fmt::Debug for HttpTransport {
     // Handgeschrieben statt `#[derive(Debug)]`: weder `Client` noch
     // `Runtime` implementieren `Debug` durchgängig (siehe Moduldoc,
-    // Abschnitt „Nebenläufigkeit"), und Headerwerte (mögliche
-    // Authentifizierungsdaten) sollen ohnehin nicht in einer Debug-Ausgabe
-    // erscheinen.
+    // Abschnitt „Nebenläufigkeit"), und Headerwerte sowie die volle URI
+    // (mögliche Authentifizierungsdaten) sollen ohnehin nicht in einer
+    // Debug-Ausgabe erscheinen.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpTransport")
-            .field("uri", &self.uri.to_string())
+            .field("host", &self.uri.host())
+            .field("port", &self.uri.port_u16())
             .field("header_count", &self.header_count)
             .finish()
     }
@@ -191,12 +204,15 @@ impl HttpTransport {
     /// Baut den `hyper`-Client, die interne `tokio`-Ein-Faden-Laufzeit und
     /// validiert Endpunkt und Header — öffnet dabei aber noch **keine**
     /// Netzwerkverbindung (siehe Moduldoc, Beispiel). Verweigert einen
-    /// `https://`-Endpunkt bedingungslos (siehe Moduldoc, Abschnitt „TLS").
+    /// `https://`-Endpunkt bedingungslos (siehe Moduldoc, Abschnitt „TLS")
+    /// und einen `http://`-Endpunkt außerhalb von Loopback (Abschnitt
+    /// „Klartext nur auf Loopback").
     ///
     /// # Arguments
     /// - `config` (`&OtlpConfig`): liefert `endpoint` (muss mit `http://`
-    ///   beginnen) und `headers` (jeder Eintrag muss ein gültiger
-    ///   HTTP-Headername/-wert sein).
+    ///   beginnen und auf `localhost` oder eine Loopback-IP-Adresse zeigen)
+    ///   und `headers` (jeder Eintrag muss ein gültiger HTTP-Headername/-wert
+    ///   sein).
     ///
     /// # Returns
     /// Einen einsatzbereiten `HttpTransport`.
@@ -204,7 +220,8 @@ impl HttpTransport {
     /// # Errors
     /// - [`crate::OtlpError::Send`]: `config.endpoint` ist keine gültige URI,
     ///   verwendet nicht das `http`-Schema (insbesondere `https://`, siehe
-    ///   Moduldoc „TLS"), ein `config.headers`-Eintrag trägt einen ungültigen
+    ///   Moduldoc „TLS"), zeigt auf einen Host außerhalb von Loopback, ein
+    ///   `config.headers`-Eintrag trägt einen ungültigen
     ///   Headernamen oder -wert, oder die interne `tokio`-Laufzeit ließ sich
     ///   nicht aufbauen (z. B. Betriebssystem-Ressourcenerschöpfung).
     ///
@@ -268,7 +285,7 @@ impl HttpTransport {
             .request(request)
             .await
             .map_err(|error| OtlpError::Send {
-                reason: format!("HTTP request to {} failed: {error}", self.uri),
+                reason: format!("HTTP request to the OTLP collector failed: {error}"),
             })?;
         let status = response.status();
         // Den Rumpf noch abholen, damit die zugrunde liegende Verbindung dem
@@ -280,7 +297,7 @@ impl HttpTransport {
             Ok(())
         } else {
             Err(OtlpError::Send {
-                reason: format!("collector at {} responded with status {status}", self.uri),
+                reason: format!("OTLP collector responded with status {status}"),
             })
         }
     }
@@ -292,26 +309,42 @@ impl OtlpTransport for HttpTransport {
     }
 }
 
-// `config.endpoint` muss eine gültige `http://`-URI sein; siehe Moduldoc,
-// Abschnitt „TLS" für die Begründung, warum `https://` hier verweigert statt
-// versucht wird.
+// `config.endpoint` muss eine gültige `http://`-URI auf Loopback sein; siehe
+// Moduldoc, Abschnitte „TLS" (warum `https://` hier verweigert statt versucht
+// wird) und „Klartext nur auf Loopback". Keine Meldung nennt den Endpunkt,
+// weil er Zugangsdaten enthalten kann.
 fn parse_http_endpoint(endpoint: &str) -> Result<Uri, OtlpError> {
     let uri: Uri = endpoint.parse().map_err(|error| OtlpError::Send {
-        reason: format!("invalid OTLP endpoint {endpoint:?}: {error}"),
+        reason: format!("invalid OTLP endpoint: {error}"),
     })?;
     match uri.scheme_str() {
-        Some("http") => Ok(uri),
+        Some("http") if uri.host().is_some_and(is_loopback_host) => Ok(uri),
+        Some("http") => Err(OtlpError::Send {
+            reason: "OTLP endpoint uses plain http:// to a host that is not loopback; http:// is \
+                     only allowed for localhost or a loopback IP address, use a local collector \
+                     or a TLS-terminating proxy on this host"
+                .to_owned(),
+        }),
         Some("https") => Err(OtlpError::Send {
-            reason: format!(
-                "endpoint {endpoint:?} uses https://, which this transport does not implement \
-                 (no TLS dependency, see crate docs section \"TLS\"); use http:// against a \
-                 local collector or a TLS-terminating proxy"
-            ),
+            reason: "OTLP endpoint uses https://, which this transport does not implement (no TLS \
+                     dependency, see crate docs section \"TLS\"); use http:// against a local \
+                     collector or a TLS-terminating proxy on this host"
+                .to_owned(),
         }),
         _ => Err(OtlpError::Send {
-            reason: format!("endpoint {endpoint:?} must use the http:// scheme"),
+            reason: "OTLP endpoint must use the http:// scheme".to_owned(),
         }),
     }
+}
+
+// `host` ist `localhost` oder eine Loopback-IP-Adresse (IPv6 in eckigen Klammern,
+// wie `Uri::host` sie liefert).
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn build_headers(
@@ -427,6 +460,50 @@ mod tests {
     }
 
     #[test]
+    fn test_plaintext_endpoint_is_only_accepted_on_loopback() {
+        for allowed in [
+            "http://localhost:4318/v1/metrics",
+            "http://LocalHost/v1/metrics",
+            "http://127.0.0.1/v1/metrics",
+            "http://127.8.9.10:4318/v1/metrics",
+            "http://[::1]:4318/v1/metrics",
+        ] {
+            assert!(parse_http_endpoint(allowed).is_ok(), "{allowed}");
+        }
+        for refused in [
+            "http://collector.example/v1/metrics",
+            "http://localhost.example/v1/metrics",
+            "http://localhost@collector.example/v1/metrics",
+            "http://127.0.0.1.example/v1/metrics",
+            "http://192.168.1.10:4318/v1/metrics",
+            "http://0.0.0.0:4318/v1/metrics",
+            "http://[2001:db8::1]:4318/v1/metrics",
+        ] {
+            assert!(parse_http_endpoint(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn test_new_rejects_remote_plaintext_without_echoing_credentials() -> TestResult {
+        for (endpoint, named) in [
+            (
+                "http://user:hunter2@collector.example/v1/metrics",
+                "loopback",
+            ),
+            ("https://user:hunter2@collector.example/v1/metrics", "https"),
+            ("ftp://user:hunter2@127.0.0.1/v1", "http://"),
+        ] {
+            let Err(error) = HttpTransport::new(&test_config(endpoint)) else {
+                return Err(TestError::Unexpected("Err erwartet".into()));
+            };
+            let message = error.to_string();
+            assert!(message.contains(named), "{message}");
+            assert!(!message.contains("hunter2"), "{message}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_new_rejects_https_endpoint_instead_of_downgrading() -> TestResult {
         let config = test_config("https://collector.example/v1/metrics");
         let Err(error) = HttpTransport::new(&config) else {
@@ -536,6 +613,23 @@ mod tests {
     }
 
     #[test]
+    fn test_send_batch_never_follows_a_redirect() -> TestResult {
+        let (endpoint, _received) = spawn_single_request_server(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://192.0.2.1/v1/metrics\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n",
+        )?;
+        let config = test_config(&endpoint);
+        let transport = HttpTransport::new(&config).map_err(ctx("transport builds"))?;
+
+        let Err(error) = transport.send_batch(b"{}") else {
+            return Err(TestError::Unexpected("Err erwartet".into()));
+        };
+        // Der gemeldete Status ist der des ersten Ziels: kein zweiter Versuch.
+        assert!(error.to_string().contains("307"), "{error}");
+        Ok(())
+    }
+
+    #[test]
     fn test_send_batch_reports_connection_refused_as_send_error() -> TestResult {
         // Port 0 never accepts connections; nothing is bound here on purpose
         // -- this stays within "no real network connection", it simply never
@@ -580,6 +674,22 @@ mod tests {
         let debug = format!("{transport:?}");
         assert!(!debug.contains("super-secret-token"), "{debug}");
         assert!(debug.contains("header_count"), "{debug}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_debug_output_omits_endpoint_credentials() -> TestResult {
+        let config = test_config("http://user:hunter2@127.0.0.1:4318/v1/metrics?key=s3cret");
+        let transport = HttpTransport::new(&config).map_err(ctx("transport builds"))?;
+        let debug = format!("{transport:?}");
+        assert!(
+            debug.contains("127.0.0.1") && debug.contains("4318"),
+            "{debug}"
+        );
+        assert!(
+            !debug.contains("hunter2") && !debug.contains("s3cret"),
+            "{debug}"
+        );
         Ok(())
     }
 }

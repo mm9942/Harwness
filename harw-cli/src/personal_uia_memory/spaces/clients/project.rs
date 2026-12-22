@@ -77,6 +77,7 @@ impl Project {
                 && grant.revision == self.read_revision
                 && grant.record_revision == Some(self.record_revision)
                 && grant.expires_at > context.now
+                && grant.has_device_grant(context)
         })
     }
 }
@@ -102,9 +103,7 @@ impl State {
         if self.namespace.mode != Mode::Hosted || !*view || project_records.len() > MAX_SELECTION {
             return Err(unavailable());
         }
-        let grant = context.send.ok_or(HostError::Revoked)?;
-        let expiry = expires_at.parse::<Timestamp>().map_err(|_| unavailable())?;
-        super::super::super::check_expiry(context.now, expiry, grant.expires_at)?;
+        let expiry = share_expiry(context, expires_at.as_deref())?;
         let mut selectors =
             RecordSelector::selection(&project_records.join(",")).ok_or_else(unavailable)?;
         if selectors.len() != project_records.len() {
@@ -114,6 +113,13 @@ impl State {
         selectors
             .iter()
             .map(|selector| {
+                if expires_at.is_none()
+                    && self
+                        .read_right(context, selector)
+                        .is_ok_and(|(_, _, _, deadline)| expiry > deadline)
+                {
+                    return Err(HostError::Denied(mutations::READ_ENDS_FIRST.into()));
+                }
                 let pin = Project::pin(self, context, selector, expiry)?;
                 // Verify the exact mounted version on both preview and confirmation.
                 // Neither the report nor the enrollment holds any of the text.

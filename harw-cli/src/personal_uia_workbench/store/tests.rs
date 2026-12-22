@@ -1,7 +1,9 @@
 use std::{fs, os::unix::fs::PermissionsExt as _};
 
 use harw_knowledge::workbench::assistant::{Author, NoteChange, NoteContent};
-use harw_ops::workbench::agenda::{Observation, Plan, Reservation, Run};
+use harw_ops::workbench::agenda::{
+    Observation, Plan, Recurrence, RecurrenceEnd, RecurrenceRule, Reservation, Run,
+};
 
 use super::*;
 
@@ -54,6 +56,8 @@ fn private_scope_reopens_authorized_notes_and_only_due_routing_is_visible() -> T
             due_at: due,
             expires_at: expiry,
             timezone: "UTC".into(),
+            recurrence: None,
+            quiet_hours: None,
         },
         &store.state.notes,
         binding,
@@ -159,6 +163,8 @@ fn enrolled(
         due_at,
         timezone: "UTC".into(),
         expires_at: due_at.checked_add(SignedDuration::from_secs(600))?,
+        recurrence: None,
+        quiet_hours: None,
     };
     Ok((store, plan, binding))
 }
@@ -188,6 +194,7 @@ fn row(
         next_due: status.active().then_some(due_at),
         reservation: None,
         runs: Vec::new(),
+        anchor: None,
     })
 }
 
@@ -205,6 +212,8 @@ fn ran(mut entry: Entry, inbox: Notification) -> Entry {
         compared_with: None,
         delta: None,
         inbox,
+        occurrence: None,
+        notice_at: None,
     });
     entry
 }
@@ -265,17 +274,20 @@ fn a_full_calendar_drops_only_the_oldest_settled_rows_and_their_grant_references
         revision: share,
         writable: false,
     });
-    store.state.scheduling.push(super::super::scheduling::Grant {
-        binding: binding.clone(),
-        revision: std::num::NonZeroU64::new(3).ok_or("grant revision")?,
-        config_revision: std::num::NonZeroU64::MIN,
-        notebook_revision: share,
-        reminders: ["old-000", "future", "old-127"]
-            .into_iter()
-            .map(WorkId::try_from_str)
-            .collect::<Result<_, _>>()?,
-        key: [7; 32],
-    });
+    store
+        .state
+        .scheduling
+        .push(super::super::scheduling::Grant {
+            binding: binding.clone(),
+            revision: std::num::NonZeroU64::new(3).ok_or("grant revision")?,
+            config_revision: std::num::NonZeroU64::MIN,
+            notebook_revision: share,
+            reminders: ["old-000", "future", "old-127"]
+                .into_iter()
+                .map(WorkId::try_from_str)
+                .collect::<Result<_, _>>()?,
+            key: [7; 32],
+        });
     store.revision = 3;
 
     store.state.make_room(1, now);
@@ -399,5 +411,33 @@ fn expired_idle_rows_of_an_absent_device_release_their_active_slots() -> TestRes
         now,
         expiry,
     )?);
+    Ok(())
+}
+
+#[test]
+fn a_recurring_reminder_reserves_one_small_receipt_per_planned_run() -> TestResult {
+    let (_root, dir) = private_root()?;
+    let now = Timestamp::now();
+    let (mut store, plan, binding) = enrolled(&dir, ContentDigest::of(b"instance A"), now)?;
+    let single = row(&plan, &binding, "single", now, 1, Status::Scheduled)?;
+    let mut series = row(&plan, &binding, "series", now, 1, Status::Scheduled)?;
+    series.plan.recurrence = Some(Recurrence {
+        rule: RecurrenceRule::Daily {},
+        wall_time: "09:00".parse()?,
+        timezone: "UTC".into(),
+        end: RecurrenceEnd::Count { runs: 5 },
+        jitter_seconds: 0,
+    });
+    let mut stopped = series.clone();
+    stopped.stop(Status::Cancelled);
+    for (entry, reserved) in [
+        (single, 4096),
+        (series.clone(), 5 * 1024),
+        (ran(series, Notification::Published), 4 * 1024),
+        (stopped, 0),
+    ] {
+        store.state.agenda.entries = vec![entry];
+        assert_eq!(store.state.remaining_space(), MAX_BODY - reserved);
+    }
     Ok(())
 }

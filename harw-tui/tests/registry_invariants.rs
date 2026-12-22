@@ -375,6 +375,7 @@ fn all_registered_ops_are_reachable_by_name() {
         // Operator-only, profile-scoped interface preferences.
         "settings",
         "compact",
+        "budget",
         "memory",
         "effort",
         "mode",

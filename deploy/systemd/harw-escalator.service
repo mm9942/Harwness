@@ -15,6 +15,9 @@ StateDirectory=harw-escalator
 StateDirectoryMode=0700
 LoadCredential=warden-proof:/etc/harw-dod/warden-keys/escalator.key
 UMask=0077
+# At most 300 journal lines per 10 minutes: five full starts stay readable.
+LogRateLimitIntervalSec=600
+LogRateLimitBurst=300
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=

@@ -69,6 +69,11 @@ pub struct AgentDefinitionSource {
     /// Das Layer-Verzeichnis, in dem die Datei gefunden wurde (Grenze der
     /// Regel „Verzeichnisformat gewinnt im selben Layer“).
     pub base: PathBuf,
+    /// `true`, wenn die Quelle aus der Home-Ebene oder dem aktiven Profil
+    /// stammt. Unabhängig von `layer`: ohne Repo-Layer trägt das Profil dort
+    /// das Etikett [`AgentSourceLayer::Project`]. Nur dieses Feld sagt etwas
+    /// über das Vertrauen aus, das Etikett regelt allein die Präzedenz.
+    pub owner_base: bool,
     /// Die Dateiform.
     pub form: AgentSourceForm,
     /// Pfad der Datei.
@@ -83,6 +88,8 @@ pub struct AgentDefinitionSource {
 pub struct ContextProgramSource {
     /// Die Schicht der Quelle.
     pub layer: AgentSourceLayer,
+    /// Wie [`AgentDefinitionSource::owner_base`].
+    pub owner_base: bool,
     /// Der Name, mit dem eine Definition per `[context] program = "<name>"`
     /// bindet: der Dateistamm.
     pub name: String,
@@ -113,16 +120,20 @@ impl AgentDefinitionSources {
 
 /// Liest die Agentendefinitionen und eigenen Kontextprogramme eines Layers.
 ///
+/// `owner_base` sagt, ob `base` die Home-Ebene oder das aktive Profil ist
+/// (siehe [`AgentDefinitionSource::owner_base`]).
+///
 /// # Errors
 /// [`ConfigError::ReadFailed`] bei Lesefehlern. Der Inhalt wird hier nicht
 /// geprüft.
 pub(crate) fn discover_layer_agent_sources(
     base: &Path,
     layer: AgentSourceLayer,
+    owner_base: bool,
     target: &mut AgentDefinitionSources,
 ) -> ConfigResult<()> {
-    discover_definition_sources(base, layer, &mut target.definitions)?;
-    discover_context_program_sources(base, layer, &mut target.context_programs)
+    discover_definition_sources(base, layer, owner_base, &mut target.definitions)?;
+    discover_context_program_sources(base, layer, owner_base, &mut target.context_programs)
 }
 
 /// Liest `agents/<name>/definition.toml` und `agents/<name>.toml` eines
@@ -130,6 +141,7 @@ pub(crate) fn discover_layer_agent_sources(
 fn discover_definition_sources(
     base: &Path,
     layer: AgentSourceLayer,
+    owner_base: bool,
     target: &mut Vec<AgentDefinitionSource>,
 ) -> ConfigResult<()> {
     let dir = base.join("agents");
@@ -162,6 +174,7 @@ fn discover_definition_sources(
         target.push(AgentDefinitionSource {
             layer,
             base: base.to_path_buf(),
+            owner_base,
             form: AgentSourceForm::Directory,
             path: definition_path,
             text,
@@ -173,6 +186,7 @@ fn discover_definition_sources(
         target.push(AgentDefinitionSource {
             layer,
             base: base.to_path_buf(),
+            owner_base,
             form: AgentSourceForm::LegacyFlat,
             path: flat_path,
             text,
@@ -186,6 +200,7 @@ fn discover_definition_sources(
 fn discover_context_program_sources(
     base: &Path,
     layer: AgentSourceLayer,
+    owner_base: bool,
     target: &mut Vec<ContextProgramSource>,
 ) -> ConfigResult<()> {
     let dir = base.join("agents").join(CONTEXT_PROGRAMS_DIR);
@@ -207,6 +222,7 @@ fn discover_context_program_sources(
         let text = read_file(&path)?;
         target.push(ContextProgramSource {
             layer,
+            owner_base,
             name,
             path,
             text,
@@ -247,7 +263,7 @@ pub fn discover_run_agent_sources(
         return Ok(sources);
     }
     let run_base = project_harw_dir.join("state").join("runs").join(run_id);
-    discover_layer_agent_sources(&run_base, AgentSourceLayer::RunLocal, &mut sources)?;
+    discover_layer_agent_sources(&run_base, AgentSourceLayer::RunLocal, false, &mut sources)?;
     Ok(sources)
 }
 
@@ -287,8 +303,13 @@ mod tests {
         write(&agents.join(CONTEXT_PROGRAMS_DIR).join("notes.md"), "# x\n")?;
 
         let mut sources = AgentDefinitionSources::default();
-        discover_layer_agent_sources(base.path(), AgentSourceLayer::UserGlobal, &mut sources)
-            .map_err(ctx("Quellen lesen"))?;
+        discover_layer_agent_sources(
+            base.path(),
+            AgentSourceLayer::UserGlobal,
+            true,
+            &mut sources,
+        )
+        .map_err(ctx("Quellen lesen"))?;
 
         let forms: Vec<(AgentSourceForm, String)> = sources
             .definitions
@@ -316,11 +337,17 @@ mod tests {
         );
         // Ungeparst: auch ein kaputter Quelltext kommt unverändert an.
         assert_eq!(sources.definitions[0].text, "id = [kaputt");
-        assert!(sources.definitions.iter().all(|source| source.layer
-            == AgentSourceLayer::UserGlobal
-            && source.base == base.path()));
+        assert!(
+            sources
+                .definitions
+                .iter()
+                .all(|source| source.layer == AgentSourceLayer::UserGlobal
+                    && source.owner_base
+                    && source.base == base.path())
+        );
         assert_eq!(sources.context_programs.len(), 1);
         assert_eq!(sources.context_programs[0].name, "digest");
+        assert!(sources.context_programs[0].owner_base);
         Ok(())
     }
 
@@ -343,6 +370,7 @@ mod tests {
             discover_run_agent_sources(project_harw.path(), "run-7").map_err(ctx("run-7"))?;
         assert_eq!(found.definitions.len(), 1);
         assert_eq!(found.definitions[0].layer, AgentSourceLayer::RunLocal);
+        assert!(!found.definitions[0].owner_base);
         assert!(
             discover_run_agent_sources(project_harw.path(), "other-run")
                 .map_err(ctx("other-run"))?

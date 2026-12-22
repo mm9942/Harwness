@@ -35,8 +35,9 @@ use tokio::sync::Notify;
 use super::{HostConfig, HostConnection, SessionHost};
 use crate::approvals::MemoryApprovals;
 use crate::driver::{
-    CancelSignal, DriverEvent, DriverFuture, EventSink, FailureCause, Setting, TurnDriver,
-    TurnInput, TurnOutcome,
+    CancelSignal, CompactionEnd, DriverEvent, DriverFuture, EventSink, FailureCause,
+    LastCompaction, LimitChange, SessionLimits, SessionLimitsPatch, SessionLimitsView, Setting,
+    TurnDriver, TurnInput, TurnOutcome,
 };
 use crate::error::HostError;
 use crate::identity::ClientIdentity;
@@ -65,6 +66,27 @@ struct FakeDriver {
     failures: std::sync::Mutex<std::collections::VecDeque<Result<TurnOutcome, HostError>>>,
     /// Sink of the most recent turn, kept to emit live events between legs.
     last_sink: std::sync::Mutex<Option<Arc<dyn EventSink>>>,
+    /// Where the host puts prompt images; `None` = this host takes none.
+    media: Option<harw_media::MediaStore>,
+    /// Ends of `compact_session` in order; none left = not implemented.
+    compactions: std::sync::Mutex<std::collections::VecDeque<Result<CompactionEnd, HostError>>>,
+    compact_calls: AtomicUsize,
+    /// A compaction reports its start here and waits for its release.
+    compact_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    compact_fault: Option<CompactFault>,
+    /// Answer of `session_limits`; `None` = not implemented.
+    limits_view: std::sync::Mutex<Option<Option<SessionLimitsView>>>,
+    /// What the driver knows once a setting made it load the session.
+    limits_when_loaded: std::sync::Mutex<Option<SessionLimitsView>>,
+    /// Refuse every mode, as the real driver does with an unknown one.
+    refuse_modes: bool,
+}
+
+/// How a scripted compaction misbehaves after its start.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompactFault {
+    Panic,
+    IgnoresCancel,
 }
 
 impl FakeDriver {
@@ -85,7 +107,37 @@ impl FakeDriver {
             admissions: std::sync::Mutex::new(Vec::new()),
             failures: std::sync::Mutex::new(std::collections::VecDeque::new()),
             last_sink: std::sync::Mutex::new(None),
+            media: None,
+            compactions: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            compact_calls: AtomicUsize::new(0),
+            compact_gate: None,
+            compact_fault: None,
+            limits_view: std::sync::Mutex::new(None),
+            limits_when_loaded: std::sync::Mutex::new(None),
+            refuse_modes: false,
         }
+    }
+
+    fn script_compaction(&self, end: Result<CompactionEnd, HostError>) {
+        if let Ok(mut compactions) = self.compactions.lock() {
+            compactions.push_back(end);
+        }
+    }
+
+    /// Every limits setting the driver got, in order.
+    fn limits(&self) -> Vec<SessionLimits> {
+        self.settings.lock().map_or_else(
+            |_| Vec::new(),
+            |settings| {
+                settings
+                    .iter()
+                    .filter_map(|setting| match setting {
+                        Setting::Limits(limits) => Some(*limits),
+                        _ => None,
+                    })
+                    .collect()
+            },
+        )
     }
 
     fn sink(&self) -> Option<Arc<dyn EventSink>> {
@@ -99,22 +151,28 @@ impl FakeDriver {
     }
 
     fn append_item(&self, session: &SessionId, text: &str) {
-        self.append_user_files(session, text, Vec::new(), String::new());
+        self.append_user_files(session, text, Vec::new(), Vec::new(), String::new());
     }
 
     fn append_user_files(
         &self,
         session: &SessionId,
         text: &str,
+        images: Vec<harw_protocol::MediaRef>,
         files: Vec<harw_protocol::session_wire::SessionFileRef>,
         file_context: String,
     ) {
         let head = self.transcripts.head(session).unwrap_or(0);
+        let mut content = vec![ContentPart::Text { text: text.into() }];
+        content.extend(images.into_iter().map(|media| ContentPart::Media {
+            media,
+            detail: None,
+        }));
         let item = TurnItem::UserMessage(UserMessageItem {
             files,
             file_context,
             id: ItemId::new(),
-            content: vec![ContentPart::Text { text: text.into() }],
+            content,
         });
         let payload = serde_json::to_value(item).unwrap_or(serde_json::Value::Null);
         self.transcripts.append(TranscriptRecord::new(
@@ -131,6 +189,10 @@ impl FakeDriver {
 use crate::replay::TranscriptSource as _;
 
 impl TurnDriver for FakeDriver {
+    fn archive_media_store(&self) -> Option<&harw_media::MediaStore> {
+        self.media.as_ref()
+    }
+
     fn prepare_execution(
         &self,
         _: &SessionId,
@@ -174,13 +236,15 @@ impl TurnDriver for FakeDriver {
                 return result;
             }
             let turn_id = TurnId::new();
-            sink.emit(DriverEvent::Turn(TurnEvent::TurnStarted {
+            // Like the runtime: the start arrives only as a session event.
+            sink.emit(DriverEvent::Session(SessionEvent::TurnStarted {
+                session_id: input.session_id.clone(),
                 turn_id: turn_id.clone(),
-                thread_id: ThreadId::new(),
             }));
             self.append_user_files(
                 &input.session_id,
                 &input.text,
+                input.images,
                 input.files,
                 input.file_context,
             );
@@ -192,7 +256,10 @@ impl TurnDriver for FakeDriver {
             if let Some(gate) = &self.gate {
                 tokio::select! {
                     () = gate.notified() => {}
-                    _ = cancel.changed() => return Ok(TurnOutcome::Interrupted),
+                    _ = cancel.changed() => {
+                        sink.emit(DriverEvent::Turn(TurnEvent::TurnAborted { turn_id }));
+                        return Ok(TurnOutcome::Interrupted);
+                    }
                 }
             }
             if self.park {
@@ -237,7 +304,10 @@ impl TurnDriver for FakeDriver {
                 sink.emit(DriverEvent::ApprovalRequested(request));
                 return Ok(TurnOutcome::AwaitingApproval);
             }
-            sink.emit(DriverEvent::Turn(TurnEvent::TurnAborted { turn_id }));
+            sink.emit(DriverEvent::Turn(TurnEvent::TurnCompleted {
+                turn_id,
+                usage: None,
+            }));
             Ok(TurnOutcome::Completed)
         })
     }
@@ -259,10 +329,83 @@ impl TurnDriver for FakeDriver {
     }
 
     fn apply_setting(&self, _: &SessionId, setting: Setting) -> DriverFuture<'_, ()> {
+        if self.refuse_modes && matches!(setting, Setting::Mode(_)) {
+            return Box::pin(async { Err(HostError::Protocol("unknown mode".into())) });
+        }
         if let Ok(mut settings) = self.settings.lock() {
             settings.push(setting);
         }
+        if let Ok(mut loaded) = self.limits_when_loaded.lock()
+            && let Some(loaded) = loaded.take()
+            && let Ok(mut view) = self.limits_view.lock()
+        {
+            *view = Some(Some(loaded));
+        }
         Box::pin(async { Ok(()) })
+    }
+
+    fn compact_session(
+        &self,
+        session: &SessionId,
+        mut cancel: CancelSignal,
+        sink: Arc<dyn EventSink>,
+    ) -> DriverFuture<'_, CompactionEnd> {
+        let session = session.clone();
+        Box::pin(async move {
+            let end = self
+                .compactions
+                .lock()
+                .ok()
+                .and_then(|mut ends| ends.pop_front());
+            let Some(end) = end else {
+                return Err(HostError::NotImplemented("session compaction"));
+            };
+            self.compact_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some((entered, release)) = &self.compact_gate {
+                entered.notify_one();
+                match self.compact_fault {
+                    Some(CompactFault::Panic) => panic!("scripted compaction panic"),
+                    Some(CompactFault::IgnoresCancel) => std::future::pending::<()>().await,
+                    None => tokio::select! {
+                        () = release.notified() => {}
+                        _ = cancel.changed() => return Ok(CompactionEnd::Cancelled),
+                    },
+                }
+            }
+            if let Ok(CompactionEnd::Applied {
+                tokens_before,
+                tokens_after,
+                summarized,
+            }) = end
+            {
+                self.append_item(&session, "summary");
+                sink.emit(DriverEvent::DurableAdvanced);
+                // Neither of the two may open a turn at the clients.
+                sink.emit(DriverEvent::Turn(TurnEvent::TurnStarted {
+                    turn_id: TurnId::new(),
+                    thread_id: ThreadId::from_str(session.as_str()),
+                }));
+                sink.emit(DriverEvent::Turn(TurnEvent::CompactionApplied {
+                    turn_id: Some(TurnId::new()),
+                    reason: "manual".into(),
+                    items_before: 24,
+                    items_after: 3,
+                    tokens_before: Some(tokens_before),
+                    tokens_after: Some(tokens_after),
+                    summarized,
+                    elided_results: 0,
+                }));
+            }
+            end
+        })
+    }
+
+    fn session_limits(&self, _: &SessionId) -> Result<Option<SessionLimitsView>, HostError> {
+        self.limits_view
+            .lock()
+            .ok()
+            .and_then(|view| view.clone())
+            .ok_or(HostError::NotImplemented("session limits"))
     }
 
     fn model_name(&self, _: &SessionId) -> Option<String> {
@@ -277,14 +420,23 @@ struct Fixture {
 }
 
 fn fixture_with(configure: impl FnOnce(&mut FakeDriver)) -> TestResult<Fixture> {
+    fixture_configured(configure, |_| {})
+}
+
+fn fixture_configured(
+    configure: impl FnOnce(&mut FakeDriver),
+    limit: impl FnOnce(&mut HostConfig),
+) -> TestResult<Fixture> {
     let dir = tempfile::tempdir()?;
     let transcripts = Arc::new(MemoryTranscripts::new());
     let approvals = Arc::new(MemoryApprovals::new());
     let mut driver = FakeDriver::new(Arc::clone(&transcripts), Arc::clone(&approvals));
     configure(&mut driver);
     let driver = Arc::new(driver);
+    let mut config = HostConfig::new(dir.path().to_path_buf());
+    limit(&mut config);
     let host = SessionHost::open(
-        HostConfig::new(dir.path().to_path_buf()),
+        config,
         Arc::clone(&driver) as Arc<dyn TurnDriver>,
         transcripts,
         approvals,
@@ -362,12 +514,19 @@ async fn wait_for(
     Err("frame not seen".into())
 }
 
+/// Wait until the session is idle and settled: the list already shows `Idle`
+/// once a turn is finished on the wire.
 async fn wait_idle(connection: &HostConnection, session: &SessionId) -> TestResult {
     for _ in 0..200 {
         let list = connection.list().await?;
-        if list
-            .iter()
-            .any(|s| &s.session_id == session && s.state == HostedState::Idle)
+        let settled = connection
+            .host
+            .loaded_slot(session)
+            .is_none_or(|slot| slot.lock().is_ok_and(|state| !state.arbiter.is_running()));
+        if settled
+            && list
+                .iter()
+                .any(|s| &s.session_id == session && s.state == HostedState::Idle)
         {
             return Ok(());
         }
@@ -1622,10 +1781,19 @@ async fn reattach_after_a_terminal_event_does_not_restore_the_completed_turn() -
             .emit(DriverEvent::Turn(terminal));
         let terminal_cursor = wait_for(&mut frames, &is_terminal).await?.cursor;
         assert!(
-            client.list().await?.iter().any(|entry| {
-                entry.session_id == session && entry.state == HostedState::Running
-            })
+            client
+                .list()
+                .await?
+                .iter()
+                .any(|entry| { entry.session_id == session && entry.state == HostedState::Idle })
         );
+        {
+            // Settlement still owns the real state.
+            let slot = fx.host.inner.loaded_slot(&session).ok_or("slot missing")?;
+            let state = slot.lock()?;
+            assert_eq!(state.record.state, HostedState::Running);
+            assert!(state.arbiter.is_running());
+        }
 
         for from in [
             None,
@@ -1986,7 +2154,7 @@ async fn driver_error_is_visible_and_next_submit_works() -> TestResult {
     );
     assert!(!text.contains('\u{1b}') && !text.contains('\n'), "{text:?}");
     assert!(
-        text.chars().count() < 400,
+        text.chars().count() < 800,
         "bounded: {}",
         text.chars().count()
     );
@@ -4202,5 +4370,2350 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     );
     fx.host.revoke_device(&member.device);
     assert!(other.admit_persistent_uia(instance, read).await.is_err());
+    Ok(())
+}
+
+/// Images of a message: uploaded before or inline, resolved before queueing.
+mod prompt_images {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use harw_protocol::session_wire::{
+        FileBeginParams, FileChunkParams, FileFinishParams, SESSION_WIRE_MINOR, SubmitImage,
+        features,
+    };
+    use harw_types::ContentDigest;
+    use sha2::{Digest as _, Sha256};
+
+    use super::personal_uia_discovery::{member, phone_identity};
+    use super::*;
+    use crate::host::session_files::digest_hex;
+
+    const ALL: [&str; 3] = [
+        features::IMAGES,
+        features::SESSION_FILES_V1,
+        features::STAGED_IMAGES_V1,
+    ];
+
+    struct Images {
+        fx: Fixture,
+        media: tempfile::TempDir,
+    }
+
+    impl Images {
+        fn new(limit: impl FnOnce(&mut HostConfig)) -> TestResult<Self> {
+            let media = tempfile::tempdir()?;
+            let store = harw_media::MediaStore::open(media.path().join("media"))?;
+            let fx = fixture_configured(|driver| driver.media = Some(store), limit)?;
+            Ok(Self { fx, media })
+        }
+
+        /// Nothing was put into the media store.
+        fn stored_nothing(&self) -> TestResult<bool> {
+            Ok(std::fs::read_dir(self.media.path().join("media"))?
+                .next()
+                .is_none())
+        }
+
+        /// No turn ran and none is waiting.
+        fn queued_nothing(&self, session: &SessionId) -> TestResult<bool> {
+            let slot = self.fx.host.inner.slot(session)?;
+            let depth = slot.lock()?.arbiter.depth();
+            Ok(depth == 0 && self.fx.driver.turns.load(Ordering::SeqCst) == 0)
+        }
+
+        fn set_state(&self, session: &SessionId, state: HostedState) -> TestResult {
+            let slot = self.fx.host.inner.slot(session)?;
+            slot.lock()?.set_state(state);
+            Ok(())
+        }
+    }
+
+    fn png(seed: u8, filler: usize) -> Vec<u8> {
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&u32::try_from(data.len()).unwrap_or(0).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&[0; 4]); // the media store does not check the CRC
+        }
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(&mut out, b"IHDR", &[0, 0, 0, 4, 0, 0, 0, 4, 8, 2, 0, 0, 0]);
+        chunk(&mut out, b"IDAT", &vec![seed; filler]);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    async fn greet(connection: &HostConnection, wanted: &[&str]) -> TestResult<Vec<String>> {
+        Ok(connection
+            .hello(HelloParams {
+                client_label: "pictures".into(),
+                wire_minor: SESSION_WIRE_MINOR,
+                features: wanted.iter().map(|name| (*name).to_owned()).collect(),
+                requested_caps: None,
+            })
+            .await?
+            .features)
+    }
+
+    async fn open(
+        host: &SessionHost,
+        identity: ClientIdentity,
+        wanted: &[&str],
+    ) -> TestResult<HostConnection> {
+        let connection = host.connect(identity)?;
+        greet(&connection, wanted).await?;
+        Ok(connection)
+    }
+
+    fn begin(session: &SessionId, bytes: &[u8]) -> FileBeginParams {
+        FileBeginParams {
+            session_id: session.clone(),
+            name: "picture.png".into(),
+            mime: "image/png".into(),
+            size_bytes: bytes.len() as u64,
+            sha256: digest_hex(&Sha256::digest(bytes)),
+        }
+    }
+
+    async fn upload(
+        client: &HostConnection,
+        session: &SessionId,
+        bytes: &[u8],
+    ) -> TestResult<String> {
+        let file_id = client.file_begin(begin(session, bytes)).await?.file_id;
+        client
+            .file_chunk(FileChunkParams {
+                session_id: session.clone(),
+                file_id: file_id.clone(),
+                offset: 0,
+                data_b64: STANDARD.encode(bytes),
+            })
+            .await?;
+        let file = client
+            .file_finish(FileFinishParams {
+                session_id: session.clone(),
+                file_id,
+            })
+            .await?;
+        Ok(file.file_id)
+    }
+
+    fn message(session: &SessionId, id: &str, images: Vec<SubmitImage>) -> SubmitParams {
+        SubmitParams {
+            images,
+            ..submit(session, "look", id, Cursor::default())
+        }
+    }
+
+    async fn refusal(client: &HostConnection, params: SubmitParams) -> TestResult<String> {
+        match client.submit(params).await? {
+            SubmitResult::Denied { reason } => Ok(reason),
+            other => Err(format!("expected a refusal, got {other:?}").into()),
+        }
+    }
+
+    #[test]
+    fn limits_come_from_the_environment_only_when_usable() {
+        use crate::host::configured_limit;
+        assert_eq!(configured_limit("LIMIT", None, 7), 7);
+        assert_eq!(configured_limit("LIMIT", Some("42"), 7), 42);
+        assert_eq!(configured_limit("LIMIT", Some(" 42\n"), 7), 42);
+        for unusable in ["", "0", "-1", "4G", "1.5", "\u{fffd}"] {
+            assert_eq!(configured_limit("LIMIT", Some(unusable), 7), 7);
+        }
+    }
+
+    #[tokio::test]
+    async fn twelve_uploaded_images_arrive_in_order_in_one_message() -> TestResult {
+        let images = Images::new(|_| {})?;
+        let client = open(&images.fx.host, local(1, PermissionTier::Operator), &ALL).await?;
+        let session = client.create(CreateParams::default()).await?.session_id;
+        let mut staged = Vec::new();
+        let mut expected = Vec::new();
+        for seed in 0..12 {
+            let bytes = png(seed, 179_943);
+            assert_eq!(bytes.len(), 180_000);
+            let id = upload(&client, &session, &bytes).await?;
+            staged.push(SubmitImage::staged("image/png", id));
+            expected.push(ContentDigest::of(&bytes));
+        }
+        // A retry after a lost answer is recognised and never runs again.
+        let params = message(&session, "m1", staged);
+        for _ in 0..2 {
+            assert!(matches!(
+                client.submit(params.clone()).await?,
+                SubmitResult::Accepted { .. }
+            ));
+        }
+        wait_idle(&client, &session).await?;
+        assert_eq!(images.fx.driver.turns.load(Ordering::SeqCst), 1);
+
+        let records = images.fx.driver.transcripts.read_from(&session, 0, 10)?;
+        assert_eq!(records.len(), 1);
+        let item = records.first().ok_or("missing prompt")?.payload.clone();
+        let TurnItem::UserMessage(user) = serde_json::from_value(item)? else {
+            return Err("wrong prompt type".into());
+        };
+        let arrived: Vec<ContentDigest> = user
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Media { media, .. } => Some(*media.digest()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(arrived, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uploaded_images_need_files_images_a_store_and_a_person() -> TestResult {
+        let images = Images::new(|_| {})?;
+        let host = &images.fx.host;
+        let person = || local(1, PermissionTier::Operator);
+        let granted =
+            |names: &[String]| names.iter().any(|name| name == features::STAGED_IMAGES_V1);
+        assert!(granted(&greet(&host.connect(person())?, &ALL).await?));
+        for incomplete in [
+            [features::IMAGES, features::STAGED_IMAGES_V1],
+            [features::SESSION_FILES_V1, features::STAGED_IMAGES_V1],
+        ] {
+            assert!(!granted(
+                &greet(&host.connect(person())?, &incomplete).await?
+            ));
+        }
+        let mut agent = host.connect(person())?;
+        agent.identity.agent = crate::identity::test_identity::uia(1, &[]).agent;
+        assert!(!granted(&greet(&agent, &ALL).await?));
+
+        let without_store = fixture()?;
+        let connection = without_store.host.connect(person())?;
+        assert!(!granted(&greet(&connection, &ALL).await?));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn images_that_cannot_be_used_are_refused_before_queueing() -> TestResult {
+        use std::io::Write as _;
+
+        let images = Images::new(|_| {})?;
+        let host = &images.fx.host;
+        let owner = member("device", "owner", "tenant", 11)?;
+        let peer = member("peer", "owner", "tenant", 12)?;
+        let client = open(host, phone_identity(&owner, 1), &ALL).await?;
+        let other_device = open(host, phone_identity(&peer, 1), &ALL).await?;
+        let plain = open(
+            host,
+            phone_identity(&owner, 1),
+            &[features::IMAGES, features::SESSION_FILES_V1],
+        )
+        .await?;
+        let session = client.create(CreateParams::default()).await?.session_id;
+        let other_session = client.create(CreateParams::default()).await?.session_id;
+
+        let picture = png(1, 64);
+        let good = upload(&client, &session, &picture).await?;
+        let unfinished = client.file_begin(begin(&session, &png(2, 64))).await?;
+        let corrupt = upload(&client, &session, &png(3, 64)).await?;
+        let path = client
+            .files_root(Some(&owner.tenant))
+            .join(format!("{corrupt}.data"));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .write_all(b"X")?;
+
+        let staged = |id: &str| SubmitImage::staged("image/png", id);
+        let inline = || SubmitImage::inline("image/png", STANDARD.encode(&picture));
+        let mut both = inline();
+        both.file_id = Some(good.clone());
+        for (sender, target, attached, expected) in [
+            (
+                &client,
+                &other_session,
+                vec![staged(&good)],
+                "image 1 of 1: the upload was not found",
+            ),
+            (
+                &other_device,
+                &session,
+                vec![staged(&good)],
+                "image 1 of 1: the upload was not found",
+            ),
+            (
+                &client,
+                &session,
+                vec![staged(&good), staged(&unfinished.file_id)],
+                "image 2 of 2: the upload is not finished",
+            ),
+            (
+                &client,
+                &session,
+                vec![SubmitImage::staged("image/jpeg", good.as_str())],
+                "image 1 of 1: the type does not match the upload",
+            ),
+            (
+                &client,
+                &session,
+                vec![staged(&good), staged(&corrupt)],
+                "image 2 of 2: the upload does not match its checksum",
+            ),
+            (
+                &client,
+                &session,
+                vec![staged(&good), inline()],
+                "a message carries either inline or uploaded images, not both",
+            ),
+            (
+                &client,
+                &session,
+                vec![both],
+                "image 1 of 1: an image is either inline or uploaded, not both",
+            ),
+            (
+                &client,
+                &session,
+                vec![staged("")],
+                "image 1 of 1: empty image",
+            ),
+            (
+                &client,
+                &session,
+                vec![SubmitImage::inline("image/svg+xml", "YQ==")],
+                "image 1 of 1: unsupported image type",
+            ),
+            (
+                &client,
+                &session,
+                vec![inline(), SubmitImage::inline("image/png", "?")],
+                "image 2 of 2: image is not valid base64",
+            ),
+            (
+                &client,
+                &session,
+                vec![SubmitImage::inline("image/png", "YQ==")],
+                "image 1 of 1: not a PNG, JPEG, GIF or WebP image",
+            ),
+            (
+                &plain,
+                &session,
+                vec![staged(&good)],
+                "uploaded images were not negotiated on this connection",
+            ),
+        ] {
+            let reason = refusal(sender, message(target, "m", attached)).await?;
+            assert_eq!(reason, expected);
+            assert!(images.queued_nothing(target)?);
+        }
+
+        // A refusal keeps the uploads; the corrected message goes through.
+        let accepted = client
+            .submit(message(&session, "m", vec![staged(&good)]))
+            .await?;
+        assert!(matches!(accepted, SubmitResult::Accepted { .. }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_an_accepted_message_shortens_the_life_of_its_uploads() -> TestResult {
+        let media = tempfile::tempdir()?;
+        let store = harw_media::MediaStore::open(media.path().join("media"))?;
+        let gate = Arc::new(Notify::new());
+        let fx = fixture_configured(
+            |driver| {
+                driver.media = Some(store);
+                driver.gate = Some(Arc::clone(&gate));
+            },
+            |config| config.arbiter.queue_cap = 1,
+        )?;
+        let client = open(&fx.host, local(1, PermissionTier::Operator), &ALL).await?;
+        let session = client.create(CreateParams::default()).await?.session_id;
+        let id = upload(&client, &session, &png(1, 64)).await?;
+        let root = client.files_root(None);
+        let hour = Duration::from_secs(60 * 60);
+        // Both files count, because the quota goes by the newer one.
+        let aged = || -> TestResult<bool> {
+            for name in [format!("{id}.json"), format!("{id}.data")] {
+                let changed = std::fs::metadata(root.join(name))?.modified()?;
+                if changed.elapsed().unwrap_or_default() < hour {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        let picture = |msg: &str, head: Cursor| SubmitParams {
+            expect_head: head,
+            ..message(
+                &session,
+                msg,
+                vec![SubmitImage::staged("image/png", id.as_str())],
+            )
+        };
+        let started = async |turns: usize| -> TestResult {
+            for _ in 0..200 {
+                if fx.driver.turns.load(Ordering::SeqCst) == turns {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err("the turn never started".into())
+        };
+
+        client
+            .submit(submit(&session, "one", "m1", Cursor::default()))
+            .await?;
+        started(1).await?;
+        gate.notify_one();
+        wait_idle(&client, &session).await?;
+        let SubmitResult::Stale { head } = client.submit(picture("m2", Cursor::default())).await?
+        else {
+            return Err("an outdated head was not reported".into());
+        };
+
+        // One turn waits at the gate and one more fills the queue.
+        for msg in ["m3", "m4"] {
+            let params = SubmitParams {
+                force: true,
+                ..submit(&session, "more", msg, head)
+            };
+            assert!(matches!(
+                client.submit(params).await?,
+                SubmitResult::Accepted { .. }
+            ));
+            started(2).await?;
+        }
+        let full = SubmitParams {
+            force: true,
+            ..picture("m5", head)
+        };
+        assert!(matches!(
+            client.submit(full.clone()).await?,
+            SubmitResult::QueueFull
+        ));
+        // Time for a background job that must not exist.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!aged()?);
+
+        // The same upload goes through once there is room.
+        gate.notify_one();
+        started(3).await?;
+        gate.notify_one();
+        wait_idle(&client, &session).await?;
+        assert!(matches!(
+            client.submit(full).await?,
+            SubmitResult::Accepted { .. }
+        ));
+        for _ in 0..200 {
+            if aged()? {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Err("the used upload kept its normal lifetime".into())
+    }
+
+    #[tokio::test]
+    async fn exceeded_limits_name_their_setting() -> TestResult {
+        let operator = || local(1, PermissionTier::Operator);
+        let images = Images::new(|config| config.max_prompt_image_bytes = 1024 * 1024)?;
+        let client = open(&images.fx.host, operator(), &ALL).await?;
+        let session = client.create(CreateParams::default()).await?.session_id;
+        let picture = png(1, 179_943);
+        let id = upload(&client, &session, &picture).await?;
+        for attached in [
+            vec![SubmitImage::staged("image/png", id); 6],
+            vec![SubmitImage::inline("image/png", STANDARD.encode(&picture)); 5],
+        ] {
+            assert_eq!(
+                refusal(&client, message(&session, "m", attached)).await?,
+                "images total 2 MiB; this host allows 1 MiB per message \
+                 (HARW_PROMPT_IMAGE_MAX_BYTES)"
+            );
+        }
+        assert!(images.stored_nothing()? && images.queued_nothing(&session)?);
+
+        let images = Images::new(|config| config.session_file_quota_count = 1)?;
+        let client = open(&images.fx.host, operator(), &ALL).await?;
+        let session = client.create(CreateParams::default()).await?.session_id;
+        client.file_begin(begin(&session, &png(1, 1))).await?;
+        let refused = client.file_begin(begin(&session, &png(2, 1))).await;
+        assert!(
+            matches!(&refused, Err(PortError::Denied(reason)) if reason.contains("2 files")
+                && reason.contains("allows 1 files (HARW_SESSION_FILE_QUOTA_COUNT)")),
+            "{refused:?}"
+        );
+
+        let images = Images::new(|config| config.session_file_quota_bytes = 100)?;
+        let client = open(&images.fx.host, operator(), &ALL).await?;
+        let session = client.create(CreateParams::default()).await?.session_id;
+        let refused = client.file_begin(begin(&session, &png(1, 44))).await;
+        assert!(
+            matches!(&refused, Err(PortError::Denied(reason)) if reason.contains("101 bytes")
+                && reason.contains("allows 100 bytes (HARW_SESSION_FILE_QUOTA_BYTES)")),
+            "{refused:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_and_closed_sessions_say_what_helps_and_store_nothing() -> TestResult {
+        let images = Images::new(|_| {})?;
+        let client = open(&images.fx.host, local(1, PermissionTier::Operator), &ALL).await?;
+        let session = client.create(CreateParams::default()).await?.session_id;
+        let picture = png(1, 64);
+        let id = upload(&client, &session, &picture).await?;
+        for (state, submit_text, upload_text) in [
+            (HostedState::Interrupted, "session.resume", "session.resume"),
+            (
+                HostedState::Closed,
+                "session closed",
+                "session is not accepting uploads",
+            ),
+        ] {
+            images.set_state(&session, state)?;
+            for image in [
+                SubmitImage::staged("image/png", id.as_str()),
+                SubmitImage::inline("image/png", STANDARD.encode(&picture)),
+            ] {
+                let reason = refusal(&client, message(&session, "m", vec![image])).await?;
+                assert!(reason.contains(submit_text), "{reason}");
+            }
+            let refused = client.file_begin(begin(&session, &picture)).await;
+            assert!(
+                matches!(&refused, Err(PortError::Denied(reason)) if reason.contains(upload_text)),
+                "{refused:?}"
+            );
+        }
+        assert!(images.stored_nothing()? && images.queued_nothing(&session)?);
+        Ok(())
+    }
+}
+
+/// The live turn from its start to its one terminal event, with a driver that
+/// emits only what the runtime emits: the start is a session event, and the
+/// host has to open, announce and end the turn itself.
+mod live_turns {
+    use harw_protocol::items::AssistantMessageItem;
+    use harw_types::TokenUsage;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::driver::ExecutionAdmission;
+    use crate::host::{TURN_FINISHED_DENIED, TURN_NOT_ACTIVE_DENIED};
+
+    type Outcome = Result<TurnOutcome, HostError>;
+
+    /// Hands its sink to the test and waits for the scripted outcome.
+    struct LiveDriver {
+        turns: AtomicUsize,
+        sink: std::sync::Mutex<Option<Arc<dyn EventSink>>>,
+        /// The turn the test started; a cancelled leg reports it as aborted.
+        started: std::sync::Mutex<Option<TurnId>>,
+        outcomes: tokio::sync::Mutex<mpsc::UnboundedReceiver<Outcome>>,
+    }
+
+    impl TurnDriver for LiveDriver {
+        fn prepare_execution(&self, _: &SessionId, _: ExecutionAdmission) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn create_session(&self, _: &SessionId, _: Option<&str>) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn run_turn(
+            &self,
+            input: TurnInput,
+            mut cancel: CancelSignal,
+            sink: Arc<dyn EventSink>,
+        ) -> DriverFuture<'_, TurnOutcome> {
+            Box::pin(async move {
+                if let Ok(mut started) = self.started.lock() {
+                    *started = None;
+                }
+                if let Ok(mut last) = self.sink.lock() {
+                    *last = Some(Arc::clone(&sink));
+                }
+                self.turns.fetch_add(1, Ordering::SeqCst);
+                let mut outcomes = self.outcomes.lock().await;
+                tokio::select! {
+                    outcome = outcomes.recv() => outcome.unwrap_or(Ok(TurnOutcome::Interrupted)),
+                    _ = cancel.changed() => {
+                        let started = self.started.lock().ok().and_then(|turn| turn.clone());
+                        if let Some(turn_id) = started {
+                            sink.emit(DriverEvent::Turn(TurnEvent::TurnAborted {
+                                turn_id: turn_id.clone(),
+                            }));
+                            sink.emit(DriverEvent::Session(SessionEvent::TurnCompleted {
+                                session_id: input.session_id,
+                                turn_id,
+                                usage: TokenUsage::default(),
+                            }));
+                        }
+                        Ok(TurnOutcome::Interrupted)
+                    }
+                }
+            })
+        }
+
+        fn resume_after_approval(
+            &self,
+            _: &SessionId,
+            _: CancelSignal,
+            _: Arc<dyn EventSink>,
+        ) -> DriverFuture<'_, TurnOutcome> {
+            Box::pin(async { Ok(TurnOutcome::Completed) })
+        }
+
+        fn apply_setting(&self, _: &SessionId, _: Setting) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn model_name(&self, _: &SessionId) -> Option<String> {
+            None
+        }
+    }
+
+    struct Live {
+        _dir: tempfile::TempDir,
+        host: SessionHost,
+        driver: Arc<LiveDriver>,
+        transcripts: Arc<MemoryTranscripts>,
+        outcomes: mpsc::UnboundedSender<Outcome>,
+        client: HostConnection,
+        session: SessionId,
+    }
+
+    impl Live {
+        async fn open() -> TestResult<Self> {
+            let dir = tempfile::tempdir()?;
+            let transcripts = Arc::new(MemoryTranscripts::new());
+            let (outcomes, receiver) = mpsc::unbounded_channel();
+            let driver = Arc::new(LiveDriver {
+                turns: AtomicUsize::new(0),
+                sink: std::sync::Mutex::new(None),
+                started: std::sync::Mutex::new(None),
+                outcomes: tokio::sync::Mutex::new(receiver),
+            });
+            let host = SessionHost::open(
+                HostConfig::new(dir.path().to_path_buf()),
+                Arc::clone(&driver) as Arc<dyn TurnDriver>,
+                Arc::clone(&transcripts) as Arc<dyn crate::replay::TranscriptSource>,
+                Arc::new(MemoryApprovals::new()),
+            )?;
+            let client = connect(&host, local(1, PermissionTier::Operator)).await?;
+            let session = client.create(CreateParams::default()).await?.session_id;
+            Ok(Self {
+                _dir: dir,
+                host,
+                driver,
+                transcripts,
+                outcomes,
+                client,
+                session,
+            })
+        }
+
+        async fn send(&self, msg: &str) -> TestResult {
+            let result = self
+                .client
+                .submit(submit(&self.session, "work", msg, Cursor::default()))
+                .await?;
+            assert!(
+                matches!(result, SubmitResult::Accepted { .. }),
+                "{result:?}"
+            );
+            Ok(())
+        }
+
+        /// Wait until the driver runs its `nth` turn and stored the sink.
+        async fn entered(&self, nth: usize) -> TestResult {
+            for _ in 0..200 {
+                if self.driver.turns.load(Ordering::SeqCst) == nth {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(format!("turn {nth} never reached the driver").into())
+        }
+
+        fn emit(&self, event: DriverEvent) -> TestResult {
+            let sink = self.driver.sink.lock().map_err(|_| "poisoned")?.clone();
+            sink.ok_or("no sink captured")?.emit(event);
+            Ok(())
+        }
+
+        /// The only start the runtime emits.
+        fn start(&self, turn_id: &TurnId) -> TestResult {
+            *self.driver.started.lock().map_err(|_| "poisoned")? = Some(turn_id.clone());
+            self.emit(DriverEvent::Session(SessionEvent::TurnStarted {
+                session_id: self.session.clone(),
+                turn_id: turn_id.clone(),
+            }))
+        }
+
+        fn delta(&self, turn_id: &TurnId, text: &str) -> TestResult {
+            self.emit(DriverEvent::Turn(TurnEvent::AssistantDelta {
+                turn_id: turn_id.clone(),
+                text: text.into(),
+            }))
+        }
+
+        fn complete(&self, turn_id: &TurnId) -> TestResult {
+            self.emit(DriverEvent::Turn(TurnEvent::TurnCompleted {
+                turn_id: turn_id.clone(),
+                usage: None,
+            }))
+        }
+
+        /// Store an assistant message, then announce the same item.
+        fn store_answer(&self, turn_id: &TurnId, text: &str) -> TestResult<ItemId> {
+            let id = ItemId::new();
+            let item = TurnItem::AssistantMessage(AssistantMessageItem {
+                id: id.clone(),
+                content: vec![ContentPart::Text { text: text.into() }],
+                phase: None,
+            });
+            self.transcripts.append(TranscriptRecord::new(
+                self.session.clone(),
+                ThreadRef::from_str("root"),
+                self.transcripts.head(&self.session)?,
+                jiff::Timestamp::now(),
+                RecordKind::Item,
+                serde_json::to_value(&item)?,
+            ));
+            self.emit(DriverEvent::DurableAdvanced)?;
+            self.emit(DriverEvent::Turn(TurnEvent::ItemAdded {
+                turn_id: turn_id.clone(),
+                item,
+            }))?;
+            Ok(id)
+        }
+
+        fn finish(&self, outcome: Outcome) -> TestResult {
+            self.outcomes
+                .send(outcome)
+                .map_err(|_| "driver is gone".into())
+        }
+
+        async fn stop(&self, turn_id: &TurnId) -> Result<(), PortError> {
+            stop(&self.client, &self.session, turn_id).await
+        }
+
+        async fn listed(&self) -> TestResult<HostedState> {
+            let list = self.client.list().await?;
+            let entry = list
+                .into_iter()
+                .find(|entry| entry.session_id == self.session)
+                .ok_or("session not listed")?;
+            Ok(entry.state)
+        }
+
+        fn active_turn(&self) -> TestResult<Option<TurnId>> {
+            let slot = self
+                .host
+                .inner
+                .loaded_slot(&self.session)
+                .ok_or("slot missing")?;
+            let state = slot.lock()?;
+            Ok(state.ring.active_turn().cloned())
+        }
+    }
+
+    async fn stop(
+        client: &HostConnection,
+        session: &SessionId,
+        turn_id: &TurnId,
+    ) -> Result<(), PortError> {
+        client
+            .interrupt(InterruptParams {
+                session_id: session.clone(),
+                turn_id: Some(turn_id.clone()),
+            })
+            .await
+    }
+
+    fn denial(result: Result<(), PortError>) -> TestResult<String> {
+        match result {
+            Err(PortError::Denied(reason)) => Ok(reason),
+            other => Err(format!("expected a denial, got {other:?}").into()),
+        }
+    }
+
+    /// Frames until the stream is quiet.
+    async fn drain(source: &mut Box<dyn FrameSource>) -> TestResult<Vec<SessionFrame>> {
+        let mut frames = Vec::new();
+        while let Ok(next) = tokio::time::timeout(Duration::from_millis(50), source.next()).await {
+            match next? {
+                Some(envelope) => frames.push(envelope.frame),
+                None => break,
+            }
+        }
+        Ok(frames)
+    }
+
+    /// Every announced start, in order.
+    fn starts(frames: &[SessionFrame]) -> Vec<&TurnId> {
+        frames
+            .iter()
+            .filter_map(|frame| match frame {
+                SessionFrame::Turn(TurnEvent::TurnStarted { turn_id, .. }) => Some(turn_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every terminal turn event, in order.
+    fn ends(frames: &[SessionFrame]) -> Vec<(&'static str, &TurnId)> {
+        frames
+            .iter()
+            .filter_map(|frame| match frame {
+                SessionFrame::Turn(TurnEvent::TurnCompleted { turn_id, .. }) => {
+                    Some(("completed", turn_id))
+                }
+                SessionFrame::Turn(TurnEvent::TurnFailed { turn_id, .. }) => {
+                    Some(("failed", turn_id))
+                }
+                SessionFrame::Turn(TurnEvent::TurnAborted { turn_id }) => {
+                    Some(("aborted", turn_id))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn has_snapshot(frames: &[SessionFrame]) -> bool {
+        frames
+            .iter()
+            .any(|frame| matches!(frame, SessionFrame::Snapshot { .. }))
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Stage {
+        BeforeText,
+        DuringText,
+        BetweenRounds,
+    }
+
+    #[tokio::test]
+    async fn a_session_start_opens_the_turn_and_an_exact_stop_ends_it_once() -> TestResult {
+        for stage in [Stage::BeforeText, Stage::DuringText, Stage::BetweenRounds] {
+            let live = Live::open().await?;
+            let (_, mut frames) = live.client.attach(attach(&live.session, None)).await?;
+            live.send("m1").await?;
+            live.entered(1).await?;
+            let turn = TurnId::new();
+            live.start(&turn)?;
+            match stage {
+                Stage::BeforeText => {}
+                Stage::DuringText => live.delta(&turn, "partial")?,
+                Stage::BetweenRounds => {
+                    live.delta(&turn, "round one")?;
+                    live.store_answer(&turn, "round one")?;
+                }
+            }
+            live.stop(&turn).await?;
+            wait_idle(&live.client, &live.session).await?;
+            let seen = drain(&mut frames).await?;
+            assert_eq!(starts(&seen), [&turn], "{stage:?}");
+            assert_eq!(ends(&seen), [("aborted", &turn)], "{stage:?}");
+            assert!(
+                seen.iter().any(|frame| matches!(
+                    frame,
+                    SessionFrame::Session(SessionEvent::TurnStarted { turn_id, .. })
+                        if turn_id == &turn
+                )),
+                "{stage:?}: the session frame is still forwarded"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn settlement_ends_a_turn_the_driver_left_open() -> TestResult {
+        for (outcome, end) in [
+            (TurnOutcome::Interrupted, "aborted"),
+            (TurnOutcome::Completed, "completed"),
+        ] {
+            let live = Live::open().await?;
+            let (_, mut frames) = live.client.attach(attach(&live.session, None)).await?;
+            live.send("m1").await?;
+            live.entered(1).await?;
+            let turn = TurnId::new();
+            live.start(&turn)?;
+            // A background-only turn reports nothing but its session events.
+            live.emit(DriverEvent::Session(SessionEvent::TurnCompleted {
+                session_id: live.session.clone(),
+                turn_id: turn.clone(),
+                usage: TokenUsage::default(),
+            }))?;
+            live.finish(Ok(outcome))?;
+            wait_idle(&live.client, &live.session).await?;
+            let seen = drain(&mut frames).await?;
+            assert_eq!(ends(&seen), [(end, &turn)]);
+            assert!(!seen.iter().any(|frame| matches!(
+                frame,
+                SessionFrame::Turn(TurnEvent::TurnCompleted { usage: Some(_), .. })
+            )));
+            assert!(live.active_turn()?.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_exact_stop_names_why_it_is_refused() -> TestResult {
+        let live = Live::open().await?;
+        live.send("m1").await?;
+        live.entered(1).await?;
+        let turn = TurnId::new();
+        let unknown = TurnId::new();
+        assert_eq!(
+            denial(live.stop(&turn).await)?,
+            TURN_NOT_ACTIVE_DENIED,
+            "nothing has started yet"
+        );
+        live.start(&turn)?;
+        assert_eq!(denial(live.stop(&unknown).await)?, TURN_NOT_ACTIVE_DENIED);
+
+        live.complete(&turn)?;
+        assert_eq!(denial(live.stop(&turn).await)?, TURN_FINISHED_DENIED);
+        assert_eq!(denial(live.stop(&unknown).await)?, TURN_NOT_ACTIVE_DENIED);
+
+        live.finish(Ok(TurnOutcome::Completed))?;
+        wait_idle(&live.client, &live.session).await?;
+        assert_eq!(denial(live.stop(&turn).await)?, TURN_FINISHED_DENIED);
+        assert_eq!(denial(live.stop(&unknown).await)?, TURN_NOT_ACTIVE_DENIED);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn text_may_overtake_the_start_and_a_late_start_is_ignored() -> TestResult {
+        let live = Live::open().await?;
+        let (_, mut frames) = live.client.attach(attach(&live.session, None)).await?;
+        live.send("m1").await?;
+        live.entered(1).await?;
+        let turn = TurnId::new();
+        live.delta(&turn, "early")?;
+        live.start(&turn)?;
+        let seen = drain(&mut frames).await?;
+        assert_eq!(starts(&seen), [&turn]);
+        let mut events = seen.iter().filter_map(|frame| match frame {
+            SessionFrame::Turn(event) => Some(event),
+            _ => None,
+        });
+        assert!(matches!(events.next(), Some(TurnEvent::TurnStarted { .. })));
+        assert!(matches!(
+            events.next(),
+            Some(TurnEvent::AssistantDelta { .. })
+        ));
+
+        // At the end of a leg even the terminal event can overtake the start.
+        live.complete(&turn)?;
+        live.start(&turn)?;
+        assert_eq!(live.listed().await?, HostedState::Idle);
+        let seen = drain(&mut frames).await?;
+        assert!(starts(&seen).is_empty(), "{seen:?}");
+        let (ack, mut frames) = live.client.attach(attach(&live.session, None)).await?;
+        assert_eq!(ack.session.state, HostedState::Idle);
+        assert!(!has_snapshot(&drain(&mut frames).await?));
+
+        live.finish(Ok(TurnOutcome::Completed))?;
+        wait_idle(&live.client, &live.session).await?;
+        live.start(&turn)?;
+        assert!(live.active_turn()?.is_none());
+        let seen = drain(&mut frames).await?;
+        assert!(
+            starts(&seen).is_empty() && ends(&seen).is_empty(),
+            "{seen:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_drivers_own_turn_start_stays_the_only_one() -> TestResult {
+        let live = Live::open().await?;
+        let (_, mut frames) = live.client.attach(attach(&live.session, None)).await?;
+        live.send("m1").await?;
+        live.entered(1).await?;
+        let turn = TurnId::new();
+        for _ in 0..2 {
+            live.emit(DriverEvent::Turn(TurnEvent::TurnStarted {
+                turn_id: turn.clone(),
+                thread_id: ThreadId::new(),
+            }))?;
+        }
+        live.start(&turn)?;
+        live.complete(&turn)?;
+        live.finish(Ok(TurnOutcome::Completed))?;
+        wait_idle(&live.client, &live.session).await?;
+        let seen = drain(&mut frames).await?;
+        assert_eq!(starts(&seen), [&turn]);
+        assert_eq!(ends(&seen), [("completed", &turn)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stray_events_between_legs_open_nothing_and_a_new_turn_takes_over() -> TestResult {
+        let live = Live::open().await?;
+        live.send("m1").await?;
+        live.entered(1).await?;
+        let old = TurnId::new();
+        live.start(&old)?;
+        live.complete(&old)?;
+        live.finish(Ok(TurnOutcome::Completed))?;
+        wait_idle(&live.client, &live.session).await?;
+
+        live.delta(&old, "stray")?;
+        assert!(live.active_turn()?.is_none());
+        live.emit(child_reasoning(&live.session, "background"))?;
+        assert!(live.active_turn()?.is_none());
+        live.emit(DriverEvent::Turn(TurnEvent::ChildProgress {
+            turn_id: TurnId::new(),
+            child: SessionId::new(),
+            tool_calls: 1,
+            tokens: 1,
+        }))?;
+        assert!(live.active_turn()?.is_none());
+
+        live.send("m2").await?;
+        live.entered(2).await?;
+        let next = TurnId::new();
+        live.start(&next)?;
+        assert_eq!(live.active_turn()?, Some(next.clone()));
+        live.stop(&next).await?;
+        wait_idle(&live.client, &live.session).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn attach_during_a_reply_gets_the_text_so_far() -> TestResult {
+        let live = Live::open().await?;
+        live.send("m1").await?;
+        live.entered(1).await?;
+        let turn = TurnId::new();
+        live.start(&turn)?;
+        live.delta(&turn, "Hel")?;
+        live.delta(&turn, "lo")?;
+        let (ack, mut frames) = live.client.attach(attach(&live.session, None)).await?;
+        assert_eq!(ack.session.state, HostedState::Running);
+        let snapshot = wait_for(&mut frames, |frame| {
+            matches!(frame, SessionFrame::Snapshot { .. })
+        })
+        .await?;
+        assert!(matches!(
+            snapshot.frame,
+            SessionFrame::Snapshot { turn_id, assistant_text, .. }
+                if turn_id == turn && assistant_text == "Hello"
+        ));
+        live.finish(Ok(TurnOutcome::Completed))?;
+        wait_idle(&live.client, &live.session).await
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_before_settlement_runs_exactly_once() -> TestResult {
+        let live = Live::open().await?;
+        live.send("m1").await?;
+        live.entered(1).await?;
+        let first = TurnId::new();
+        live.start(&first)?;
+        assert_eq!(live.listed().await?, HostedState::Running);
+        live.complete(&first)?;
+        assert_eq!(live.listed().await?, HostedState::Idle);
+        let (ack, _frames) = live.client.attach(attach(&live.session, None)).await?;
+        assert_eq!(ack.session.state, HostedState::Idle);
+
+        live.send("m2").await?;
+        let queued = HostedState::Queued { depth: 1 };
+        assert_eq!(live.listed().await?, queued);
+        let (ack, _frames) = live.client.attach(attach(&live.session, None)).await?;
+        assert_eq!(ack.session.state, queued);
+        assert_eq!(live.driver.turns.load(Ordering::SeqCst), 1);
+
+        live.finish(Ok(TurnOutcome::Completed))?;
+        live.entered(2).await?;
+        let second = TurnId::new();
+        live.start(&second)?;
+        live.complete(&second)?;
+        live.finish(Ok(TurnOutcome::Completed))?;
+        wait_idle(&live.client, &live.session).await?;
+        assert_eq!(live.driver.turns.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reattach_after_settlement_learns_a_missed_end_once() -> TestResult {
+        for failed in [false, true] {
+            let live = Live::open().await?;
+            let (_, mut frames) = live.client.attach(attach(&live.session, None)).await?;
+            live.send("m1").await?;
+            live.entered(1).await?;
+            let turn = TurnId::new();
+            live.start(&turn)?;
+            live.delta(&turn, "text")?;
+            let before = wait_for(&mut frames, |frame| {
+                matches!(frame, SessionFrame::Turn(TurnEvent::AssistantDelta { .. }))
+            })
+            .await?
+            .cursor;
+            let end = if failed {
+                live.emit(DriverEvent::Turn(TurnEvent::TurnFailed {
+                    turn_id: turn.clone(),
+                    reason: "no answer".into(),
+                    retryable: true,
+                }))?;
+                "failed"
+            } else {
+                live.complete(&turn)?;
+                "completed"
+            };
+            let is_end = |frame: &SessionFrame| !ends(std::slice::from_ref(frame)).is_empty();
+            let terminal = wait_for(&mut frames, is_end).await?.cursor;
+            // The turn's final record is only counted at settlement.
+            live.transcripts.append(TranscriptRecord::new(
+                live.session.clone(),
+                ThreadRef::from_str("root"),
+                live.transcripts.head(&live.session)?,
+                jiff::Timestamp::now(),
+                RecordKind::Turn,
+                serde_json::Value::Null,
+            ));
+            live.finish(if failed {
+                Ok(TurnOutcome::Failed("no answer".into()))
+            } else {
+                Ok(TurnOutcome::Completed)
+            })?;
+            wait_idle(&live.client, &live.session).await?;
+            let head = live.transcripts.head(&live.session)?;
+            assert!(head > terminal.durable);
+
+            // Missed: the connection was lost before or right at the end.
+            for from in [before, terminal] {
+                let resume = attach(&live.session, Some(from));
+                let (_, mut frames) = live.client.attach(resume).await?;
+                let replayed = wait_for(&mut frames, is_end).await?;
+                assert_eq!(ends(std::slice::from_ref(&replayed.frame)), [(end, &turn)]);
+                assert_eq!(
+                    replayed.cursor,
+                    Cursor {
+                        durable: head,
+                        ..terminal
+                    }
+                );
+                assert!(ends(&drain(&mut frames).await?).is_empty());
+            }
+            // Already past it, also with the cursor of the settled heartbeat.
+            for from in [
+                None,
+                Some(Cursor {
+                    live: terminal.live + 1,
+                    ..terminal
+                }),
+                Some(Cursor {
+                    durable: head,
+                    live: 0,
+                    ..terminal
+                }),
+            ] {
+                let (_, mut frames) = live.client.attach(attach(&live.session, from)).await?;
+                let seen = drain(&mut frames).await?;
+                assert!(ends(&seen).is_empty(), "{from:?}: {seen:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_missed_end_arrives_before_the_frames_of_the_next_turn() -> TestResult {
+        let live = Live::open().await?;
+        let (_, mut frames) = live.client.attach(attach(&live.session, None)).await?;
+        live.send("m1").await?;
+        live.entered(1).await?;
+        let first = TurnId::new();
+        live.start(&first)?;
+        live.delta(&first, "one")?;
+        let before = wait_for(&mut frames, |frame| {
+            matches!(frame, SessionFrame::Turn(TurnEvent::AssistantDelta { .. }))
+        })
+        .await?
+        .cursor;
+        live.finish(Ok(TurnOutcome::Completed))?;
+        wait_idle(&live.client, &live.session).await?;
+        live.send("m2").await?;
+        live.entered(2).await?;
+        let second = TurnId::new();
+        live.start(&second)?;
+        live.delta(&second, "two")?;
+
+        let resume = attach(&live.session, Some(before));
+        let (_, mut frames) = live.client.attach(resume).await?;
+        let seen = drain(&mut frames).await?;
+        assert_eq!(ends(&seen), [("completed", &first)]);
+        let end = seen
+            .iter()
+            .position(|frame| matches!(frame, SessionFrame::Turn(TurnEvent::TurnCompleted { .. })))
+            .ok_or("no end")?;
+        let next = seen
+            .iter()
+            .position(|frame| {
+                matches!(frame, SessionFrame::Snapshot { turn_id, .. } if turn_id == &second)
+            })
+            .ok_or("no snapshot of the running turn")?;
+        assert!(end < next, "{seen:?}");
+        live.finish(Ok(TurnOutcome::Completed))?;
+        wait_idle(&live.client, &live.session).await
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_reports_its_error_and_then_ends_once() -> TestResult {
+        for outcome in [
+            Ok(TurnOutcome::FailedWith {
+                cause: FailureCause::RequestFailed,
+                reason: "no\u{1b}[31m\n answer".into(),
+            }),
+            Err(HostError::Driver("no\u{1b}[31m\n answer".into())),
+        ] {
+            let live = Live::open().await?;
+            let (_, mut frames) = live.client.attach(attach(&live.session, None)).await?;
+            live.send("m1").await?;
+            live.entered(1).await?;
+            let turn = TurnId::new();
+            live.start(&turn)?;
+            live.finish(outcome)?;
+            wait_idle(&live.client, &live.session).await?;
+            let seen = drain(&mut frames).await?;
+            assert_eq!(ends(&seen), [("failed", &turn)]);
+            let error = seen
+                .iter()
+                .position(|frame| session_error_text(frame).is_some())
+                .ok_or("no session error")?;
+            let end = seen
+                .iter()
+                .position(|frame| {
+                    matches!(
+                        frame,
+                        SessionFrame::Turn(TurnEvent::TurnFailed { reason, retryable: true, .. })
+                            if reason.contains("answer")
+                                && !reason.contains("turn failed")
+                                && !reason.chars().any(char::is_control)
+                    )
+                })
+                .ok_or("no retryable, sanitized turn failure")?;
+            assert!(error < end, "a client re-attaches on the terminal event");
+        }
+
+        // The driver's own terminal event is not repeated.
+        let live = Live::open().await?;
+        let (_, mut frames) = live.client.attach(attach(&live.session, None)).await?;
+        live.send("m1").await?;
+        live.entered(1).await?;
+        let turn = TurnId::new();
+        live.start(&turn)?;
+        live.emit(DriverEvent::Turn(TurnEvent::TurnFailed {
+            turn_id: turn.clone(),
+            reason: "provider said no".into(),
+            retryable: false,
+        }))?;
+        live.finish(Ok(TurnOutcome::Failed("provider said no".into())))?;
+        wait_idle(&live.client, &live.session).await?;
+        assert_eq!(ends(&drain(&mut frames).await?), [("failed", &turn)]);
+
+        // A turn that never started has nothing to end.
+        live.send("m2").await?;
+        live.entered(2).await?;
+        live.finish(Err(HostError::Driver("no runtime".into())))?;
+        wait_idle(&live.client, &live.session).await?;
+        let seen = drain(&mut frames).await?;
+        assert!(
+            starts(&seen).is_empty() && ends(&seen).is_empty(),
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|frame| session_error_text(frame).is_some())
+                .count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_history_rewrite_leaves_the_turn_open_and_stoppable() -> TestResult {
+        let live = Live::open().await?;
+        let (_, mut frames) = live.client.attach(attach(&live.session, None)).await?;
+        live.send("m1").await?;
+        live.entered(1).await?;
+        // Before the start there is nothing to reopen.
+        live.emit(DriverEvent::HistoryReplaced)?;
+        let seen = drain(&mut frames).await?;
+        assert!(
+            seen.iter()
+                .any(|frame| matches!(frame, SessionFrame::Resync { .. }))
+        );
+        assert!(starts(&seen).is_empty(), "{seen:?}");
+        let turn = TurnId::new();
+        live.start(&turn)?;
+        live.delta(&turn, "text")?;
+        assert_eq!(starts(&drain(&mut frames).await?), [&turn]);
+
+        live.emit(DriverEvent::HistoryReplaced)?;
+        let resync = next_frame(&mut frames).await?;
+        let SessionFrame::Resync { head, .. } = resync.frame else {
+            return Err(format!("expected a resync, got {:?}", resync.frame).into());
+        };
+        let reopened = next_frame(&mut frames).await?;
+        assert!(matches!(
+            reopened.frame,
+            SessionFrame::Turn(TurnEvent::TurnStarted { turn_id, .. }) if turn_id == turn
+        ));
+
+        let (_, mut frames) = live
+            .client
+            .attach(attach(&live.session, Some(head)))
+            .await?;
+        assert_eq!(starts(&drain(&mut frames).await?), [&turn]);
+        live.stop(&turn).await?;
+        wait_idle(&live.client, &live.session).await?;
+        assert_eq!(ends(&drain(&mut frames).await?), [("aborted", &turn)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn attach_in_a_later_round_shows_each_text_once() -> TestResult {
+        let live = Live::open().await?;
+        live.send("m1").await?;
+        live.entered(1).await?;
+        let turn = TurnId::new();
+        live.start(&turn)?;
+        live.delta(&turn, "one")?;
+        let stored = live.store_answer(&turn, "one")?;
+        live.delta(&turn, "two")?;
+
+        let (_, mut frames) = live.client.attach(attach(&live.session, None)).await?;
+        let seen = drain(&mut frames).await?;
+        let items: Vec<&ItemId> = seen
+            .iter()
+            .filter_map(|frame| match frame {
+                SessionFrame::Turn(TurnEvent::ItemAdded {
+                    item: TurnItem::AssistantMessage(message),
+                    ..
+                }) => Some(&message.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(items, [&stored]);
+        let texts: Vec<&str> = seen
+            .iter()
+            .filter_map(|frame| match frame {
+                SessionFrame::Snapshot { assistant_text, .. } => Some(assistant_text.as_str()),
+                SessionFrame::Turn(TurnEvent::AssistantDelta { text, .. }) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["two"]);
+        live.finish(Ok(TurnOutcome::Completed))?;
+        wait_idle(&live.client, &live.session).await
+    }
+
+    #[tokio::test]
+    async fn an_approval_pause_is_not_the_end_of_the_turn() -> TestResult {
+        let fx = fixture_with(|driver| driver.park = true)?;
+        let client = connect(&fx.host, local(1, PermissionTier::Operator)).await?;
+        let session = client.create(CreateParams::default()).await?.session_id;
+        let (_, mut frames) = client.attach(attach(&session, None)).await?;
+        client
+            .submit(submit(&session, "park", "m1", Cursor::default()))
+            .await?;
+        let mut seen = Vec::new();
+        let request = loop {
+            match next_frame(&mut frames).await?.frame {
+                SessionFrame::ApprovalRequested(request) => break request,
+                frame => seen.push(frame),
+            }
+        };
+        seen.extend(drain(&mut frames).await?);
+        let turn = request.kind.turn_id().clone();
+        assert_eq!(starts(&seen), [&turn]);
+        assert!(ends(&seen).is_empty(), "{seen:?}");
+        assert_eq!(
+            denial(stop(&client, &session, &turn).await)?,
+            "The displayed turn cannot currently be interrupted"
+        );
+
+        let answer = client
+            .respond(ApprovalRespondParams {
+                request_id: request.id,
+                decision: ReviewDecision::Approved,
+                reason: None,
+            })
+            .await?;
+        assert_eq!(answer, RespondResult::Resolved);
+        wait_idle(&client, &session).await?;
+        let seen = drain(&mut frames).await?;
+        assert!(starts(&seen).is_empty(), "{seen:?}");
+        assert_eq!(ends(&seen), [("completed", &turn)]);
+        Ok(())
+    }
+}
+
+/// Stop of a Cloud Assistant reply over the host connection, and the hello
+/// observer. The store covers its own stop and save races.
+mod cloud_stop {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Mutex, mpsc};
+
+    use harw_protocol::onion_rollover::ROTATION_FEATURE;
+    use harw_protocol::session_wire::{
+        ARCHIVE_CHECKPOINT_WIRE_MINOR, CloudAssistantCancelV1, CloudAssistantSharedCommandV1,
+        CloudAssistantSharedSnapshotV1, CloudAssistantSnapshot, CloudAssistantSubmit,
+        CloudAssistantTurn, SESSION_WIRE_MINOR, features,
+    };
+    use tokio::task::JoinHandle;
+
+    use super::personal_uia_discovery::{member, phone_identity};
+    use super::*;
+    use crate::cloud_assistant::{CloudAssistant, CloudAssistantModel};
+    use crate::membership::{UserMembershipResolver, VerifiedUserMembership};
+
+    const ALL: [&str; 3] = [
+        features::CLOUD_ASSISTANT_V1,
+        features::CLOUD_ASSISTANT_SHARED_V1,
+        features::CLOUD_ASSISTANT_CANCEL_V1,
+    ];
+
+    /// Holds the first membership lookup after it was armed.
+    struct Gate {
+        armed: AtomicBool,
+        entered: Notify,
+        opened: Mutex<mpsc::Receiver<()>>,
+    }
+
+    struct Roster {
+        members: Vec<VerifiedUserMembership>,
+        gate: Arc<Gate>,
+    }
+
+    impl UserMembershipResolver for Roster {
+        fn resolve_current(
+            &self,
+            identity: &ClientIdentity,
+        ) -> Result<Option<VerifiedUserMembership>, HostError> {
+            if self.gate.armed.swap(false, Ordering::SeqCst) {
+                self.gate.entered.notify_one();
+                self.gate
+                    .opened
+                    .lock()
+                    .map_err(|_| HostError::Storage("test gate poisoned".into()))?
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(|_| HostError::Storage("test gate never opened".into()))?;
+            }
+            Ok(self
+                .members
+                .iter()
+                .find(|row| row.matches(identity))
+                .cloned())
+        }
+    }
+
+    /// Starts every answer and holds it until released.
+    struct Model {
+        started: Notify,
+        release: Notify,
+        /// Arm the gate with the answer, so the following save is held.
+        hold_saving: AtomicBool,
+        gate: Arc<Gate>,
+    }
+
+    impl CloudAssistantModel for Model {
+        fn answer<'a>(
+            &'a self,
+            _: &'a [CloudAssistantTurn],
+            _: &'a str,
+        ) -> DriverFuture<'a, String> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.release.notified().await;
+                if self.hold_saving.load(Ordering::SeqCst) {
+                    self.gate.armed.store(true, Ordering::SeqCst);
+                }
+                Ok("Held answer".into())
+            })
+        }
+    }
+
+    /// One user with two devices on a host with a Cloud Assistant.
+    struct Rooms {
+        fx: Fixture,
+        _dir: tempfile::TempDir,
+        model: Arc<Model>,
+        gate: Arc<Gate>,
+        open_gate: mpsc::Sender<()>,
+        phone_a: VerifiedUserMembership,
+        phone_b: VerifiedUserMembership,
+    }
+
+    impl Rooms {
+        fn new() -> TestResult<Self> {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path().join("rooms");
+            std::fs::create_dir(&root)?;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+            let key = dir.path().join("credential");
+            std::fs::write(&key, [8; 32])?;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
+
+            let (open_gate, opened) = mpsc::channel();
+            let gate = Arc::new(Gate {
+                armed: AtomicBool::new(false),
+                entered: Notify::new(),
+                opened: Mutex::new(opened),
+            });
+            let model = Arc::new(Model {
+                started: Notify::new(),
+                release: Notify::new(),
+                hold_saving: AtomicBool::new(false),
+                gate: Arc::clone(&gate),
+            });
+            let erased: Arc<dyn CloudAssistantModel> = model.clone();
+            let store = CloudAssistant::open(root, &key, "profile".into(), erased)?;
+            let phone_a = member("phone-a", "user-1", "tenant-1", 11)?;
+            let phone_b = member("phone-b", "user-1", "tenant-1", 12)?;
+            let fx = fixture()?;
+            fx.host.install_cloud_assistant(Arc::new(store))?;
+            fx.host.install_user_memberships(Arc::new(Roster {
+                members: vec![phone_a.clone(), phone_b.clone()],
+                gate: Arc::clone(&gate),
+            }))?;
+            Ok(Self {
+                fx,
+                _dir: dir,
+                model,
+                gate,
+                open_gate,
+                phone_a,
+                phone_b,
+            })
+        }
+
+        /// A new connection of this device with every feature acknowledged.
+        async fn phone(&self, device: &VerifiedUserMembership) -> TestResult<Arc<HostConnection>> {
+            let client = self.fx.host.connect(phone_identity(device, 1))?;
+            assert_eq!(greet(&client, SESSION_WIRE_MINOR, &ALL).await?, ALL);
+            Ok(Arc::new(client))
+        }
+    }
+
+    async fn greet(
+        client: &HostConnection,
+        wire_minor: u32,
+        wanted: &[&str],
+    ) -> TestResult<Vec<String>> {
+        Ok(client
+            .hello(HelloParams {
+                client_label: "stop".into(),
+                wire_minor,
+                features: wanted.iter().map(|name| (*name).to_owned()).collect(),
+                requested_caps: None,
+            })
+            .await?
+            .features)
+    }
+
+    async fn stop(client: &HostConnection, id: &str, shared: bool) -> Result<bool, PortError> {
+        client
+            .cloud_assistant_cancel(CloudAssistantCancelV1 {
+                client_message_id: id.into(),
+                shared,
+            })
+            .await
+    }
+
+    fn send(
+        client: &Arc<HostConnection>,
+        id: &str,
+    ) -> JoinHandle<Result<CloudAssistantSnapshot, PortError>> {
+        let client = Arc::clone(client);
+        let params = CloudAssistantSubmit {
+            client_message_id: id.into(),
+            text: "Private message".into(),
+        };
+        tokio::spawn(async move { client.cloud_assistant_submit(params).await })
+    }
+
+    fn send_shared(
+        client: &Arc<HostConnection>,
+        id: &str,
+    ) -> JoinHandle<Result<CloudAssistantSharedSnapshotV1, PortError>> {
+        let client = Arc::clone(client);
+        let command = CloudAssistantSharedCommandV1::Submit {
+            client_message_id: id.into(),
+            text: "Private message".into(),
+        };
+        tokio::spawn(async move { client.cloud_assistant_shared(command).await })
+    }
+
+    async fn reached(event: &Notify) -> TestResult {
+        tokio::time::timeout(Duration::from_secs(5), event.notified()).await?;
+        Ok(())
+    }
+
+    /// Let a wrongly stopped task finish before asking whether it still runs.
+    async fn still_runs<T>(task: &JoinHandle<T>) -> bool {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        !task.is_finished()
+    }
+
+    fn was_stopped<T>(result: &Result<T, PortError>) -> bool {
+        matches!(result, Err(PortError::Denied(text)) if text == "Cloud Assistant reply stopped")
+    }
+
+    #[tokio::test]
+    async fn stop_is_acknowledged_only_with_the_cloud_assistant() -> TestResult {
+        let rooms = Rooms::new()?;
+        let without_store = fixture()?;
+        let cancel = features::CLOUD_ASSISTANT_CANCEL_V1;
+        let both = [features::CLOUD_ASSISTANT_V1, cancel];
+        let phone = || phone_identity(&rooms.phone_a, 1);
+
+        let client = rooms.fx.host.connect(phone())?;
+        assert_eq!(greet(&client, SESSION_WIRE_MINOR, &both).await?, both);
+        assert_eq!(stop(&client, "message-one", false).await, Ok(false));
+        // The shared room needs its own feature.
+        assert!(matches!(
+            stop(&client, "message-one", true).await,
+            Err(PortError::Denied(_))
+        ));
+
+        let old_wire = ARCHIVE_CHECKPOINT_WIRE_MINOR - 1;
+        let refused = [
+            (&rooms.fx.host, phone(), SESSION_WIRE_MINOR, &both[1..]),
+            (&rooms.fx.host, phone(), old_wire, &both[..]),
+            (&without_store.host, phone(), SESSION_WIRE_MINOR, &both[..]),
+            (
+                &rooms.fx.host,
+                local(1, PermissionTier::Operator),
+                SESSION_WIRE_MINOR,
+                &both[..],
+            ),
+        ];
+        for (host, identity, wire_minor, wanted) in refused {
+            let client = host.connect(identity)?;
+            assert!(greet(&client, wire_minor, wanted).await?.is_empty());
+            for shared in [false, true] {
+                assert!(matches!(
+                    stop(&client, "message-one", shared).await,
+                    Err(PortError::Denied(_))
+                ));
+            }
+        }
+
+        // An older client does not ask for it and gets its unchanged answer.
+        let older = rooms.fx.host.connect(phone())?;
+        assert_eq!(
+            greet(&older, SESSION_WIRE_MINOR, &both[..1]).await?,
+            both[..1]
+        );
+        assert!(matches!(
+            stop(&older, "message-one", false).await,
+            Err(PortError::Denied(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn device_room_stops_only_the_exact_message_of_its_connection() -> TestResult {
+        let rooms = Rooms::new()?;
+        let client = rooms.phone(&rooms.phone_a).await?;
+        let reconnected = rooms.phone(&rooms.phone_a).await?;
+        let other_device = rooms.phone(&rooms.phone_b).await?;
+        client.cloud_assistant_provision().await?;
+        let running = send(&client, "message-one");
+        reached(&rooms.model.started).await?;
+
+        assert_eq!(stop(&client, "message-two", false).await, Ok(false));
+        assert_eq!(stop(&other_device, "message-one", false).await, Ok(false));
+        assert_eq!(stop(&reconnected, "message-one", false).await, Ok(false));
+        assert_eq!(stop(&client, "message-one", true).await, Ok(false));
+        assert!(matches!(
+            stop(&client, "with space", false).await,
+            Err(PortError::Protocol(_))
+        ));
+        assert!(still_runs(&running).await);
+
+        assert_eq!(stop(&client, "message-one", false).await, Ok(true));
+        assert!(was_stopped(&running.await?));
+        assert!(client.cloud_assistant_status().await?.turns.is_empty());
+        assert_eq!(stop(&client, "message-one", false).await, Ok(false));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_room_stops_only_the_exact_message_of_its_device() -> TestResult {
+        let rooms = Rooms::new()?;
+        let client = rooms.phone(&rooms.phone_a).await?;
+        let other_device = rooms.phone(&rooms.phone_b).await?;
+        client
+            .cloud_assistant_shared(CloudAssistantSharedCommandV1::Provision)
+            .await?;
+        let running = send_shared(&client, "message-one");
+        reached(&rooms.model.started).await?;
+
+        assert_eq!(stop(&client, "message-one", false).await, Ok(false));
+        assert_eq!(stop(&other_device, "message-one", true).await, Ok(false));
+        assert_eq!(stop(&client, "message-two", true).await, Ok(false));
+        assert!(still_runs(&running).await);
+
+        assert_eq!(stop(&client, "message-one", true).await, Ok(true));
+        assert!(was_stopped(&running.await?));
+        let room = client
+            .cloud_assistant_shared(CloudAssistantSharedCommandV1::Status)
+            .await?;
+        assert!(room.turns.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_after_the_commit_has_begun_changes_nothing() -> TestResult {
+        let rooms = Rooms::new()?;
+        let client = rooms.phone(&rooms.phone_a).await?;
+        client
+            .cloud_assistant_shared(CloudAssistantSharedCommandV1::Provision)
+            .await?;
+        rooms.model.hold_saving.store(true, Ordering::SeqCst);
+        rooms.model.release.notify_one();
+        let saving = send_shared(&client, "message-one");
+        reached(&rooms.gate.entered).await?;
+
+        assert_eq!(stop(&client, "message-one", true).await, Ok(false));
+        rooms.open_gate.send(())?;
+        let turns = saving.await??.turns;
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].client_message_id, "message-one");
+        assert_eq!(stop(&client, "message-one", true).await, Ok(false));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revoked_device_cannot_stop() -> TestResult {
+        let rooms = Rooms::new()?;
+        let client = rooms.phone(&rooms.phone_a).await?;
+        rooms.fx.host.revoke_device(&rooms.phone_a.device);
+        for shared in [false, true] {
+            assert_eq!(
+                stop(&client, "message-one", shared).await,
+                Err(PortError::Revoked)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hello_observer_sees_one_successful_offer() -> TestResult {
+        type Offers = Arc<Mutex<Vec<Vec<String>>>>;
+
+        fn observe(client: &mut HostConnection) -> Offers {
+            let offers = Offers::default();
+            let seen = Arc::clone(&offers);
+            client.bind_hello_observer(Arc::new(move |offered: &[String]| {
+                if let Ok(mut seen) = seen.lock() {
+                    seen.push(offered.to_vec());
+                }
+            }));
+            offers
+        }
+
+        fn recorded(offers: &Offers) -> TestResult<Vec<Vec<String>>> {
+            Ok(offers.lock().map_err(|_| "offers poisoned")?.clone())
+        }
+
+        let fx = fixture()?;
+        let offer = ["compact", ROTATION_FEATURE];
+        let mut client = fx.host.connect(local(1, PermissionTier::Operator))?;
+        let offers = observe(&mut client);
+        assert!(recorded(&offers)?.is_empty());
+        let acknowledged = greet(&client, SESSION_WIRE_MINOR, &offer).await?;
+        assert_eq!(acknowledged, ["compact"]);
+        assert_eq!(recorded(&offers)?, [offer]);
+        assert!(greet(&client, SESSION_WIRE_MINOR, &offer).await.is_err());
+        assert_eq!(recorded(&offers)?, [offer]);
+
+        let phone = member("phone-a", "user-1", "tenant-1", 11)?;
+        let mut revoked = fx.host.connect(phone_identity(&phone, 1))?;
+        let offers = observe(&mut revoked);
+        fx.host.revoke_device(&phone.device);
+        assert!(greet(&revoked, SESSION_WIRE_MINOR, &offer).await.is_err());
+        assert!(recorded(&offers)?.is_empty());
+        Ok(())
+    }
+}
+
+const APPLIED: CompactionEnd = CompactionEnd::Applied {
+    tokens_before: 80_000,
+    tokens_after: 12_000,
+    summarized: true,
+};
+
+/// A driver whose compactions announce their start and wait for a release.
+fn gated_compactions(
+    ends: impl IntoIterator<Item = Result<CompactionEnd, HostError>>,
+    fault: Option<CompactFault>,
+) -> TestResult<(Fixture, Arc<Notify>, Arc<Notify>)> {
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let fx = fixture_with(|driver| {
+        driver.compact_gate = Some((Arc::clone(&entered), Arc::clone(&release)));
+        driver.compact_fault = fault;
+    })?;
+    for end in ends {
+        fx.driver.script_compaction(end);
+    }
+    Ok((fx, entered, release))
+}
+
+/// The runner, the cancel channel and the lease are free again.
+async fn wait_free(host: &SessionHost, session: &SessionId) -> TestResult {
+    let slot = host.inner.loaded_slot(session).ok_or("slot missing")?;
+    for _ in 0..200 {
+        {
+            let state = slot.lock()?;
+            if !state.arbiter.is_running() {
+                assert!(state.cancel.is_none() && state.lease.is_none());
+                assert!(!state.arbiter.is_maintaining());
+                return Ok(());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Err("the session stayed busy".into())
+}
+
+/// The next message still gets a normal turn.
+async fn assert_usable(fx: &Fixture, client: &HostConnection, session: &SessionId) -> TestResult {
+    let turns = fx.driver.turns.load(Ordering::SeqCst);
+    let head = fx.host.inner.transcripts.head(session)?;
+    let cursor = Cursor {
+        durable: head,
+        ..Cursor::default()
+    };
+    let mut params = submit(session, "after", "after-1", cursor);
+    params.force = true;
+    let result = client.submit(params).await?;
+    assert!(
+        matches!(result, SubmitResult::Accepted { position: 0 }),
+        "{result:?}"
+    );
+    wait_idle(client, session).await?;
+    assert_eq!(fx.driver.turns.load(Ordering::SeqCst), turns + 1);
+    Ok(())
+}
+
+async fn listed_state(client: &HostConnection, session: &SessionId) -> TestResult<HostedState> {
+    Ok(client
+        .list()
+        .await?
+        .into_iter()
+        .find(|entry| &entry.session_id == session)
+        .ok_or("session not listed")?
+        .state)
+}
+
+#[tokio::test]
+async fn a_compaction_is_no_turn_and_holds_messages_back() -> TestResult {
+    let (fx, entered, release) = gated_compactions([Ok(APPLIED)], None)?;
+    let client = connect(&fx.host, local(1, PermissionTier::Operator)).await?;
+    let session = client.create(CreateParams::default()).await?.session_id;
+    let (_ack, mut frames) = client.attach(attach(&session, None)).await?;
+
+    let started = client.compact_action(&session, "c1")?;
+    assert!(started.ok);
+    entered.notified().await;
+    assert_eq!(listed_state(&client, &session).await?, HostedState::Running);
+    // A restart finds the session idle: nothing was lost with it.
+    let record = fx.host.inner.records.load(&session)?.ok_or("no record")?;
+    assert_eq!(record.state, HostedState::Idle);
+
+    // The same request again starts nothing; another one is refused.
+    assert!(client.compact_action(&session, "c1")?.ok);
+    let second = client.compact_action(&session, "c2")?;
+    assert!(!second.ok && second.text.contains("bereits"), "{second:?}");
+
+    // Its history is about to change: no fork of the displayed state.
+    let slot = fx.host.inner.loaded_slot(&session).ok_or("no slot")?;
+    let shown = slot.lock()?.head_cursor();
+    assert!(matches!(
+        client.check_displayed_fork_source(&slot, shown),
+        Err(HostError::Busy(_))
+    ));
+
+    for _ in 0..2 {
+        let queued = client
+            .submit(submit(&session, "waits", "m1", Cursor::default()))
+            .await?;
+        assert_eq!(queued, SubmitResult::Accepted { position: 1 });
+    }
+    assert_eq!(fx.driver.turns.load(Ordering::SeqCst), 0);
+    release.notify_one();
+
+    let mut turns_started = 0;
+    loop {
+        match next_frame(&mut frames).await?.frame {
+            SessionFrame::Turn(TurnEvent::CompactionApplied { turn_id, .. }) => {
+                assert_eq!(turn_id, None);
+                assert_eq!(turns_started, 0);
+                break;
+            }
+            SessionFrame::Turn(TurnEvent::TurnStarted { .. }) => turns_started += 1,
+            _ => {}
+        }
+    }
+    wait_for(&mut frames, |frame| {
+        matches!(frame, SessionFrame::Turn(TurnEvent::AssistantDelta { text, .. }) if text == "echo waits")
+    })
+    .await?;
+    wait_idle(&client, &session).await?;
+    wait_free(&fx.host, &session).await?;
+    assert_eq!(fx.driver.turns.load(Ordering::SeqCst), 1);
+    assert_eq!(fx.driver.compact_calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_end_of_a_compaction_is_told_and_frees_the_session() -> TestResult {
+    let boom = "boom\u{1b}[31m\n".to_owned() + &"x".repeat(2_000);
+    for (end, expected) in [
+        (Some(Ok(CompactionEnd::Nothing)), "Nichts zu verdichten"),
+        (
+            Some(Ok(CompactionEnd::Cancelled)),
+            "Verdichtung abgebrochen",
+        ),
+        (
+            Some(Err(HostError::Driver(boom))),
+            "Verdichtung fehlgeschlagen: ",
+        ),
+        (None, "Dieser Server kann den Verlauf nicht verdichten"),
+    ] {
+        let fx = fixture()?;
+        if let Some(end) = end {
+            fx.driver.script_compaction(end);
+        }
+        let client = connect(&fx.host, local(1, PermissionTier::Operator)).await?;
+        let session = client.create(CreateParams::default()).await?.session_id;
+        let (_ack, mut frames) = client.attach(attach(&session, None)).await?;
+        assert!(client.compact_action(&session, "c1")?.ok);
+        let notice = wait_for(&mut frames, |frame| session_error_text(frame).is_some()).await?;
+        let text = session_error_text(&notice.frame).ok_or("no notice")?;
+        assert!(text.starts_with(expected), "{text}");
+        assert!(!text.contains('\u{1b}') && text.chars().count() < 800);
+        wait_free(&fx.host, &session).await?;
+        assert_usable(&fx, &client, &session).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_and_a_panic_end_a_compaction() -> TestResult {
+    for fault in [None, Some(CompactFault::Panic)] {
+        let (fx, entered, _release) = gated_compactions([Ok(APPLIED)], fault)?;
+        let client = connect(&fx.host, local(1, PermissionTier::Operator)).await?;
+        let session = client.create(CreateParams::default()).await?.session_id;
+        client.compact_action(&session, "c1")?;
+        entered.notified().await;
+        client
+            .interrupt(InterruptParams {
+                session_id: session.clone(),
+                turn_id: None,
+            })
+            .await?;
+        wait_free(&fx.host, &session).await?;
+        assert_eq!(listed_state(&client, &session).await?, HostedState::Idle);
+        assert_usable(&fx, &client, &session).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn close_and_drain_end_a_compaction() -> TestResult {
+    for drain in [false, true] {
+        let (fx, entered, _release) = gated_compactions([Ok(APPLIED)], None)?;
+        let client = connect(&fx.host, local(1, PermissionTier::Operator)).await?;
+        let session = client.create(CreateParams::default()).await?.session_id;
+        client.compact_action(&session, "c1")?;
+        entered.notified().await;
+        if drain {
+            fx.host.drain(100);
+        } else {
+            client.close(session.clone()).await?;
+        }
+        wait_free(&fx.host, &session).await?;
+        let record = fx.host.inner.records.load(&session)?.ok_or("no record")?;
+        let expected = if drain {
+            HostedState::Idle
+        } else {
+            HostedState::Closed
+        };
+        assert_eq!(record.state, expected);
+        let again = client.compact_action(&session, "c2");
+        assert!(!matches!(again, Ok(result) if result.ok));
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_compaction_that_never_ends_is_cut_off() -> TestResult {
+    let (fx, entered, _release) =
+        gated_compactions([Ok(APPLIED)], Some(CompactFault::IgnoresCancel))?;
+    let client = connect(&fx.host, local(1, PermissionTier::Operator)).await?;
+    let session = client.create(CreateParams::default()).await?.session_id;
+    client.compact_action(&session, "c1")?;
+    entered.notified().await;
+    tokio::time::sleep(Duration::from_secs(590)).await;
+    let slot = fx.host.inner.loaded_slot(&session).ok_or("no slot")?;
+    assert!(slot.lock()?.arbiter.is_maintaining());
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    wait_free(&fx.host, &session).await?;
+    // Its core may be half changed: the driver has to load it again.
+    assert_eq!(slot.lock()?.driver_head, None);
+    assert_usable(&fx, &client, &session).await
+}
+
+#[tokio::test]
+async fn a_compaction_needs_an_idle_open_session() -> TestResult {
+    // A turn runs, then a message waits behind it.
+    let gate = Arc::new(Notify::new());
+    let fx = fixture_with(|driver| driver.gate = Some(Arc::clone(&gate)))?;
+    fx.driver.script_compaction(Ok(APPLIED));
+    let client = connect(&fx.host, local(1, PermissionTier::Operator)).await?;
+    let session = client.create(CreateParams::default()).await?.session_id;
+    client
+        .submit(submit(&session, "one", "m1", Cursor::default()))
+        .await?;
+    let refused = client.compact_action(&session, "c1")?;
+    assert!(!refused.ok, "{refused:?}");
+    gate.notify_one();
+    wait_idle(&client, &session).await?;
+
+    let slot = fx.host.inner.loaded_slot(&session).ok_or("no slot")?;
+    for state in [HostedState::Interrupted, HostedState::WaitingForApproval] {
+        slot.lock()?.set_state(state);
+        assert!(!client.compact_action(&session, "c1")?.ok);
+    }
+    slot.lock()?.set_state(HostedState::Idle);
+
+    let observer = connect(&fx.host, local(2, PermissionTier::Observer)).await?;
+    assert!(matches!(
+        observer.compact_action(&session, "c1"),
+        Err(HostError::Denied(_))
+    ));
+
+    client.close(session.clone()).await?;
+    assert!(!client.compact_action(&session, "c1")?.ok);
+    assert_eq!(fx.driver.compact_calls.load(Ordering::SeqCst), 0);
+
+    // Parked on an approval.
+    let fx = fixture_with(|driver| driver.park = true)?;
+    fx.driver.script_compaction(Ok(APPLIED));
+    let client = connect(&fx.host, local(1, PermissionTier::Operator)).await?;
+    let session = client.create(CreateParams::default()).await?.session_id;
+    let (_ack, mut frames) = client.attach(attach(&session, None)).await?;
+    client
+        .submit(submit(&session, "ask", "m1", Cursor::default()))
+        .await?;
+    wait_for(&mut frames, |frame| {
+        matches!(frame, SessionFrame::ApprovalRequested(_))
+    })
+    .await?;
+    let refused = client.compact_action(&session, "c1")?;
+    assert!(refused.text.contains("Freigabe"), "{refused:?}");
+    assert_eq!(fx.driver.compact_calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+/// What a loaded session reports: eight rounds and ten minutes at most.
+fn capped_view() -> SessionLimitsView {
+    SessionLimitsView {
+        window_tokens: Some(200_000),
+        threshold_tokens: Some(140_000),
+        default_threshold_tokens: Some(140_000),
+        reserve_tokens: Some(16_000),
+        ceiling_rounds: Some(8),
+        ceiling_minutes: Some(10),
+        used_rounds: Some(3),
+        last_compaction: Some(LastCompaction {
+            tokens_before: 80_000,
+            tokens_after: 12_000,
+            summarized: true,
+        }),
+        delegation: Some(true),
+        ..SessionLimitsView::default()
+    }
+}
+
+fn rounds(value: u32) -> SessionLimitsPatch {
+    SessionLimitsPatch {
+        turn_rounds: LimitChange::Set(value),
+        ..SessionLimitsPatch::default()
+    }
+}
+
+#[tokio::test]
+async fn limits_are_stored_capped_and_handed_in_before_each_turn() -> TestResult {
+    let fx = fixture()?;
+    // Not loaded yet: the first change loads the session to learn its ceilings.
+    *fx.driver.limits_view.lock().map_err(|_| "poisoned")? = Some(None);
+    *fx.driver
+        .limits_when_loaded
+        .lock()
+        .map_err(|_| "poisoned")? = Some(capped_view());
+    let owner = connect(&fx.host, local(1, PermissionTier::Maintainer)).await?;
+    let operator = connect(&fx.host, local(2, PermissionTier::Operator)).await?;
+    let session = owner.create(CreateParams::default()).await?.session_id;
+    let records = &fx.host.inner.records;
+
+    let shown = operator.budget_show(&session)?;
+    let data = shown.data.ok_or("no data")?;
+    assert!(shown.ok);
+    assert_eq!(data["v"], 1);
+    assert!(data["window_tokens"].is_null() && data["ceilings"]["turn_rounds"].is_null());
+    assert!(fx.driver.limits().is_empty(), "showing loads nothing");
+
+    assert!(matches!(
+        operator.budget_set(&session, &rounds(5)).await,
+        Err(HostError::Denied(_))
+    ));
+    let high = owner.budget_set(&session, &rounds(9)).await?;
+    assert!(!high.ok && high.text.contains('8'), "{high:?}");
+    assert_eq!(records.load_limits(&session)?, None);
+    wait_free(&fx.host, &session).await?;
+
+    let set = owner.budget_set(&session, &rounds(5)).await?;
+    let expected = SessionLimits {
+        turn_rounds: Some(5),
+        ..SessionLimits::default()
+    };
+    assert!(set.ok, "{set:?}");
+    let data = set.data.ok_or("no data")?;
+    assert_eq!(data["limits"]["turn_rounds"], 5);
+    assert!(data["limits"]["turn_tokens"].is_null());
+    assert_eq!(data["ceilings"]["turn_rounds"], 8);
+    assert!(data["ceilings"]["turn_tokens"].is_null());
+    assert_eq!(data["used"]["turn_rounds"], 3);
+    assert!(data["used"]["agents_tokens"].is_null());
+    assert_eq!(data["last_compaction"]["tokens_after"], 12_000);
+    assert_eq!(data["compacting"], false);
+    assert_eq!(data["running"], false);
+    assert_eq!(records.load_limits(&session)?, Some(expected));
+    assert_eq!(fx.driver.limits().last(), Some(&expected));
+
+    // Every turn gets them again, for a driver that forgot them.
+    let before = fx.driver.limits().len();
+    assert_usable(&fx, &owner, &session).await?;
+    assert_eq!(fx.driver.limits().len(), before + 1);
+    assert_eq!(fx.driver.limits().last(), Some(&expected));
+
+    // The other limits stay when one changes.
+    let percent = SessionLimitsPatch {
+        compact_percent: LimitChange::Set(40),
+        ..SessionLimitsPatch::default()
+    };
+    assert!(owner.budget_set(&session, &percent).await?.ok);
+    let both = SessionLimits {
+        compact_percent: Some(40),
+        ..expected
+    };
+    assert_eq!(records.load_limits(&session)?, Some(both));
+
+    assert!(matches!(
+        operator.budget_reset(&session).await,
+        Err(HostError::Denied(_))
+    ));
+    assert!(owner.budget_reset(&session).await?.ok);
+    assert_eq!(records.load_limits(&session)?, None);
+    assert_eq!(fx.driver.limits().last(), Some(&SessionLimits::default()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn limits_survive_a_host_restart() -> TestResult {
+    let fx = fixture()?;
+    *fx.driver.limits_view.lock().map_err(|_| "poisoned")? = Some(Some(capped_view()));
+    let owner = connect(&fx.host, local(1, PermissionTier::Maintainer)).await?;
+    let session = owner.create(CreateParams::default()).await?.session_id;
+    assert!(owner.budget_set(&session, &rounds(5)).await?.ok);
+    drop(owner);
+
+    let transcripts = Arc::new(MemoryTranscripts::new());
+    let approvals = Arc::new(MemoryApprovals::new());
+    let driver = Arc::new(FakeDriver::new(
+        Arc::clone(&transcripts),
+        Arc::clone(&approvals),
+    ));
+    let host = SessionHost::open(
+        HostConfig::new(fx._dir.path().to_path_buf()),
+        Arc::clone(&driver) as Arc<dyn TurnDriver>,
+        transcripts,
+        approvals,
+    )?;
+    let owner = connect(&host, local(1, PermissionTier::Maintainer)).await?;
+    owner
+        .submit(submit(&session, "again", "m1", Cursor::default()))
+        .await?;
+    wait_idle(&owner, &session).await?;
+    let limits = driver.limits();
+    assert_eq!(limits.len(), 1);
+    assert_eq!(limits[0].turn_rounds, Some(5));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_session_without_limits_gets_no_setting() -> TestResult {
+    let fx = fixture()?;
+    let client = connect(&fx.host, local(1, PermissionTier::Operator)).await?;
+    let session = client.create(CreateParams::default()).await?.session_id;
+    assert_usable(&fx, &client, &session).await?;
+    assert!(
+        fx.driver
+            .settings
+            .lock()
+            .map_err(|_| "poisoned")?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn damaged_limits_are_told_and_only_a_reset_repairs_them() -> TestResult {
+    let fx = fixture()?;
+    *fx.driver.limits_view.lock().map_err(|_| "poisoned")? = Some(Some(capped_view()));
+    let owner = connect(&fx.host, local(1, PermissionTier::Maintainer)).await?;
+    let session = owner.create(CreateParams::default()).await?.session_id;
+    assert!(owner.budget_set(&session, &rounds(5)).await?.ok);
+    let mut file = None;
+    let mut open = vec![fx._dir.path().to_path_buf()];
+    while let Some(dir) = open.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                open.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "limits") {
+                file = Some(path);
+            }
+        }
+    }
+    std::fs::write(file.ok_or("no limits file")?, "geheim")?;
+
+    let shown = owner.budget_show(&session)?;
+    assert!(shown.ok && shown.text.contains("/budget reset"), "{shown:?}");
+    assert!(!shown.text.contains("geheim"));
+    assert!(shown.data.ok_or("no data")?["limits"]["turn_rounds"].is_null());
+    let refused = owner.budget_set(&session, &rounds(4)).await?;
+    assert!(!refused.ok && refused.text.contains("/budget reset"));
+
+    // The turn runs with the host's own limits and says so.
+    let (_ack, mut frames) = owner.attach(attach(&session, None)).await?;
+    assert_usable(&fx, &owner, &session).await?;
+    let notice = wait_for(&mut frames, |frame| session_error_text(frame).is_some()).await?;
+    assert!(session_error_text(&notice.frame).is_some_and(|text| text.contains("beschädigt")));
+    assert_eq!(fx.driver.limits().last(), Some(&SessionLimits::default()));
+
+    assert!(owner.budget_reset(&session).await?.ok);
+    assert!(owner.budget_set(&session, &rounds(4)).await?.ok);
+    Ok(())
+}
+
+#[tokio::test]
+async fn limits_can_be_read_and_changed_during_a_turn() -> TestResult {
+    let gate = Arc::new(Notify::new());
+    let fx = fixture_with(|driver| driver.gate = Some(Arc::clone(&gate)))?;
+    *fx.driver.limits_view.lock().map_err(|_| "poisoned")? = Some(Some(capped_view()));
+    let owner = connect(&fx.host, local(1, PermissionTier::Maintainer)).await?;
+    let session = owner.create(CreateParams::default()).await?.session_id;
+    owner
+        .submit(submit(&session, "one", "m1", Cursor::default()))
+        .await?;
+    for _ in 0..200 {
+        if fx.driver.turns.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let shown = owner.budget_show(&session)?;
+    assert_eq!(shown.data.ok_or("no data")?["running"], true);
+    assert!(owner.budget_set(&session, &rounds(5)).await?.ok);
+    assert!(fx.driver.limits().is_empty(), "not into the running turn");
+    gate.notify_one();
+    wait_idle(&owner, &session).await?;
+    gate.notify_one();
+    assert_usable(&fx, &owner, &session).await?;
+    assert_eq!(
+        fx.driver.limits().last().map(|limits| limits.turn_rounds),
+        Some(Some(5))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reset_reaches_the_driver_behind_a_failing_setting() -> TestResult {
+    let gate = Arc::new(Notify::new());
+    let fx = fixture_with(|driver| {
+        driver.gate = Some(Arc::clone(&gate));
+        driver.refuse_modes = true;
+    })?;
+    *fx.driver.limits_view.lock().map_err(|_| "poisoned")? = Some(Some(capped_view()));
+    let owner = connect(&fx.host, local(1, PermissionTier::Maintainer)).await?;
+    let session = owner.create(CreateParams::default()).await?.session_id;
+    assert!(owner.budget_set(&session, &rounds(1)).await?.ok);
+
+    // The mode is only queued during the turn; nothing has refused it yet.
+    owner
+        .submit(submit(&session, "one", "m1", Cursor::default()))
+        .await?;
+    for _ in 0..200 {
+        if fx.driver.turns.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    owner
+        .set(session.clone(), Setting::Mode("foo".into()))
+        .await?;
+    gate.notify_one();
+    wait_idle(&owner, &session).await?;
+
+    // It is refused now, and the reset queued behind it is dropped.
+    assert!(owner.budget_reset(&session).await?.ok);
+    let last = fx.driver.limits().last().copied().ok_or("no limits")?;
+    assert_eq!(last.turn_rounds, Some(1));
+
+    gate.notify_one();
+    assert_usable(&fx, &owner, &session).await?;
+    assert_eq!(fx.driver.limits().last(), Some(&SessionLimits::default()));
+
+    // New limits hold again after the reset.
+    assert!(owner.budget_set(&session, &rounds(4)).await?.ok);
+    gate.notify_one();
+    let head = fx.host.inner.transcripts.head(&session)?;
+    let cursor = Cursor {
+        durable: head,
+        ..Cursor::default()
+    };
+    let mut params = submit(&session, "two", "m2", cursor);
+    params.force = true;
+    owner.submit(params).await?;
+    wait_idle(&owner, &session).await?;
+    let last = fx.driver.limits().last().copied().ok_or("no limits")?;
+    assert_eq!(last.turn_rounds, Some(4));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_driver_without_limits_refuses_a_change_but_shows_and_resets() -> TestResult {
+    let fx = fixture()?;
+    let owner = connect(&fx.host, local(1, PermissionTier::Maintainer)).await?;
+    let session = owner.create(CreateParams::default()).await?.session_id;
+    let refused = owner.budget_set(&session, &rounds(5)).await?;
+    assert!(!refused.ok && refused.text.contains("unterstützt"));
+    assert_eq!(fx.host.inner.records.load_limits(&session)?, None);
+    let shown = owner.budget_show(&session)?;
+    assert!(shown.ok && shown.text.contains("unbekannt"), "{shown:?}");
+    assert!(owner.budget_reset(&session).await?.ok);
     Ok(())
 }

@@ -42,11 +42,22 @@ pub enum HarwKeyPurpose {
     ArtifactSigning,
     /// Keyed pseudonymization of identifiers.
     Pseudonymization,
+    /// Signs endpoint credentials of one deployment, tenant and plane.
+    EndpointCredentialIssuer,
+    /// Signs sealed messages and their terminal receipts.
+    SealedMessageSigning,
+    /// Recipient key of sealed messages (HPKE decrypt).
+    SealedMessageRecipient,
 }
+
+/// Namespace prefix of an issuer key. The scope commitment follows it.
+const ISSUER_SCOPE_PREFIX: &str = "harw.endpoint-credential-issuer.";
+/// Length of the scope commitment in lowercase hex digits.
+const ISSUER_SCOPE_HEX: usize = 64;
 
 impl HarwKeyPurpose {
     /// Every purpose, in code order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::NodeIdentity,
         Self::ServiceIdentity,
         Self::DeviceIdentity,
@@ -57,6 +68,9 @@ impl HarwKeyPurpose {
         Self::AuditCheckpoint,
         Self::ArtifactSigning,
         Self::Pseudonymization,
+        Self::EndpointCredentialIssuer,
+        Self::SealedMessageSigning,
+        Self::SealedMessageRecipient,
     ];
 
     /// Stable kebab-case label, used in the namespace and in logs.
@@ -73,7 +87,16 @@ impl HarwKeyPurpose {
             Self::AuditCheckpoint => "audit-checkpoint",
             Self::ArtifactSigning => "artifact-signing",
             Self::Pseudonymization => "pseudonymization",
+            Self::EndpointCredentialIssuer => "endpoint-credential-issuer",
+            Self::SealedMessageSigning => "sealed-message-signing",
+            Self::SealedMessageRecipient => "sealed-message-recipient",
         }
+    }
+
+    /// Reverse of [`Self::label`]; `None` for an unknown label.
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.label() == label)
     }
 
     /// The crypto-service namespace of keys with this purpose:
@@ -97,6 +120,9 @@ impl HarwKeyPurpose {
             Self::AuditCheckpoint => "harw.audit-checkpoint",
             Self::ArtifactSigning => "harw.artifact-signing",
             Self::Pseudonymization => "harw.pseudonymization",
+            Self::EndpointCredentialIssuer => "harw.endpoint-credential-issuer",
+            Self::SealedMessageSigning => "harw.sealed-message-signing",
+            Self::SealedMessageRecipient => "harw.sealed-message-recipient",
         }
     }
 
@@ -106,7 +132,37 @@ impl HarwKeyPurpose {
         Self::ALL.into_iter().find(|p| p.namespace() == namespace)
     }
 
-    /// Stable one-byte wire code (1..=10). `0` is never assigned.
+    /// The purpose of the keys that may exist in `namespace`.
+    ///
+    /// As [`Self::from_namespace`], except for issuer keys: they exist only
+    /// per scope, as `harw.endpoint-credential-issuer.<64 lowercase hex
+    /// digits>`. The unscoped issuer namespace holds no usable key.
+    #[must_use]
+    pub fn for_key_namespace(namespace: &str) -> Option<Self> {
+        if let Some(scope) = namespace.strip_prefix(ISSUER_SCOPE_PREFIX) {
+            let exact = scope.len() == ISSUER_SCOPE_HEX
+                && scope
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            return exact.then_some(Self::EndpointCredentialIssuer);
+        }
+        Self::from_namespace(namespace).filter(|p| *p != Self::EndpointCredentialIssuer)
+    }
+
+    /// Whether the crypto service must refuse keys of this purpose until the
+    /// operator has recorded the policy and TCB review. Such purposes never
+    /// appear in secure frames.
+    #[must_use]
+    pub const fn requires_review(self) -> bool {
+        matches!(
+            self,
+            Self::EndpointCredentialIssuer
+                | Self::SealedMessageSigning
+                | Self::SealedMessageRecipient
+        )
+    }
+
+    /// Stable one-byte wire code (1..=13). `0` is never assigned.
     #[must_use]
     pub const fn code(self) -> u8 {
         match self {
@@ -120,6 +176,9 @@ impl HarwKeyPurpose {
             Self::AuditCheckpoint => 8,
             Self::ArtifactSigning => 9,
             Self::Pseudonymization => 10,
+            Self::EndpointCredentialIssuer => 11,
+            Self::SealedMessageSigning => 12,
+            Self::SealedMessageRecipient => 13,
         }
     }
 
@@ -139,8 +198,10 @@ impl HarwKeyPurpose {
             | Self::UserIdentity
             | Self::RequestAuthentication
             | Self::AuditCheckpoint
-            | Self::ArtifactSigning => KeyClass::Signing,
-            Self::ChannelBinding => KeyClass::Encryption,
+            | Self::ArtifactSigning
+            | Self::EndpointCredentialIssuer
+            | Self::SealedMessageSigning => KeyClass::Signing,
+            Self::ChannelBinding | Self::SealedMessageRecipient => KeyClass::Encryption,
             Self::SecretsKek => KeyClass::Wrapping,
             Self::Pseudonymization => KeyClass::Pseudonymization,
         }
@@ -158,7 +219,12 @@ impl HarwKeyPurpose {
             Self::RequestAuthentication => Some(SignPurpose::SecureFrame),
             Self::AuditCheckpoint => Some(SignPurpose::AuditCheckpoint),
             Self::ArtifactSigning => Some(SignPurpose::ArtifactManifest),
-            Self::SecretsKek | Self::ChannelBinding | Self::Pseudonymization => None,
+            Self::EndpointCredentialIssuer => Some(SignPurpose::EndpointCredential),
+            Self::SealedMessageSigning => Some(SignPurpose::SealedMessage),
+            Self::SecretsKek
+            | Self::ChannelBinding
+            | Self::Pseudonymization
+            | Self::SealedMessageRecipient => None,
         }
     }
 }
@@ -194,7 +260,9 @@ pub enum KeyClass {
 /// §5 lists `NodeHandshake`, `ServiceHandshake`, `ArtifactManifest`,
 /// `AuditCheckpoint` and `SecureFrame`. `DeviceHandshake` and
 /// `UserAssertion` are added so that every signing [`HarwKeyPurpose`] has
-/// exactly one sign purpose.
+/// exactly one sign purpose. `EndpointCredential` and `SealedMessage` name
+/// the fixed inputs of the endpoint protocol, see
+/// [`crate::endpoint_transcript_purpose`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SignPurpose {
     /// Node-to-node handshake.
@@ -211,11 +279,15 @@ pub enum SignPurpose {
     AuditCheckpoint,
     /// Artifact manifest.
     ArtifactManifest,
+    /// Endpoint credential of the sealed-message protocol.
+    EndpointCredential,
+    /// Sealed message or its terminal receipt.
+    SealedMessage,
 }
 
 impl SignPurpose {
     /// Every sign purpose, in code order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::NodeHandshake,
         Self::ServiceHandshake,
         Self::DeviceHandshake,
@@ -223,6 +295,8 @@ impl SignPurpose {
         Self::SecureFrame,
         Self::AuditCheckpoint,
         Self::ArtifactManifest,
+        Self::EndpointCredential,
+        Self::SealedMessage,
     ];
 
     /// The versioned domain-separation label.
@@ -236,10 +310,12 @@ impl SignPurpose {
             Self::SecureFrame => "harw:secure-frame:v1",
             Self::AuditCheckpoint => "harw:audit-checkpoint:v1",
             Self::ArtifactManifest => "harw:artifact-manifest:v1",
+            Self::EndpointCredential => "harw:endpoint-credential:issuer:blake3-256:v1",
+            Self::SealedMessage => "harw:sealed-control:signature:blake3-256:v1",
         }
     }
 
-    /// Stable one-byte code (1..=7).
+    /// Stable one-byte code (1..=9).
     #[must_use]
     pub const fn code(self) -> u8 {
         match self {
@@ -250,6 +326,8 @@ impl SignPurpose {
             Self::SecureFrame => 5,
             Self::AuditCheckpoint => 6,
             Self::ArtifactManifest => 7,
+            Self::EndpointCredential => 8,
+            Self::SealedMessage => 9,
         }
     }
 
@@ -270,6 +348,8 @@ impl SignPurpose {
             Self::SecureFrame => HarwKeyPurpose::RequestAuthentication,
             Self::AuditCheckpoint => HarwKeyPurpose::AuditCheckpoint,
             Self::ArtifactManifest => HarwKeyPurpose::ArtifactSigning,
+            Self::EndpointCredential => HarwKeyPurpose::EndpointCredentialIssuer,
+            Self::SealedMessage => HarwKeyPurpose::SealedMessageSigning,
         }
     }
 }

@@ -135,6 +135,9 @@
     <string name="dod_status_bound">Gebunden</string>
     <string name="dod_status_retrying">Neuer Versuch</string>
     <string name="dod_status_degraded">Eingeschränkt</string>
+    <string name="dod_status_not_present">Auf diesem Gerät nicht vorhanden</string>
+    <string name="dod_sensor_not_present">%1$s: auf diesem Gerät nicht vorhanden</string>
+    <string name="dod_sensor_not_present_virtual">%1$s: auf diesem Gerät nicht vorhanden (virtuelle Maschine)</string>
     <string name="dod_status_available">Verfügbar</string>
     <string name="dod_status_fresh">Aktuell</string>
     <string name="dod_status_not_detected">Nicht erkannt</string>

@@ -59,9 +59,9 @@ fn independent_uids_exclude_root_gateway_sentinel_and_wrong_service() {
 #[test]
 fn only_live_exact_approved_subject_and_target_can_commit() {
     let before = current();
-    let authorized = pending().confirm(before, true);
+    let authorized = pending().confirm(before, true, false);
     assert!(authorized.is_some());
-    assert!(pending().confirm(before, false).is_none());
+    assert!(pending().confirm(before, false, true).is_none());
     for stale in [
         CurrentApproval {
             peer: Peer {
@@ -100,10 +100,34 @@ fn only_live_exact_approved_subject_and_target_can_commit() {
         },
     ] {
         assert!(
-            pending().confirm(stale, true).is_none()
+            pending().confirm(stale, true, true).is_none()
                 && authorized.as_ref().is_some_and(|grant| !grant.check(stale)),
             "changed approval input: {stale:?}"
         );
+    }
+}
+
+#[test]
+fn irreversible_acknowledgement_is_carried_only_when_the_human_gave_it() {
+    for given in [false, true] {
+        let grant = pending().confirm(current(), true, given);
+        assert!(grant.is_some_and(|grant| grant.irreversible_ack() == given));
+    }
+}
+
+#[test]
+fn process_readback_needs_one_exact_kernel_state() {
+    assert_eq!(parse_populated("populated 1\nfrozen 1\n"), Some(true));
+    assert_eq!(parse_populated("populated 0\nfrozen 0\n"), Some(false));
+    for malformed in [
+        "",
+        "frozen 0\n",
+        "populated 0\npopulated 1\n",
+        "populated 00\n",
+        "populated 0",
+        "populated 0 \n",
+    ] {
+        assert_eq!(parse_populated(malformed), None, "{malformed:?}");
     }
 }
 

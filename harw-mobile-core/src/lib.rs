@@ -20,7 +20,7 @@ pub use harw_session_client::{
 
 use std::collections::VecDeque;
 
-use harw_protocol::items::{ContentPart, TurnItem};
+use harw_protocol::items::{ContentPart, TurnItem, UserMessageItem};
 use harw_protocol::session_wire::{Cursor, FrameEnvelope, PresenceEntry, SessionFrame};
 use harw_protocol::{ApprovalRequest, TurnEvent};
 use harw_types::{ApprovalId, ReviewDecision, SessionId, TurnId};
@@ -133,6 +133,72 @@ fn text_of(parts: &[ContentPart]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The chat row of a user message.
+fn user_entry(message: &UserMessageItem) -> Entry {
+    let media = message
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Media { media, .. } => Some(media.clone()),
+            _ => None,
+        })
+        .collect();
+    let flat = text_of(&message.content);
+    let image_count = message
+        .content
+        .iter()
+        .filter(|part| {
+            matches!(
+                part,
+                ContentPart::Media { .. } | ContentPart::ImageUrl { .. }
+            )
+        })
+        .count();
+    let user_presentation = (image_count != 0 || flat.split('\n').any(|line| line == "[image]"))
+        .then(|| UserPresentation {
+            text: message
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            image_count: u32::try_from(image_count).unwrap_or(u32::MAX),
+        });
+    Entry {
+        key: message.id.as_str().to_owned(),
+        kind: EntryKind::User(flat),
+        media,
+        files: message.files.clone(),
+        user_presentation,
+    }
+}
+
+/// Whether two user rows show the same authored text and files. Images are
+/// not compared: a local echo does not know the stored references.
+fn same_prompt(left: &Entry, right: &Entry) -> bool {
+    fn authored(entry: &Entry) -> Option<&str> {
+        let EntryKind::User(flat) = &entry.kind else {
+            return None;
+        };
+        Some(
+            entry
+                .user_presentation
+                .as_ref()
+                .map_or(flat.as_str(), |presentation| presentation.text.as_str()),
+        )
+    }
+    authored(left).is_some()
+        && authored(left) == authored(right)
+        && left
+            .files
+            .iter()
+            .map(|file| &file.file_id)
+            .eq(right.files.iter().map(|file| &file.file_id))
 }
 
 /// The state of one attached session.
@@ -256,47 +322,10 @@ impl SessionView {
 
     /// Add the chat entry of `item` unless one with its key exists.
     fn item(&mut self, item: &TurnItem) {
-        let mut media = Vec::new();
-        let mut files = Vec::new();
-        let mut user_presentation = None;
         let (key, kind) = match item {
             TurnItem::UserMessage(m) => {
-                files.clone_from(&m.files);
-                media = m
-                    .content
-                    .iter()
-                    .filter_map(|part| match part {
-                        ContentPart::Media { media, .. } => Some(media.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                let flat = text_of(&m.content);
-                let image_count = m
-                    .content
-                    .iter()
-                    .filter(|part| {
-                        matches!(
-                            part,
-                            ContentPart::Media { .. } | ContentPart::ImageUrl { .. }
-                        )
-                    })
-                    .count();
-                if image_count != 0 || flat.split('\n').any(|line| line == "[image]") {
-                    let authored = m
-                        .content
-                        .iter()
-                        .filter_map(|part| match part {
-                            ContentPart::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    user_presentation = Some(UserPresentation {
-                        text: authored,
-                        image_count: u32::try_from(image_count).unwrap_or(u32::MAX),
-                    });
-                }
-                (m.id.as_str(), EntryKind::User(flat))
+                self.push(user_entry(m));
+                return;
             }
             TurnItem::AssistantMessage(m) => {
                 // The full message replaces the partial text shown so far.
@@ -336,16 +365,21 @@ impl SessionView {
             }
             TurnItem::ToolResult(_) => return,
         };
-        if self.transcript.iter().any(|entry| entry.key == key) {
-            return;
-        }
-        self.transcript.push(Entry {
+        let entry = Entry {
             key: key.to_owned(),
             kind,
-            media,
-            files,
-            user_presentation,
-        });
+            media: Vec::new(),
+            files: Vec::new(),
+            user_presentation: None,
+        };
+        self.push(entry);
+    }
+
+    fn push(&mut self, entry: Entry) {
+        if self.transcript.iter().any(|shown| shown.key == entry.key) {
+            return;
+        }
+        self.transcript.push(entry);
         if self.transcript.len() > KEEP_TRANSCRIPT {
             let oldest = self.transcript.remove(0);
             if matches!(oldest.kind, EntryKind::Notice(_)) {
@@ -357,6 +391,33 @@ impl SessionView {
                 self.evicted_notice_ids.push_back(oldest.key);
             }
         }
+    }
+
+    /// Put the stored prompt in the place of its oldest local echo.
+    ///
+    /// An echo has a key that starts with `prefix` and the authored text and
+    /// files of `stored`. At most one row changes, so two equal prompts stay
+    /// two rows. `false`: `stored` is itself an echo, is already shown, or has
+    /// no echo.
+    pub fn replace_local_echo(&mut self, prefix: &str, stored: &UserMessageItem) -> bool {
+        if stored.id.as_str().starts_with(prefix)
+            || self
+                .transcript
+                .iter()
+                .any(|entry| entry.key == stored.id.as_str())
+        {
+            return false;
+        }
+        let row = user_entry(stored);
+        let Some(echo) = self
+            .transcript
+            .iter_mut()
+            .find(|entry| entry.key.starts_with(prefix) && same_prompt(entry, &row))
+        else {
+            return false;
+        };
+        *echo = row;
+        true
     }
 
     fn reset(&mut self) {
@@ -847,6 +908,107 @@ mod tests {
             ),
             "fresh replay lost its notice",
         )
+    }
+
+    fn prompt(id: &str, content: Vec<ContentPart>, files: &[&str]) -> UserMessageItem {
+        UserMessageItem {
+            id: harw_types::ItemId::from_str(id),
+            content,
+            files: files
+                .iter()
+                .map(|id| harw_protocol::session_wire::SessionFileRef {
+                    file_id: (*id).to_owned(),
+                    name: "notes.txt".to_owned(),
+                    mime: "text/plain".to_owned(),
+                    size_bytes: 1,
+                    sha256: String::new(),
+                })
+                .collect(),
+            file_context: String::new(),
+        }
+    }
+
+    fn text(text: &str) -> ContentPart {
+        ContentPart::Text {
+            text: text.to_owned(),
+        }
+    }
+
+    fn keys(view: &SessionView) -> Vec<&str> {
+        view.transcript().iter().map(Entry::key).collect()
+    }
+
+    #[test]
+    fn a_stored_prompt_takes_the_place_of_its_echo() -> TestResult {
+        let mut view = SessionView::new();
+        view.apply(&item(
+            1,
+            TurnItem::UserMessage(prompt("mobile-1", vec![text("look")], &["f1"])),
+        ));
+        view.apply(&item(1, assistant("a1", "answer")));
+        let stored = prompt(
+            "u1",
+            vec![
+                text("look"),
+                ContentPart::ImageUrl {
+                    url: "u".to_owned(),
+                    detail: None,
+                },
+            ],
+            &["f1"],
+        );
+        ensure(view.replace_local_echo("mobile-", &stored), "echo replaced")?;
+        ensure(keys(&view) == ["u1", "a1"], "the row keeps its place")?;
+        view.apply(&item(2, TurnItem::UserMessage(stored.clone())));
+        ensure(keys(&view) == ["u1", "a1"], "the stored row shows once")?;
+        ensure(
+            view.transcript()[0]
+                .user_presentation
+                .as_ref()
+                .is_some_and(|shown| shown.text == "look" && shown.image_count == 1),
+            "the stored images are shown",
+        )
+    }
+
+    #[test]
+    fn equal_prompts_replace_one_echo_each() -> TestResult {
+        let mut view = SessionView::new();
+        for id in ["mobile-1", "mobile-2"] {
+            view.apply(&item(
+                1,
+                TurnItem::UserMessage(prompt(id, vec![text("again")], &[])),
+            ));
+        }
+        let first = prompt("u1", vec![text("again")], &[]);
+        ensure(view.replace_local_echo("mobile-", &first), "first echo")?;
+        ensure(keys(&view) == ["u1", "mobile-2"], "the oldest goes first")?;
+        ensure(
+            !view.replace_local_echo("mobile-", &first),
+            "a shown prompt takes no second echo",
+        )?;
+        let second = prompt("u2", vec![text("again")], &[]);
+        ensure(view.replace_local_echo("mobile-", &second), "second echo")?;
+        ensure(keys(&view) == ["u1", "u2"], "two prompts stay two rows")
+    }
+
+    #[test]
+    fn an_echo_of_another_prompt_stays() -> TestResult {
+        let mut view = SessionView::new();
+        view.apply(&item(
+            1,
+            TurnItem::UserMessage(prompt("mobile-1", vec![text("one")], &["f1"])),
+        ));
+        for other in [
+            prompt("u1", vec![text("two")], &["f1"]),
+            prompt("u2", vec![text("one")], &["f2"]),
+            prompt("mobile-3", vec![text("one")], &["f1"]),
+        ] {
+            ensure(
+                !view.replace_local_echo("mobile-", &other),
+                "a different prompt matched",
+            )?;
+        }
+        ensure(keys(&view) == ["mobile-1"], "the echo stays")
     }
 
     #[test]

@@ -21,4 +21,12 @@
         <item quantity="one">Mise à jour silencieuse transmise à Android · %1$d répétition dans cette série</item>
         <item quantity="other">Mise à jour silencieuse transmise à Android · %1$d répétitions dans cette série</item>
     </plurals>
+    <string name="dod_medium_channel">DoD · Constats de gravité moyenne</string>
+    <string name="dod_medium_title">Constats Harw de gravité moyenne</string>
+    <string name="dod_medium_message">Ouvrez DoD pour les vérifier.</string>
+    <string name="dod_medium_note">Une seule notification silencieuse avec le nombre de constats. Désactivée par défaut.</string>
+    <plurals name="dod_medium_count">
+        <item quantity="one">%1$d nouveau constat de gravité moyenne</item>
+        <item quantity="other">%1$d nouveaux constats de gravité moyenne</item>
+    </plurals>
 </resources>

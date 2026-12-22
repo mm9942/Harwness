@@ -8,6 +8,9 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import uniffi.harw_mobile_ffi.MobileDodCursor
+import uniffi.harw_mobile_ffi.MobileDodFeedPage
+import uniffi.harw_mobile_ffi.MobileDodFeedRequest
 import uniffi.harw_mobile_ffi.MobileDodFinding
 import uniffi.harw_mobile_ffi.MobileDodInbox
 
@@ -120,6 +123,23 @@ internal fun dodPriorityBatches(rows: List<MobileDodFinding>, inbox: MobileDodIn
     return chosen
 }
 
+/** Medium rows of a replayed page, oldest first. Only a page the tracker accepted
+ * as its new position counts, so a baseline or uncertain history adds nothing.
+ * An obfuscated Medium finding already raises a priority alert. */
+internal fun dodMediumFindings(
+    page: MobileDodFeedPage?, request: MobileDodFeedRequest?, accepted: MobileDodCursor?,
+): List<MobileDodFinding> {
+    if (page == null || request == null || page.gap || accepted == null ||
+        page.next != accepted || accepted == request.after) return emptyList()
+    return page.rows.filter {
+        it.severity == "medium" && !it.isPriority() && it.instance != null && it.sequence != null
+    }
+}
+
+/** The count grows while its notification is still shown and restarts once it was opened or dismissed. */
+internal fun dodGroupedTotal(shown: Int, added: Int, visible: Boolean): Int =
+    ((if (visible) shown else 0).toLong() + added).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+
 internal class DodAlertDelivery(scope: DodAlertScope, checkpoint: DodCheckpointScope?) {
     private val link = scope.token()
     private val profile = checkpoint?.takeIf { it.source == scope.source }?.key()
@@ -206,7 +226,11 @@ internal class DodAlertDelivery(scope: DodAlertScope, checkpoint: DodCheckpointS
         if (refusedKey != null) entries.removeAll { it.refusedKey == refusedKey && it.entry.status == status }
         entries.addFirst(Row(visit.takeIf { submitted }, refusedKey,
             DodDeliveryEntry(kind, atUnix, status, repetitions = repetitions)))
-        if (entries.size > HistoryLimit) entries.removeLast()
+        if (entries.size > HistoryLimit) {
+            // Medium can update on every poll. Its rows never displace another alert.
+            val medium = entries.indexOfLast { it.entry.kind == DodNotificationKind.Medium }
+            entries.removeAt(if (medium >= 0) medium else entries.lastIndex)
+        }
         publish()
         return submitted
     }

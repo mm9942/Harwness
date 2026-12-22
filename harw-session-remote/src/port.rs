@@ -5,6 +5,7 @@
 //! as typed [`PortError`]s through the stable wire codes; a dead connection
 //! is [`PortError::Transport`].
 
+use harw_protocol::device_access;
 use harw_protocol::methods::{
     METHOD_AGENTS_LIST, METHOD_AGENTS_STOP, METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST,
     METHOD_JOBS_RETRY,
@@ -402,6 +403,34 @@ impl SessionPort for RemotePort {
         })
     }
 
+    fn cloud_assistant_cancel(
+        &self,
+        params: harw_protocol::session_wire::CloudAssistantCancelV1,
+    ) -> PortFuture<'_, bool> {
+        Box::pin(async move {
+            let granted = &self.connection.hello_ack().features;
+            if !granted
+                .iter()
+                .any(|f| f == features::CLOUD_ASSISTANT_CANCEL_V1)
+                || (params.shared
+                    && !granted
+                        .iter()
+                        .any(|f| f == features::CLOUD_ASSISTANT_SHARED_V1))
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "Cloud Assistant cancel not negotiated".into(),
+                ));
+            }
+            self.connection
+                .call(
+                    harw_protocol::methods::METHOD_CLOUD_ASSISTANT_CANCEL,
+                    &params,
+                    Effect::None,
+                )
+                .await
+        })
+    }
+
     fn list(&self) -> PortFuture<'_, Vec<SessionSummary>> {
         Box::pin(async move {
             let result: ListResult = self
@@ -459,6 +488,43 @@ impl SessionPort for RemotePort {
         request: harw_protocol::plan_status::PlanStatusRequest,
     ) -> PortFuture<'_, harw_protocol::plan_status::PlanStatusReply> {
         Box::pin(self.connection.plan_status(request))
+    }
+
+    fn device_access(
+        &self,
+        command: device_access::Command,
+    ) -> PortFuture<'_, device_access::Reply> {
+        Box::pin(async move {
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|f| f == device_access::FEATURE)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "device access not negotiated".into(),
+                ));
+            }
+            command.validate()?;
+            // Reads stay on this connection too: a separate query visit is
+            // never granted this feature.
+            let result: serde_json::Value = self
+                .connection
+                .call(device_access::METHOD, &command, Effect::None)
+                .await?;
+            serde_json::from_value::<device_access::Reply>(result)
+                .ok()
+                .filter(|reply| reply.validate_for(&command).is_ok())
+                .ok_or_else(|| {
+                    // The host answered, so a change may have taken effect.
+                    if command.writes() {
+                        harw_protocol::PortError::Busy(device_access::OUTCOME_UNKNOWN.into())
+                    } else {
+                        harw_protocol::PortError::Protocol("invalid device access reply".into())
+                    }
+                })
+        })
     }
 
     fn archive_checkpoint_issue(
@@ -1489,15 +1555,160 @@ impl SessionPort for RemotePort {
 
 #[cfg(test)]
 mod tests {
-    use harw_protocol::PortError;
+    use std::num::NonZeroU64;
+
+    use futures_util::{SinkExt, StreamExt};
+    use harw_protocol::device_access::{self, Choice, Command, OUTCOME_UNKNOWN, RequestId};
     use harw_protocol::methods::{
         METHOD_CATALOG_GET, METHOD_COMMAND_RUN, METHOD_COMMANDS_LIST, METHOD_CONFIG_GET,
         METHOD_CONFIG_RESET, METHOD_CONFIG_SET, METHOD_SECRET_PUT, METHOD_STEPUP_CANCEL,
         METHOD_STEPUP_CONFIRM,
     };
-    use harw_protocol::session_wire::error_codes;
+    use harw_protocol::session_wire::{HelloAck, SESSION_WIRE_MINOR, error_codes};
+    use harw_protocol::{ClientCaps, PortError, SessionPort};
+    use harw_session_ws::codec::{Inbound, decode, encode_response, ok_response};
+    use harw_session_ws::{Role, WebSocketStream, WsLimits};
+    use harw_types::ContentDigest;
 
+    use super::RemotePort;
     use crate::RemoteError;
+    use crate::conn::{ConnectOptions, start};
+
+    type Server = WebSocketStream<tokio::io::DuplexStream>;
+    type TestError = Box<dyn std::error::Error + Send + Sync>;
+
+    /// A port whose host granted `granted`, and the raw server side of it.
+    async fn device_access_port(granted: &[&str]) -> Result<(RemotePort, Server), TestError> {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut options = ConnectOptions::new("device access fixture");
+        options.features.push(device_access::FEATURE.into());
+        let features = granted.iter().map(|name| (*name).to_owned()).collect();
+        let (connection, hello) = tokio::join!(start(ws, &options, None, false), async {
+            let message = server
+                .next()
+                .await
+                .ok_or("missing hello")?
+                .map_err(|_| "read hello")?;
+            let Inbound::Request(hello) =
+                decode(message, &WsLimits::default()).map_err(|_| "decode hello")?
+            else {
+                return Err("expected hello");
+            };
+            let ack = HelloAck {
+                wire_minor: SESSION_WIRE_MINOR,
+                features,
+                host_epoch: 1,
+                granted: ClientCaps::OBSERVE,
+            };
+            let response = ok_response(
+                hello.id,
+                serde_json::to_value(ack).map_err(|_| "encode hello ack")?,
+            );
+            server
+                .send(encode_response(&response).map_err(|_| "encode response")?)
+                .await
+                .map_err(|_| "write hello")?;
+            Ok::<_, &'static str>(())
+        });
+        hello?;
+        Ok((RemotePort::new(connection?), server))
+    }
+
+    /// Count the requests of one connection. Answer each with `reply`, or
+    /// close the connection when there is none.
+    async fn count_requests(
+        mut server: Server,
+        reply: Option<serde_json::Value>,
+    ) -> Result<usize, &'static str> {
+        let mut requests = 0;
+        while let Some(Ok(message)) = server.next().await {
+            if !matches!(message, harw_session_ws::Message::Text(_)) {
+                continue;
+            }
+            requests += 1;
+            let Inbound::Request(request) =
+                decode(message, &WsLimits::default()).map_err(|_| "decode request")?
+            else {
+                return Err("expected a request");
+            };
+            if request.method != device_access::METHOD {
+                return Err("unexpected method");
+            }
+            if let Some(reply) = &reply {
+                let response = ok_response(request.id, reply.clone());
+                server
+                    .send(encode_response(&response).map_err(|_| "encode response")?)
+                    .await
+                    .map_err(|_| "write response")?;
+            } else {
+                // The client may already have closed its side.
+                let _ = server.close(None).await;
+            }
+        }
+        Ok(requests)
+    }
+
+    fn decide() -> Result<Command, PortError> {
+        Ok(Command::Decide {
+            id: RequestId::parse(&"a".repeat(32))?,
+            revision: NonZeroU64::MIN,
+            choice: Choice::Refuse,
+            review: ContentDigest::of(b"review"),
+        })
+    }
+
+    async fn requests_of(
+        peer: tokio::task::JoinHandle<Result<usize, &'static str>>,
+    ) -> Result<usize, TestError> {
+        Ok(tokio::time::timeout(std::time::Duration::from_secs(5), peer).await???)
+    }
+
+    #[tokio::test]
+    async fn device_access_without_the_feature_sends_nothing() -> Result<(), TestError> {
+        let (port, server) = device_access_port(&[]).await?;
+        let peer = tokio::spawn(count_requests(server, None));
+        let refused = port.device_access(decide()?).await;
+        assert!(matches!(refused, Err(PortError::Denied(_))));
+        drop(port);
+        assert_eq!(requests_of(peer).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn device_access_never_repeats_a_decision_after_a_lost_connection()
+    -> Result<(), TestError> {
+        let (port, server) = device_access_port(&[device_access::FEATURE]).await?;
+        let peer = tokio::spawn(count_requests(server, None));
+        let lost = port.device_access(decide()?).await;
+        assert!(matches!(lost, Err(PortError::Transport(_))));
+        drop(port);
+        assert_eq!(requests_of(peer).await?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn device_access_reports_an_unreadable_answer_to_a_change_as_unknown()
+    -> Result<(), TestError> {
+        let (port, server) = device_access_port(&[device_access::FEATURE]).await?;
+        let malformed = serde_json::json!({"row": {"note": "private text"}});
+        let peer = tokio::spawn(count_requests(server, Some(malformed)));
+        let decided = port.device_access(decide()?).await.err();
+        assert_eq!(decided, Some(PortError::Busy(OUTCOME_UNKNOWN.into())));
+        let read = Command::List {
+            after: None,
+            limit: 1,
+        };
+        let listed = port.device_access(read).await.err();
+        assert_eq!(
+            listed,
+            Some(PortError::Protocol("invalid device access reply".into()))
+        );
+        drop(port);
+        assert_eq!(requests_of(peer).await?, 2);
+        Ok(())
+    }
 
     #[test]
     fn remote_errors_map_to_port_errors() {

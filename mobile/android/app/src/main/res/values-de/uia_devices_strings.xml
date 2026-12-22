@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_devices_title">Geräte mit Zugriff</string>
+    <string name="uia_devices_separate">Neuer Zugriff wird getrennt freigegeben.</string>
+    <string name="uia_devices_read_only">Dieses Gerät darf Zugriffe nur ansehen.</string>
+    <string name="uia_devices_empty">Keine Geräte</string>
+    <string name="uia_devices_current">Dieses Gerät</string>
+    <string name="uia_devices_id">Gerät %1$s</string>
+    <string name="uia_devices_node">Knoten %1$s</string>
+    <string name="uia_devices_key">Schlüssel %1$s</string>
+    <string name="uia_devices_state_missing">Kein Zugriff</string>
+    <string name="uia_devices_state_active">Zugriff erlaubt</string>
+    <string name="uia_devices_state_expired">Abgelaufen</string>
+    <string name="uia_devices_state_revoked">Entzogen</string>
+    <string name="uia_devices_state_stale">Gerätebindung geändert</string>
+    <string name="uia_devices_state_dormant">Ruht, kein Owner-Gerät</string>
+    <string name="uia_devices_until">Bis %1$s</string>
+    <string name="uia_devices_until_revoked">Bis zum Widerruf</string>
+    <string name="uia_devices_changed">Geändert %1$s</string>
+    <string name="uia_devices_changed_unknown">Zeitpunkt der letzten Änderung unbekannt</string>
+    <string name="uia_devices_rights">Rechte</string>
+    <string name="uia_devices_right_cancel">Aufträge abbrechen</string>
+    <string name="uia_devices_right_steer">Aufträge steuern</string>
+    <string name="uia_devices_right_approvals">Freigaben beantworten</string>
+    <string name="uia_devices_right_manage">Geräte verwalten</string>
+    <string name="uia_devices_more">Weitere Geräte</string>
+    <string name="uia_devices_reload">Liste neu laden</string>
+    <string name="uia_devices_revoke">Zugriff entziehen</string>
+    <string name="uia_devices_revoke_confirm">Zugriff für %1$s auf %2$s entziehen? Schlüssel %3$s. Das Gerät kann diesen UIA danach nicht mehr nutzen.</string>
+    <string name="uia_devices_revoke_now">Jetzt entziehen</string>
+    <string name="uia_devices_working">Zugriff wird entzogen…</string>
+    <string name="uia_devices_revoked">Zugriff entzogen: %1$s</string>
+    <string name="uia_devices_conflict">Die Liste oder der Eintrag wurde inzwischen geändert. Lade die Liste neu.</string>
+    <string name="uia_devices_protected">Dieser Zugriff lässt sich hier nicht entziehen.</string>
+    <string name="uia_devices_uncertain">Das Ergebnis ist unbekannt. Der Zugriff kann schon entzogen sein. Lade die Liste neu, bevor du etwas änderst.</string>
+    <string name="uia_devices_expired">Diese Liste ist nicht mehr aktuell. Lade sie neu.</string>
+    <string name="uia_devices_denied">Dieses Gerät darf die Liste nicht ansehen, oder der UIA ist pausiert.</string>
+    <string name="uia_devices_unsupported">Der Koordinator bietet diesem Gerät diese Liste nicht an.</string>
+</resources>

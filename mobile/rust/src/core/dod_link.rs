@@ -1,5 +1,6 @@
 //! A bounded observe-only DoD session under the active Onion bearer.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -65,6 +66,27 @@ impl DodLink {
             #[cfg(all(unix, feature = "onion", feature = "android-vpn"))]
             wake: Mutex::new(()),
         })
+    }
+
+    /// The DoD side of a planned Session successor. It keeps the generation
+    /// and the open streams while they belong to the same route authority, so
+    /// DoD screens do not reload.
+    pub(super) fn renewed(
+        previous: Option<&Arc<Self>>,
+        route: ConnectionRoute,
+        profile: &ValidatedProfile,
+        backend: &Backend,
+    ) -> Option<Arc<Self>> {
+        let next = Self::new(route, profile, backend)?;
+        Some(
+            previous
+                .filter(|previous| {
+                    previous.dedicated_only == next.dedicated_only
+                        && previous.profile.same_route_authority(&next.profile)
+                })
+                .cloned()
+                .unwrap_or_else(|| Arc::new(next)),
+        )
     }
 
     pub(super) fn generation(&self) -> u64 {
@@ -172,6 +194,31 @@ impl MobileCore {
                     retire(&mut connection.port);
                 } else {
                     report_bearer_revocation(&link, port)?;
+                }
+            }
+            let current = &mut *connection;
+            if let Some(port) = current.port.as_ref().filter(|port| {
+                port.connection().renewal_due() || port.connection().superseded()
+            }) {
+                // The channel manager may still answer with this connection.
+                // Only a proven successor replaces it, and a failed one says
+                // nothing about the stream that still works. The replaced port
+                // has no call pending: this slot is locked.
+                let renewed = tokio::select! {
+                    biased;
+                    () = link.stop.cancelled() => return Err(MobileError::Disconnected),
+                    result = tokio::time::timeout(DIAL_DEADLINE, shared.dialer.connect_dod_session(
+                        &dod.profile, &local, options.clone(), dod.generation(), &link.stop, &mut current.lease, action,
+                    )) => result,
+                };
+                let successor = renewed.ok().and_then(Result::ok).filter(|next| {
+                    !std::ptr::eq(Arc::as_ptr(next), port.connection())
+                        && next.hello_ack().host_epoch == link.backend.host_epoch()
+                        && has_feature(next.hello_ack(), features::DOD_READ_V1)
+                });
+                match successor {
+                    Some(next) => current.port = Some(RemotePort::from_shared(next)),
+                    None => port.connection().renewal_failed(),
                 }
             }
             if connection.port.is_none() {

@@ -1,6 +1,6 @@
 //! Recipient-side polling for an explicitly pinned opaque ChildInfo broker.
 
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{future::Future, num::NonZeroU64, pin::Pin, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use harw_node_listener::internal_probe::{InternalProbeIntake, SealedChildInfoReceiptOutcome};
@@ -23,6 +23,10 @@ use super::{
     resolve_credentials, validate_grant,
 };
 
+#[path = "broker/replaced.rs"]
+mod replaced;
+pub(in crate::session_listener::internal_probe) use replaced::{Replaced, ReplacedOwner};
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ACTIVE_INTERVAL: Duration = Duration::from_secs(2);
 const IDLE_INTERVAL: Duration = Duration::from_secs(10);
@@ -30,6 +34,18 @@ const OWNER_RECHECK: Duration = Duration::from_secs(1);
 
 pub(in crate::session_listener::internal_probe) struct Recovery {
     cancellation: ConnectCancellation,
+    _previous: Option<Box<Recovery>>,
+}
+
+impl Recovery {
+    /// Keep the recipient of the replaced key running no longer than this one.
+    pub(in crate::session_listener::internal_probe) fn with_previous(
+        mut self,
+        previous: Self,
+    ) -> Self {
+        self._previous = Some(Box::new(previous));
+        self
+    }
 }
 
 impl Drop for Recovery {
@@ -42,6 +58,8 @@ pub(in crate::session_listener::internal_probe) struct BrokerRecipient<O> {
     receiver: Arc<Recipient<O>>,
     context: ContentDigest,
     endpoint_deadline: u64,
+    /// Set only for a replaced key, which opens nothing sealed from then on.
+    cutover_ms: Option<NonZeroU64>,
 }
 
 impl<O: ChildInfoOwner> BrokerRecipient<O> {
@@ -52,16 +70,33 @@ impl<O: ChildInfoOwner> BrokerRecipient<O> {
         keys: RecipientKeys,
         owner: O,
     ) -> Result<Self, String> {
+        Self::open(intake, grant, sender_transport, keys, owner, None)
+    }
+
+    fn open(
+        intake: &InternalProbeIntake,
+        grant: Grant,
+        sender_transport: &[u8],
+        keys: RecipientKeys,
+        owner: O,
+        cutover_ms: Option<NonZeroU64>,
+    ) -> Result<Self, String> {
         validate_grant(intake, &grant, sender_transport)?;
         let context = grant
             .context()
             .commitment()
             .map_err(|_| "invalid ChildInfo context")?;
-        let deadline = GrantDeadline::observe(grant.valid_until_ms.get());
+        let limit = cutover_ms.map_or(grant.valid_until_ms.get(), |cutover| {
+            replaced::retained_until(cutover, grant.valid_until_ms)
+        });
+        let deadline = GrantDeadline::observe(limit);
         let time = deadline
             .effective_time()
             .filter(|_| deadline.is_live())
             .ok_or("ChildInfo grant expired")?;
+        if cutover_ms.is_some_and(|cutover| time < cutover.get()) {
+            return Err("ChildInfo clock precedes the recorded key replacement".into());
+        }
         let (sender, recipient) = resolve_credentials(&grant, &keys, time)?;
         let endpoint_deadline = grant
             .valid_until_ms
@@ -92,16 +127,19 @@ impl<O: ChildInfoOwner> BrokerRecipient<O> {
         Ok(Self {
             receiver,
             context,
-            endpoint_deadline,
+            // The ledger keeps the enrollment deadline. Only custody ends earlier.
+            endpoint_deadline: endpoint_deadline.min(limit),
+            cutover_ms,
         })
     }
 
     pub(in crate::session_listener::internal_probe) fn start(
         self,
-        client: OnionClient,
+        client: impl Into<Arc<OnionClient>>,
         target: ChildInfoBrokerTarget,
         identity: LocalNode,
     ) -> Result<Recovery, String> {
+        let client: Arc<OnionClient> = client.into();
         if identity.node_id() != &self.receiver.grant.recipient.node
             || node_key_fingerprint(&identity.identity.public_key)
                 != Some(*self.receiver.grant.recipient.transport_key.as_bytes())
@@ -123,7 +161,7 @@ impl<O: ChildInfoOwner> BrokerRecipient<O> {
                 tokio::select! {
                     biased;
                     () = task_cancellation.cancelled() => break,
-                    () = tokio::time::sleep(delay) => {}
+                    () = tokio::time::sleep(delay.min(self.remaining())) => {}
                 }
                 if !self.check_owner(&task_cancellation).await {
                     break;
@@ -143,8 +181,26 @@ impl<O: ChildInfoOwner> BrokerRecipient<O> {
                     IDLE_INTERVAL
                 };
             }
+            if self.cutover_ms.is_some() {
+                tracing::info!("replaced ChildInfo recipient key released");
+            }
         });
-        Ok(Recovery { cancellation })
+        Ok(Recovery {
+            cancellation,
+            _previous: None,
+        })
+    }
+
+    /// Time left for this key. An idle task must not hold it any longer.
+    fn remaining(&self) -> Duration {
+        self.receiver.time().map_or(Duration::ZERO, |time| {
+            Duration::from_millis(self.endpoint_deadline.saturating_sub(time))
+        })
+    }
+
+    fn sealed_in_time(&self, wire: &[u8]) -> bool {
+        self.cutover_ms
+            .is_none_or(|cutover| replaced::sealed_before(wire, cutover))
     }
 
     async fn check_owner(&self, cancellation: &ConnectCancellation) -> bool {
@@ -198,6 +254,8 @@ impl<O: ChildInfoOwner> BrokerRecipient<O> {
             BrokerFetchedChildInfo::Delivery(wire) => (wire, true),
             BrokerFetchedChildInfo::ReceiptOnly(wire) => (wire, false),
         };
+        // A frame sealed after the cutover never reaches the replaced key.
+        let deliver = deliver && self.sealed_in_time(&wire);
         let evidence = {
             let receiver = self.receiver.clone();
             let wire = wire.clone();

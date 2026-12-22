@@ -27,8 +27,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -46,7 +44,9 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -102,6 +102,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -139,6 +140,7 @@ import uniffi.harw_mobile_ffi.ManageSupport
 import uniffi.harw_mobile_ffi.ModelFileState
 import uniffi.harw_mobile_ffi.ProviderKind
 import uniffi.harw_mobile_ffi.ProviderStore
+import uniffi.harw_mobile_ffi.SessionCursor
 import uniffi.harw_mobile_ffi.TranscriptEntry
 import uniffi.harw_mobile_ffi.TranscriptKind
 
@@ -153,7 +155,7 @@ internal fun modelChipLabel(sessionModel: String?, liveModel: String?, liveProvi
         else -> liveModel ?: sessionModel
     }
 
-private fun localModelLabel(context: android.content.Context, provider: String?, model: String?): String = when {
+internal fun localModelLabel(context: android.content.Context, provider: String?, model: String?): String = when {
     provider.isNullOrBlank() || model.isNullOrBlank() -> context.getString(R.string.live_chat_model)
     provider == "local-gguf" -> context.getString(R.string.live_chat_device_model, model)
     else -> "$provider/$model"
@@ -697,6 +699,12 @@ internal fun SessionConversation(
                 ) { Text(stringResource(R.string.chat_reply_reload)) }
             }
             val scope = rememberCoroutineScope()
+            if (!state.local) {
+                ServerVisibilityNote(
+                    Modifier.padding(horizontal = 15.dp, vertical = 4.dp),
+                    state.manage.modelCatalogFor(sessionId)?.liveProvider,
+                )
+            }
             HolderBanner(
                 access, holder, Modifier.padding(horizontal = 15.dp, vertical = 4.dp), state.local,
                 onResume = { scope.launch { connection.resumeSession(sessionId) } },
@@ -718,7 +726,9 @@ internal fun SessionConversation(
             // reply keeps a generic label without exposing older failure details.
             titleFallback?.let { ChatTitleFallbackButton(it, Modifier.padding(horizontal = 15.dp)) }
             val detailedFailure = currentFailure?.text?.takeIf { !replyRunning && isIncompleteResponseNotice(it) }
-            val localNotice = if (state.local && !replyRunning) {
+            // The core writes the image notice for server chats too, and even a stale
+            // "running" summary must not bring its raw English text to the screen.
+            val localNotice = if (currentFailure?.text == RejectedImagesNotice || state.local && !replyRunning) {
                 localFailureLabel(currentFailure?.text, snapshot?.lastFailure)
             } else null
             val failure = view?.error ?: detailedFailure ?: localNotice?.let { stringResource(it) }
@@ -857,7 +867,7 @@ internal fun SessionConversation(
                     DraftResult.Accepted -> {
                         // Older hosts only acknowledge enqueueing. No invented
                         // replacement item or variant for that receipt.
-                        forkError("Änderung angenommen. Dieser Host meldet die neue Fassung nicht eindeutig zurück.")
+                        forkError(ctx.getString(R.string.chat_screen_fork_variant_unconfirmed))
                     }
                     is DraftResult.Rejected -> forkError(outcome.error)
                 }
@@ -1023,6 +1033,7 @@ internal fun SessionConversation(
             val retryMessage = if (interruptedReply && !replyRunning) {
                 failure ?: stringResource(R.string.chat_reply_interrupted)
             } else failure
+            val composerDraft = window.draft(fileSlot)
             retryMessage?.let {
                 val failureId = currentFailure?.id ?: retryPrompt?.id ?: turnId
                 val retry: (() -> Unit)? = if (interruptedReply && rewindAvailable && retryPrompt != null) {
@@ -1031,11 +1042,40 @@ internal fun SessionConversation(
                 val pickers = archiveMenu.quickPickers
                 val chooseModel = localReplyFailed && !replyRunning && !sendPending && view?.error == null &&
                     showQuickPickers && pickers.model.enabled
-                ChatErrorNotice(
+                // A restored draft already shows this text at the composer.
+                if (it != composerDraft.error || retry != null || chooseModel) ChatErrorNotice(
                     window.chatNotices, listOf(connection, state.profile, sessionId, failureId, it),
                     message = it, onRetry = retry, persistent = state.local,
                     onChooseModel = if (chooseModel) pickers::openModel else null,
                 )
+            }
+            val sentImages = window.sentImages[fileSlot]
+            val sentOutcome = remember(sentImages, snapshot?.transcript, snapshot?.head) {
+                sentImages?.let { sentImageOutcome(it, snapshot?.transcript.orEmpty(), snapshot?.head) }
+            }
+            val sentSettled = active && !reloading && turnId == null
+            val refusalText = snapshot?.lastFailure?.takeIf {
+                it.isNotBlank() && currentFailure?.text == RejectedImagesNotice
+            }
+            LaunchedEffect(sentImages, sentOutcome, sentSettled) {
+                if (sentImages == null || !sentSettled || window.sessionId != sessionId) return@LaunchedEffect
+                when (sentOutcome) {
+                    SentImageOutcome.Answered -> window.sentImages.forget(fileSlot)
+                    SentImageOutcome.Rejected ->
+                        window.restoreSentImages(fileSlot, sentImages, refusalText, asked = false)
+                    SentImageOutcome.Waiting, null -> Unit
+                }
+            }
+            // A draft typed meanwhile is never overwritten. Restoring is then the user's choice.
+            if (sentImages != null && sentSettled && sentOutcome == SentImageOutcome.Rejected &&
+                (composerDraft.text.isNotEmpty() || composerDraft.images.isNotEmpty() ||
+                    window.chatFiles[fileSlot].isNotEmpty())
+            ) {
+                TextButton(
+                    enabled = !composerDraft.sending && !composerDraft.uncertain,
+                    onClick = { window.restoreSentImages(fileSlot, sentImages, refusalText, asked = true) },
+                    modifier = Modifier.padding(horizontal = 10.dp),
+                ) { Text(stringResource(R.string.chat_image_send_restore)) }
             }
             val versionsUi = VersionsUi(
                 if (active && versionsLoaded) versions else emptyMap(), viewing,
@@ -1215,7 +1255,7 @@ internal fun SessionConversation(
                                 } else if (controller.state.value.outcomeUnknown) {
                                     forkError(ctx.getString(R.string.chat_history_retained_fork_unconfirmed))
                                 } else {
-                                    forkError(controller.state.value.notice ?: ctx.getString(R.string.chat_fork_read_error))
+                                    forkError(ctx.getString(controller.state.value.notice ?: R.string.chat_fork_read_error))
                                 }
                             } finally { forkPreparing = false }
                         }
@@ -1383,6 +1423,128 @@ internal fun SessionConversation(
             val fileComposer = chatFileComposer(window, connection, state, fileSlot) {
                 galleryCurrent() && !resolvingLibrarySend
             }
+
+            val hasImages = draft.images.isNotEmpty() || selectedCloudImage != null
+            val catalogLoaded = state.manage.modelCatalogFor(sessionId) != null
+            LaunchedEffect(sessionId, generation, hasImages, catalogLoaded) {
+                if (!state.local && generation != null && hasImages && !catalogLoaded) connection.refreshCatalog(sessionId)
+            }
+            val imagePickers = archiveMenu.quickPickers
+            // The settings sheet is a window of its own, so closing it reads the image mode again.
+            val windowFocused = LocalWindowInfo.current.isWindowFocused
+            val phoneImageTarget by key(attachmentIdentity) {
+                produceState<ChatImageTarget?>(
+                    null, hasImages, sessionId, agentVersion, imagePickers.model.name, windowFocused,
+                ) {
+                    value = if (state.local && hasImages) readPhoneImageTarget(ctx, sessionId) else null
+                }
+            }
+            val imageTarget = when {
+                !hasImages -> null
+                state.local -> phoneImageTarget
+                else -> serverChatImageTarget(state.manage, sessionId, session?.model)
+            }
+            var imageWarning by remember(attachmentIdentity) { mutableStateOf<ChatImageTarget?>(null) }
+            var checkingImages by remember(attachmentIdentity) { mutableStateOf(false) }
+
+            fun sendDraft(at: SessionCursor) {
+                if (generation != null && currentChatVisible()) {
+                    val picked = cloudLibraryItem
+                    if (picked == null) {
+                        if (!resolvingLibrarySend) window.submit(connection, fileSlot, generation, at)
+                    } else if (!resolvingLibrarySend && picked.target == cloudLibraryReady &&
+                        libraryTargetCurrent(picked.target, picked.target.scope)
+                    ) {
+                        val originalDraft = window.draft(fileSlot)
+                        val originalFiles = fileComposer.files
+                        resolvingLibrarySend = true
+                        scope.launch {
+                            try {
+                                val freshScope = connection.cloudLibraryScope()
+                                if (!libraryTargetCurrent(picked.target, freshScope)) return@launch
+                                val payload = connection.cloudLibrary(
+                                    picked.target.scope,
+                                    MobileCloudLibraryCommand.Preview(picked.revision, picked.assetId),
+                                ) as? MobileCloudLibraryReply.Preview
+                                    ?: error("Wrong Cloud Library reply")
+                                try {
+                                    currentCoroutineContext().ensureActive()
+                                    val finalScope = connection.cloudLibraryScope()
+                                    val current = connection.state.value.windows[sessionId]?.snapshot?.head
+                                    if (!currentChatVisible() || fileComposer.files != originalFiles ||
+                                        payload.assetId != picked.assetId ||
+                                        !libraryTargetCurrent(picked.target, finalScope) ||
+                                        !sameCloudLibrarySend(picked, cloudLibraryItem, originalDraft, window.draft(fileSlot), at, current) ||
+                                        !window.submitCloudLibraryImage(connection, picked.target, finalScope, originalDraft, at, payload.jpeg)
+                                    ) {
+                                        if (libraryTargetCurrent(picked.target, finalScope)) {
+                                            window.failImage(fileSlot, ctx.getString(R.string.live_chat_changed))
+                                        }
+                                        return@launch
+                                    }
+                                    cloudLibraryItem = null
+                                } finally { payload.jpeg.fill(0) }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                if (libraryTargetCurrent(picked.target, picked.target.scope)) {
+                                    cloudLibraryItem = null
+                                    window.failImage(fileSlot, ctx.getString(R.string.live_chat_image_changed))
+                                }
+                            } finally { resolvingLibrarySend = false }
+                        }
+                    }
+                }
+            }
+
+            // Look at the model again at the moment of sending, before anything leaves the phone.
+            fun requestSend() {
+                val at = head ?: return
+                if (checkingImages) return
+                val current = window.draft(fileSlot)
+                if (current.images.isEmpty() && cloudLibraryItem == null) {
+                    sendDraft(at)
+                } else if (!state.local) {
+                    val target = serverChatImageTarget(connection.state.value.manage, sessionId, session?.model)
+                    if (target.refusesImages) imageWarning = target else sendDraft(at)
+                } else {
+                    val currentFiles = window.chatFiles[fileSlot]
+                    checkingImages = true
+                    scope.launch {
+                        try {
+                            val target = readPhoneImageTarget(ctx, sessionId)
+                            if (window.draft(fileSlot) != current || window.chatFiles[fileSlot] != currentFiles ||
+                                !galleryCurrent()
+                            ) return@launch
+                            // Keep the head of the tap: a chat that moved on is still refused as stale.
+                            if (target.refusesImages) {
+                                imageWarning = target
+                            } else {
+                                sendDraft(at)
+                            }
+                        } finally { checkingImages = false }
+                    }
+                }
+            }
+            imageWarning?.let { target ->
+                val openSettings = imagePickers.openSettings
+                ChatImageWarningDialog(
+                    target,
+                    onChooseModel = if (imagePickers.model.enabled) ({
+                        imageWarning = null
+                        imagePickers.openModel()
+                    }) else null,
+                    onOpenSettings = if (openSettings != null) ({
+                        imageWarning = null
+                        openSettings()
+                    }) else null,
+                    onSendAnyway = if (target.canSendAnyway) ({
+                        imageWarning = null
+                        if (head != null && sendEnabled && !viewingHistory) sendDraft(head)
+                    }) else null,
+                    onCancel = { imageWarning = null },
+                )
+            }
             PromptComposer(
                 files = fileComposer,
                 draft = draft,
@@ -1393,11 +1555,15 @@ internal fun SessionConversation(
                             Text(stringResource(R.string.chat_history_return_current))
                         }
                     }
+                    if (imageTarget != null) ChatImageTargetLine(imageTarget)
+                    ChatImageUploadProgress(draft.attempt?.id.takeIf { draft.sending && draft.images.isNotEmpty() }) {
+                        connection.promptImageProgress(it)
+                    }
                 },
                 showStop = active && (turnId != null || sendPending || draft.sending || interruptPending),
                 onInterrupt = interrupt,
                 onAttachImage = if (imagesSupported) ({ image ->
-                    if (galleryCurrent()) window.attachImage(fileSlot, image)
+                    if (galleryCurrent()) window.attachImage(fileSlot, image) else DraftImageAdd.Refused
                 }) else null,
                 attachmentIdentity = attachmentIdentity,
                 galleryOwnerCurrent = galleryCurrent,
@@ -1405,62 +1571,14 @@ internal fun SessionConversation(
                 onDetachImage = { index -> window.detachImage(fileSlot, index) },
                 onImageError = { message -> window.failImage(fileSlot, message) },
                 enabled = composerEnabled,
-                canSend = sendEnabled && !viewingHistory && !resolvingLibrarySend &&
+                canSend = sendEnabled && !viewingHistory && !resolvingLibrarySend && !checkingImages &&
                     (selectedCloudImage == null || selectedCloudImage.target == cloudLibraryReady),
-                busy = sendPending || resolvingLibrarySend,
+                busy = sendPending || resolvingLibrarySend || checkingImages,
                 hasDeferredAttachment = selectedCloudImage != null,
                 onEdit = { window.edit(fileSlot, it) },
                 onReview = showCurrentChat,
                 onDiscard = { window.discardUncertainDraft(fileSlot) },
-                onSend = {
-                    if (generation != null && head != null && currentChatVisible()) {
-                        val picked = cloudLibraryItem
-                        if (picked == null) {
-                            if (!resolvingLibrarySend) window.submit(connection, fileSlot, generation, head)
-                        } else if (!resolvingLibrarySend && picked.target == cloudLibraryReady &&
-                            libraryTargetCurrent(picked.target, picked.target.scope)
-                        ) {
-                            val originalDraft = window.draft(fileSlot)
-                            val originalFiles = fileComposer.files
-                            resolvingLibrarySend = true
-                            scope.launch {
-                                try {
-                                    val freshScope = connection.cloudLibraryScope()
-                                    if (!libraryTargetCurrent(picked.target, freshScope)) return@launch
-                                    val payload = connection.cloudLibrary(
-                                        picked.target.scope,
-                                        MobileCloudLibraryCommand.Preview(picked.revision, picked.assetId),
-                                    ) as? MobileCloudLibraryReply.Preview
-                                        ?: error("Wrong Cloud Library reply")
-                                    try {
-                                        currentCoroutineContext().ensureActive()
-                                        val finalScope = connection.cloudLibraryScope()
-                                        val current = connection.state.value.windows[sessionId]?.snapshot?.head
-                                        if (!currentChatVisible() || fileComposer.files != originalFiles ||
-                                            payload.assetId != picked.assetId ||
-                                            !libraryTargetCurrent(picked.target, finalScope) ||
-                                            !sameCloudLibrarySend(picked, cloudLibraryItem, originalDraft, window.draft(fileSlot), head, current) ||
-                                            !window.submitCloudLibraryImage(connection, picked.target, finalScope, originalDraft, head, payload.jpeg)
-                                        ) {
-                                            if (libraryTargetCurrent(picked.target, finalScope)) {
-                                                window.failImage(fileSlot, ctx.getString(R.string.live_chat_changed))
-                                            }
-                                            return@launch
-                                        }
-                                        cloudLibraryItem = null
-                                    } finally { payload.jpeg.fill(0) }
-                                } catch (cancelled: CancellationException) {
-                                    throw cancelled
-                                } catch (_: Exception) {
-                                    if (libraryTargetCurrent(picked.target, picked.target.scope)) {
-                                        cloudLibraryItem = null
-                                        window.failImage(fileSlot, ctx.getString(R.string.live_chat_image_changed))
-                                    }
-                                } finally { resolvingLibrarySend = false }
-                            }
-                        }
-                    }
-                },
+                onSend = ::requestSend,
                 hint = stringResource(composerHint(access, turnId != null)),
                 onCommands = when {
                     !manageOn -> null
@@ -1511,15 +1629,16 @@ private fun VerifiedRetainedTimelinePane(
         ) {
             items(timeline.rows, key = { it.locator.itemId }) { row ->
                 val user = row.role == ArchiveRowRole.USER
+                val imageCount = row.imageCount.coerceAtMost(Int.MAX_VALUE.toUInt()).toInt()
                 MessageBlock(
                     label = stringResource(if (user) R.string.chat_slash_export_user else R.string.chat_slash_export_agent),
                     text = row.textParts.joinToString("\n"),
                     kind = if (user) TranscriptKind.USER else TranscriptKind.ASSISTANT,
-                    imageCount = row.imageCount.toInt(),
+                    imageCount = imageCount,
                     mediaStrip = {
                         SessionMediaPreviewStrip(
                             scope = Triple(timeline.attachment, timeline.checkpoint, row.locator),
-                            retainedCount = row.imageCount.toInt(),
+                            retainedCount = imageCount,
                             legacyCount = 0,
                             fetch = { index, mode -> fetchMedia(row.locator, index, mode) },
                         )
@@ -1540,7 +1659,7 @@ internal fun latestReplyError(transcript: List<TranscriptEntry>): TranscriptEntr
     transcript.asReversed().takeWhile { it.kind != TranscriptKind.USER }
         .firstOrNull { it.kind == TranscriptKind.ERROR }
 
-/** Local transcript notices contain only fixed categories. Never match fragments of provider text. */
+/** These transcript notices contain only fixed categories. Never match fragments of provider text. */
 internal fun localFailureLabel(notice: String?, liveDiagnostic: String?): Int? = when (notice) {
     "The model returned no visible answer." -> R.string.chat_model_empty
     "The provider rejected the credentials for this request." -> R.string.chat_model_credentials
@@ -1549,6 +1668,7 @@ internal fun localFailureLabel(notice: String?, liveDiagnostic: String?): Int? =
     "The model request timed out." -> R.string.chat_model_timeout
     "The model request failed before a complete reply was available." ->
         if (liveDiagnostic.isNullOrBlank()) R.string.chat_model_failure else null
+    RejectedImagesNotice -> if (liveDiagnostic.isNullOrBlank()) R.string.chat_image_send_rejected else null
     else -> null
 }
 
@@ -2077,7 +2197,7 @@ private fun HolderBanner(access: ConversationAccess, holder: MobileHolder?, modi
 
 private class ComposerGalleryRequest(
     val accepts: () -> Boolean,
-    val attach: (DraftImage) -> Unit,
+    val attach: (DraftImage) -> DraftImageAdd,
     val onError: (String) -> Unit,
 )
 
@@ -2093,7 +2213,7 @@ internal fun PromptComposer(
     onSend: () -> Unit,
     onDiscard: () -> Unit,
     onCommands: (() -> Unit)? = null,
-    onAttachImage: ((DraftImage) -> Unit)? = null,
+    onAttachImage: ((DraftImage) -> DraftImageAdd)? = null,
     attachmentIdentity: Any? = null,
     galleryOwnerCurrent: () -> Boolean = { true },
     onChooseCloudLibrary: (() -> Unit)? = null,
@@ -2130,13 +2250,15 @@ internal fun PromptComposer(
         val request = galleryRequest ?: return@rememberLauncherForActivityResult
         galleryRequest = null
         val existing = draft.images.size
-        val selected = uris.take((MaxPromptImages - existing).coerceAtLeast(0))
-        if (selected.isNotEmpty() && request.accepts() && preparingImages == 0) {
-            preparingImages = selected.size
+        if (uris.isNotEmpty() && request.accepts() && preparingImages == 0) {
+            preparingImages = uris.size
             preparedImages = 0
             preparationScope.launch {
+                var added = 0
+                var unreadable = 0
+                var stopped: DraftImageAdd? = null
                 try {
-                    for ((batchIndex, batch) in selected.chunked(2).withIndex()) {
+                    for ((batchIndex, batch) in uris.chunked(2).withIndex()) {
                         if (!request.accepts()) break
                         // Cap decoders independently of native inference and preserve picker order.
                         val images = coroutineScope {
@@ -2152,11 +2274,28 @@ internal fun PromptComposer(
                             }.awaitAll()
                         }
                         if (!request.accepts()) break
-                        images.forEach { image ->
-                            if (image != null) request.attach(image)
-                            else request.onError(context.getString(R.string.chat_attachment_gallery_decode_failed))
+                        for (image in images) {
+                            if (image == null) {
+                                unreadable += 1
+                                continue
+                            }
+                            val outcome = request.attach(image)
+                            if (outcome != DraftImageAdd.Added) {
+                                stopped = outcome
+                                break
+                            }
+                            added += 1
                         }
+                        if (stopped != null) break
                     }
+                    // Report once at the end, because each added image clears the previous error.
+                    val problems = listOfNotNull(
+                        if (stopped == DraftImageAdd.NoMemory) {
+                            context.getString(R.string.chat_image_send_memory_limit, added, uris.size)
+                        } else null,
+                        if (unreadable > 0) context.getString(R.string.chat_attachment_gallery_decode_failed) else null,
+                    )
+                    if (problems.isNotEmpty() && request.accepts()) request.onError(problems.joinToString(" "))
                 } finally {
                     preparingImages = 0
                     preparedImages = 0
@@ -2216,11 +2355,8 @@ internal fun PromptComposer(
         }
         if (files != null) ChatFileDraftRows(files, enabled && !busy && !draft.sending && !draft.uncertain)
         if (draft.images.isNotEmpty()) {
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                draft.images.forEachIndexed { index, image ->
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                itemsIndexed(draft.images) { index, image ->
                     DraftThumbnail(image, enabled = preparingImages == 0 && enabled && !draft.uncertain) { onDetachImage(index) }
                 }
             }
@@ -2233,8 +2369,7 @@ internal fun PromptComposer(
             if (files != null) ChatFilePicker(files, enabled && !busy && !draft.sending && !draft.uncertain)
             if (onAttachImage != null) {
                 IconButton(
-                    enabled = preparingImages == 0 && galleryRequest == null && galleryAllowed &&
-                        draft.images.size < MaxPromptImages,
+                    enabled = preparingImages == 0 && galleryRequest == null && galleryAllowed,
                     onClick = {
                         if (chooseLibrary == null) launchGallery()
                         else if (galleryOwnerCurrent()) chooseImageSource = true
@@ -2951,17 +3086,27 @@ internal fun LocalModelChip(hasImages: Boolean = false) {
     }
 }
 
-/** Explicit local chat choice, or the inherited profile default. Split only
- * once because provider model names can contain slashes. */
+private class ModelAssignmentInvalid : IllegalArgumentException("Invalid model assignment")
+
+/** Explicit local chat choice, then the model of the chat's UIA, then the
+ * device default. For a [newChat] without [uiaId] the device's UIA counts.
+ * Split only once because provider model names can contain slashes. */
 internal fun effectiveLocalModel(
     store: ProviderStore,
     sessionId: String? = null,
     pendingSelection: String? = null,
+    newChat: Boolean = false,
+    uiaId: String? = null,
 ): Pair<String?, String?> {
-    val selection = if (sessionId != null) store.chatModel(sessionId) else pendingSelection
+    val selection = when {
+        sessionId != null -> store.effectiveChatModel(sessionId, null)
+        pendingSelection != null -> pendingSelection
+        newChat -> store.effectiveChatModel(null, uiaId)
+        else -> null
+    }
     if (selection != null) {
         val slash = selection.indexOf('/')
-        require(slash > 0 && slash < selection.lastIndex) { "Ungültige Modellzuordnung" }
+        if (!(slash > 0 && slash < selection.lastIndex)) throw ModelAssignmentInvalid()
         return selection.substring(0, slash) to selection.substring(slash + 1)
     }
     val info = store.homeInfo()
@@ -2973,13 +3118,15 @@ internal fun rememberLocalModelLabel(
     refresh: Int,
     sessionId: String? = null,
     pendingSelection: String? = null,
+    newChat: Boolean = false,
+    uiaId: String? = null,
 ): androidx.compose.runtime.State<String> {
     val context = LocalContext.current
-    return produceState(stringResource(R.string.live_chat_model), refresh, sessionId, pendingSelection) {
+    return produceState(stringResource(R.string.live_chat_model), refresh, sessionId, pendingSelection, newChat, uiaId) {
         value = withContext(Dispatchers.IO) {
             try {
                 val (provider, model) = ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use {
-                    effectiveLocalModel(it, sessionId, pendingSelection)
+                    effectiveLocalModel(it, sessionId, pendingSelection, newChat, uiaId)
                 }
                 val base = localModelLabel(context, provider, model)
                 if (provider == "local-gguf" && localVisionLoaded(model)) {
@@ -3169,6 +3316,8 @@ internal fun LocalModelSheet(
     canChange: () -> Boolean = { true },
     sessionId: String? = null,
     pendingSelection: String? = null,
+    newChat: Boolean = false,
+    uiaId: String? = null,
     onPick: ((String?) -> Unit)? = null,
 ) {
     val scoped = sessionId != null || onPick != null
@@ -3182,11 +3331,13 @@ internal fun LocalModelSheet(
     val localId = "local-gguf"
     class Provider(val id: String, val title: String, val defaultModel: String)
     class Option(val id: String, val title: String)
-    val overview by produceState<Triple<List<Provider>, String?, String?>?>(null, reload, sessionId, pendingSelection) {
+    val overview by produceState<Triple<List<Provider>, String?, String?>?>(
+        null, reload, sessionId, pendingSelection, newChat, uiaId,
+    ) {
         value = withContext(Dispatchers.IO) {
             try {
                 val (selection, cloud) = ProviderStore(files, AndroidPlatformKeystore(context)).use { store ->
-                    effectiveLocalModel(store, sessionId, pendingSelection) to
+                    effectiveLocalModel(store, sessionId, pendingSelection, newChat, uiaId) to
                         store.routes().filter { it.kind != ProviderKind.LOCAL_GGUF }
                             .map { Provider(it.id, it.id, it.defaultModel) }
                 }
@@ -3195,7 +3346,8 @@ internal fun LocalModelSheet(
                 val local = if (localModels.isNotEmpty()) listOf(Provider(localId, context.getString(R.string.live_chat_device), "")) else emptyList()
                 Triple(local + cloud, selection.first, selection.second)
             } catch (e: Exception) {
-                error = e.message ?: context.getString(R.string.live_chat_provider_failed)
+                error = if (e is ModelAssignmentInvalid) context.getString(R.string.chat_screen_model_assignment_invalid)
+                    else e.message ?: context.getString(R.string.live_chat_provider_failed)
                 Triple(emptyList(), null, null)
             }
         }

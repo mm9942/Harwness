@@ -409,6 +409,7 @@ impl State {
                     revision,
                     updated: source.updated,
                     value: Some(reference),
+                    author: None,
                 },
             );
         }

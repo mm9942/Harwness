@@ -72,6 +72,25 @@ harw uia notebook --device DEVICE --instance INSTANCE research \
   --every-seconds 86400 --max-runs 7 --notify-changes
 ```
 
+Reminders and research can also follow local calendar time.
+
+```sh
+harw uia notebook --device DEVICE --instance INSTANCE remind \
+  --id bins --note trip --revision 1 --due-at DUE --expires-at END \
+  --every fri --at 09:00 --time-zone Europe/Berlin --until 2027-03-26
+harw uia notebook --device DEVICE --instance INSTANCE research \
+  --id timetable --note trip --revision 1 --due-at DUE --expires-at END \
+  --url https://example.org/timetable --term 'winter schedule' \
+  --every mon,fri --at 09:00 --time-zone Europe/Berlin --count 8 --notify-changes
+```
+
+`--due-at` is the earliest start. One schedule keeps one ID. Missed
+occurrences are merged into one run and recorded as skipped. Calendar
+research is delayed by up to 300 seconds, or by `--jitter-seconds`. Its
+change notices wait for the end of quiet hours, by default 22:00 to 08:00
+in the given time zone. Change them with `--quiet-from` and `--quiet-until`
+or turn them off with `--no-quiet-hours`.
+
 The [research executor](../../harw-cli/src/personal_uia_workbench/research.rs)
 requires the trusted profile's researcher-web policy both at review and
 at use. An occurrence makes one public HTTPS GET on port 443 to the exact

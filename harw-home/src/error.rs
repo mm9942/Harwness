@@ -6,10 +6,15 @@
 //! `From<std::io::Error>` erlaubt `?` an Dateisystem-Grenzen.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use crate::project_registry::{IsolationRefusal, RegistryLimit};
 
 /// Kurzalias für Ergebnisse dieser Crate.
 pub type HomeResult<T> = Result<T, HomeError>;
+
+/// Kurzalias für Ergebnisse der Projekt-Registry und des Projektgedächtnisses.
+pub type ProjectMemoryResult<T> = Result<T, ProjectMemoryError>;
 
 /// Alle Fehler, die beim Auflösen oder Anlegen des `~/.harw`-Root-Space
 /// auftreten können.
@@ -146,6 +151,184 @@ impl HomeError {
         Self::Io {
             path: path.into(),
             source,
+        }
+    }
+}
+
+/// Fehler der Projekt-Registry und der Auflösung des Projektgedächtnisses.
+///
+/// Eigener Typ neben [`HomeError`], weil Aufrufer jenen erschöpfend
+/// auswerten. Texte dürfen Ordner nennen, aber nie `ProjectId`, `PartId`,
+/// Principal oder Request-ID.
+pub enum ProjectMemoryError {
+    /// Fehler der Pfadauflösung, des Trust-Stores oder des Dateisystems.
+    Home(HomeError),
+    /// Die Registry ist unlesbar, unsicher oder widersprüchlich.
+    RegistryDamaged {
+        /// Pfad der Registry.
+        path: PathBuf,
+        /// Ursache ohne Dateiinhalt.
+        reason: String,
+    },
+    /// Ein anderer Prozess hält die Registry-Sperre zu lange.
+    RegistryBusy,
+    /// Eine Kennung hat nicht die vorgeschriebene Form.
+    InvalidId {
+        /// Art der Kennung, nie ihr Wert.
+        kind: &'static str,
+    },
+    /// Der Projektname ist leer, zu lang oder enthält Steuerzeichen.
+    InvalidName,
+    /// Die Identität der UIA ist ungültig.
+    InvalidPrincipal,
+    /// Die Schalter widersprechen sich.
+    InvalidPolicy,
+    /// Kein Projekt mit dieser Kennung.
+    UnknownProject,
+    /// Das Projekt wurde inzwischen geändert.
+    RevisionConflict {
+        /// Vom Aufrufer erwartete Revision.
+        expected: u64,
+        /// Gespeicherte Revision.
+        actual: u64,
+    },
+    /// Dieselbe Anfrage kam mit anderen Werten.
+    RequestConflict,
+    /// Ein früherer Vorgang ist noch nicht abgeschlossen.
+    OperationPending,
+    /// Der genannte Vorgang ist nicht der offene.
+    OperationMismatch,
+    /// Das Projekt hat kein eigenes Gedächtnis.
+    NotIsolated,
+    /// Der Teil wird gelöscht, ist gelöscht oder bereits aktiv.
+    PartNotActive,
+    /// Der zur Bestätigung eingegebene Name stimmt nicht.
+    NameMismatch,
+    /// Quelle unbekannt, nicht freigegeben, fremd, alte Freigabe oder das
+    /// eigene Projekt. Bewusst ununterscheidbar.
+    SourceUnavailable,
+    /// Eine Obergrenze ist erreicht.
+    LimitReached {
+        /// Welche Grenze.
+        limit: RegistryLimit,
+        /// Ihr Wert.
+        max: usize,
+    },
+    /// Der Ordner ist kein neues Projekt oder nicht prüfbar.
+    IsolationRefused(IsolationRefusal),
+    /// Der Ordner ist für diesen Zweck unzulässig.
+    FolderRefused {
+        /// Betroffener Ordner.
+        path: PathBuf,
+        /// Feste Begründung.
+        reason: &'static str,
+    },
+    /// Projekt-Settings widersprechen dem Schutz-Eintrag.
+    SettingsConflict {
+        /// Betroffene Datei oder betroffenes Verzeichnis.
+        path: PathBuf,
+    },
+    /// Ordner, Bindung oder Rechte haben sich seit der Prüfung geändert.
+    ContextChanged,
+}
+
+impl fmt::Display for ProjectMemoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Home(error) => write!(f, "{error}"),
+            Self::RegistryDamaged { path, reason } => {
+                write!(
+                    f,
+                    "project registry {} is damaged: {reason}",
+                    path.display()
+                )
+            }
+            Self::RegistryBusy => {
+                f.write_str("the project registry is in use by another process; try again")
+            }
+            Self::InvalidId { kind } => write!(f, "invalid {kind} ID"),
+            Self::InvalidName => {
+                f.write_str("a project name needs 1 to 256 bytes without control characters")
+            }
+            Self::InvalidPrincipal => f.write_str("the assistant identity is invalid"),
+            Self::InvalidPolicy => f.write_str(
+                "entries of unknown origin can only be included when general memory may be read",
+            ),
+            Self::UnknownProject => f.write_str("unknown project"),
+            Self::RevisionConflict { expected, actual } => write!(
+                f,
+                "the project was changed in the meantime (expected revision {expected}, found {actual})"
+            ),
+            Self::RequestConflict => f.write_str("this request was already used with other values"),
+            Self::OperationPending => {
+                f.write_str("an earlier operation on this project is not finished")
+            }
+            Self::OperationMismatch => {
+                f.write_str("this operation is not the open operation of the project")
+            }
+            Self::NotIsolated => f.write_str("this project has no isolated memory"),
+            Self::PartNotActive => {
+                f.write_str("the isolated memory is not in the state this change needs")
+            }
+            Self::NameMismatch => f.write_str("the entered name is not the name of the project"),
+            Self::SourceUnavailable => f.write_str("this source is unavailable"),
+            Self::LimitReached { limit, max } => {
+                write!(f, "limit reached: at most {max} {limit}")
+            }
+            Self::IsolationRefused(refusal) => {
+                write!(
+                    f,
+                    "isolated memory is not possible for this folder: {refusal}"
+                )
+            }
+            Self::FolderRefused { path, reason } => {
+                write!(f, "{} cannot be used: {reason}", path.display())
+            }
+            Self::SettingsConflict { path } => write!(
+                f,
+                "project settings at {} conflict with the isolation of this project",
+                path.display()
+            ),
+            Self::ContextChanged => {
+                f.write_str("the project folder or its memory settings changed; try again")
+            }
+        }
+    }
+}
+
+impl fmt::Debug for ProjectMemoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
+
+impl std::error::Error for ProjectMemoryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Home(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<HomeError> for ProjectMemoryError {
+    fn from(error: HomeError) -> Self {
+        Self::Home(error)
+    }
+}
+
+impl ProjectMemoryError {
+    /// Dateisystemfehler mit Pfadkontext, analog zu [`HomeError::io`].
+    pub(crate) fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
+        Self::Home(HomeError::io(path, source))
+    }
+
+    /// Bildet den Fehler für Schnittstellen ab, die [`HomeError`] liefern.
+    #[must_use]
+    pub fn into_home_error(self, path: &Path) -> HomeError {
+        match self {
+            Self::Home(error) => error,
+            other => HomeError::io(path, std::io::Error::other(other.to_string())),
         }
     }
 }

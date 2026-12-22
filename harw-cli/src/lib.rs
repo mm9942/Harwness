@@ -94,7 +94,17 @@ mod owner_hub;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_avatar;
 #[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_budget;
+#[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_capabilities;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_chat_settings;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_chat_tools;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_checkpoint;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_context;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_cycle;
 #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -102,9 +112,15 @@ mod personal_uia_defense;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_grant;
 #[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_intents;
+#[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_lifecycle;
 #[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_local_access;
+#[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_memory;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_metrics;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_model;
 #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -112,13 +128,25 @@ mod personal_uia_outreach;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_persona;
 #[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_policy;
+#[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_provision;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_recall;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_result;
 #[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_sessions;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_setup;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_tasks;
+#[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_team;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_threads;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_topic_recall;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_workbench;
 #[cfg(target_os = "linux")]
@@ -561,19 +589,24 @@ fn init_tracing(settings: &TracingSettings, tui_active: bool) {
             }
             None => tracing_subscriber::registry().with(filter).init(),
         }
-    } else if settings.json {
-        tracing_subscriber::fmt()
-            .json()
-            .with_env_filter(filter)
-            .with_target(settings.target_module_paths)
-            .with_writer(std::io::stderr)
-            .init();
     } else {
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
+        use tracing_subscriber::prelude::*;
+        let layer = tracing_subscriber::fmt::layer()
             .with_target(settings.target_module_paths)
-            .with_writer(std::io::stderr)
-            .init();
+            .with_writer(std::io::stderr);
+        // Only the gateway activates this filter.
+        let repeats = observe::RepeatFilter::gateway();
+        if settings.json {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(layer.json().with_filter(repeats))
+                .init();
+        } else {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(layer.with_filter(repeats))
+                .init();
+        }
     }
     if settings.log_sensitive {
         LOG_SENSITIVE.store(true, Ordering::Relaxed);
@@ -1095,6 +1128,21 @@ fn compiled_features() -> impl Iterator<Item = &'static str> {
             "linux-product",
             cfg!(all(target_os = "linux", feature = "linux-product")),
         ),
+        (
+            "linux-agent-channels",
+            cfg!(all(target_os = "linux", feature = "linux-agent-channels")),
+        ),
+        (
+            "onion-child-info-broker",
+            cfg!(all(
+                target_os = "linux",
+                feature = "onion-child-info-broker"
+            )),
+        ),
+        (
+            "onion-internal-probe",
+            cfg!(all(target_os = "linux", feature = "onion-internal-probe")),
+        ),
         ("onion", cfg!(all(target_os = "linux", feature = "onion"))),
         (
             "direct-owner-placement",
@@ -1380,12 +1428,18 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             check,
             yes,
             dismiss,
+            channel,
+            restart,
+            rollback,
         }) => update_cmd::run(
             home_override,
             update_cmd::UpdateArgs {
                 check,
                 yes,
                 dismiss,
+                channel,
+                restart,
+                rollback,
             },
         ),
         Some(Command::Install { print_systemd }) => {
@@ -1497,6 +1551,8 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Lifecycle(args) => personal_uia_lifecycle::run(&global, args),
             #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Budget(args) => personal_uia_budget::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Notebook(args) => personal_uia_workbench::run(&global, args),
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Outreach(args) => personal_uia_outreach::run(&global, args),
@@ -1532,6 +1588,7 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 read_persona_revision,
                 configure,
                 manage_lifecycle,
+                allow_manage_devices,
                 confirm,
             } => personal_uia_grant::grant(
                 &global,
@@ -1547,6 +1604,7 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                     read_persona_revision,
                     configure,
                     manage_lifecycle,
+                    manage_devices: allow_manage_devices,
                 },
                 confirm.as_deref(),
             ),

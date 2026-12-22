@@ -92,6 +92,7 @@ mod tests {
             sensor: None,
             record_digest: None,
             containment: None,
+            attribution: None,
         };
         view.findings = vec![row; MAX_FINDINGS];
         view.findings_complete = false;

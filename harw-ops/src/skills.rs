@@ -46,6 +46,14 @@
 //! [`OpError::NotAvailable`] — es gibt keinen Rückfall auf `HARW_HOME` oder
 //! `~/.harw`.
 //!
+//! # Isoliertes Projekt
+//! Die Vorschläge liegen in seinem eigenen Anteil, auch wenn eine Ablage
+//! injiziert ist: `proposals`, `review` und `reject` arbeiten nur dort, und ihre
+//! Texte nennen dessen Pfad nicht. `accept`, `activate` und `deactivate` sind
+//! abgelehnt, denn sie ändern gemeinsame Skills und deren Konfiguration.
+//! `accept` und `reject` verlangen in jedem Projekt, dass aus der Unterhaltung
+//! gelernt werden darf.
+//!
 //! # Verantwortungsbereich
 //! Implementiert die `skills`-Operation ausschließlich als `/skills`-Command
 //! (`channel_reduced`); sie wird nicht als Model-Tool exponiert, weil das
@@ -103,11 +111,12 @@ use harw_macros::operation;
 use harw_operations::{OpContext, OpError, OpOutput};
 use harw_registry_defaults::skill_proposal_tools::{
     CommitAuthority, LoadedSkillProposal, SkillProposalError, SkillProposalListing,
-    SkillProposalStore,
 };
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use crate::project_memory;
 
 /// Dateiname des Skill-Manifests innerhalb eines Skill-Verzeichnisses.
 const SKILL_MANIFEST: &str = "skill.toml";
@@ -414,10 +423,18 @@ fn read_failed(path: &Path, error: std::io::Error) -> OpError {
 /// über den an die Sitzung gebundenen Root-Space.
 ///
 /// # Fehler
+/// - [`OpError::InvalidArguments`]: das Projekt ist isoliert; beide Wege
+///   schreiben gemeinsame Konfiguration.
 /// - [`OpError::NotAvailable`]: kein Dienst registriert und kein Root-Space
-///   gebunden (kein Rückfall auf `HARW_HOME`).
+///   gebunden (kein Rückfall auf `HARW_HOME`), oder das Projektgedächtnis ist
+///   nicht verfügbar.
 /// - [`OpError::Execution`]: Layer des gebundenen Root-Space nicht auflösbar.
 fn skill_state_persistence(ctx: &OpContext) -> Result<Arc<dyn SkillStatePersistence>, OpError> {
+    if project_memory::resolve(ctx)?.is_some_and(|scope| scope.is_isolated()) {
+        return Err(project_memory::refuse_isolated(
+            "/skills activate|deactivate",
+        ));
+    }
     if let Some(persistence) = ctx.service::<Arc<dyn SkillStatePersistence>>() {
         return Ok(Arc::clone(persistence));
     }
@@ -429,22 +446,6 @@ fn skill_state_persistence(ctx: &OpContext) -> Result<Arc<dyn SkillStatePersiste
 }
 
 // ── Skill-Vorschläge ──────────────────────────────────────────────────────────
-
-/// Liefert die injizierte Vorschlagsablage oder die des Profils im an die
-/// Sitzung gebundenen Root-Space (`<profilverzeichnis>/skills`).
-///
-/// # Fehler
-/// - [`OpError::NotAvailable`]: kein Dienst registriert und kein Root-Space
-///   gebunden (kein Rückfall auf `HARW_HOME`).
-fn skill_proposal_store(ctx: &OpContext) -> Result<Arc<SkillProposalStore>, OpError> {
-    if let Some(store) = ctx.service::<Arc<SkillProposalStore>>() {
-        return Ok(Arc::clone(store));
-    }
-    let home = crate::config_util::bound_home(ctx)?;
-    Ok(Arc::new(SkillProposalStore::new(
-        home.profile_dir.join("skills"),
-    )))
-}
 
 /// Bildet einen Ablagefehler auf den passenden Operationsfehler ab.
 fn proposal_error(error: SkillProposalError) -> OpError {
@@ -638,24 +639,34 @@ fn render_proposal_review(loaded: &LoadedSkillProposal) -> String {
 
 /// Führt die Vorschlags-Aktionen aus (`proposals`, `review`, `accept`,
 /// `reject`). Braucht keinen Config-Service, aber eine injizierte Ablage oder
-/// einen gebundenen Root-Space.
+/// einen gebundenen Root-Space ([`crate::learn::skill_store`]).
 ///
 /// # Fehler
 /// - [`OpError::NotAvailable`]: keine Ablage injiziert und kein Root-Space
-///   gebunden.
+///   gebunden, oder das Projektgedächtnis ist nicht verfügbar oder darf aus
+///   dieser Unterhaltung nicht lernen (`accept`, `reject`).
 /// - [`OpError::InvalidArguments`]: fehlende/ungültige ID, unbekannter,
-///   abgelaufener oder nicht offener Vorschlag, ungültiger Kandidat.
+///   abgelaufener oder nicht offener Vorschlag, ungültiger Kandidat; `accept`
+///   in einem isolierten Projekt.
 /// - [`OpError::Execution`]: Lese-/Schreibfehler der Ablage.
 fn run_proposal_action(
     ctx: &OpContext,
     action: &str,
     args: &SkillsArgs,
 ) -> Result<OpOutput, OpError> {
-    let store = skill_proposal_store(ctx)?;
+    if matches!(action, "accept" | "reject") {
+        let memory = project_memory::resolve_learnable(ctx)?;
+        if action == "accept" && memory.is_some_and(|scope| scope.is_isolated()) {
+            return Err(project_memory::refuse_isolated("/skills accept"));
+        }
+    }
+    let store = crate::learn::skill_store(ctx)?;
     match action {
         "proposals" => {
             let listings = store.list().map_err(proposal_error)?;
-            Ok(OpOutput::from(render_proposal_list(&listings)))
+            // Defekte Vorschläge nennen den Pfad ihrer Datei.
+            let text = render_proposal_list(&listings);
+            Ok(OpOutput::from(project_memory::redact_text(ctx, text)))
         }
         "review" => {
             let id = required_proposal_id(action, args)?;
@@ -1485,7 +1496,7 @@ fn run_validate(ctx: &OpContext, args: &SkillsArgs) -> Result<OpOutput, OpError>
 ///   `Arc<dyn SkillStatePersistence>`, sonst den gebundenen Root-Space
 ///   (`Arc<harw_home::ResolvedHomeContext>`); die Vorschlags-Aktionen ebenso
 ///   eine injizierte `Arc<SkillProposalStore>`, sonst das Profil des
-///   gebundenen Root-Space.
+///   gebundenen Root-Space, im isolierten Projekt aber immer dessen Anteil.
 /// - `args` (`SkillsArgs`): Typisierte Sub-Kommando-Argumente.
 ///
 /// # Rückgabe
@@ -1495,9 +1506,11 @@ fn run_validate(ctx: &OpContext, args: &SkillsArgs) -> Result<OpOutput, OpError>
 /// - [`OpError::NotAvailable`]: kein `Arc<ResolvedConfig>`-Service (statische
 ///   Meldung ohne Echo der Argumente); bei `activate`/`deactivate` und den
 ///   Vorschlags-Aktionen außerdem, wenn weder ein Dienst injiziert noch ein
-///   Root-Space gebunden ist (kein Rückfall auf `HARW_HOME`).
-/// - [`OpError::InvalidArguments`]: fehlender/unbekannter Skill-Name oder
-///   unbekanntes Sub-Kommando.
+///   Root-Space gebunden ist (kein Rückfall auf `HARW_HOME`) oder das
+///   Projektgedächtnis die Aktion nicht erlaubt.
+/// - [`OpError::InvalidArguments`]: fehlender/unbekannter Skill-Name,
+///   unbekanntes Sub-Kommando oder `activate`/`deactivate`/`accept` in einem
+///   isolierten Projekt.
 /// - [`OpError::Execution`]: Persistenzfehler bei `activate`/`deactivate`
 ///   (auch: Layer des gebundenen Root-Space nicht auflösbar) oder
 ///   Ablagefehler der Vorschlags-Aktionen.
@@ -1527,7 +1540,8 @@ fn run_validate(ctx: &OpContext, args: &SkillsArgs) -> Result<OpOutput, OpError>
 )]
 async fn skills(ctx: &OpContext, args: SkillsArgs) -> Result<OpOutput, OpError> {
     if let Some(action @ ("proposals" | "review" | "accept" | "reject")) = args.action.as_deref() {
-        return run_proposal_action(ctx, action, &args);
+        return run_proposal_action(ctx, action, &args)
+            .map_err(|error| project_memory::redact(ctx, error));
     }
     // PL-97 B3: `validate` prüft nur Dateien und braucht keinen Config-Dienst.
     if args.action.as_deref() == Some("validate") {
@@ -2355,6 +2369,196 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    // ── Isoliertes Projekt ───────────────────────────────────────────────────
+
+    use crate::diary::isolated_support::read_foreign_part;
+    use crate::project_memory::fixture::{IsolatedProject, Reads};
+
+    fn refused_arguments(result: &Result<harw_operations::OpOutput, OpError>) -> bool {
+        matches!(result, Err(OpError::InvalidArguments(message)) if message.contains("isoliert"))
+    }
+
+    #[tokio::test]
+    async fn isolated_proposals_come_from_the_part_and_are_never_accepted() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let profile_skills = project.profile_dir().join("skills");
+        let shared = Arc::new(SkillProposalStore::new(profile_skills.clone()));
+        let mut services = project.services();
+        services.insert(Arc::clone(&shared));
+        let op_ctx = crate::knowledge_test_support::op_context(services)?;
+        let own = crate::learn::skill_store(&op_ctx).map_err(ctx("part store"))?;
+        let part_skills = project.layout()?.skills;
+        assert_eq!(own.profile_skills_dir(), part_skills);
+        let id = propose_review_skill(&own)?;
+
+        let accepted = super::skills(&op_ctx, args("accept", Some(id.as_str()))).await;
+        assert!(refused_arguments(&accepted), "{accepted:?}");
+        assert!(!part_skills.join("review").exists());
+        assert!(!profile_skills.exists());
+
+        let reviewed = super::skills(&op_ctx, args("review", Some(id.as_str())))
+            .await
+            .map_err(ctx("review"))?;
+        assert!(reviewed.text.contains("Lies zuerst die Tests."));
+        super::skills(&op_ctx, args("reject", Some(id.as_str())))
+            .await
+            .map_err(ctx("reject"))?;
+
+        // Ein Vorschlag des Profils bleibt unsichtbar.
+        let foreign = propose_review_skill(&shared)?;
+        assert_ne!(foreign, id);
+        // Ein defekter Vorschlag nennt den Pfad seiner Datei, aber nicht den
+        // des Anteils.
+        let proposal = own.proposals_root().join(&id).join("proposal.json");
+        let listed = super::skills(&op_ctx, args("proposals", None))
+            .await
+            .map_err(ctx("proposals"))?;
+        assert!(listed.text.contains(&id), "{}", listed.text);
+        assert!(listed.text.contains("rejected"), "{}", listed.text);
+        assert!(!listed.text.contains(&foreign), "{}", listed.text);
+        std::fs::write(&proposal, "kein JSON").map_err(ctx("damage proposal"))?;
+        let part = project.part()?;
+        let listed = super::skills(&op_ctx, args("proposals", None))
+            .await
+            .map_err(ctx("damaged proposals"))?;
+        assert!(listed.text.contains("defekt"), "{}", listed.text);
+        assert!(!listed.text.contains(part.as_str()), "{}", listed.text);
+        let reviewed = super::skills(&op_ctx, args("review", Some(id.as_str()))).await;
+        let Err(OpError::Execution(message)) = &reviewed else {
+            return Err(TestError::Unexpected(format!("{reviewed:?}")));
+        };
+        assert!(!message.contains(part.as_str()), "{message}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_isolated_project_cannot_switch_shared_skills() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let body = "name = \"review\"\nenabled = true\n";
+        let manifest = write_manifest(&project.profile_dir(), "review", body)?;
+        let recorder = Arc::new(RecordingPersistence::default());
+        for injected in [None, Some(Arc::clone(&recorder))] {
+            let live: crate::live_config::SharedLiveConfig = Arc::new(
+                crate::live_config::LiveConfig::new(Arc::new(review_config())),
+            );
+            let mut services = project.services();
+            services.insert(Arc::clone(&live));
+            if let Some(recorder) = injected {
+                let persistence: Arc<dyn SkillStatePersistence> = recorder;
+                services.insert(persistence);
+            }
+            let op_ctx = crate::knowledge_test_support::op_context(services)?;
+            for action in ["activate", "deactivate"] {
+                let result = super::skills(&op_ctx, args(action, Some("review"))).await;
+                assert!(refused_arguments(&result), "{action}: {result:?}");
+            }
+            assert!(
+                live.current()
+                    .skills
+                    .get("review")
+                    .is_some_and(|skill| skill.enabled)
+            );
+        }
+        let calls = recorder
+            .calls
+            .lock()
+            .map_err(|_| TestError::Unexpected("poisoned".to_owned()))?;
+        assert!(calls.is_empty(), "{calls:?}");
+        let stored = std::fs::read_to_string(manifest).map_err(ctx("read manifest"))?;
+        assert_eq!(stored, body);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_isolated_reader_decides_no_proposal() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let op_ctx = project.op_context()?;
+        let own = crate::learn::skill_store(&op_ctx).map_err(ctx("part store"))?;
+        let id = propose_review_skill(&own)?;
+        read_foreign_part(&project, &op_ctx)?;
+        for action in ["accept", "reject"] {
+            let result = super::skills(&op_ctx, args(action, Some(id.as_str()))).await;
+            assert!(
+                matches!(result, Err(OpError::NotAvailable(_))),
+                "{action}: {result:?}"
+            );
+        }
+        let listed = super::skills(&op_ctx, args("proposals", None))
+            .await
+            .map_err(ctx("proposals"))?;
+        assert!(listed.text.contains("pending_review"), "{}", listed.text);
+        Ok(())
+    }
+
+    /// Ein gewöhnliches Projekt, das ein freigegebenes isoliertes ausgewählt
+    /// und in dieser Sitzung gelesen hat.
+    #[tokio::test]
+    async fn an_ordinary_reader_decides_no_proposal() -> TestResult {
+        use harw_home::project_registry::{
+            PolicyChange, register_ordinary, select_source, update_policy,
+        };
+
+        let source = IsolatedProject::new(Reads::default())?;
+        source
+            .parts()
+            .create(&source.part()?, &source.project()?)
+            .map_err(ctx("create part"))?;
+        let principal =
+            harw_home::UiaPrincipal::profile_root("default").map_err(ctx("principal"))?;
+        let release = PolicyChange {
+            released: Some(true),
+            ..PolicyChange::default()
+        };
+        update_policy(
+            &source.home,
+            &source.record.id,
+            &principal,
+            source.record.revision,
+            release,
+        )
+        .map_err(ctx("release source"))?;
+        let folder = source.folder.with_file_name("plain");
+        std::fs::create_dir_all(&folder).map_err(ctx("create project folder"))?;
+        let plain =
+            register_ordinary(&source.home, &folder, "Plain").map_err(ctx("register ordinary"))?;
+        select_source(
+            &source.home,
+            &plain.id,
+            &principal,
+            plain.revision,
+            &source.record.id,
+        )
+        .map_err(ctx("select source"))?;
+        let project = harw_home::ProjectRoot {
+            trust_key: folder.clone(),
+            root: folder,
+            kind: harw_home::ProjectKind::Directory,
+        };
+        let home = harw_home::ResolvedHomeContext::new(&source.home, "default".to_owned(), project)
+            .map_err(ctx("bind ordinary project"))?;
+        let mut services = ServiceMap::new();
+        services.insert(Arc::new(home));
+        let op_ctx = crate::knowledge_test_support::op_context(services)?;
+
+        let profile_skills = source.profile_dir().join("skills");
+        let id = propose_review_skill(&SkillProposalStore::new(profile_skills.clone()))?;
+        let reading =
+            harw_memory::ProjectId::parse(plain.id.as_str()).map_err(ctx("reading project"))?;
+        source
+            .parts()
+            .record_reader(&source.part()?, op_ctx.session_id().as_str(), &reading)
+            .map_err(ctx("record reader"))?;
+        for action in ["accept", "reject"] {
+            let result = super::skills(&op_ctx, args(action, Some(id.as_str()))).await;
+            assert!(
+                matches!(result, Err(OpError::NotAvailable(_))),
+                "{action}: {result:?}"
+            );
+        }
+        assert!(!profile_skills.join("review").exists());
         Ok(())
     }
 

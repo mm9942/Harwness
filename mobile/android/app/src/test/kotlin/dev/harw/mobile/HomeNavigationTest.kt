@@ -37,7 +37,7 @@ class HomeNavigationTest {
     @Test
     fun homeShortcutsAreOrderedFromTopToBottom() {
         assertEquals(
-            listOf(HomeAction.LocalAssistant, HomeAction.PersonalUia, HomeAction.Settings, HomeAction.Library, HomeAction.NewSession),
+            listOf(HomeAction.PersonalUia, HomeAction.Settings, HomeAction.LocalAssistant, HomeAction.Library, HomeAction.NewSession),
             homeShortcuts(online = true, canCreate = true, creating = false).map { it.action },
         )
     }
@@ -82,7 +82,7 @@ class HomeNavigationTest {
     fun discoveryWorksOnEitherTabWithoutPrivateRoomOrChatCreationAccess() {
         for (online in listOf(false, true)) {
             val local = homeShortcuts(online, false, false)
-            assertEquals(HomeShortcut(HomeAction.LocalAssistant, enabled = false), local.first())
+            assertEquals(HomeShortcut(HomeAction.LocalAssistant, enabled = false), local.single { it.action == HomeAction.LocalAssistant })
             val cloud = homeShortcuts(online, false, false, viewingLocal = false)
             assertFalse(cloud.any { it.action == HomeAction.LocalAssistant })
             for (shortcuts in listOf(local, cloud)) {
@@ -111,6 +111,14 @@ class HomeNavigationTest {
         assertEquals("Ari", cloud.single { it.action == HomeAction.PersonalUia }.displayName)
         assertNull(local.single { it.action == HomeAction.LocalAssistant }.displayName)
         assertEquals("Ari", local.single { it.action == HomeAction.PersonalUia }.displayName)
+    }
+
+    @Test
+    fun theUiaOfThePhoneHasANameButNoServerBadge() {
+        val shortcut = homeShortcuts(false, false, false, selectedPersonalUiaName = "Ari")
+            .single { it.action == HomeAction.PersonalUia }
+        assertEquals("Ari", shortcut.displayName)
+        assertNull(shortcut.badge)
     }
 
     @Test

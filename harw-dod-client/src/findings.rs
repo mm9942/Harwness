@@ -452,6 +452,31 @@ impl FindingLine {
         Some(harw_types::ContentDigest::of(&identity))
     }
 
+    /// uid the complete v4 trigger set agrees on. `None` when it is unknown,
+    /// mixed or contradicted by the evidence card.
+    /// The caller still has to verify export custody.
+    #[must_use]
+    pub fn attributed_uid(&self) -> Option<u32> {
+        let uid = self
+            .dispatch
+            .as_ref()
+            .filter(|_| self.schema_version == Some(4))?
+            .uid?;
+        self.evidence_card
+            .as_ref()
+            .and_then(|card| card.uid)
+            .is_none_or(|observed| observed == uid)
+            .then_some(uid)
+    }
+
+    /// The acting process, only with a complete [`Self::process_identity`].
+    /// It names the process at the observation, never a live one.
+    #[must_use]
+    pub fn attributed_process(&self) -> Option<&crate::evidence::EvidenceProcess> {
+        self.process_identity()?;
+        self.evidence_card.as_ref()?.process.as_ref()
+    }
+
     /// `true` for `high` and `critical` findings.
     #[must_use]
     pub fn is_high_or_critical(&self) -> bool {
@@ -2089,6 +2114,50 @@ mod tests {
                     .is_none()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn attribution_is_withheld_when_incomplete_or_contradictory() -> TestResult {
+        let line = |uid: Value, card: Value| {
+            let value = with(
+                with(
+                    with(
+                        with(v3_value(), "schema_version", json!(4)),
+                        "scope_boot",
+                        json!(INSTANCE),
+                    ),
+                    "dispatch",
+                    json!({"sensor":"probe-bpf-0","uid":uid,"loopback":false}),
+                ),
+                "evidence_card",
+                card,
+            );
+            parse_finding_line(&value.to_string()).ok_or("v4")
+        };
+        let process = json!({"pid":4711, "comm":"curl", "start_boottime_ns":17});
+        let known = line(json!(1000), json!({"uid":1000, "process":process}))?;
+        assert_eq!(known.attributed_uid(), Some(1000));
+        assert_eq!(known.attributed_process().map(|row| row.pid), Some(4711));
+
+        let root = line(json!(0), json!({}))?;
+        assert_eq!(root.attributed_uid(), Some(0));
+        assert_eq!(root.attributed_process(), None);
+        let mixed = line(Value::Null, json!({"uid":1000, "process":process}))?;
+        assert_eq!(mixed.attributed_uid(), None);
+        assert_eq!(mixed.attributed_process(), None);
+        let contradicted = line(json!(1001), json!({"uid":1000, "process":process}))?;
+        assert_eq!(contradicted.attributed_uid(), None);
+        assert_eq!(contradicted.attributed_process(), None);
+        let unstarted = line(
+            json!(1000),
+            json!({"uid":1000, "process":{"pid":4711, "comm":"curl"}}),
+        )?;
+        assert_eq!(unstarted.attributed_uid(), Some(1000));
+        assert_eq!(unstarted.attributed_process(), None);
+        let legacy = parse_finding_line(&v3_value().to_string()).ok_or("v3")?;
+        assert_eq!(legacy.attributed_uid(), None);
+        assert_eq!(legacy.attributed_process(), None);
         Ok(())
     }
 

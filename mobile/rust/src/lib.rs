@@ -106,25 +106,29 @@ pub use core::personal_uia::{
     MobilePersonalUiaActivityRefresh, MobilePersonalUiaActivityState,
     MobilePersonalUiaActivityStatus, MobilePersonalUiaAlert, MobilePersonalUiaAvailability,
     MobilePersonalUiaCapability, MobilePersonalUiaChoice, MobilePersonalUiaConversationPage,
-    MobilePersonalUiaCyclePreview, MobilePersonalUiaCycleStartResult, MobilePersonalUiaHistoryPage,
-    MobilePersonalUiaInbox, MobilePersonalUiaInboxReview, MobilePersonalUiaLifecycle,
-    MobilePersonalUiaLifecycleReview, MobilePersonalUiaMessage, MobilePersonalUiaMessageRole,
-    MobilePersonalUiaModelChoice, MobilePersonalUiaNote, MobilePersonalUiaOwnerCommand,
-    MobilePersonalUiaOwnerPage, MobilePersonalUiaOwnerResult, MobilePersonalUiaOwnerReview,
-    MobilePersonalUiaPendingSend, MobilePersonalUiaPermissions, MobilePersonalUiaPresentation,
-    MobilePersonalUiaReceipt, MobilePersonalUiaReceiptStatus, MobilePersonalUiaRecovery,
-    MobilePersonalUiaSchedule, MobilePersonalUiaScheduleKind, MobilePersonalUiaScheduleStatus,
-    MobilePersonalUiaSelection, MobilePersonalUiaSettings, MobilePersonalUiaSettingsReview,
-    MobilePersonalUiaSettingsStatus, MobilePersonalUiaSetup, MobilePersonalUiaSetupHealth,
-    MobilePersonalUiaSetupProposal, MobilePersonalUiaSubmitResult, MobilePersonalUiaVisit,
-    MobilePersonalUiaWorkDriverObservation, MobilePersonalUiaWorkbench,
+    MobilePersonalUiaCyclePreview, MobilePersonalUiaCycleStartResult, MobilePersonalUiaFunction,
+    MobilePersonalUiaHistoryPage, MobilePersonalUiaInbox, MobilePersonalUiaInboxReview,
+    MobilePersonalUiaLifecycle, MobilePersonalUiaLifecycleReview, MobilePersonalUiaMessage,
+    MobilePersonalUiaMessageRole, MobilePersonalUiaModelChoice, MobilePersonalUiaNote,
+    MobilePersonalUiaOwnerCommand, MobilePersonalUiaOwnerPage, MobilePersonalUiaOwnerResult,
+    MobilePersonalUiaOwnerReview, MobilePersonalUiaPendingSend, MobilePersonalUiaPermissions,
+    MobilePersonalUiaPresentation, MobilePersonalUiaReceipt, MobilePersonalUiaReceiptStatus,
+    MobilePersonalUiaRecovery, MobilePersonalUiaSchedule, MobilePersonalUiaScheduleKind,
+    MobilePersonalUiaScheduleStatus, MobilePersonalUiaSelection, MobilePersonalUiaSettings,
+    MobilePersonalUiaSettingsReview, MobilePersonalUiaSettingsStatus, MobilePersonalUiaSetup,
+    MobilePersonalUiaSetupHealth, MobilePersonalUiaSetupProposal, MobilePersonalUiaSubmitResult,
+    MobilePersonalUiaVisit, MobilePersonalUiaWorkDriverObservation, MobilePersonalUiaWorkbench,
     MobilePersonalUiaWorkbenchCommand, MobilePersonalUiaWorkbenchResult,
     MobilePersonalUiaWorkbenchReview, MobilePlanningItem, MobilePlanningSummary,
-    MobileReviewedSchedule, MobileScheduleChange,
+    MobileReviewedSchedule, MobileScheduleChange, MobileSharedMemoryGrant,
+    MobileSharedMemoryPurpose, MobileSharedMemoryRecipient, MobileSharedMemoryRecord,
+    MobileSharedMemoryRight, MobileSharedMemorySpace, MobileSharedMemoryState,
 };
+pub use core::prompt_images::PromptImageProgress;
 #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
 pub use core::route::managed::{
-    MobileOnionRolloverCheckpointStore, MobileOnionRolloverReview, MobileOnionRolloverStorageError,
+    MobileOnionRolloverCheckpointStore, MobileOnionRolloverPhase, MobileOnionRolloverReview,
+    MobileOnionRolloverStatus, MobileOnionRolloverStorageError,
 };
 pub use core::session_board::{
     MobileBoardGoal, MobileBoardKanban, MobileBoardPlan, MobileSessionBoard,
@@ -135,7 +139,7 @@ pub use core::workspace::{
     MobileWorkspaceAgent, MobileWorkspaceError, MobileWorkspacePin, MobileWorkspaceRead,
     MobileWorkspaceSource, MobileWorkspaceTarget, MobileWorkspaceTools, MobileWorkspaceVisit,
 };
-pub use core::{MobileApprovalAuthorization, MobileCore};
+pub use core::{MobileApprovalAuthorization, MobileCore, MobileInterruptOutcome};
 pub use dod::{
     MobileDodAssignedIncident, MobileDodAssignmentAdvice, MobileDodContainment,
     MobileDodDefenseAction, MobileDodDefenseAudit, MobileDodDefenseAuditRow,
@@ -225,12 +229,15 @@ pub use overview::{
     OverviewJobEvent, OverviewJobs,
 };
 pub use provider::{ChatgptLinkAvailability, ChatgptProviderCredential, ChatgptProviderStatus};
-pub use providers::{ProviderStore, activate_local_model, active_local_model};
+pub use providers::{MobileImageInput, ProviderStore, activate_local_model, active_local_model};
 pub use qr::{ScannedProfile, decode_pairing_text, scan_pairing_frame};
 pub use secrets::{KeystoreError, KeystoreSecretResolver, PlatformKeystore};
 pub use session_title::{SessionTitleApiChoice, SessionTitleLocalChoice, SessionTitleTurn};
 pub use types::*;
-pub use uia::{UiaProfile, UiaSetup, UiaStore};
+pub use uia::{
+    LocalAssistantSetup, UiaEditError, UiaModelChoice, UiaPersonaProblem, UiaPersonaSetup,
+    UiaProfile, UiaRoomPersonaInfo, UiaSavedSetup, UiaSetup, UiaStore,
+};
 
 uniffi::setup_scaffolding!();
 

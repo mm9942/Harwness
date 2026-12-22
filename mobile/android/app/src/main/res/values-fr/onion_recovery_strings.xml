@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="harw_onion_recovery_scan">Scanner les codes de récupération</string>
+    <string name="harw_onion_recovery_scan_title">Scanner les codes de récupération</string>
+    <string name="harw_onion_recovery_scan_hint">Dirigez la caméra vers les codes changeants affichés par votre opérateur. L’ordre n’a pas d’importance. Harw vérifie l’historique signé avant d’utiliser une nouvelle adresse.</string>
+    <string name="harw_onion_recovery_scan_progress">%1$s codes sur %2$s</string>
+    <string name="harw_onion_recovery_scan_foreign">Ce code n’appartient pas à cette récupération. Les codes déjà scannés sont conservés tant que le compteur ne recommence pas.</string>
+    <string name="harw_onion_recovery_scan_unavailable">Accès à la caméra indisponible. Revenez en arrière et utilisez un fichier de récupération.</string>
+    <string name="harw_onion_recovery_service_fetch">Interroger le service de récupération</string>
+    <string name="harw_onion_recovery_service_fetching">Interrogation du service de récupération via Tor …</string>
+    <string name="harw_onion_recovery_service_empty">Le service de récupération n’a aucun changement d’adresse enregistré pour ce téléphone. L’adresse enregistrée n’a pas été modifiée.</string>
+    <string name="harw_onion_recovery_service_unusable">Le service de récupération n’a rien envoyé que Harw puisse utiliser pour ce téléphone. L’adresse enregistrée n’a pas été modifiée.</string>
+    <string name="harw_onion_recovery_service_add">Ajouter un service de récupération</string>
+    <string name="harw_onion_recovery_service_replace">Remplacer le service de récupération</string>
+    <string name="harw_onion_recovery_service_review">Vérifier le service de récupération</string>
+    <string name="harw_onion_recovery_service_compare">Comparez ces informations avec votre opérateur par un second canal de confiance. Harw demande uniquement à ce service les changements d’adresse signés. Il ne peut pas choisir lui-même une nouvelle adresse.</string>
+    <string name="harw_onion_recovery_service_address">Adresse : %1$s</string>
+    <string name="harw_onion_recovery_service_node">ID du nœud : %1$s</string>
+    <string name="harw_onion_recovery_service_fingerprint">Empreinte de la clé : %1$s</string>
+    <string name="harw_onion_recovery_service_previous">Remplace le service dont l’empreinte de clé est : %1$s</string>
+    <string name="harw_onion_recovery_service_save">Utiliser ce service</string>
+    <string name="harw_onion_recovery_service_saved">Service de récupération enregistré.</string>
+    <string name="harw_onion_recovery_service_invalid">Ce fichier ne décrit pas un service de récupération distinct pour ce serveur. Rien n’a été modifié.</string>
+    <string name="harw_onion_recovery_service_failed">La récupération n’a pas abouti. L’adresse enregistrée n’a pas été modifiée.</string>
+</resources>

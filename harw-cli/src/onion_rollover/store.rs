@@ -1181,6 +1181,37 @@ fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Whether `generation` was staged and confirmed in the journal below
+/// `directory`. The running controller owns the lease of this journal, so the
+/// image is read without it and no signature is verified. It is only good for
+/// the local status and decides nothing.
+#[cfg(feature = "onion-internal-probe")]
+pub(super) fn recorded_progress(
+    directory: &PrivateDirectory,
+    generation: u64,
+) -> Result<(bool, bool)> {
+    directory.still_owned()?;
+    let file = directory.file(STATE)?.ok_or("rollover journal is absent")?;
+    let bytes = read_bounded(file, MAX_BYTES)?;
+    let mut doc =
+        serde_json::from_slice::<State>(&bytes).map_err(|_| "rollover journal is invalid")?;
+    std::mem::take(&mut doc.archive)
+        .restore(&directory.dir, doc.anchor, &mut doc.history)
+        .map_err(|_| "signed decision archive is unavailable or inconsistent")?;
+    let commit = doc.history.iter().find(|row| {
+        row.offer.offer.candidate.generation == generation
+            && matches!(row.decision.decision.kind, DecisionKind::Commit { .. })
+    });
+    if let Some(row) = commit {
+        return Ok((row.stage.is_some(), row.confirmation.is_some()));
+    }
+    let staged = doc.staged.is_some()
+        && doc
+            .pending
+            .is_some_and(|offer| offer.offer.candidate.generation == generation);
+    Ok((staged, false))
+}
+
 fn read_bounded(file: File, max: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(max + 1)
@@ -1409,6 +1440,53 @@ mod tests {
         let writer = fixture.open(confirmed.checkpoint, false)?;
         assert!(writer.read_confirmation(ack.commitment()?)? == Some(ack));
         assert_eq!(writer.current()?.revision, confirmed.revision);
+        Ok(())
+    }
+
+    #[cfg(feature = "onion-internal-probe")]
+    #[test]
+    fn recorded_progress_belongs_to_exactly_one_generation() -> TestResult {
+        let fixture = Fixture::new()?;
+        let mut writer = fixture.open(fixture.root_checkpoint(), true)?;
+        let directory = PrivateDirectory::open(fixture.directory.path())?;
+        let progress = |generation| recorded_progress(&directory, generation);
+        assert_eq!(progress(2)?, (false, false));
+        let offer = writer.reserve_at(
+            writer.current()?.revision,
+            &CANDIDATE.parse()?,
+            100,
+            100,
+            |_| Ok(()),
+        )?;
+        assert_eq!(progress(2)?, (false, false));
+        let stage = StageReceipt {
+            publication: 1,
+            challenge: [7; 32],
+            checkpoint: offer.offer.staged_checkpoint(fixture.anchor)?,
+            observed_at_ms: 125,
+        };
+        let revision = writer.retain_stage(writer.current()?.revision, stage.clone(), || Ok(()))?;
+        assert_eq!(progress(2)?, (true, false));
+        assert_eq!(progress(3)?, (false, false));
+        let decision = writer.finish(
+            revision,
+            150,
+            DecisionKind::Commit {
+                drain_until_ms: 210,
+            },
+            Some(stage),
+            || {},
+        )?;
+        assert_eq!(progress(2)?, (true, false));
+        let ack = CommittedAck::from_transition(&offer.offer, &decision.decision, fixture.anchor)?;
+        writer.confirm_committed(&ack)?;
+        assert_eq!(progress(2)?, (true, true));
+        for other in [1, 3] {
+            assert_eq!(progress(other)?, (false, false));
+        }
+        // An unreadable image is an error, never an unstaged recipient.
+        std::fs::write(fixture.directory.path().join(STATE), b"{}")?;
+        assert!(progress(2).is_err());
         Ok(())
     }
 

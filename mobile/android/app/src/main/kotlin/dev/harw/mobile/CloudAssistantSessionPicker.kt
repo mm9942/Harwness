@@ -25,6 +25,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -85,6 +87,8 @@ internal fun CloudAssistantSessionPicker(
     onOpen: (String) -> Boolean,
     onBack: () -> Unit,
 ) {
+    val scopeText = stringResource(R.string.cloud_screen_sessions_scope, serverProfileLabel(owner.profile.label))
+    val disclosure = stringResource(R.string.cloud_screen_assistant_disclosure)
     AssistantSessionPicker(
         owner = owner,
         summaries = state.sessions,
@@ -93,8 +97,8 @@ internal fun CloudAssistantSessionPicker(
         allowArchive = true,
         projectChoices = assistantProjectChoices(state, owner.generation),
         projectHostLabel = serverProfileLabel(owner.profile.label),
-        heading = "Cloud-Sessions",
-        scopeNotice = "Nur geladene Titel von ${serverProfileLabel(owner.profile.label)}. Keine Suche in Nachrichten oder lokalen Sessions.",
+        heading = stringResource(R.string.cloud_screen_sessions_heading),
+        scopeNotice = "$scopeText\n$disclosure",
         onOpen = { id -> connection.cloudAssistantTargetCurrent(owner) && onOpen(id) },
         onChange = { connection.changeCloudAssistantSession(owner, it) },
         onBack = onBack,
@@ -123,7 +127,7 @@ internal fun AssistantSessionPicker(
     var archived by remember(owner) { mutableStateOf(setOf<String>()) }
     var renamed by remember(owner) { mutableStateOf(mapOf<String, String>()) }
     var running by remember(owner) { mutableStateOf(false) }
-    var notice by remember(owner) { mutableStateOf<String?>(null) }
+    var notice by remember(owner) { mutableStateOf<Int?>(null) }
     var selection by remember(owner) { mutableStateOf<MobileSession?>(null) }
     var renameDraft by remember(owner) { mutableStateOf<String?>(null) }
     var assigning by remember(owner) { mutableStateOf<MobileSession?>(null) }
@@ -159,14 +163,14 @@ internal fun AssistantSessionPicker(
                     is AssistantSessionChange.AssignProject -> Unit
                 }
                 notice = when (request) {
-                    is AssistantSessionChange.Rename -> "Titel geändert."
-                    is AssistantSessionChange.Archive -> "Session archiviert."
-                    is AssistantSessionChange.AssignProject -> "Session dem gewählten Projekt zugewiesen."
+                    is AssistantSessionChange.Rename -> R.string.cloud_screen_title_changed
+                    is AssistantSessionChange.Archive -> R.string.cloud_screen_session_archived
+                    is AssistantSessionChange.AssignProject -> R.string.cloud_screen_session_assigned
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                notice = if (error is MobileException.Denied) "Der Server erlaubt diese Änderung nicht."
-                else "Die Änderung ist nicht bestätigt. Harw wiederholt sie nicht automatisch."
+                notice = if (error is MobileException.Denied) R.string.cloud_screen_change_denied
+                else R.string.cloud_screen_change_unconfirmed
             } finally {
                 running = false
             }
@@ -180,7 +184,7 @@ internal fun AssistantSessionPicker(
             value = query,
             onValueChange = { if (it.length <= QueryLimit) query = it },
             enabled = fresh && !running,
-            label = { Text("Geladene Sessiontitel filtern") },
+            label = { Text(stringResource(R.string.cloud_screen_filter_label)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         )
@@ -192,14 +196,17 @@ internal fun AssistantSessionPicker(
             item {
                 Text(scopeNotice)
             }
-            notice?.let { message -> item { Text(message) } }
-            if (!fresh) item { Text("Für diese Verbindung ist noch keine Sessionliste bestätigt.") }
-            else if (entries.isEmpty()) item { Text("Keine Treffer in den geladenen Sessiontiteln.") }
+            notice?.let { message -> item { Text(stringResource(message)) } }
+            if (!fresh) item { Text(stringResource(R.string.cloud_screen_list_unconfirmed)) }
+            else if (entries.isEmpty()) item { Text(stringResource(R.string.cloud_screen_no_matches)) }
             if (fresh && (summaries.size > AssistantSummaryLimit || entries.size > DisplayLimit)) item {
-                Text("Die Liste ist begrenzt. Angezeigt werden bis zu $DisplayLimit Treffer aus den ersten $AssistantSummaryLimit geladenen Titel-Einträgen.")
+                Text(pluralStringResource(
+                    R.plurals.cloud_screen_list_limited, DisplayLimit, DisplayLimit, AssistantSummaryLimit,
+                ))
             }
             items(entries.take(DisplayLimit)) { row ->
-                val title = renamed[row.sessionId] ?: row.title?.takeUnless(String::isBlank) ?: "Session ohne Titel"
+                val title = renamed[row.sessionId] ?: row.title?.takeUnless(String::isBlank) ?:
+                    stringResource(R.string.cloud_screen_session_untitled)
                 Column {
                     Text(title, style = MaterialTheme.typography.titleSmall)
                     Row {
@@ -212,18 +219,18 @@ internal fun AssistantSessionPicker(
                                     scope.launch {
                                         try {
                                             if (!onOpen(row.sessionId)) {
-                                                notice = "Diese Session kann hier nicht sicher geöffnet werden."
+                                                notice = R.string.cloud_screen_open_refused
                                             }
                                         } catch (error: Exception) {
                                             if (error is CancellationException) throw error
-                                            notice = "Diese Session kann hier nicht sicher geöffnet werden."
+                                            notice = R.string.cloud_screen_open_refused
                                         } finally {
                                             running = false
                                         }
                                     }
                                 }
                             },
-                        ) { Text("Öffnen") }
+                        ) { Text(stringResource(R.string.cloud_screen_open)) }
                         if (manageable) {
                             TextButton(
                                 enabled = !running,
@@ -231,7 +238,9 @@ internal fun AssistantSessionPicker(
                                     selection = row
                                     if (!showManagementMenu) renameDraft = (renamed[row.sessionId] ?: row.title.orEmpty()).take(RenamedTitleLimit)
                                 },
-                            ) { Text(if (showManagementMenu) "Verwalten" else "Umbenennen") }
+                            ) { Text(stringResource(
+                                if (showManagementMenu) R.string.cloud_screen_manage else R.string.workspace_rename,
+                            )) }
                         }
                     }
                 }
@@ -260,24 +269,28 @@ internal fun AssistantSessionPicker(
         val edit = renameDraft
         AlertDialog(
             onDismissRequest = { selection = null; renameDraft = null },
-            title = { Text(if (edit == null) "Session verwalten" else "Session umbenennen") },
+            title = {
+                Text(stringResource(
+                    if (edit == null) R.string.cloud_screen_manage_title else R.string.cloud_screen_rename_title,
+                ))
+            },
             text = {
                 if (edit == null) {
                     Column {
                         if (projectChoices.isNotEmpty()) {
                             TextButton(onClick = { selection = null; assigning = row }) {
-                                Text("Projekt neu zuweisen")
+                                Text(stringResource(R.string.cloud_screen_reassign))
                             }
                         }
                         if (allowArchive) {
-                            Text("Archivieren ändert die Sichtbarkeit auf diesem Server. Es löscht die Session nicht.")
+                            Text(stringResource(R.string.cloud_screen_archive_notice))
                         }
                     }
                 } else {
                     OutlinedTextField(
                         value = edit,
                         onValueChange = { if (it.length <= RenamedTitleLimit) renameDraft = it },
-                        label = { Text("Neuer Titel") },
+                        label = { Text(stringResource(R.string.cloud_screen_new_title)) },
                         singleLine = true,
                     )
                 }
@@ -285,23 +298,23 @@ internal fun AssistantSessionPicker(
             confirmButton = {
                 if (edit == null && allowArchive) {
                     TextButton(onClick = { change(AssistantSessionChange.Archive(row.sessionId)) }) {
-                        Text("Archivieren")
+                        Text(stringResource(R.string.workspace_archive))
                     }
                 } else if (edit != null) {
                     TextButton(
                         enabled = edit.isNotBlank() && edit.none(Char::isISOControl),
                         onClick = { change(AssistantSessionChange.Rename(row.sessionId, edit.trim())) },
-                    ) { Text("Speichern") }
+                    ) { Text(stringResource(R.string.common_save)) }
                 }
             },
             dismissButton = {
                 Row {
                     if (edit == null) {
                         TextButton(onClick = { renameDraft = (renamed[row.sessionId] ?: row.title.orEmpty()).take(RenamedTitleLimit) }) {
-                            Text("Umbenennen")
+                            Text(stringResource(R.string.workspace_rename))
                         }
                     }
-                    TextButton(onClick = { selection = null; renameDraft = null }) { Text("Abbrechen") }
+                    TextButton(onClick = { selection = null; renameDraft = null }) { Text(stringResource(R.string.common_cancel)) }
                 }
             },
         )
@@ -323,9 +336,9 @@ private fun AssistantProjectDialog(
     if (destination == null) {
         AlertDialog(
             onDismissRequest = onDismiss,
-            title = { Text("Bestehendes Projekt wählen") },
+            title = { Text(stringResource(R.string.cloud_screen_project_pick_title)) },
             text = {
-                if (choices.isEmpty()) Text("Für diese Verbindung sind keine Ziele bestätigt.")
+                if (choices.isEmpty()) Text(stringResource(R.string.cloud_screen_project_none))
                 else LazyColumn(Modifier.heightIn(max = 320.dp)) {
                     items(choices) { choice ->
                         TextButton(onClick = { picked = choice }, modifier = Modifier.fillMaxWidth()) {
@@ -337,27 +350,30 @@ private fun AssistantProjectDialog(
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = onDismiss) { Text("Abbrechen") } },
+            confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
         )
     } else {
         AlertDialog(
             onDismissRequest = onDismiss,
-            title = { Text("Session diesem Projekt zuweisen?") },
+            title = { Text(stringResource(R.string.cloud_screen_assign_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Session: ${rowTitle.ifBlank { "Ohne Titel" }}")
-                    Text("Host: $hostLabel")
-                    Text("Ziel: ${destination.label}")
+                    Text(stringResource(
+                        R.string.cloud_screen_assign_session,
+                        rowTitle.ifBlank { stringResource(R.string.cloud_screen_untitled) },
+                    ))
+                    Text(stringResource(R.string.cloud_screen_assign_host, hostLabel))
+                    Text(stringResource(R.string.cloud_screen_assign_target, destination.label))
                     destination.pathHint?.let { Text(it) }
-                    Text("Die Zuweisung setzt auch den Arbeitsordner für künftige Arbeit in dieser Session. Es wird kein Projektordner angelegt und nichts ans Modell gesendet.")
+                    Text(stringResource(R.string.cloud_screen_assign_explain))
                 }
             },
             confirmButton = {
                 TextButton(enabled = destination in choices, onClick = { onConfirm(destination) }) {
-                    Text("Zuweisung bestätigen")
+                    Text(stringResource(R.string.cloud_screen_assign_confirm))
                 }
             },
-            dismissButton = { TextButton(onClick = { picked = null }) { Text("Anderes Projekt") } },
+            dismissButton = { TextButton(onClick = { picked = null }) { Text(stringResource(R.string.cloud_screen_assign_other)) } },
         )
     }
 }

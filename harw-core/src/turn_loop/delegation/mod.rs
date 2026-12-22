@@ -1,6 +1,10 @@
 //! Generated delegation tools and background handoff.
 
 use super::*;
+use harw_extension_api::{
+    MIXED_TASK_KIND, SelectionRecord, SelectionRefusal, SelectionRequest, TargetGroup,
+    select_target,
+};
 
 /// Liest den angezeigten Auftrag eines Handoff-Calls aus dessen Argumenten.
 ///
@@ -112,6 +116,56 @@ pub(super) fn agent_job_started_result(
     }))
 }
 
+/// Argument name of the selection record in the spawn context and in the start
+/// result. Only the runtime writes it; the same field from a model is dropped.
+const SELECTION_FIELD: &str = "selection";
+
+/// Arguments that steer the selection of the target. They never reach the
+/// child: not its task, not its spawn context.
+const SELECTION_ARGUMENTS: [&str; 5] =
+    ["agent", "role", "task_kind", "user_named", SELECTION_FIELD];
+
+/// The spawn context of a delegation: its arguments plus the selection record.
+///
+/// Without `instructions` the child controller reads the context itself as the
+/// task of the child, so the record is left out then.
+pub(super) fn selection_context(
+    mut arguments: serde_json::Value,
+    instructions: Option<&str>,
+    selection: Option<&SelectionRecord>,
+) -> serde_json::Value {
+    if instructions.is_some()
+        && let Some(selection) = selection
+        && let Some(object) = arguments.as_object_mut()
+        && let Ok(record) = serde_json::to_value(selection)
+    {
+        object.insert(SELECTION_FIELD.to_owned(), record);
+    }
+    arguments
+}
+
+/// Adds the selection record to a successful start result. Errors and results
+/// that are no object stay unchanged.
+pub(super) fn with_selection(
+    result: ToolCallResult,
+    selection: Option<&SelectionRecord>,
+) -> ToolCallResult {
+    let Some(selection) = selection else {
+        return result;
+    };
+    match result {
+        ToolCallResult::Success { mut value } => {
+            if let Some(object) = value.as_object_mut()
+                && let Ok(record) = serde_json::to_value(selection)
+            {
+                object.insert(SELECTION_FIELD.to_owned(), record);
+            }
+            ToolCallResult::Success { value }
+        }
+        error @ ToolCallResult::Error { .. } => error,
+    }
+}
+
 /// Argumentfelder eines Handoff-Calls, die — in dieser Reihenfolge — als
 /// Arbeitsauftrag des Kindes gelesen werden. `"question"` ist die ältere
 /// Schreibweise (siehe [`child_question`]).
@@ -210,12 +264,16 @@ pub(super) fn handoff_role_hint(role: &str) -> &'static str {
 /// Plan R9, Teil C: das eine Delegationswerkzeug für große Ziellisten
 /// (mehr als [`crate::delegation_visibility::DELEGATE_TOOL_THRESHOLD`]
 /// sichtbare Ziele). Es läuft durch dieselbe Handoff-Erkennung wie
-/// `transfer_to_<name>` ([`delegate_tool_role`]).
+/// `transfer_to_<name>` ([`delegation_step`]).
 pub const AGENTS_DELEGATE_TOOL: &str = "agents.delegate";
 
 /// Plan R9, Teil C: der Katalog der sichtbaren Delegationsziele
 /// ([`agents_catalog_result`]); nur angeboten, wenn der Aufrufer Ziele sieht.
 pub const AGENTS_CATALOG_TOOL: &str = "agents.catalog";
+
+/// Values of the `role` argument of `agents.delegate`.
+const ROLE_ORCHESTRATOR: &str = "orchestrator";
+const ROLE_WORKER: &str = "worker";
 
 /// Höchstlänge (Zeichen) der Einzeilen-Beschreibung eines Ziels in der
 /// Beschreibung von `transfer_to_<name>`.
@@ -322,30 +380,116 @@ pub(super) fn handoff_tool_spec(role: &str, description: Option<&str>) -> ToolSp
     })
 }
 
+/// The task kinds a caller may state for `targets`: every declared kind,
+/// trimmed and in lower case, plus [`MIXED_TASK_KIND`]; sorted, no duplicates.
+fn selection_task_kinds(targets: &[&DelegationTargetInfo]) -> Vec<serde_json::Value> {
+    targets
+        .iter()
+        .flat_map(|target| &target.task_kinds)
+        .map(|kind| kind.trim().to_lowercase())
+        .filter(|kind| !kind.is_empty())
+        .chain(std::iter::once(MIXED_TASK_KIND.to_owned()))
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .map(serde_json::Value::String)
+        .collect()
+}
+
+/// Adds the optional fields `task_kind` and `user_named`, shared by
+/// `agents.delegate` and the `transfer_to_*` of a generic orchestrator.
+fn insert_selection_properties(
+    properties: &mut BTreeMap<String, JsonSchema>,
+    task_kinds: Vec<serde_json::Value>,
+) {
+    properties.insert(
+        "task_kind".to_owned(),
+        JsonSchema {
+            schema_type: Some(JsonSchemaType::String),
+            description: Some(format!(
+                "Optional: Art der Aufgabe; `{MIXED_TASK_KIND}`, wenn sie mehrere Bereiche \
+                 umfasst."
+            )),
+            enum_values: Some(task_kinds),
+            ..JsonSchema::default()
+        },
+    );
+    properties.insert(
+        "user_named".to_owned(),
+        JsonSchema {
+            schema_type: Some(JsonSchemaType::Boolean),
+            description: Some(
+                "Optional: true nur, wenn die Nutzerin genau diesen Agenten genannt hat."
+                    .to_owned(),
+            ),
+            ..JsonSchema::default()
+        },
+    );
+}
+
 /// Plan R9, Teil C: die Werkzeugdefinition `agents.delegate` —
-/// `{agent, task, context?, continue_from?, background?, user_approved?}`,
-/// `agent` als Enum der sichtbaren Ziele (sortiert, Cache-stabil).
-pub(super) fn agents_delegate_tool_spec(names: &[String]) -> ToolSpec {
+/// `{task, agent?, role?, task_kind?, user_named?, context?, continue_from?,
+/// user_approved?}`, `agent` als Enum der sichtbaren Ziele.
+///
+/// # Beschreibung
+/// `agent` darf fehlen, wenn `role` gesetzt ist; dann wählt
+/// [`harw_extension_api::select_target`] das beste Ziel. Die Beschreibung
+/// nennt je Ziel den Zweck in einer Zeile (höchstens
+/// [`HANDOFF_DESCRIPTION_CHARS`] Zeichen). Alles ist sortiert, damit das
+/// Schema unabhängig von der Reihenfolge der Ziele Cache-stabil bleibt.
+pub(super) fn agents_delegate_tool_spec(targets: &[&DelegationTargetInfo]) -> ToolSpec {
+    let mut targets = targets.to_vec();
+    targets.sort_by(|a, b| a.name.cmp(&b.name));
     let mut properties = handoff_properties();
     properties.insert(
         "agent".to_owned(),
         JsonSchema {
             schema_type: Some(JsonSchemaType::String),
-            description: Some("Ziel-Agent; Details: `agents.catalog`.".to_owned()),
+            description: Some(
+                "Optional: Ziel-Agent; ohne ihn wird nach `role` und Auftrag gewählt. \
+                 Details: `agents.catalog`."
+                    .to_owned(),
+            ),
             enum_values: Some(
-                names
+                targets
                     .iter()
-                    .map(|name| serde_json::Value::String(name.clone()))
+                    .map(|target| serde_json::Value::String(target.name.clone()))
                     .collect(),
             ),
             ..JsonSchema::default()
         },
     );
+    properties.insert(
+        "role".to_owned(),
+        JsonSchema {
+            schema_type: Some(JsonSchemaType::String),
+            description: Some("Rolle des Ziels; nötig, wenn `agent` fehlt.".to_owned()),
+            enum_values: Some(vec![
+                serde_json::Value::String(ROLE_ORCHESTRATOR.to_owned()),
+                serde_json::Value::String(ROLE_WORKER.to_owned()),
+            ]),
+            ..JsonSchema::default()
+        },
+    );
+    insert_selection_properties(&mut properties, selection_task_kinds(&targets));
+    let mut description = "Delegates to a visible agent. Always runs in the background: returns immediately with ids; the result and progress arrive automatically (no waiting or polling). `agent` may be omitted if `role` is given: the best suitable agent is chosen then. Agents:"
+        .to_owned();
+    for target in &targets {
+        description.push_str("\n- ");
+        description.push_str(&target.name);
+        let purpose = one_line(
+            target.description.as_deref().unwrap_or_default(),
+            HANDOFF_DESCRIPTION_CHARS,
+        );
+        if !purpose.is_empty() {
+            description.push_str(": ");
+            description.push_str(&purpose);
+        }
+        description.push_str(handoff_role_hint(&target.name));
+    }
     ToolSpec::Function(FunctionToolSpec {
         name: ToolName::new(AGENTS_DELEGATE_TOOL),
-        description: "Delegates to a visible agent. Always runs in the background: returns immediately with ids; the result and progress arrive automatically (no waiting or polling)."
-            .to_owned(),
-        parameters: closed_object(properties, &["agent", "task"]),
+        description,
+        parameters: closed_object(properties, &["task"]),
         strict: false,
     })
 }
@@ -413,8 +557,12 @@ pub(super) fn may_offer_generated_tool(
 ///
 /// Plan R9, Teil C:
 /// - höchstens [`crate::delegation_visibility::DELEGATE_TOOL_THRESHOLD`]
-///   Ziele: je Ziel ein `transfer_to_<name>` mit Einzeilen-Beschreibung;
-/// - mehr Ziele: nur `agents.delegate` mit `agent` als Enum;
+///   Ziele: je Ziel ein `transfer_to_<name>` mit Einzeilen-Beschreibung; das
+///   des allgemeinen Orchestrators trägt zusätzlich `task_kind` und
+///   `user_named`, damit eine Rückverweisung an einen Spezialisten
+///   ([`delegation_step`]) beantwortet werden kann;
+/// - mehr Ziele: nur `agents.delegate` mit `agent` als optionalem Enum und
+///   dem Zweck jedes Ziels;
 /// - in beiden Fällen `agents.catalog`.
 ///
 /// Ein einzelnes Werkzeug entfällt, wenn ein registriertes Werkzeug gleichen
@@ -449,8 +597,7 @@ pub(super) fn append_handoff_tools(
     if valid.len() > crate::delegation_visibility::DELEGATE_TOOL_THRESHOLD {
         let name = ToolName::new(AGENTS_DELEGATE_TOOL);
         if may_offer_generated_tool(session, tools, &name) {
-            let names: Vec<String> = valid.iter().map(|target| target.name.clone()).collect();
-            tools.push(agents_delegate_tool_spec(&names));
+            tools.push(agents_delegate_tool_spec(&valid));
             added = true;
         }
     } else {
@@ -459,10 +606,16 @@ pub(super) fn append_handoff_tools(
             if !may_offer_generated_tool(session, tools, &name) {
                 continue;
             }
-            tools.push(handoff_tool_spec(
-                &target.name,
-                target.description.as_deref(),
-            ));
+            let mut spec = handoff_tool_spec(&target.name, target.description.as_deref());
+            if target.generic
+                && TargetGroup::of_role_label(&target.role) == Some(TargetGroup::Orchestrator)
+            {
+                let ToolSpec::Function(function) = &mut spec;
+                if let Some(properties) = function.parameters.properties.as_mut() {
+                    insert_selection_properties(properties, selection_task_kinds(&valid));
+                }
+            }
+            tools.push(spec);
             added = true;
         }
     }
@@ -560,6 +713,10 @@ pub(super) const DELEGATE_WAVE_TOOL_NAME: &str = "delegate_wave";
 /// nach einfachen Token-Treffern (Name zählt doppelt, dann Beschreibung,
 /// Skills, Rolle) und lässt Ziele ohne Treffer weg. Ohne `query` bleibt die
 /// Namensreihenfolge.
+///
+/// Freigegebene Ziele, die gerade nicht starten können, stehen mit Grund
+/// unter `unsuitable` und zählen nicht in `count`. Die Filter gelten für sie
+/// nicht: von ihnen sind nur Name und Grund bekannt.
 pub(super) fn agents_catalog_result(
     targets: &harw_extension_api::DelegationTargets,
     arguments: &serde_json::Value,
@@ -632,6 +789,8 @@ pub(super) fn agents_catalog_result(
                 "read_only": target.read_only,
                 "budget_tokens": target.budget_tokens,
                 "source": if target.custom { "custom" } else { "built-in" },
+                "kinds": target.task_kinds,
+                "origin": target.origin.as_str(),
             })
         })
         .collect();
@@ -639,6 +798,14 @@ pub(super) fn agents_catalog_result(
         "count": agents.len(),
         "agents": agents,
     });
+    if !targets.unsuitable.is_empty()
+        && let Some(object) = result.as_object_mut()
+    {
+        object.insert(
+            "unsuitable".to_owned(),
+            serde_json::json!(targets.unsuitable),
+        );
+    }
     if targets.plan_mode
         && let Some(object) = result.as_object_mut()
     {
@@ -654,69 +821,317 @@ pub(super) fn agents_catalog_result(
     ToolCallResult::success(result)
 }
 
-/// Plan R9, Teil C: die Rolle eines `agents.delegate`-Aufrufs und die
-/// Handoff-Argumente ohne das Feld `agent` (damit Auftrag, Fortsetzung,
-/// Hintergrund und Freigaben exakt wie bei `transfer_to_<agent>` wirken).
-///
-/// # Returns
-/// `None` für jeden anderen Werkzeugnamen; `Some(Err(meldung))` für einen
-/// `agents.delegate`-Aufruf ohne gültiges `agent`.
-pub(super) fn delegate_tool_role(
-    call: &ToolCall,
-) -> Option<Result<(String, serde_json::Value), String>> {
-    if call.name.as_str() != AGENTS_DELEGATE_TOOL {
-        return None;
-    }
-    let agent = call
-        .arguments
-        .get("agent")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|agent| !agent.is_empty());
-    let Some(agent) = agent else {
-        return Some(Err(
-            "agents.delegate: `agent` fehlt (Name eines sichtbaren Ziels, siehe agents.catalog)"
-                .to_owned(),
-        ));
-    };
-    let mut arguments = call.arguments.clone();
-    if let Some(object) = arguments.as_object_mut() {
-        object.remove("agent");
-    }
-    Some(Ok((agent.to_owned(), arguments)))
+/// A delegation that may start.
+pub(super) struct DelegationStart {
+    /// Exact spawn name of the chosen agent.
+    pub(super) role: String,
+    /// The arguments without the selection fields.
+    pub(super) arguments: serde_json::Value,
+    /// How the agent was chosen. `None` if the spawner does not list the
+    /// target; the admission alone decides then.
+    pub(super) selection: Option<SelectionRecord>,
 }
 
-/// Plan R9, Teil C/E1: prüft ein Delegationsziel vor dem Spawn gegen die
-/// Sichtbarkeit des Aufrufers und liefert eine benannte Ablehnung.
-///
-/// # Beschreibung
-/// - Ziel im Plan-Modus zurückgehalten → Plan-Modus-Meldung
-///   ([`crate::delegation_visibility::plan_mode_refusal`]).
-/// - `strict` (für `agents.delegate`) und Ziel nicht sichtbar → „Ziel X ist
-///   für dich nicht delegierbar; delegierbar sind: …“ (nur sichtbare Namen).
-/// - sonst `None`: der Spawner entscheidet wie bisher (für `transfer_to_*`
-///   bleibt die Admission die Autorität, auch bei Spawnern ohne
-///   Sichtbarkeitsprojektion).
-pub(super) fn delegation_refusal(
-    targets: &Result<
-        harw_extension_api::DelegationTargets,
-        harw_extension_api::DelegationUnavailable,
-    >,
-    role: &str,
+/// Why a delegation call starts nothing.
+struct DelegationRefusal {
+    /// Fixed word for the log. The message may repeat text of the model.
+    label: &'static str,
+    /// The answer to the model.
+    message: String,
+}
+
+impl DelegationRefusal {
+    fn new(label: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            label,
+            message: message.into(),
+        }
+    }
+
+    fn of_selection(call_name: &ToolName, refusal: &SelectionRefusal) -> Self {
+        let label = match refusal {
+            SelectionRefusal::MissingRole { .. } => "missing-role",
+            SelectionRefusal::NotOffered { .. } => "not-offered",
+            SelectionRefusal::WithheldByPlanMode { .. } => "plan-mode",
+            SelectionRefusal::Unsuitable { .. } => "unsuitable",
+            SelectionRefusal::PreferSpecialist { .. } => "prefer-specialist",
+            SelectionRefusal::NoMatch { .. } => "no-match",
+        };
+        Self::new(label, selection_refusal_text(call_name, refusal))
+    }
+}
+
+/// What a delegation call asks for.
+struct DelegationCall {
+    /// The named agent, or the role of the child that `agent.message` resumes.
+    agent: Option<String>,
+    /// Whether an unlisted target is refused here (`agents.delegate`) or left
+    /// to the admission (`transfer_to_*`, `agent.message`).
     strict: bool,
-) -> Option<String> {
-    match targets {
-        Ok(targets) if targets.get(role).is_some() => None,
-        Ok(targets) if targets.is_withheld_by_plan_mode(role) => Some(
-            crate::delegation_visibility::plan_mode_refusal(&targets.names()),
-        ),
-        Ok(targets) if strict => Some(crate::delegation_visibility::not_delegable_message(
+    /// Whether the agent is already known to be the role of an own finished
+    /// child.
+    resumed: bool,
+    role: Option<TargetGroup>,
+    task_kind: Option<String>,
+    user_named: bool,
+    /// The task text compared by the ranking; empty without a task field.
+    task: String,
+    /// The arguments without the selection fields.
+    arguments: serde_json::Value,
+}
+
+impl DelegationCall {
+    /// Reads and removes the selection fields of `arguments`. A `selection`
+    /// field of the model is dropped unread.
+    fn new(
+        agent: Option<String>,
+        strict: bool,
+        resumed: bool,
+        mut arguments: serde_json::Value,
+    ) -> Self {
+        let text = |field: &str| arguments.get(field).and_then(serde_json::Value::as_str);
+        let role = match text("role") {
+            Some(ROLE_ORCHESTRATOR) => Some(TargetGroup::Orchestrator),
+            Some(ROLE_WORKER) => Some(TargetGroup::Worker),
+            _ => None,
+        };
+        let task_kind = text("task_kind").map(str::to_owned);
+        let user_named = matches!(
+            arguments.get("user_named"),
+            Some(serde_json::Value::Bool(true))
+        );
+        // Not `handoff_task_text`: its fallback to the whole JSON and the
+        // appended `context` would rank words nobody wrote as the task.
+        let task = HANDOFF_TASK_FIELDS
+            .iter()
+            .filter_map(|field| text(field))
+            .find(|task| !task.trim().is_empty())
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(object) = arguments.as_object_mut() {
+            for field in SELECTION_ARGUMENTS {
+                object.remove(field);
+            }
+        }
+        Self {
+            agent,
+            strict,
+            resumed,
             role,
-            &targets.names(),
-        )),
-        Ok(_) => None,
-        Err(error) if strict => Some(error.to_string()),
-        Err(_) => None,
+            task_kind,
+            user_named,
+            task,
+            arguments,
+        }
+    }
+}
+
+/// `names` as they stand in a refusal; `keine` if there are none.
+fn listed_targets(names: &[String]) -> String {
+    if names.is_empty() {
+        "keine".to_owned()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// The answer to the model for a delegation the selection refused. It names
+/// only targets the caller sees anyway.
+fn selection_refusal_text(call_name: &ToolName, refusal: &SelectionRefusal) -> String {
+    match refusal {
+        SelectionRefusal::MissingRole { candidates } => format!(
+            "{call_name}: `role` ({ROLE_ORCHESTRATOR} oder {ROLE_WORKER}) oder `agent` angeben; \
+             delegierbar sind: {}",
+            listed_targets(candidates)
+        ),
+        SelectionRefusal::NotOffered { agent, candidates } => {
+            crate::delegation_visibility::not_delegable_message(agent, candidates)
+        }
+        SelectionRefusal::WithheldByPlanMode { candidates, .. } => {
+            crate::delegation_visibility::plan_mode_refusal(candidates)
+        }
+        SelectionRefusal::Unsuitable { agent, reason } => unsuitable_target_message(agent, reason),
+        SelectionRefusal::PreferSpecialist { named, specialist } => {
+            let start = if handoff_role(call_name).is_some() {
+                format!("`{HANDOFF_PREFIX}{}`", specialist.agent)
+            } else {
+                format!(
+                    "`{AGENTS_DELEGATE_TOOL}` mit `agent = \"{}\"`",
+                    specialist.agent
+                )
+            };
+            format!(
+                "{call_name}: Es wurde nichts gestartet. '{named}' ist der allgemeine \
+                 Orchestrator; für diesen Auftrag passt der Spezialist '{}' ({}). Rufe {start} \
+                 auf. Oder wiederhole denselben Aufruf mit `task_kind = \"{MIXED_TASK_KIND}\"`, \
+                 wenn der Auftrag mehrere Bereiche umfasst, oder mit `user_named = true`, nur \
+                 wenn die Nutzerin genau diesen Agenten genannt hat.",
+                specialist.agent,
+                specialist.summary()
+            )
+        }
+        SelectionRefusal::NoMatch {
+            candidates,
+            unsuitable,
+        } => {
+            let mut text = format!(
+                "{call_name}: kein passendes Ziel für diesen Auftrag; delegierbar sind: {}",
+                listed_targets(candidates)
+            );
+            if !unsuitable.is_empty() {
+                let blocked: Vec<String> = unsuitable
+                    .iter()
+                    .map(|target| format!("{} ({})", target.name, target.reason))
+                    .collect();
+                text.push_str("; gerade ungeeignet: ");
+                text.push_str(&blocked.join(", "));
+            }
+            text
+        }
+    }
+}
+
+/// The role of the own finished child that an unnamed call continues.
+///
+/// # Returns
+/// `Ok(None)` without `continue_from`.
+///
+/// # Errors
+/// The refusal for a value that is no child ID, or for a child that is not the
+/// caller's own finished one (the text of
+/// [`crate::child_handoff::HandoffLedger::prepare`]).
+fn continued_role(
+    session: &AgentSession,
+    spawner: &dyn harw_extension_api::AgentSpawner,
+    arguments: &serde_json::Value,
+) -> Result<Option<String>, DelegationRefusal> {
+    let id = match arguments.get("continue_from") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                DelegationRefusal::new(
+                    "continuation",
+                    "continue_from: erwartet die ID eines eigenen Kindes",
+                )
+            })?,
+    };
+    spawner
+        .resumable_child_role(session.id(), id)
+        .map(Some)
+        .ok_or_else(|| {
+            DelegationRefusal::new(
+                "continuation",
+                format!(
+                    "continue_from: [HARW-CONT-001] kein eigenes, beendetes Kind mit der ID {id} \
+                     (nur solche Kinder lassen sich fortsetzen)"
+                ),
+            )
+        })
+}
+
+/// Whether `arguments` continue an own finished child of exactly the role
+/// `agent`. An unverified ID counts as no continuation.
+fn continues_child_of(
+    session: &AgentSession,
+    spawner: &dyn harw_extension_api::AgentSpawner,
+    arguments: &serde_json::Value,
+    agent: &str,
+) -> bool {
+    matches!(
+        continued_role(session, spawner, arguments),
+        Ok(Some(role)) if role == agent
+    )
+}
+
+/// Chooses the agent of a delegation call.
+///
+/// # Description
+/// 1. A continuation of an own finished child keeps its role without a
+///    ranking. Only a verified one counts; it passes every other check.
+/// 2. A target whose `transfer_to_<name>` the activation denies is refused
+///    before anything about it is revealed.
+/// 3. [`select_target`] decides. A named agent is never replaced, a generic
+///    orchestrator is sent back once if a specialist fits.
+///
+/// # Returns
+/// The spawn name and its record; no record if the spawner does not list the
+/// target and the admission has to decide.
+fn choose_target(
+    session: &AgentSession,
+    plan_mode: bool,
+    call_name: &ToolName,
+    call: &DelegationCall,
+) -> Result<(String, Option<SelectionRecord>), DelegationRefusal> {
+    let denied = |agent: &str| {
+        session
+            .activation()
+            .explicitly_denies_tool(&ToolName::new(format!("{HANDOFF_PREFIX}{agent}")))
+    };
+    let spawner = session.registry().spawner();
+    let (agent, continued) = match &call.agent {
+        Some(agent) => (Some(agent.clone()), call.resumed),
+        None => {
+            let role = match spawner {
+                Some(spawner) => continued_role(session, spawner.as_ref(), &call.arguments)?,
+                None => None,
+            };
+            let continued = role.is_some();
+            (role, continued)
+        }
+    };
+    if agent.as_deref().is_some_and(denied) {
+        return Err(DelegationRefusal::new(
+            "denied",
+            "Delegation target is unavailable in this session",
+        ));
+    }
+    let continued = continued
+        || match (agent.as_deref(), spawner) {
+            (Some(agent), Some(spawner)) => {
+                continues_child_of(session, spawner.as_ref(), &call.arguments, agent)
+            }
+            _ => false,
+        };
+    let targets = match (session_delegation_targets(session, plan_mode), &agent) {
+        (Some(Ok(targets)), _) => targets,
+        // Without a projection the admission stays the authority.
+        (Some(Err(_)), Some(agent)) if !call.strict => return Ok((agent.clone(), None)),
+        (Some(Err(error)), _) => {
+            return Err(DelegationRefusal::new("unavailable", error.to_string()));
+        }
+        (None, Some(agent)) => return Ok((agent.clone(), None)),
+        (None, None) => {
+            return Err(DelegationRefusal::new(
+                "no-spawner",
+                format!("{call_name}: kein Agent-Spawner in dieser Sitzung"),
+            ));
+        }
+    };
+    if continued
+        && let Some(target) = agent.as_deref().and_then(|agent| targets.get(agent))
+    {
+        return Ok((
+            target.name.clone(),
+            Some(SelectionRecord::continued(target)),
+        ));
+    }
+    let request = SelectionRequest {
+        agent: agent.as_deref(),
+        // The role only matters without a name.
+        role: call.role.filter(|_| agent.is_none()),
+        task_kind: call.task_kind.as_deref(),
+        user_named: call.user_named,
+        task: &call.task,
+    };
+    match (select_target(&targets, &request), agent) {
+        (Ok(record), _) => Ok((record.agent.clone(), Some(record))),
+        (Err(SelectionRefusal::NotOffered { .. }), Some(agent)) if !call.strict => {
+            Ok((agent, None))
+        }
+        (Err(refusal), _) => Err(DelegationRefusal::of_selection(call_name, &refusal)),
     }
 }
 
@@ -727,7 +1142,8 @@ pub(super) fn delegation_refusal(
 /// # Beschreibung
 /// Ein abgeschaltetes Ziel bleibt so auch über `agents.delegate`,
 /// `agents.catalog` und den Kontextblock unerreichbar — sonst wäre das
-/// Einzelwerkzeug-Verbot über das Sammelwerkzeug umgehbar.
+/// Einzelwerkzeug-Verbot über das Sammelwerkzeug umgehbar. Auch unter den
+/// ungeeigneten Zielen wird es nicht genannt.
 pub(super) fn session_delegation_targets(
     session: &AgentSession,
     plan_mode: bool,
@@ -746,6 +1162,7 @@ pub(super) fn session_delegation_targets(
                 targets
                     .withheld_by_plan_mode
                     .retain(|target| !disabled(&target.name));
+                targets.unsuitable.retain(|target| !disabled(&target.name));
                 targets
             }),
     )
@@ -755,18 +1172,20 @@ pub(super) fn session_delegation_targets(
 /// Turn-Loop.
 ///
 /// # Returns
-/// `(handoff, lokales_ergebnis)`:
-/// - `(Some((rolle, argumente)), None)`: spawnen wie `transfer_to_<rolle>`
-///   (auch `agents.delegate` und `agent.message` an ein beendetes eigenes
-///   Kind, Runde 9 E3).
+/// `(start, lokales_ergebnis)`:
+/// - `(Some(start), None)`: spawnen wie `transfer_to_<rolle>` (auch
+///   `agents.delegate` und `agent.message` an ein beendetes eigenes Kind,
+///   Runde 9 E3). [`choose_target`] hat das Ziel gewählt; der Datensatz dazu
+///   liegt in [`DelegationStart::selection`].
 /// - `(None, Some(ergebnis))`: sofort als Werkzeugergebnis beantworten —
-///   `agents.catalog`, ein `agents.delegate` ohne `agent`, ein nicht
-///   delegierbares Ziel oder die Plan-Modus-Ablehnung.
+///   `agents.catalog`, ein `agents.delegate` ohne `agent` und `role`, ein
+///   nicht delegierbares oder ungeeignetes Ziel, der Verweis vom allgemeinen
+///   Orchestrator an einen Spezialisten oder die Plan-Modus-Ablehnung.
 /// - `(None, None)`: kein Delegationsaufruf; normale Ausführung.
 pub(super) fn delegation_step(
     session: &AgentSession,
     call: &ToolCall,
-) -> (Option<(String, serde_json::Value)>, Option<ToolCallResult>) {
+) -> (Option<DelegationStart>, Option<ToolCallResult>) {
     let plan_mode = session.mode() == crate::mode::InteractionMode::Plan;
     if crate::child_approval::is_generated_delegation_tool(&call.name) {
         // The registered tool owns this name, including while its source is
@@ -798,40 +1217,42 @@ pub(super) fn delegation_step(
         };
         return (None, Some(result));
     }
-    let (role, arguments, strict) = if let Some(role) = handoff_role(&call.name) {
-        (role, call.arguments.clone(), false)
-    } else if find_executor(session, &call.name).is_none()
-        && let Some(delegate) = delegate_tool_role(call)
+    let request = if let Some(role) = handoff_role(&call.name) {
+        DelegationCall::new(Some(role), false, false, call.arguments.clone())
+    } else if call.name.as_str() == AGENTS_DELEGATE_TOOL
+        && find_executor(session, &call.name).is_none()
     {
-        match delegate {
-            Ok((role, arguments)) => (role, arguments, true),
-            Err(message) => return (None, Some(ToolCallResult::error(message))),
-        }
+        let agent = call
+            .arguments
+            .get("agent")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|agent| !agent.is_empty())
+            .map(str::to_owned);
+        DelegationCall::new(agent, true, false, call.arguments.clone())
     } else if let Some((role, arguments)) = message_resume_handoff(session, call) {
-        (role, arguments, false)
+        DelegationCall::new(Some(role), false, true, arguments)
     } else {
         return (None, None);
     };
-    if session
-        .activation()
-        .explicitly_denies_tool(&ToolName::new(format!("{HANDOFF_PREFIX}{role}")))
-    {
-        return (
-            None,
-            Some(ToolCallResult::error(
-                "Delegation target is unavailable in this session".to_owned(),
-            )),
-        );
-    }
-    if let Some(targets) = session_delegation_targets(session, plan_mode)
-        && let Some(message) = delegation_refusal(&targets, &role, strict)
-    {
-        tracing::info!(role = %role, reason = %message, "turn_loop.delegation_refused");
-        return (None, Some(ToolCallResult::error(message)));
-    }
+    let (role, selection) = match choose_target(session, plan_mode, &call.name, &request) {
+        Ok(chosen) => chosen,
+        Err(refusal) => {
+            tracing::info!(refusal = refusal.label, "turn_loop.delegation_refused");
+            return (None, Some(ToolCallResult::error(refusal.message)));
+        }
+    };
+    let arguments = request.arguments;
     if let Some(result) = background_only_refusal(session, &arguments) {
         tracing::info!(role = %role, "turn_loop.delegation_background_only_refused");
         return (None, Some(result));
     }
-    (Some((role, arguments)), None)
+    (
+        Some(DelegationStart {
+            role,
+            arguments,
+            selection,
+        }),
+        None,
+    )
 }

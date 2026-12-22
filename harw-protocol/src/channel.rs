@@ -64,6 +64,15 @@ pub const ASSISTANT_HISTORY_PART_FEATURE: &str = "assistant.history.part.v1";
 pub const ASSISTANT_HISTORY_OBSERVATION_FEATURE: &str = "assistant.history.recorded_at.v1";
 pub const ASSISTANT_SUBMIT_FEATURE: &str = "assistant.submit.v1";
 pub const ASSISTANT_SUBMIT_STATUS_FEATURE: &str = "assistant.submit-status.v1";
+/// Optional stop for the exact running submission of this same connection.
+pub const ASSISTANT_SUBMIT_CANCEL_FEATURE: &str = "assistant.submit-cancel.v1";
+/// Second conversation version. Each method needs its own negotiated feature.
+pub const ASSISTANT_SUBMIT_V2_FEATURE: &str = "assistant.submit.v2";
+pub const ASSISTANT_HISTORY_V2_FEATURE: &str = "assistant.history.v2";
+pub const ASSISTANT_TURN_LIVE_FEATURE: &str = "assistant.turn-live.v1";
+pub const ASSISTANT_ATTACHMENT_PUT_FEATURE: &str = "assistant.attachment.put.v1";
+pub const ASSISTANT_ATTACHMENT_READ_FEATURE: &str = "assistant.attachment.read.v1";
+pub const ASSISTANT_ATTACHMENT_CAPABILITY_FEATURE: &str = "assistant.attachment.capability.v1";
 /// Optional exact digest corroboration of a historical, lookup-only receipt.
 pub const ASSISTANT_HISTORICAL_RECEIPT_FEATURE: &str = "assistant.historical-receipt.v1";
 /// A dedicated visit for a separately prepared, owner-reviewed read-only occurrence.
@@ -91,9 +100,39 @@ pub const MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MAX_ASSISTANT_REVIEW_MESSAGE_BYTES: usize = MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES;
 pub const ASSISTANT_LEARNING_FEATURE: &str = "assistant.learning.v1";
 pub const ASSISTANT_MEMORY_FEATURE: &str = "assistant.memory.v1";
+/// Memory v1 accepts exactly one feature in hello. The shared spaces are
+/// offered on that carrier by this minor with the original single feature; only
+/// an acknowledgement with this minor and both ordered features admits them.
+pub const ASSISTANT_MEMORY_SPACES_MINOR: u32 = 6;
+/// Shared memory of several assistants of one owner.
+pub const ASSISTANT_MEMORY_SPACES_FEATURE: &str = "assistant.memory.spaces.v2";
 pub const ASSISTANT_PLANNING_FEATURE: &str = "assistant.planning.v1";
 pub const ASSISTANT_OUTREACH_FEATURE: &str = "assistant.outreach.v1";
 pub const ASSISTANT_SCHEDULING_FEATURE: &str = "assistant.scheduling.v1";
+pub const ASSISTANT_PERSONA_EDITOR_FEATURE: &str = "assistant.persona-editor.v1";
+pub const ASSISTANT_LEARNING_CONTROL_FEATURE: &str = "assistant.learning-control.v1";
+pub const ASSISTANT_CHAT_SETTINGS_FEATURE: &str = "assistant.chat-settings.v1";
+pub const ASSISTANT_THREADS_FEATURE: &str = "assistant.threads.v1";
+pub const ASSISTANT_INTENTS_FEATURE: &str = "assistant.intents.v1";
+pub const ASSISTANT_CAPABILITIES_FEATURE: &str = "assistant.capabilities.v1";
+pub const ASSISTANT_PROVISIONING_FEATURE: &str = "assistant.provisioning.v1";
+pub const ASSISTANT_NOTICES_FEATURE: &str = "assistant.notices.v1";
+pub const ASSISTANT_APPROVALS_FEATURE: &str = "assistant.approvals.v1";
+pub const ASSISTANT_WORK_LIST_FEATURE: &str = "assistant.work.page.v1";
+pub const ASSISTANT_WORK_CONTROL_FEATURE: &str = "assistant.work.control.v1";
+pub const ASSISTANT_WATCHES_FEATURE: &str = "assistant.watches.v1";
+pub const ASSISTANT_CONTACT_FEATURE: &str = "assistant.contact.v1";
+pub const ASSISTANT_POLICY_FEATURE: &str = "assistant.policy.v1";
+pub const ASSISTANT_DEVICES_FEATURE: &str = "assistant.devices.v1";
+pub const ASSISTANT_NOTEBOOK_FEATURE: &str = "assistant.notebook.v1";
+pub const ASSISTANT_AUTOMATION_FEATURE: &str = "assistant.automation.v1";
+pub const ASSISTANT_TOPICS_FEATURE: &str = "assistant.topics.v1";
+pub const ASSISTANT_RESULT_DECISION_FEATURE: &str = "assistant.result-decision.v1";
+pub const ASSISTANT_COOPERATION_FEATURE: &str = "assistant.cooperation.v1";
+pub const ASSISTANT_DEFENSE_FEATURE: &str = "assistant.defense-assignment.v1";
+pub const ASSISTANT_SESSION_CONTROL_FEATURE: &str = "assistant.session-control.v1";
+/// Binds a new channel to one project conversation before any other request.
+pub const ASSISTANT_PROJECT_FEATURE: &str = "assistant.project.v1";
 mod review;
 pub use review::AssistantReview;
 /// Exactly one configuration read or owner-constrained comparison and update.
@@ -143,6 +182,7 @@ impl ClientChannel {
                     | crate::methods::METHOD_ASSISTANT_HISTORY_PART
                     | crate::methods::METHOD_ASSISTANT_SUBMIT
                     | crate::methods::METHOD_ASSISTANT_SUBMIT_STATUS
+                    | crate::methods::METHOD_ASSISTANT_SUBMIT_CANCEL
                     | crate::methods::METHOD_ASSISTANT_JOB_STATUS
                     | crate::methods::METHOD_ASSISTANT_WORK_DRIVER_STATUS
                     | crate::methods::METHOD_ASSISTANT_PERSONA_REVISION
@@ -155,6 +195,35 @@ impl ClientChannel {
                     | crate::methods::METHOD_ASSISTANT_PLANNING
                     | crate::methods::METHOD_ASSISTANT_OUTREACH
                     | crate::methods::METHOD_ASSISTANT_SCHEDULING
+                    | crate::methods::METHOD_ASSISTANT_SUBMIT_V2
+                    | crate::methods::METHOD_ASSISTANT_HISTORY_V2
+                    | crate::methods::METHOD_ASSISTANT_TURN_LIVE
+                    | crate::methods::METHOD_ASSISTANT_ATTACHMENT_PUT
+                    | crate::methods::METHOD_ASSISTANT_ATTACHMENT_READ
+                    | crate::methods::METHOD_ASSISTANT_ATTACHMENT_CAPABILITY
+                    | crate::methods::METHOD_ASSISTANT_PERSONA_EDITOR
+                    | crate::methods::METHOD_ASSISTANT_LEARNING_CONTROL
+                    | crate::methods::METHOD_ASSISTANT_CHAT_SETTINGS
+                    | crate::methods::METHOD_ASSISTANT_THREADS
+                    | crate::methods::METHOD_ASSISTANT_INTENTS
+                    | crate::methods::METHOD_ASSISTANT_CAPABILITIES
+                    | crate::methods::METHOD_ASSISTANT_PROVISIONING
+                    | crate::methods::METHOD_ASSISTANT_NOTICES
+                    | crate::methods::METHOD_ASSISTANT_APPROVALS
+                    | crate::methods::METHOD_ASSISTANT_WORK_LIST
+                    | crate::methods::METHOD_ASSISTANT_WORK_CONTROL
+                    | crate::methods::METHOD_ASSISTANT_WATCHES
+                    | crate::methods::METHOD_ASSISTANT_CONTACT
+                    | crate::methods::METHOD_ASSISTANT_POLICY
+                    | crate::methods::METHOD_ASSISTANT_DEVICES
+                    | crate::methods::METHOD_ASSISTANT_NOTEBOOK
+                    | crate::methods::METHOD_ASSISTANT_AUTOMATION
+                    | crate::methods::METHOD_ASSISTANT_TOPICS
+                    | crate::methods::METHOD_ASSISTANT_RESULT_DECISION
+                    | crate::methods::METHOD_ASSISTANT_COOPERATION
+                    | crate::methods::METHOD_ASSISTANT_DEFENSE
+                    | crate::methods::METHOD_ASSISTANT_SESSION_CONTROL
+                    | crate::methods::METHOD_ASSISTANT_PROJECT
                     | crate::methods::METHOD_ASSISTANT_SETTINGS
                     | crate::methods::METHOD_ASSISTANT_LIFECYCLE
                     | crate::endpoint::METHOD
@@ -187,6 +256,7 @@ impl ClientChannel {
                     | crate::methods::METHOD_ASSISTANT_HISTORY_PART
                     | crate::methods::METHOD_ASSISTANT_SUBMIT
                     | crate::methods::METHOD_ASSISTANT_SUBMIT_STATUS
+                    | crate::methods::METHOD_ASSISTANT_SUBMIT_CANCEL
                     | crate::methods::METHOD_ASSISTANT_JOB_STATUS
                     | crate::methods::METHOD_ASSISTANT_WORK_DRIVER_STATUS
                     | crate::methods::METHOD_ASSISTANT_PERSONA_REVISION
@@ -199,6 +269,35 @@ impl ClientChannel {
                     | crate::methods::METHOD_ASSISTANT_PLANNING
                     | crate::methods::METHOD_ASSISTANT_OUTREACH
                     | crate::methods::METHOD_ASSISTANT_SCHEDULING
+                    | crate::methods::METHOD_ASSISTANT_SUBMIT_V2
+                    | crate::methods::METHOD_ASSISTANT_HISTORY_V2
+                    | crate::methods::METHOD_ASSISTANT_TURN_LIVE
+                    | crate::methods::METHOD_ASSISTANT_ATTACHMENT_PUT
+                    | crate::methods::METHOD_ASSISTANT_ATTACHMENT_READ
+                    | crate::methods::METHOD_ASSISTANT_ATTACHMENT_CAPABILITY
+                    | crate::methods::METHOD_ASSISTANT_PERSONA_EDITOR
+                    | crate::methods::METHOD_ASSISTANT_LEARNING_CONTROL
+                    | crate::methods::METHOD_ASSISTANT_CHAT_SETTINGS
+                    | crate::methods::METHOD_ASSISTANT_THREADS
+                    | crate::methods::METHOD_ASSISTANT_INTENTS
+                    | crate::methods::METHOD_ASSISTANT_CAPABILITIES
+                    | crate::methods::METHOD_ASSISTANT_PROVISIONING
+                    | crate::methods::METHOD_ASSISTANT_NOTICES
+                    | crate::methods::METHOD_ASSISTANT_APPROVALS
+                    | crate::methods::METHOD_ASSISTANT_WORK_LIST
+                    | crate::methods::METHOD_ASSISTANT_WORK_CONTROL
+                    | crate::methods::METHOD_ASSISTANT_WATCHES
+                    | crate::methods::METHOD_ASSISTANT_CONTACT
+                    | crate::methods::METHOD_ASSISTANT_POLICY
+                    | crate::methods::METHOD_ASSISTANT_DEVICES
+                    | crate::methods::METHOD_ASSISTANT_NOTEBOOK
+                    | crate::methods::METHOD_ASSISTANT_AUTOMATION
+                    | crate::methods::METHOD_ASSISTANT_TOPICS
+                    | crate::methods::METHOD_ASSISTANT_RESULT_DECISION
+                    | crate::methods::METHOD_ASSISTANT_COOPERATION
+                    | crate::methods::METHOD_ASSISTANT_DEFENSE
+                    | crate::methods::METHOD_ASSISTANT_SESSION_CONTROL
+                    | crate::methods::METHOD_ASSISTANT_PROJECT
                     | crate::methods::METHOD_ASSISTANT_SETTINGS
                     | crate::methods::METHOD_ASSISTANT_LIFECYCLE
                     | crate::methods::METHOD_ASSISTANT_CYCLE_PREVIEW
@@ -293,6 +392,9 @@ mod tests {
         }
         assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_SUBMIT));
         assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_SUBMIT_STATUS));
+        assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_SUBMIT_CANCEL));
+        assert!(!ClientChannel::Assistant.session_method_allowed(METHOD_CLOUD_ASSISTANT_CANCEL));
+        assert!(ClientChannel::Session.session_method_allowed(METHOD_CLOUD_ASSISTANT_CANCEL));
         assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_JOB_STATUS));
         for method in [
             METHOD_SESSION_LIST,
@@ -310,6 +412,14 @@ mod tests {
         assert!(!ClientChannel::Session.session_method_allowed(METHOD_ASSISTANT_HISTORY));
         assert!(!ClientChannel::Session.session_method_allowed(METHOD_ASSISTANT_SUBMIT));
         assert!(!ClientChannel::Session.session_method_allowed(METHOD_ASSISTANT_SUBMIT_STATUS));
+        for other in [
+            ClientChannel::Session,
+            ClientChannel::Files,
+            ClientChannel::Dod,
+            ClientChannel::Endpoint,
+        ] {
+            assert!(!other.session_method_allowed(METHOD_ASSISTANT_SUBMIT_CANCEL));
+        }
         assert!(!ClientChannel::Session.session_method_allowed(METHOD_ASSISTANT_JOB_STATUS));
         assert!(!ClientChannel::Dod.session_method_allowed(METHOD_ASSISTANT_JOB_STATUS));
         assert!(!ClientChannel::Files.session_method_allowed(METHOD_ASSISTANT_JOB_STATUS));
@@ -336,6 +446,80 @@ mod tests {
             ClientChannel::Dod,
         ] {
             assert!(!other.session_method_allowed(METHOD_ASSISTANT_PERSONA_REVISION));
+        }
+    }
+
+    #[test]
+    fn second_conversation_version_is_exclusive_to_the_assistant_channel() {
+        for (method, feature, name) in [
+            (
+                METHOD_ASSISTANT_SUBMIT_V2,
+                ASSISTANT_SUBMIT_V2_FEATURE,
+                "assistant.submit.v2",
+            ),
+            (
+                METHOD_ASSISTANT_HISTORY_V2,
+                ASSISTANT_HISTORY_V2_FEATURE,
+                "assistant.history.v2",
+            ),
+            (
+                METHOD_ASSISTANT_TURN_LIVE,
+                ASSISTANT_TURN_LIVE_FEATURE,
+                "assistant.turn-live.v1",
+            ),
+            (
+                METHOD_ASSISTANT_ATTACHMENT_PUT,
+                ASSISTANT_ATTACHMENT_PUT_FEATURE,
+                "assistant.attachment.put.v1",
+            ),
+            (
+                METHOD_ASSISTANT_ATTACHMENT_READ,
+                ASSISTANT_ATTACHMENT_READ_FEATURE,
+                "assistant.attachment.read.v1",
+            ),
+            (
+                METHOD_ASSISTANT_ATTACHMENT_CAPABILITY,
+                ASSISTANT_ATTACHMENT_CAPABILITY_FEATURE,
+                "assistant.attachment.capability.v1",
+            ),
+        ] {
+            assert_eq!(feature, name);
+            assert!(ClientChannel::Assistant.session_method_allowed(method));
+            for other in [
+                ClientChannel::Session,
+                ClientChannel::Files,
+                ClientChannel::Dod,
+                ClientChannel::Endpoint,
+            ] {
+                assert!(!other.session_method_allowed(method), "{method}");
+            }
+        }
+    }
+
+    #[test]
+    fn project_binding_and_project_memory_keep_to_their_channels() {
+        assert_eq!(ASSISTANT_PROJECT_FEATURE, "assistant.project.v1");
+        assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_PROJECT));
+        for other in [
+            ClientChannel::Session,
+            ClientChannel::Files,
+            ClientChannel::Dod,
+            ClientChannel::Endpoint,
+        ] {
+            assert!(!other.session_method_allowed(METHOD_ASSISTANT_PROJECT));
+        }
+        for method in PROJECT_MEMORY_METHODS {
+            assert!(ClientChannel::Session.session_method_allowed(method));
+            for other in [
+                ClientChannel::Assistant,
+                ClientChannel::Files,
+                ClientChannel::Dod,
+                ClientChannel::Endpoint,
+                ClientChannel::SessionQuery,
+                ClientChannel::JobControl,
+            ] {
+                assert!(!other.session_method_allowed(method), "{method}");
+            }
         }
     }
 

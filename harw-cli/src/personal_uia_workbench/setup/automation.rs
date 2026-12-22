@@ -1,0 +1,1873 @@
+//! Reviewed reminders and research watches of an enrolled device. Every
+//! change is staged on the private notebook instance opened for this visit.
+//! A preview or failed guard discards that instance. The two local rights are
+//! independent, and each research change is checked against the current
+//! egress policy again. Run history has no provider yet and is refused, so
+//! that a missing history can never look like an empty one.
+
+use super::super::{RejectedChange, research};
+use harw_knowledge::workbench::assistant::{Author, NoteRef, Notebook};
+use harw_ops::workbench::agenda::{
+    Action as Task, Binding, Delta, Entry, MAX_ACTIVE, MAX_OCCURRENCES, MAX_REMINDER_BYTES,
+    MAX_WEB_PER_DAY, Plan, Recurrence, RecurrenceEnd, RecurrenceRule, Status,
+};
+use harw_protocol::uia::{
+    ASSISTANT_AUTOMATION_PAGE as PAGE, ASSISTANT_DOMAIN_REVIEW_SECS,
+    ASSISTANT_OCCURRENCE_PREVIEW as PREVIEW, AssistantAutomationAccess as Access,
+    AssistantAutomationAction as Action, AssistantAutomationChange as Change,
+    AssistantAutomationEdit, AssistantAutomationKind as Kind, AssistantAutomationReply,
+    AssistantAutomationRequest, AssistantAutomationResult as Reply, AssistantAutomationRow as Row,
+    AssistantAutomationSource, AssistantAutomationStatus as Label,
+    AssistantAutomationTiming as Timing, AssistantRecurrence, AssistantRecurrenceEnd,
+    AssistantRecurrenceRule, AssistantResearchEgress, AssistantResearchMethod,
+    AssistantWeekday as Weekday,
+};
+use harw_session_host::{
+    AssistantAdmission, AssistantAutomationProvider, AssistantNotebookWitness, HostError,
+    uia_catalog::PersonalUiaRecord,
+};
+use harw_types::{ContentDigest, WorkId};
+use jiff::{SignedDuration, Timestamp, civil::Time, tz::TimeZone};
+use std::num::NonZeroU16;
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
+
+use super::{
+    Fleet, Opened, Snapshot, Source, State, Witness, notebook, scheduling::busy, standing_approval,
+};
+
+type Projection = (AssistantAutomationReply, Box<dyn AssistantNotebookWitness>);
+
+const DAY_SECS: u32 = 86_400;
+/// Checks of one research schedule, as in the calendar engine.
+const MAX_CHECKS: usize = 64;
+/// Interval of a one-run probe. It never reaches a stored plan.
+const PROBE_SECS: u32 = 300;
+/// Longest approval that the calendar engine accepts.
+const HORIZON: SignedDuration = SignedDuration::from_hours(366 * 24);
+/// Days counted from Monday, like the ISO numbers of the engine.
+const WEEK: [Weekday; 7] = [
+    Weekday::Monday,
+    Weekday::Tuesday,
+    Weekday::Wednesday,
+    Weekday::Thursday,
+    Weekday::Friday,
+    Weekday::Saturday,
+    Weekday::Sunday,
+];
+
+impl AssistantAutomationProvider for Fleet {
+    fn execute(
+        &self,
+        admission: &AssistantAdmission,
+        record: &PersonalUiaRecord,
+        request: &AssistantAutomationRequest,
+        attached: &dyn Fn() -> bool,
+    ) -> Result<Projection, HostError> {
+        let source = self.0.get(admission.instance()).ok_or(HostError::Revoked)?;
+        let opened = source.open(
+            record,
+            admission.member(),
+            admission.grant_revision(),
+            admission.expires_at(),
+        )?;
+        source.automation(opened, record, request, admission.expires_at(), attached)
+    }
+}
+
+/// Neither right implies the other. Local checks belong to the reminders.
+fn manages(access: &Access, action: &Task) -> bool {
+    match action {
+        Task::Research { .. } => access.research,
+        _ => access.reminders,
+    }
+}
+
+/// What the rights exclude before any schedule is read. An edit or resume
+/// does not name its kind, so `stage` checks that against the stored row.
+fn permitted(access: &Access, change: &Change) -> bool {
+    match change {
+        Change::CreateReminder { .. } => access.reminders,
+        Change::CreateResearch { .. } => access.research,
+        Change::Edit { edit, .. } if edit.url.is_some() || edit.term.is_some() => access.research,
+        Change::Edit { .. } | Change::Resume { .. } => access.reminders || access.research,
+    }
+}
+
+/// The smallest instant after `now`. A date that is due right now has passed.
+fn after(now: Timestamp) -> Option<Timestamp> {
+    now.checked_add(SignedDuration::from_nanos(1)).ok()
+}
+
+fn engine_rule(wire: &AssistantRecurrence) -> Option<Recurrence> {
+    let hour = i8::try_from(wire.wall_minute / 60).ok()?;
+    let minute = i8::try_from(wire.wall_minute % 60).ok()?;
+    Some(Recurrence {
+        rule: match &wire.rule {
+            AssistantRecurrenceRule::Daily {} => RecurrenceRule::Daily {},
+            AssistantRecurrenceRule::Weekdays { days } => RecurrenceRule::Weekly {
+                weekdays: (1_u8..)
+                    .zip(WEEK)
+                    .filter(|(_, day)| days.contains(day))
+                    .map(|(number, _)| number)
+                    .collect(),
+            },
+            AssistantRecurrenceRule::MonthDay { day } => RecurrenceRule::Monthly { day: *day },
+        },
+        wall_time: Time::new(hour, minute, 0, 0).ok()?,
+        timezone: wire.time_zone.clone(),
+        end: match wire.end {
+            AssistantRecurrenceEnd::Until { date } => RecurrenceEnd::Until { date },
+            AssistantRecurrenceEnd::Count { runs } => RecurrenceEnd::Count { runs },
+        },
+        jitter_seconds: wire.jitter_seconds,
+    })
+}
+
+/// A local rule may name a last day long after its approval. The wire form
+/// allows one day more than the approval, which has the same occurrences.
+fn wire_rule(rule: &Recurrence, expires_at: Timestamp) -> Option<AssistantRecurrence> {
+    let minute = i16::from(rule.wall_time.hour()) * 60 + i16::from(rule.wall_time.minute());
+    Some(AssistantRecurrence {
+        time_zone: rule.timezone.clone(),
+        rule: match &rule.rule {
+            RecurrenceRule::Daily {} => AssistantRecurrenceRule::Daily {},
+            RecurrenceRule::Weekly { weekdays } => AssistantRecurrenceRule::Weekdays {
+                days: (1_u8..)
+                    .zip(WEEK)
+                    .filter(|(number, _)| weekdays.contains(number))
+                    .map(|(_, day)| day)
+                    .collect(),
+            },
+            RecurrenceRule::Monthly { day } => AssistantRecurrenceRule::MonthDay { day: *day },
+        },
+        wall_minute: u16::try_from(minute).ok()?,
+        end: match rule.end {
+            RecurrenceEnd::Until { date } => AssistantRecurrenceEnd::Until {
+                date: date.min(
+                    TimeZone::UTC
+                        .to_datetime(expires_at)
+                        .date()
+                        .tomorrow()
+                        .ok()?,
+                ),
+            },
+            RecurrenceEnd::Count { runs } => AssistantRecurrenceEnd::Count { runs },
+        },
+        jitter_seconds: rule.jitter_seconds,
+    })
+}
+
+/// Fixed distance and total number of runs, without a calendar rule.
+fn interval(plan: &Plan) -> Option<(u32, u16)> {
+    match &plan.action {
+        Task::SetupHealth {
+            interval_seconds,
+            max_runs,
+            ..
+        }
+        | Task::Research {
+            source_turn: None,
+            interval_seconds,
+            max_runs,
+            ..
+        } if plan.recurrence.is_none() => Some((*interval_seconds, *max_runs)),
+        _ => None,
+    }
+}
+
+fn timing(plan: &Plan) -> Option<Timing> {
+    let expires_at = plan.expires_at;
+    if let Some(rule) = &plan.recurrence {
+        return Some(Timing::Calendar {
+            recurrence: wire_rule(rule, expires_at)?,
+            starts_at: plan.due_at,
+            expires_at,
+        });
+    }
+    let time_zone = plan.timezone.clone();
+    Some(match interval(plan) {
+        Some((seconds, max_runs)) => Timing::Interval {
+            first_due: plan.due_at,
+            time_zone,
+            seconds,
+            max_runs,
+            expires_at,
+        },
+        None => Timing::Once {
+            due_at: plan.due_at,
+            time_zone,
+            expires_at,
+        },
+    })
+}
+
+/// First slot of the original anchor after `now`.
+fn slot(anchor: Timestamp, now: Timestamp, seconds: u32) -> Option<Timestamp> {
+    let interval = i64::from(seconds);
+    let passed = now
+        .duration_since(anchor)
+        .as_secs()
+        .checked_div(interval)?
+        .checked_add(1)?;
+    anchor
+        .checked_add(SignedDuration::from_secs(interval.checked_mul(passed)?))
+        .ok()
+}
+
+/// The real run of a nominal calendar date, including its bounded delay.
+fn delayed(plan: &Plan, anchor: Timestamp) -> Timestamp {
+    Plan {
+        due_at: anchor,
+        ..plan.clone()
+    }
+    .first_due()
+}
+
+/// Dates that can still run, starting with exactly `anchor`. The engine only
+/// lists complete series of at least two dates.
+fn nominal(rule: &Recurrence, anchor: Timestamp, completed: usize) -> Option<Vec<Timestamp>> {
+    let limit = match rule.end {
+        RecurrenceEnd::Count { runs } => usize::from(runs).checked_sub(completed)?,
+        RecurrenceEnd::Until { .. } => MAX_OCCURRENCES + 1,
+    };
+    let mut dates = Vec::new();
+    let mut from = anchor;
+    while dates.len() < limit {
+        let Ok(at) = rule.first(from) else { break };
+        from = at.checked_add(SignedDuration::from_secs(1)).ok()?;
+        dates.push(at);
+    }
+    (dates.first() == Some(&anchor) && dates.len() <= MAX_OCCURRENCES).then_some(dates)
+}
+
+/// Number of planned checks. Only a research rule stores it.
+fn budget(plan: &mut Plan, runs: usize) -> Option<()> {
+    if plan.recurrence.is_some()
+        && let Task::Research { max_runs, .. } = &mut plan.action
+    {
+        *max_runs = u16::try_from(runs).ok()?;
+    }
+    Some(())
+}
+
+/// What a schedule still does after the check.
+struct Course {
+    /// Nominal date of the next run. A delay or a snooze only moves the run.
+    anchor: Timestamp,
+    /// Real times of the next runs, never empty.
+    next: Vec<Timestamp>,
+    /// Runs left, including the next one.
+    left: usize,
+    /// Completed and remaining runs together.
+    total: usize,
+}
+
+/// `kept` is the stored nominal and real date of a run that is still ahead.
+fn upcoming(
+    plan: &Plan,
+    kept: Option<(Timestamp, Timestamp)>,
+    now: Timestamp,
+) -> Option<(Timestamp, Timestamp)> {
+    if kept.is_some() {
+        return kept;
+    }
+    if plan.due_at > now {
+        return Some((plan.due_at, plan.first_due()));
+    }
+    // Missed dates are never caught up one by one.
+    if let Some(rule) = &plan.recurrence {
+        let anchor = rule.first(after(now)?).ok()?;
+        return Some((anchor, delayed(plan, anchor)));
+    }
+    let at = slot(plan.due_at, now, interval(plan)?.0)?;
+    Some((at, at))
+}
+
+/// `Plan::validate` describes a new schedule: It refuses an old first date
+/// and counts from there. A copy that starts with the remaining dates applies
+/// the same limits to a schedule that has already run.
+fn course(
+    plan: &Plan,
+    kept: Option<(Timestamp, Timestamp)>,
+    completed: usize,
+    notes: &Notebook,
+    now: Timestamp,
+    limit: Timestamp,
+) -> Option<Course> {
+    let (anchor, first) = upcoming(plan, kept, now)?;
+    if first <= now || first >= plan.expires_at {
+        return None;
+    }
+    let mut probe = plan.clone();
+    let mut next = vec![first];
+    let (left, total) = if let Some(rule) = &plan.recurrence {
+        let dates = nominal(rule, anchor, completed)?;
+        let total = completed.checked_add(dates.len())?;
+        if total > MAX_OCCURRENCES || (plan.research() && total > MAX_CHECKS) {
+            return None;
+        }
+        // A delayed or snoozed run keeps a nominal date that has passed.
+        let ahead = dates
+            .iter()
+            .copied()
+            .filter(|at| *at > now)
+            .collect::<Vec<_>>();
+        probe.due_at = ahead.first().copied().unwrap_or(first);
+        if ahead.len() >= 2 {
+            if let Some(Recurrence {
+                end: RecurrenceEnd::Count { runs },
+                ..
+            }) = &mut probe.recurrence
+            {
+                *runs = u16::try_from(ahead.len()).ok()?;
+            }
+            budget(&mut probe, ahead.len())?;
+        } else {
+            let last = dates
+                .last()?
+                .checked_add(SignedDuration::from_secs(i64::from(rule.jitter_seconds)))
+                .ok()?;
+            if plan.quiet_until(last).unwrap_or(last) >= plan.expires_at {
+                return None;
+            }
+            probe.recurrence = None;
+            if let Task::Research {
+                interval_seconds,
+                max_runs,
+                ..
+            } = &mut probe.action
+            {
+                *interval_seconds = PROBE_SECS;
+                *max_runs = 2;
+            }
+        }
+        next.extend(
+            dates
+                .iter()
+                .skip(1)
+                .take(PREVIEW.saturating_sub(1))
+                .map(|at| delayed(plan, *at)),
+        );
+        (dates.len(), total)
+    } else if let Some((seconds, runs)) = interval(plan) {
+        let left = usize::from(runs)
+            .checked_sub(completed)
+            .filter(|left| *left > 0)?;
+        probe.due_at = first;
+        if let Task::SetupHealth { max_runs, .. } | Task::Research { max_runs, .. } =
+            &mut probe.action
+        {
+            *max_runs = u16::try_from(left.max(2)).ok()?;
+        }
+        let step = SignedDuration::from_secs(i64::from(seconds));
+        next.extend(
+            std::iter::successors(first.checked_add(step).ok(), |at| at.checked_add(step).ok())
+                .take(left.min(PREVIEW).saturating_sub(1)),
+        );
+        (left, usize::from(runs))
+    } else {
+        probe.due_at = first;
+        (1, completed.checked_add(1)?)
+    };
+    probe.validate(notes, now, limit).ok()?;
+    next.retain(|at| *at < plan.expires_at);
+    Some(Course {
+        anchor,
+        next,
+        left,
+        total,
+    })
+}
+
+/// The stored next run, if it is still ahead. This keeps a snooze.
+fn kept(entry: &Entry, now: Timestamp) -> Option<(Timestamp, Timestamp)> {
+    let due = entry
+        .next_due
+        .filter(|due| *due > now && entry.status.active() && now < entry.plan.expires_at)?;
+    Some((entry.anchor.unwrap_or(due), due))
+}
+
+/// Put requested dates into the plan. `stored` is the first date of the same
+/// interval schedule, the only one that may have passed.
+fn retime(
+    plan: &mut Plan,
+    timing: &Timing,
+    stored: Option<Timestamp>,
+    now: Timestamp,
+) -> Option<()> {
+    match (timing, &mut plan.action) {
+        (
+            Timing::Once {
+                due_at, time_zone, ..
+            },
+            Task::Reminder,
+        ) if *due_at > now => {
+            plan.due_at = *due_at;
+            plan.timezone.clone_from(time_zone);
+            plan.recurrence = None;
+        }
+        (
+            Timing::Interval {
+                first_due,
+                time_zone,
+                seconds,
+                max_runs: runs,
+                ..
+            },
+            Task::Research {
+                source_turn: None,
+                interval_seconds,
+                max_runs,
+                ..
+            },
+        ) if *first_due > now || stored == Some(*first_due) => {
+            *interval_seconds = *seconds;
+            *max_runs = *runs;
+            plan.due_at = *first_due;
+            plan.timezone.clone_from(time_zone);
+            plan.recurrence = None;
+        }
+        (
+            Timing::Calendar {
+                recurrence,
+                starts_at,
+                ..
+            },
+            action,
+        ) => {
+            match action {
+                Task::Reminder if recurrence.jitter_seconds == 0 => {}
+                Task::Research {
+                    source_turn: None,
+                    interval_seconds,
+                    ..
+                } => *interval_seconds = 0,
+                _ => return None,
+            }
+            let rule = engine_rule(recurrence)?;
+            plan.due_at = rule.first((*starts_at).max(after(now)?)).ok()?;
+            plan.timezone.clone_from(&rule.timezone);
+            plan.recurrence = Some(rule);
+        }
+        _ => return None,
+    }
+    plan.expires_at = timing.expires_at();
+    Some(())
+}
+
+/// The plan and dates after a resume, without any change to the entry. None
+/// if nothing could run, or if an expired schedule names no new end.
+fn resumed(
+    entry: &Entry,
+    end: Option<Timestamp>,
+    notes: &Notebook,
+    now: Timestamp,
+    limit: Timestamp,
+) -> Option<(Plan, Course)> {
+    let expired =
+        entry.status == Status::Expired || (entry.status.active() && now >= entry.plan.expires_at);
+    if !(expired || entry.status == Status::Paused) || (expired && end.is_none()) {
+        return None;
+    }
+    let mut plan = entry.plan.clone();
+    match (&plan.action, end) {
+        (
+            Task::Research {
+                source_turn: Some(_),
+                ..
+            },
+            _,
+        ) => return None,
+        (Task::Reminder | Task::Research { .. }, Some(end)) if end > now && end <= limit => {
+            plan.expires_at = end;
+        }
+        // The approval of a local check or an anniversary has its own end.
+        (_, Some(_)) => return None,
+        (_, None) => {}
+    }
+    let kept = kept(entry, now);
+    let completed = entry.runs.len();
+    let zone = match (&plan.recurrence, end) {
+        (
+            Some(Recurrence {
+                end: RecurrenceEnd::Until { .. },
+                timezone,
+                ..
+            }),
+            Some(_),
+        ) => TimeZone::get(timezone).ok()?,
+        _ => {
+            let course = course(&plan, kept, completed, notes, now, limit)?;
+            return Some((plan, course));
+        }
+    };
+    // The approval must end after the last date, so the rule may have to stop
+    // one or two days before the new end.
+    let mut last = zone.to_datetime(plan.expires_at).date();
+    for _ in 0..3 {
+        if let Some(rule) = &mut plan.recurrence {
+            rule.end = RecurrenceEnd::Until { date: last };
+        }
+        if let Some(course) = course(&plan, kept, completed, notes, now, limit) {
+            budget(&mut plan, course.total)?;
+            return Some((plan, course));
+        }
+        last = last.yesterday().ok()?;
+    }
+    None
+}
+
+fn crowded(state: &State) -> bool {
+    state
+        .agenda
+        .entries
+        .iter()
+        .filter(|row| row.status.active())
+        .count()
+        >= MAX_ACTIVE
+}
+
+/// Whether some resume could be accepted. If the stored end is not usable,
+/// this tries a few near and late ones: A rule with a last date must not grow
+/// too long, one with a number of runs needs room for all of them, and quiet
+/// hours exclude part of each day.
+fn resumable(state: &State, entry: &Entry, now: Timestamp, limit: Timestamp) -> bool {
+    if !entry.status.active() && crowded(state) {
+        return false;
+    }
+    let possible = |end| resumed(entry, end, &state.notes, now, limit).is_some();
+    if possible(None) {
+        return true;
+    }
+    let first = match &entry.plan.recurrence {
+        Some(rule) => after(now).and_then(|from| {
+            Recurrence {
+                end: RecurrenceEnd::Count { runs: 2 },
+                ..rule.clone()
+            }
+            .first(from)
+            .ok()
+        }),
+        None => interval(&entry.plan)
+            .and_then(|(seconds, _)| slot(entry.plan.due_at.min(now), now, seconds)),
+    };
+    let Some(latest) = now.checked_add(HORIZON).ok().map(|end| end.min(limit)) else {
+        return false;
+    };
+    first.is_some_and(|first| {
+        [0, 6, 12, 18].into_iter().any(|hours| {
+            let near = first.checked_add(SignedDuration::from_hours(48 + hours));
+            let late = latest.checked_sub(SignedDuration::from_hours(hours));
+            near.is_ok_and(|end| possible(Some(end.min(latest))))
+                || late.is_ok_and(|end| possible(Some(end)))
+        })
+    })
+}
+
+fn row(
+    state: &State,
+    entry: &Entry,
+    access: &Access,
+    now: Timestamp,
+    limit: Timestamp,
+) -> Result<Row, HostError> {
+    let plan = &entry.plan;
+    // The scheduler stores the end only with its next pass.
+    let over = entry.status.active() && now >= plan.expires_at;
+    let status = match entry.status {
+        _ if over => Label::Expired,
+        Status::Scheduled => Label::Scheduled,
+        Status::Paused => Label::Paused,
+        Status::Cancelled => Label::Cancelled,
+        Status::Finished => Label::Finished,
+        Status::Expired => Label::Expired,
+        Status::SourceChanged => Label::SourceChanged,
+        Status::Revoked => Label::Revoked,
+    };
+    let (kind, editable, notify_changes) = match &plan.action {
+        Task::Reminder => (Kind::Reminder, true, None),
+        Task::PersonaAnniversary { .. } => (Kind::PersonaAnniversary, false, None),
+        Task::SetupHealth { notify_changes, .. } => {
+            (Kind::SetupHealth, false, Some(*notify_changes))
+        }
+        Task::Research {
+            source_turn,
+            notify_changes,
+            ..
+        } => (Kind::Research, source_turn.is_none(), Some(*notify_changes)),
+    };
+    let (url, term) = match &plan.action {
+        Task::Research { url, term, .. } => (Some(url.clone()), Some(term.clone())),
+        _ => (None, None),
+    };
+    let busy = busy(entry);
+    let controlled = manages(access, &plan.action) && !busy;
+    let last = entry.runs.last();
+    let note = plan.source.id.as_str();
+    Ok(Row {
+        id: plan.id.as_str().to_owned(),
+        revision: entry.revision,
+        kind,
+        status,
+        timing: timing(plan).ok_or(HostError::Revoked)?,
+        next_due: entry.next_due.filter(|_| status.active()),
+        runs: u16::try_from(entry.runs.len()).map_err(|_| HostError::Revoked)?,
+        last_run_at: last.map(|run| run.completed_at),
+        last_change: last.and_then(|run| match run.delta {
+            Some(Delta::Changed | Delta::Appeared | Delta::Removed) => Some(true),
+            Some(Delta::Unchanged) => Some(false),
+            _ => None,
+        }),
+        skipped: last
+            .and_then(|run| run.occurrence)
+            .map(|occurrence| occurrence.skipped),
+        source: (!note.starts_with("setup-")).then(|| AssistantAutomationSource {
+            note: note.to_owned(),
+            revision: plan.source.revision,
+        }),
+        url,
+        term,
+        notify_changes,
+        busy,
+        can_edit: controlled
+            && editable
+            && status.active()
+            && (status == Label::Paused || entry.next_due.is_some_and(|due| due > now)),
+        can_resume: controlled && resumable(state, entry, now, limit),
+    })
+}
+
+fn page(
+    state: &State,
+    scope: ContentDigest,
+    binding: &Binding,
+    access: &Access,
+    offset: u16,
+    now: Timestamp,
+    limit: Timestamp,
+) -> Result<Reply, HostError> {
+    let mut entries = state
+        .agenda
+        .entries
+        .iter()
+        .filter(|entry| &entry.binding == binding)
+        .skip(usize::from(offset));
+    let mut rows = Vec::new();
+    for entry in entries.by_ref().take(PAGE) {
+        if entry.approval != standing_approval(scope, binding, &entry.plan)? {
+            return Err(HostError::Revoked);
+        }
+        rows.push(row(state, entry, access, now, limit)?);
+    }
+    Ok(Reply::Schedules {
+        rows,
+        next_offset: entries.next().is_some().then_some(offset + PAGE as u16),
+    })
+}
+
+/// The exact note revision that may supply a text. The own schedule may use
+/// the note already, any other active use protects it.
+fn reviewed(
+    state: &State,
+    own: &WorkId,
+    wanted: &AssistantAutomationSource,
+    message: bool,
+) -> Result<NoteRef, RejectedChange> {
+    let key = WorkId::try_from_str(&wanted.note).map_err(|_| RejectedChange::Protected)?;
+    let note = state.notes.get(&key).ok_or(RejectedChange::Conflict)?;
+    if notebook::setup_note(note)
+        || note.current.archived
+        || !matches!(note.current.author, Author::Owner)
+        || note.current.content.as_ref().is_none_or(|body| {
+            body.title.is_some() || !body.tags.is_empty() || !body.checklist.is_empty()
+        })
+        || state
+            .agenda
+            .linked(&note.id)
+            .any(|entry| &entry.plan.id != own)
+    {
+        return Err(RejectedChange::Protected);
+    }
+    let source = note
+        .source()
+        .filter(|source| source.revision == wanted.revision)
+        .ok_or(RejectedChange::Conflict)?;
+    let body = state
+        .notes
+        .resolve(&source)
+        .ok_or(RejectedChange::Conflict)?;
+    if body.text.trim().is_empty()
+        || harw_memory::facts::redact(&body.text) != body.text
+        || (message && body.text.len() > MAX_REMINDER_BYTES)
+    {
+        return Err(RejectedChange::Protected);
+    }
+    Ok(source)
+}
+
+/// Every research change is a new approval of its network use.
+fn approved_source(action: &Task, authorize: &dyn Fn(&str) -> bool) -> bool {
+    match action {
+        Task::Research { url, term, .. } => {
+            harw_memory::facts::redact(term) == *term && authorize(url)
+        }
+        _ => true,
+    }
+}
+
+/// The network use as the owner approves it. None for other kinds.
+fn egress(plan: &Plan, course: &Course) -> Result<Option<AssistantResearchEgress>, RejectedChange> {
+    let Task::Research {
+        url,
+        interval_seconds,
+        ..
+    } = &plan.action
+    else {
+        return Ok(None);
+    };
+    let (interval_seconds, daily) = match &plan.recurrence {
+        // A delayed run can fall on the day of the next one.
+        Some(rule) => {
+            let start = i64::from(rule.wall_time.hour()) * 3600
+                + i64::from(rule.wall_time.minute()) * 60
+                + i64::from(rule.jitter_seconds);
+            (None, if start >= i64::from(DAY_SECS) { 2 } else { 1 })
+        }
+        None => (
+            Some(*interval_seconds),
+            DAY_SECS.div_ceil((*interval_seconds).max(1)),
+        ),
+    };
+    let count = |value: usize| {
+        u16::try_from(value)
+            .ok()
+            .and_then(NonZeroU16::new)
+            .ok_or(RejectedChange::Protected)
+    };
+    let daily = usize::try_from(daily).map_err(|_| RejectedChange::Protected)?;
+    Ok(Some(AssistantResearchEgress {
+        url: url.clone(),
+        method: AssistantResearchMethod::Get,
+        interval_seconds,
+        daily_requests: count(daily.min(course.left).min(MAX_WEB_PER_DAY))?,
+        daily_limit: count(MAX_WEB_PER_DAY)?,
+        ends_at: plan.expires_at,
+    }))
+}
+
+struct Staged {
+    row: Row,
+    next: Vec<Timestamp>,
+    message: Option<String>,
+    research: Option<AssistantResearchEgress>,
+    /// Until then the same change leads to the same dates.
+    deadline: Timestamp,
+}
+
+/// `access` was checked for the change itself. This checks the stored kind.
+#[allow(clippy::too_many_arguments)]
+fn stage(
+    state: &mut State,
+    scope: ContentDigest,
+    binding: &Binding,
+    access: &Access,
+    change: &Change,
+    now: Timestamp,
+    limit: Timestamp,
+    authorize: &dyn Fn(&str) -> bool,
+) -> Result<Staged, RejectedChange> {
+    let id = WorkId::try_from_str(change.id()).map_err(|_| RejectedChange::Protected)?;
+    let mut deadline = limit;
+    let course = match change {
+        Change::CreateReminder { source, timing, .. } => {
+            let request = (source, timing, Task::Reminder);
+            create(state, scope, binding, &id, request, now, limit, authorize)?
+        }
+        Change::CreateResearch {
+            source,
+            url,
+            term,
+            timing,
+            notify_changes,
+            ..
+        } => {
+            let action = Task::Research {
+                url: url.clone(),
+                term: term.clone(),
+                source_turn: None,
+                interval_seconds: 0,
+                max_runs: 0,
+                notify_changes: *notify_changes,
+            };
+            let request = (source, timing, action);
+            create(state, scope, binding, &id, request, now, limit, authorize)?
+        }
+        Change::Edit { expected, edit, .. } => {
+            let entry = current(state, scope, binding, access, &id, *expected)?;
+            let status = entry.status;
+            if !status.active() || now >= entry.plan.expires_at || entry.plan.expires_at > limit {
+                return Err(RejectedChange::Protected);
+            }
+            deadline = deadline.min(entry.plan.expires_at);
+            let (plan, course, renewed) = edited(state, entry, edit, now, limit, authorize)?;
+            commit(state, scope, binding, plan, &course, status)?;
+            if renewed && let Some(entry) = state.agenda.find_mut(&id) {
+                // Findings about another source or term are not comparable.
+                entry.approved_at = now;
+            }
+            course
+        }
+        Change::Resume {
+            expected,
+            expires_at,
+            ..
+        } => {
+            let entry = current(state, scope, binding, access, &id, *expected)?;
+            if !entry.status.active() && crowded(state) {
+                return Err(RejectedChange::Protected);
+            }
+            let (plan, course) = resumed(entry, *expires_at, &state.notes, now, limit)
+                .filter(|(plan, _)| approved_source(&plan.action, authorize))
+                .ok_or(RejectedChange::Protected)?;
+            if expires_at.is_none() {
+                deadline = deadline.min(plan.expires_at);
+            }
+            commit(state, scope, binding, plan, &course, Status::Scheduled)?;
+            course
+        }
+    };
+    deadline = course
+        .next
+        .first()
+        .copied()
+        .into_iter()
+        .chain((course.anchor > now).then_some(course.anchor))
+        .fold(deadline, Timestamp::min);
+    let entry = state.agenda.find(&id).ok_or(RejectedChange::Conflict)?;
+    let message = match &entry.plan.action {
+        Task::Reminder => Some(
+            state
+                .notes
+                .resolve(&entry.plan.source)
+                .ok_or(RejectedChange::Conflict)?
+                .text
+                .clone(),
+        ),
+        _ => None,
+    };
+    Ok(Staged {
+        row: row(state, entry, access, now, limit).map_err(|_| RejectedChange::Protected)?,
+        message,
+        research: egress(&entry.plan, &course)?,
+        next: course.next,
+        deadline,
+    })
+}
+
+type Request<'a> = (&'a AssistantAutomationSource, &'a Timing, Task);
+
+#[allow(clippy::too_many_arguments)]
+fn create(
+    state: &mut State,
+    scope: ContentDigest,
+    binding: &Binding,
+    id: &WorkId,
+    (source, timing, action): Request<'_>,
+    now: Timestamp,
+    limit: Timestamp,
+    authorize: &dyn Fn(&str) -> bool,
+) -> Result<Course, RejectedChange> {
+    if let Some(entry) = state.agenda.find(id) {
+        return Err(if &entry.binding == binding {
+            RejectedChange::Conflict
+        } else {
+            RejectedChange::Protected
+        });
+    }
+    let mut plan = Plan {
+        id: id.clone(),
+        source: reviewed(state, id, source, matches!(action, Task::Reminder))?,
+        action,
+        due_at: now,
+        timezone: String::new(),
+        expires_at: limit,
+        recurrence: None,
+        quiet_hours: None,
+    };
+    if !approved_source(&plan.action, authorize) {
+        return Err(RejectedChange::Protected);
+    }
+    let course = retime(&mut plan, timing, None, now)
+        .and_then(|()| course(&plan, None, 0, &state.notes, now, limit))
+        .ok_or(RejectedChange::Protected)?;
+    budget(&mut plan, course.total).ok_or(RejectedChange::Protected)?;
+    let approval =
+        standing_approval(scope, binding, &plan).map_err(|_| RejectedChange::Protected)?;
+    // Only after every protection check has seen the unchanged agenda.
+    state.make_room(1, now);
+    if !state
+        .agenda
+        .register(plan, &state.notes, binding.clone(), approval, now, limit)
+        .map_err(|_| RejectedChange::Protected)?
+    {
+        return Err(RejectedChange::Conflict);
+    }
+    list(state, binding, id)?;
+    Ok(course)
+}
+
+/// The own schedule at the reviewed revision. A foreign ID and a missing one
+/// give the same answer.
+fn current<'a>(
+    state: &'a State,
+    scope: ContentDigest,
+    binding: &Binding,
+    access: &Access,
+    id: &WorkId,
+    expected: u64,
+) -> Result<&'a Entry, RejectedChange> {
+    let entry = state
+        .agenda
+        .find(id)
+        .filter(|entry| &entry.binding == binding)
+        .ok_or(RejectedChange::Protected)?;
+    if entry.revision != expected {
+        return Err(RejectedChange::Conflict);
+    }
+    // Reservations, jobs and publications belong to the local scheduler.
+    if busy(entry)
+        || !manages(access, &entry.plan.action)
+        || entry.approval
+            != standing_approval(scope, binding, &entry.plan)
+                .map_err(|_| RejectedChange::Protected)?
+    {
+        return Err(RejectedChange::Protected);
+    }
+    Ok(entry)
+}
+
+/// The edited plan, its dates and whether it observes something else.
+fn edited(
+    state: &State,
+    entry: &Entry,
+    edit: &AssistantAutomationEdit,
+    now: Timestamp,
+    limit: Timestamp,
+    authorize: &dyn Fn(&str) -> bool,
+) -> Result<(Plan, Course, bool), RejectedChange> {
+    let mut plan = entry.plan.clone();
+    let mut renewed = false;
+    match &mut plan.action {
+        Task::Reminder
+            if edit.url.is_none() && edit.term.is_none() && edit.notify_changes.is_none() => {}
+        Task::Research {
+            source_turn: None,
+            url,
+            term,
+            notify_changes,
+            ..
+        } => {
+            for (stored, wanted) in [(url, &edit.url), (term, &edit.term)] {
+                if let Some(wanted) = wanted.as_ref().filter(|wanted| *wanted != stored) {
+                    stored.clone_from(wanted);
+                    renewed = true;
+                }
+            }
+            *notify_changes = edit.notify_changes.unwrap_or(*notify_changes);
+        }
+        _ => return Err(RejectedChange::Protected),
+    }
+    if let Some(source) = &edit.source {
+        plan.source = reviewed(state, &plan.id, source, !plan.research())?;
+    }
+    if !approved_source(&plan.action, authorize) {
+        return Err(RejectedChange::Protected);
+    }
+    let kept = if let Some(timing) = &edit.timing {
+        let stored = interval(&entry.plan).map(|_| entry.plan.due_at);
+        retime(&mut plan, timing, stored, now).ok_or(RejectedChange::Protected)?;
+        None
+    } else {
+        let kept = kept(entry, now);
+        if kept.is_none() && entry.status == Status::Scheduled {
+            return Err(RejectedChange::Protected);
+        }
+        kept
+    };
+    let course = course(&plan, kept, entry.runs.len(), &state.notes, now, limit)
+        .ok_or(RejectedChange::Protected)?;
+    if edit.timing.is_some() {
+        budget(&mut plan, course.total).ok_or(RejectedChange::Protected)?;
+    }
+    Ok((plan, course, renewed))
+}
+
+/// Replace the plan together with its approval. Runs are kept.
+fn commit(
+    state: &mut State,
+    scope: ContentDigest,
+    binding: &Binding,
+    plan: Plan,
+    course: &Course,
+    status: Status,
+) -> Result<(), RejectedChange> {
+    let approval =
+        standing_approval(scope, binding, &plan).map_err(|_| RejectedChange::Protected)?;
+    let id = plan.id.clone();
+    let listed = matches!(plan.action, Task::Reminder | Task::Research { .. });
+    let entry = state
+        .agenda
+        .find_mut(&id)
+        .ok_or(RejectedChange::Conflict)?;
+    entry.revision = entry
+        .revision
+        .checked_add(1)
+        .ok_or(RejectedChange::Protected)?;
+    entry.next_due = course.next.first().copied();
+    entry.anchor = plan.recurrence.is_some().then_some(course.anchor);
+    entry.reservation = None;
+    // The dates were checked against the live note.
+    entry.detached = None;
+    entry.approval = approval;
+    entry.status = status;
+    entry.plan = plan;
+    // A resumed local check keeps its unchanged approval and is not listed.
+    if listed {
+        list(state, binding, &id)?;
+    }
+    Ok(())
+}
+
+/// Bind the schedule to this device grant, which revokes it when it ends.
+fn list(state: &mut State, binding: &Binding, id: &WorkId) -> Result<(), RejectedChange> {
+    let grant = state
+        .scheduling
+        .iter_mut()
+        .find(|grant| &grant.binding == binding)
+        .ok_or(RejectedChange::Protected)?;
+    if !grant.reminders.contains(id) {
+        grant.reminders.push(id.clone());
+    }
+    Ok(())
+}
+
+impl Source {
+    fn automation(
+        &self,
+        opened: Opened<'_>,
+        record: &PersonalUiaRecord,
+        request: &AssistantAutomationRequest,
+        expires_at: Timestamp,
+        attached: &dyn Fn() -> bool,
+    ) -> Result<Projection, HostError> {
+        request.validate().map_err(|_| HostError::Revoked)?;
+        let Opened {
+            mut session,
+            mut snapshot,
+            binding,
+            scope,
+        } = opened;
+        let grant = session
+            .state
+            .scheduling
+            .iter()
+            .find(|grant| grant.binding == binding)
+            .ok_or(HostError::Revoked)?;
+        let checked_at = Timestamp::now();
+        if request.instance != self.instance
+            || request.config_revision != record.config_revision
+            || request.definition != record.definition
+            || !record.is_active()
+            || checked_at >= expires_at
+            || grant.config_revision != record.config_revision
+            || request.grant_revision != binding.grant_revision
+            || request
+                .sharing_revision
+                .is_some_and(|revision| revision != grant.revision)
+            || !(grant.automation_reminders || grant.automation_research)
+            || !attached()
+        {
+            return Err(HostError::Revoked);
+        }
+        let access = Access {
+            reminders: grant.automation_reminders,
+            research: grant.automation_research,
+            save_results: false,
+        };
+        let sharing_revision = grant.revision;
+        let notebook_revision = grant.notebook_revision;
+        let key = Zeroizing::new(grant.key);
+        let mut until = expires_at;
+        let result = match &request.action {
+            Action::Page { offset } => page(
+                &session.state,
+                scope,
+                &binding,
+                &access,
+                *offset,
+                checked_at,
+                expires_at,
+            )?,
+            // No answer here may claim that a schedule never ran.
+            Action::Runs { .. } | Action::SaveResult { .. } => return Err(HostError::Revoked),
+            Action::Preview { change } | Action::Apply { change, .. } => {
+                if !permitted(&access, change) {
+                    return Err(HostError::Revoked);
+                }
+                let id = change.id().to_owned();
+                let current_revision = session
+                    .state
+                    .agenda
+                    .entries
+                    .iter()
+                    .find(|entry| entry.binding == binding && entry.plan.id.as_str() == id)
+                    .map(|entry| entry.revision);
+                match stage(
+                    &mut session.state,
+                    scope,
+                    &binding,
+                    &access,
+                    change,
+                    checked_at,
+                    expires_at,
+                    &|url| {
+                        research::authorize(&self.home, &self.profile, url)
+                            .is_ok_and(|checked| checked.as_url().as_str() == url)
+                    },
+                ) {
+                    Err(RejectedChange::Protected) => Reply::Protected { id },
+                    Err(RejectedChange::Conflict) => Reply::Conflict {
+                        id,
+                        current_revision,
+                    },
+                    Ok(staged) => {
+                        let deadline = checked_at
+                            .checked_add(SignedDuration::from_secs(ASSISTANT_DOMAIN_REVIEW_SECS))
+                            .map_err(|_| HostError::Revoked)?
+                            .min(staged.deadline);
+                        let approval = |until: Timestamp| -> Result<String, HostError> {
+                            let approved = Zeroizing::new(
+                                serde_json::to_vec(&(
+                                    "harw.personal-uia.automation.review/v1",
+                                    scope,
+                                    &binding,
+                                    &request.instance,
+                                    &request.definition,
+                                    request.config_revision,
+                                    sharing_revision,
+                                    notebook_revision,
+                                    change,
+                                    &staged.row,
+                                    &staged.next,
+                                    &staged.message,
+                                    &staged.research,
+                                    until,
+                                ))
+                                .map_err(|_| HostError::Revoked)?,
+                            );
+                            Ok(blake3::keyed_hash(&key, &approved).to_hex().to_string())
+                        };
+                        if let Action::Apply {
+                            review,
+                            review_until,
+                            ..
+                        } = &request.action
+                        {
+                            if *review_until <= checked_at
+                                || *review_until > deadline
+                                || !bool::from(
+                                    review.as_bytes().ct_eq(approval(*review_until)?.as_bytes()),
+                                )
+                            {
+                                return Err(HostError::Revoked);
+                            }
+                            Reply::Applied {
+                                row: Box::new(staged.row),
+                                replay: false,
+                            }
+                        } else {
+                            until = deadline;
+                            Reply::Review {
+                                review: approval(until)?,
+                                review_until: until,
+                                next: staged.next,
+                                message: staged.message,
+                                research: staged.research,
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let reply = AssistantAutomationReply {
+            instance: self.instance.clone(),
+            definition: record.definition.clone(),
+            config_revision: record.config_revision,
+            grant_revision: binding.grant_revision,
+            sharing_revision,
+            checked_at,
+            expires_at,
+            access,
+            result,
+        };
+        reply
+            .validate_for(request)
+            .map_err(|_| HostError::Revoked)?;
+        if matches!(&reply.result, Reply::Applied { .. }) {
+            let Action::Apply { review_until, .. } = &request.action else {
+                return Err(HostError::Revoked);
+            };
+            session.save_guarded(*review_until, None, || {
+                self.current().is_ok() && snapshot.confirm(&self.directory).is_ok() && attached()
+            })?;
+            snapshot = Snapshot::capture(&self.directory)?;
+        }
+        self.current()?;
+        snapshot.confirm(&self.directory)?;
+        if !attached() || Timestamp::now() >= until {
+            return Err(HostError::Revoked);
+        }
+        Ok((
+            reply,
+            Box::new(Witness {
+                source: self.clone(),
+                snapshot,
+                until,
+            }),
+        ))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn automation_fixture(
+    home: &std::path::Path,
+    target: &crate::personal_uia_grant::Target,
+    sharing_revision: Option<std::num::NonZeroU64>,
+    action: harw_protocol::uia::AssistantAutomationAction,
+    attached: &dyn Fn() -> bool,
+) -> Result<Projection, HostError> {
+    use harw_protocol::uia::{AssistantInstanceRef, CoordinatorRef};
+    super::super::authorized_owner(home, target, None, |owner| {
+        let instance = AssistantInstanceRef {
+            key: owner.record.instance.clone(),
+            coordinator: CoordinatorRef {
+                node: owner.record.coordinator_node.clone(),
+                key_fingerprint: owner.record.coordinator_key,
+                epoch: owner.epoch,
+            },
+        };
+        let source = Source {
+            home: home.to_owned(),
+            remote: target.remote_dir().to_owned(),
+            profile: target.profile_name().to_owned(),
+            identity: target.directory_identity()?,
+            instance: instance.clone(),
+            directory: std::sync::Arc::new(owner.dir.try_clone()?),
+        };
+        let request = AssistantAutomationRequest {
+            instance,
+            definition: owner.record.definition.clone(),
+            config_revision: owner.record.config_revision,
+            grant_revision: owner.grant.revision,
+            sharing_revision,
+            action,
+        };
+        let opened = source.open(
+            owner.record,
+            target.member(),
+            owner.grant.revision,
+            owner.grant.expires_at,
+        )?;
+        source.automation(
+            opened,
+            owner.record,
+            &request,
+            owner.grant.expires_at,
+            attached,
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{scheduling::Grant, store::Sharing};
+    use super::*;
+    use harw_knowledge::workbench::assistant::{AssistantScope, NoteChange, NoteContent};
+    use harw_ops::workbench::agenda::{
+        Agenda, Gap, Notification, Observation, Reservation, Run,
+    };
+    use harw_types::DeviceId;
+    use std::num::NonZeroU64;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    const PAGE_URL: &str = "https://example.org/news";
+    const BOTH: Access = Access {
+        reminders: true,
+        research: true,
+        save_results: false,
+    };
+    const REMINDERS: Access = Access {
+        research: false,
+        ..BOTH
+    };
+    const RESEARCH: Access = Access {
+        reminders: false,
+        ..BOTH
+    };
+
+    struct Case {
+        state: State,
+        scope: ContentDigest,
+        binding: Binding,
+        now: Timestamp,
+        limit: Timestamp,
+        access: Access,
+    }
+
+    fn work(id: &str) -> TestResult<WorkId> {
+        Ok(WorkId::try_from_str(id)?)
+    }
+
+    fn at(text: &str) -> TestResult<Timestamp> {
+        Ok(text.parse()?)
+    }
+
+    impl Case {
+        fn new() -> TestResult<Self> {
+            let scope = ContentDigest::of(b"instance");
+            let now = at("2027-03-01T10:30:00Z")?;
+            let binding = Binding {
+                device: DeviceId::try_from_str("phone")?,
+                enrollment: 1,
+                grant_revision: NonZeroU64::MIN,
+                digest: ContentDigest::of(b"phone"),
+            };
+            let mut notes = Notebook::new(AssistantScope::from_catalog_digest(scope));
+            for (id, text) in [("news", "Look for the strike."), ("trip", "Buy a ticket.")] {
+                notes.apply(
+                    &work(id)?,
+                    0,
+                    NoteChange::Create {
+                        author: Author::Owner,
+                        content: NoteContent {
+                            title: None,
+                            text: text.into(),
+                            tags: Vec::new(),
+                            checklist: Vec::new(),
+                        },
+                    },
+                    now,
+                )?;
+            }
+            let shared = NonZeroU64::new(2).ok_or("revision")?;
+            Ok(Self {
+                state: State {
+                    notes,
+                    setup_proposal: None,
+                    agenda: Agenda::default(),
+                    enrolled: vec![binding.clone()],
+                    sharing: vec![Sharing {
+                        binding: binding.clone(),
+                        revision: shared,
+                        writable: false,
+                    }],
+                    planning: Vec::new(),
+                    scheduling: vec![Grant {
+                        binding: binding.clone(),
+                        revision: NonZeroU64::new(3).ok_or("revision")?,
+                        config_revision: NonZeroU64::MIN,
+                        notebook_revision: shared,
+                        reminders: Vec::new(),
+                        key: [7; 32],
+                        automation_reminders: true,
+                        automation_research: true,
+                    }],
+                    diagnosis: Default::default(),
+                },
+                scope,
+                binding,
+                now,
+                limit: at("2027-06-01T00:00:00Z")?,
+                access: BOTH,
+            })
+        }
+
+        fn stage(&mut self, change: &Change) -> Result<Staged, RejectedChange> {
+            stage(
+                &mut self.state,
+                self.scope,
+                &self.binding,
+                &self.access,
+                change,
+                self.now,
+                self.limit,
+                &|url| url.starts_with("https://example.org/"),
+            )
+        }
+
+        fn accept(&mut self, change: &Change) -> TestResult<Staged> {
+            Ok(self.stage(change).map_err(|reason| match reason {
+                RejectedChange::Conflict => "conflict",
+                RejectedChange::Protected => "protected",
+            })?)
+        }
+
+        fn protected(&mut self, change: &Change) -> bool {
+            matches!(self.stage(change), Err(RejectedChange::Protected))
+        }
+
+        fn entry(&mut self, id: &str) -> TestResult<&mut Entry> {
+            Ok(self.state.agenda.find_mut(&work(id)?).ok_or("entry")?)
+        }
+
+        fn shown(&self, id: &str) -> TestResult<Row> {
+            let entry = self.state.agenda.find(&work(id)?).ok_or("entry")?;
+            Ok(row(
+                &self.state,
+                entry,
+                &self.access,
+                self.now,
+                self.limit,
+            )?)
+        }
+
+        /// Runs completed so far. The next one stays as it is.
+        fn complete(&mut self, id: &str, runs: usize) -> TestResult {
+            let completed_at = self.now;
+            let entry = self.entry(id)?;
+            for _ in 0..runs {
+                let work_id = WorkId::try_from_str(format!("run-{}", entry.runs.len()))?;
+                entry.runs.push(Run {
+                    work_id,
+                    reservation: Reservation {
+                        due_at: completed_at,
+                        reserved_at: completed_at,
+                        revision: entry.revision,
+                    },
+                    completed_at,
+                    observation: Observation::Unavailable(Gap::Interrupted),
+                    compared_with: None,
+                    delta: None,
+                    inbox: Notification::Published,
+                    occurrence: None,
+                    notice_at: None,
+                });
+            }
+            Ok(())
+        }
+    }
+
+    fn source(note: &str) -> AssistantAutomationSource {
+        AssistantAutomationSource {
+            note: note.into(),
+            revision: 1,
+        }
+    }
+
+    fn daily(end: AssistantRecurrenceEnd, expires_at: &str) -> TestResult<Timing> {
+        Ok(Timing::Calendar {
+            recurrence: AssistantRecurrence {
+                time_zone: "UTC".into(),
+                rule: AssistantRecurrenceRule::Daily {},
+                wall_minute: 8 * 60,
+                end,
+                jitter_seconds: 0,
+            },
+            starts_at: at("2027-03-01T10:00:00Z")?,
+            expires_at: at(expires_at)?,
+        })
+    }
+
+    fn reminder(timing: Timing) -> Change {
+        Change::CreateReminder {
+            id: "one".into(),
+            source: source("trip"),
+            timing,
+        }
+    }
+
+    fn once() -> TestResult<Timing> {
+        Ok(Timing::Once {
+            due_at: at("2027-03-02T09:00:00Z")?,
+            time_zone: "UTC".into(),
+            expires_at: at("2027-03-03T09:00:00Z")?,
+        })
+    }
+
+    fn hourly(first_due: &str, max_runs: u16) -> TestResult<Timing> {
+        Ok(Timing::Interval {
+            first_due: at(first_due)?,
+            time_zone: "UTC".into(),
+            seconds: 3600,
+            max_runs,
+            expires_at: at("2027-03-10T00:00:00Z")?,
+        })
+    }
+
+    fn research(timing: Timing) -> Change {
+        Change::CreateResearch {
+            id: "watch".into(),
+            source: source("news"),
+            url: PAGE_URL.into(),
+            term: "strike".into(),
+            timing,
+            notify_changes: true,
+        }
+    }
+
+    const KEEP: AssistantAutomationEdit = AssistantAutomationEdit {
+        timing: None,
+        source: None,
+        url: None,
+        term: None,
+        notify_changes: None,
+    };
+
+    fn edit(id: &str, expected: u64, edit: AssistantAutomationEdit) -> Change {
+        Change::Edit {
+            id: id.into(),
+            expected,
+            edit,
+        }
+    }
+
+    fn resume(id: &str, expected: u64, expires_at: Option<Timestamp>) -> Change {
+        Change::Resume {
+            id: id.into(),
+            expected,
+            expires_at,
+        }
+    }
+
+    const fn count(runs: u16) -> AssistantRecurrenceEnd {
+        AssistantRecurrenceEnd::Count { runs }
+    }
+
+    #[test]
+    fn calendar_rules_keep_their_meaning_in_both_directions() -> TestResult {
+        let expires_at = at("2027-05-01T00:00:00Z")?;
+        for (rule, engine) in [
+            (AssistantRecurrenceRule::Daily {}, RecurrenceRule::Daily {}),
+            (
+                AssistantRecurrenceRule::Weekdays {
+                    days: vec![Weekday::Monday, Weekday::Friday, Weekday::Sunday],
+                },
+                RecurrenceRule::Weekly {
+                    weekdays: vec![1, 5, 7],
+                },
+            ),
+            (
+                AssistantRecurrenceRule::MonthDay { day: 31 },
+                RecurrenceRule::Monthly { day: 31 },
+            ),
+        ] {
+            let wire = AssistantRecurrence {
+                time_zone: "Europe/Berlin".into(),
+                rule,
+                wall_minute: 23 * 60 + 59,
+                end: count(4),
+                jitter_seconds: 300,
+            };
+            let stored = engine_rule(&wire).ok_or("rule")?;
+            assert_eq!(stored.rule, engine);
+            assert_eq!(stored.wall_time, Time::new(23, 59, 0, 0)?);
+            assert!(wire_rule(&stored, expires_at) == Some(wire));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_far_last_date_is_shown_within_the_approval() -> TestResult {
+        let rule = Recurrence {
+            rule: RecurrenceRule::Daily {},
+            wall_time: Time::new(8, 0, 0, 0)?,
+            timezone: "UTC".into(),
+            end: RecurrenceEnd::Until {
+                date: "2029-01-01".parse()?,
+            },
+            jitter_seconds: 0,
+        };
+        let shown = wire_rule(&rule, at("2027-05-01T00:00:00Z")?).ok_or("rule")?;
+        assert!(
+            shown.end
+                == AssistantRecurrenceEnd::Until {
+                    date: "2027-05-02".parse()?
+                }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_number_of_runs_is_the_total_over_an_edit() -> TestResult {
+        let mut case = Case::new()?;
+        let timing = daily(count(3), "2027-03-20T00:00:00Z")?;
+        let staged = case.accept(&reminder(timing.clone()))?;
+        assert_eq!(staged.next.len(), 3);
+        assert_eq!(staged.message.as_deref(), Some("Buy a ticket."));
+        let again = AssistantAutomationEdit {
+            timing: Some(timing),
+            ..KEEP
+        };
+        case.complete("one", 1)?;
+        let staged = case.accept(&edit("one", 1, again.clone()))?;
+        assert_eq!(staged.next.len(), 2);
+        case.complete("one", 1)?;
+        let staged = case.accept(&edit("one", 2, again.clone()))?;
+        assert_eq!(staged.next, [at("2027-03-02T08:00:00Z")?]);
+        case.complete("one", 1)?;
+        assert!(case.protected(&edit("one", 3, again)));
+        Ok(())
+    }
+
+    #[test]
+    fn an_interval_keeps_its_first_date_and_skips_missed_slots() -> TestResult {
+        let mut case = Case::new()?;
+        let timing = hourly("2027-03-01T11:00:00Z", 5)?;
+        case.accept(&research(timing))?;
+        case.now = at("2027-03-01T13:30:00Z")?;
+        case.complete("watch", 1)?;
+        let longer = AssistantAutomationEdit {
+            timing: Some(hourly("2027-03-01T11:00:00Z", 9)?),
+            ..KEEP
+        };
+        let staged = case.accept(&edit("watch", 1, longer))?;
+        assert_eq!(staged.next.first(), Some(&at("2027-03-01T14:00:00Z")?));
+        assert_eq!(case.entry("watch")?.plan.due_at, at("2027-03-01T11:00:00Z")?);
+        let moved = AssistantAutomationEdit {
+            timing: Some(hourly("2027-03-01T12:00:00Z", 9)?),
+            ..KEEP
+        };
+        assert!(case.protected(&edit("watch", 2, moved)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_paused_schedule_stays_paused_when_it_is_edited() -> TestResult {
+        let mut case = Case::new()?;
+        case.accept(&reminder(once()?))?;
+        case.entry("one")?.status = Status::Paused;
+        // The own schedule uses this note already.
+        let change = AssistantAutomationEdit {
+            source: Some(source("trip")),
+            ..KEEP
+        };
+        let staged = case.accept(&edit("one", 1, change))?;
+        assert!(staged.row.status == Label::Paused);
+        assert_eq!(staged.row.revision, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_resume_keeps_a_snooze_but_never_catches_up() -> TestResult {
+        let mut case = Case::new()?;
+        case.accept(&reminder(daily(count(4), "2027-03-20T00:00:00Z")?))?;
+        let snoozed = at("2027-03-02T11:00:00Z")?;
+        let entry = case.entry("one")?;
+        entry.status = Status::Paused;
+        entry.next_due = Some(snoozed);
+        case.now = at("2027-03-02T09:00:00Z")?;
+        let staged = case.accept(&resume("one", 1, None))?;
+        assert_eq!(staged.next.first(), Some(&snoozed));
+        assert_eq!(
+            case.entry("one")?.anchor,
+            Some(at("2027-03-02T08:00:00Z")?)
+        );
+        case.entry("one")?.status = Status::Paused;
+        case.now = at("2027-03-05T09:00:00Z")?;
+        let staged = case.accept(&resume("one", 2, None))?;
+        assert_eq!(staged.next.first(), Some(&at("2027-03-06T08:00:00Z")?));
+        Ok(())
+    }
+
+    #[test]
+    fn an_expired_schedule_needs_a_new_end() -> TestResult {
+        let mut case = Case::new()?;
+        let until = AssistantRecurrenceEnd::Until {
+            date: "2027-03-04".parse()?,
+        };
+        case.accept(&reminder(daily(until, "2027-03-05T00:00:00Z")?))?;
+        case.now = at("2027-03-08T09:00:00Z")?;
+        let shown = case.shown("one")?;
+        assert!(shown.status == Label::Expired && shown.next_due.is_none());
+        assert!(shown.can_resume && !shown.can_edit);
+        assert!(case.protected(&resume("one", 1, None)));
+        let end = at("2027-03-11T00:00:00Z")?;
+        let staged = case.accept(&resume("one", 1, Some(end)))?;
+        assert_eq!(
+            staged.next,
+            [at("2027-03-09T08:00:00Z")?, at("2027-03-10T08:00:00Z")?]
+        );
+        assert!(staged.row.timing.expires_at() == end);
+        Ok(())
+    }
+
+    #[test]
+    fn an_expired_number_of_runs_is_resumable_with_enough_time() -> TestResult {
+        let mut case = Case::new()?;
+        case.accept(&reminder(daily(count(9), "2027-03-20T00:00:00Z")?))?;
+        case.now = at("2027-03-21T09:00:00Z")?;
+        assert!(case.shown("one")?.can_resume);
+        assert!(case.protected(&resume("one", 1, Some(at("2027-03-24T00:00:00Z")?))));
+        case.accept(&resume("one", 1, Some(at("2027-04-05T00:00:00Z")?)))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_missed_one_shot_cannot_be_resumed() -> TestResult {
+        let mut case = Case::new()?;
+        case.accept(&reminder(once()?))?;
+        case.entry("one")?.status = Status::Paused;
+        case.now = at("2027-03-02T10:00:00Z")?;
+        assert!(!case.shown("one")?.can_resume);
+        assert!(case.protected(&resume("one", 1, None)));
+        assert!(case.protected(&resume("one", 1, Some(at("2027-03-05T00:00:00Z")?))));
+        Ok(())
+    }
+
+    #[test]
+    fn neither_right_covers_the_other_kind() -> TestResult {
+        let mut case = Case::new()?;
+        case.accept(&reminder(once()?))?;
+        case.accept(&research(hourly("2027-03-01T11:00:00Z", 5)?))?;
+        let quiet = AssistantAutomationEdit {
+            notify_changes: Some(false),
+            ..KEEP
+        };
+        case.access = REMINDERS;
+        assert!(!permitted(
+            &case.access,
+            &research(hourly("2027-03-01T11:00:00Z", 5)?)
+        ));
+        assert!(case.protected(&edit("watch", 1, quiet)));
+        assert!(!case.shown("watch")?.can_edit && case.shown("one")?.can_edit);
+        case.access = RESEARCH;
+        assert!(!permitted(&case.access, &reminder(once()?)));
+        let later = AssistantAutomationEdit {
+            timing: Some(once()?),
+            ..KEEP
+        };
+        assert!(case.protected(&edit("one", 1, later)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_reminder_never_gains_a_source_or_term() -> TestResult {
+        let mut case = Case::new()?;
+        case.accept(&reminder(once()?))?;
+        for change in [
+            AssistantAutomationEdit {
+                url: Some(PAGE_URL.into()),
+                ..KEEP
+            },
+            AssistantAutomationEdit {
+                term: Some("strike".into()),
+                ..KEEP
+            },
+            AssistantAutomationEdit {
+                timing: Some(hourly("2027-03-01T11:00:00Z", 5)?),
+                ..KEEP
+            },
+        ] {
+            assert!(case.protected(&edit("one", 1, change)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_research_source_needs_a_current_egress_approval() -> TestResult {
+        let mut case = Case::new()?;
+        case.accept(&research(hourly("2027-03-01T11:00:00Z", 5)?))?;
+        let other = |url: &str| AssistantAutomationEdit {
+            url: Some(url.into()),
+            ..KEEP
+        };
+        assert!(case.protected(&edit("watch", 1, other("https://example.net/"))));
+        case.now = at("2027-03-01T10:40:00Z")?;
+        let next = "https://example.org/other";
+        let staged = case.accept(&edit("watch", 1, other(next)))?;
+        assert!(staged.message.is_none());
+        assert_eq!(staged.research.ok_or("egress")?.url, next);
+        let approved_at = case.now;
+        let entry = case.entry("watch")?;
+        assert_eq!(entry.approved_at, approved_at);
+        let approval = entry.approval;
+        let plan = entry.plan.clone();
+        assert_eq!(
+            approval,
+            standing_approval(case.scope, &case.binding, &plan)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_foreign_schedule_looks_like_a_missing_one() -> TestResult {
+        let mut case = Case::new()?;
+        case.accept(&reminder(once()?))?;
+        case.entry("one")?.binding.enrollment = 2;
+        assert!(case.protected(&resume("one", 1, None)));
+        assert!(case.protected(&resume("none", 1, None)));
+        assert!(case.protected(&reminder(once()?)));
+        Ok(())
+    }
+
+    #[test]
+    fn preview_and_apply_lead_to_the_same_schedule() -> TestResult {
+        let mut preview = Case::new()?;
+        let mut apply = Case::new()?;
+        let change = research(hourly("2027-03-01T11:00:00Z", 5)?);
+        let first = preview.accept(&change)?;
+        apply.now = at("2027-03-01T10:32:00Z")?;
+        let second = apply.accept(&change)?;
+        assert!(first.row == second.row && first.next == second.next);
+        assert!(first.research == second.research);
+        assert!(matches!(
+            apply.stage(&change),
+            Err(RejectedChange::Conflict)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn the_shown_daily_use_never_exceeds_the_schedule() -> TestResult {
+        let mut case = Case::new()?;
+        let mut requests = |timing: Timing| -> TestResult<u16> {
+            let staged = case.accept(&research(timing))?;
+            case.state.agenda.entries.clear();
+            for grant in &mut case.state.scheduling {
+                grant.reminders.clear();
+            }
+            Ok(staged.research.ok_or("egress")?.daily_requests.get())
+        };
+        let every = |seconds, max_runs| -> TestResult<Timing> {
+            Ok(Timing::Interval {
+                first_due: at("2027-03-01T11:00:00Z")?,
+                time_zone: "UTC".into(),
+                seconds,
+                max_runs,
+                expires_at: at("2027-05-10T00:00:00Z")?,
+            })
+        };
+        assert_eq!(requests(every(300, 64)?)?, 24);
+        assert_eq!(requests(every(300, 5)?)?, 5);
+        assert_eq!(requests(every(86_400, 5)?)?, 1);
+        for (wall_minute, expected) in [(8 * 60, 1), (23 * 60 + 58, 2)] {
+            assert_eq!(
+                requests(Timing::Calendar {
+                    recurrence: AssistantRecurrence {
+                        time_zone: "UTC".into(),
+                        rule: AssistantRecurrenceRule::Daily {},
+                        wall_minute,
+                        end: count(4),
+                        jitter_seconds: 300,
+                    },
+                    starts_at: at("2027-03-01T10:00:00Z")?,
+                    expires_at: at("2027-03-20T00:00:00Z")?,
+                })?,
+                expected
+            );
+        }
+        Ok(())
+    }
+}

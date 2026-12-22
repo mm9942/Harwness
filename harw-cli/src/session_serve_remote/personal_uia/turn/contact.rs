@@ -1,0 +1,12 @@
+//! Mount point for contact feedback after a completed turn. It does nothing yet.
+
+use harw_local_host::personal_uia::PersonalForegroundMessage;
+
+use super::{FollowUp, Submission};
+
+pub(super) fn listen(
+    _submission: &Submission,
+    _message: &PersonalForegroundMessage,
+) -> Option<FollowUp> {
+    None
+}

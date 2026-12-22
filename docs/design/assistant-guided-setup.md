@@ -44,6 +44,71 @@ Supply credentials only through the supported provider enrollment and
 secret storage interfaces. Identifiers, confirmation values and receipt
 IDs are the only inputs needed here.
 
+## Follow one plan for a goal
+
+A setup plan orders the single steps for one goal and remembers which
+receipts belong to it. It needs no model and approves nothing. Each profile
+has at most one active plan.
+
+```sh
+harw --home HOME setup start --topology this-computer
+harw --home HOME setup progress --text
+harw --home HOME setup next
+harw --home HOME setup plan --in-plan --step bootstrap
+harw --home HOME setup resume --step bootstrap --confirm PLAN
+harw --home HOME setup skip --step select-model
+harw --home HOME setup unskip --step select-model
+harw --home HOME setup cancel
+```
+
+| Topology | Required steps in order | Optional steps |
+| --- | --- | --- |
+| `this-computer` | `protect-home`, `bootstrap` | `select-model`, `select-uia`, `check-provider` |
+| `this-computer-with-gateway` | as above, then `check-gateway` | as above |
+| `personal-assistant` | `protect-home`, `bootstrap`, `select-model`, `select-uia`, `check-gateway` | `check-provider` |
+| `personal-assistant-with-devices` | as above, then `check-device` | `check-provider`, `handoff` |
+
+`setup start` creates at most an empty private home and the plan file.
+`progress` and `next` read the plan, its receipts and the local state. They
+contact no service, read no credential and write nothing. `next` names one
+step and its command with placeholders for the identifiers. Output is JSON.
+`progress --text` prints the same codes as a table.
+
+Use `--in-plan` on `setup plan` only. The confirmation then belongs to the
+plan and `resume` recognizes it. Preview, confirmation and effect approval
+stay the same for every step. A step opens after its dependencies are
+verified. A provider check must name the selected model. Steps without
+`--in-plan` keep working and leave no receipt in the plan.
+
+Only optional steps can be skipped. Steps that depend on a skipped step are
+blocked with a reason until `unskip`. `cancel` stops new steps, including
+those with a confirmation that was not used yet. It undoes nothing, keeps
+every receipt and still allows an admitted step to be finished.
+
+A step counts as verified through its receipt and a matching local state, or
+because the target already has the desired state. If the state changes, the
+step opens again with the reason `drift`. A change of the configuration also
+reopens the provider and gateway checks. Device steps show receipt evidence
+only (`receipt_only`), because the plan stores no instance or device ID.
+They need the Linux Onion build and are `unsupported` elsewhere.
+
+An `uncertain` step is never repeated in the same plan. `next` returns the
+original confirmation. Repeat the original `resume` with it first. If the
+outcome stays unknown, cancel the plan and start a new one. This is possible
+for all steps that only read or can be observed locally. An interrupted
+`bootstrap` or `handoff` must be reconciled first, or its receipt archived
+by the operator. After an update of Harwness the plan is `stale` and admits
+nothing. Cancel it and start again. Steps already in effect are recognized.
+
+## Optional setup help before a UIA is chosen
+
+If a default provider and model are configured but no UIA is selected, the
+interactive start offers a help conversation. The default answer is No. The
+helper reads a redacted local status and records proposals in memory. It
+cannot save, approve or activate anything, and it ends when a UIA is chosen.
+Every proposal still passes the normal preview and confirmation. The setup
+without a model stays available.
+
 ## What each step establishes
 
 | Step and additional options | Evidence and scope |
@@ -76,6 +141,16 @@ profile, step and identifiers. It checks local drift where possible.
 Remote observations retain their original time. A successful old probe
 does not establish present connectivity.
 
+The [plan file](../../harw-cli/src/setup_cmd/plan_store.rs) lies beside the
+receipts and uses the same lock and atomic replacement. It holds the
+topology, skipped steps and opaque receipt IDs, no identifiers, paths or
+results. An admitted step is recorded there after its receipt and before its
+effect. Progress is rebuilt from both after an interruption. A recorded
+receipt that is missing or unreadable is shown as uncertain unless the
+target is locally observed in the desired state.
+A damaged plan file admits no planned step. The original `resume` can still
+finish an existing receipt.
+
 Repeating a completed resume reads the existing receipt. An interrupted
 local change can be reconciled by reading the target. An expired,
 interrupted bootstrap requires a fresh review before finishing the same
@@ -107,7 +182,8 @@ Inspect the local selection preview and the fields approved for sharing.
 Use the two local handoff confirmations with these same arguments. This
 stores a comparison in the encrypted notebook and leaves the profile
 unchanged. In the named UIA, open Setup on that same enrolled owner device
-in the terminal or Android app, or use the SDK's `setup_with_proposal`.
+in the terminal, web client or
+Android app, or use the SDK's `setup_with_proposal`.
 The view shows whether this would
 replace a selection, whether personal context would load on next start,
 the expiration and a comparison key. Other enrolled devices retain their

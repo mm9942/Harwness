@@ -43,6 +43,8 @@ python3 -B scripts/provision-owner-profile.py --prepare \
 
 The provisioner and `scripts/verify-owner-host.py` read build inputs under `/root` by default. Use `--input-root /absolute/protected/tree` when the reviewed build is staged elsewhere. The manifest and all binary inputs must be inside that tree. Its directories and ancestors must be root-owned and protected from group or other writes. Symlinks in input paths are rejected. The verifier's `--evidence-dir` selects the separate location for test output.
 
+Set terminal limits with a repeatable `--terminal-limit NAME=VALUE` on both `--prepare` and `--apply`. Installed limits are kept on later runs, and `NAME=default` removes one. `harw-terminal/README.md` lists the names and bounds.
+
 Use the protected preview and the verified integrated client/server artifacts before the next step. Start with an inactive Owner profile or drain operations before updating an existing deployment. Provision the dedicated account with the checked-in definition and apply the reviewed installation.
 
 ```sh
@@ -52,6 +54,29 @@ python3 -B scripts/provision-owner-profile.py --apply \
 ```
 
 `--apply` re-checks live identity, creates protected state directories where needed, installs content-verified binaries under `/usr/local/lib/harw-owner-profile`, and replaces the known executable files whose bytes differ. It saves prior executables and touched configuration files under the printed rollback receipt. Existing read-grant configuration, journals, decision lock, registry, peer pins, keys and telemetry stay in place. The command installs files only. It also performs file rollback if publication fails after saving the receipt. Keep the receipt and its directory for service-level rollback.
+
+## Hand over existing DodWatch state (optional)
+
+This step is only for keeping the history of the gateway's local dispatcher in `/root/.harw/dod/watch-v1`. Run it after `--apply`, because the installed release must match the manifest, and before `harw-dod-owner.service` has ever started. Add the same `--input-root` as for `--apply` if you used one.
+
+```sh
+systemctl --user stop harw-gateway.service
+systemctl stop harw-dod-owner.service
+python3 -B scripts/provision-owner-profile.py --dod-handoff --manifest "$owner_manifest"
+```
+
+The first call is a preview. It reports counts and a digest and publishes no state, although it may create the empty installed owner directory and its lock. Review the report, then pass its digest in place of `DIGEST`. This second call publishes only the handoff that the digest describes. A changed source gives another digest and is refused.
+
+```sh
+python3 -B scripts/provision-owner-profile.py --dod-handoff --manifest "$owner_manifest" \
+  --confirm-digest DIGEST
+```
+
+Only then continue with [Activate and verify](#activate-and-verify), which starts the daemon for the first time. A daemon that already has its own state is refused with `installed DoD owner already has its own state`, and that state is never replaced. A staged answer is refused, as is a source that cannot be bound to the installed Sentinel export.
+
+The source stays in place. Its `state.v1` is unchanged and a `handed-over.v1` mark is added, so a gateway that knows the mark refuses to claim the source again. A profile file rollback keeps the mark, but a restored gateway executable from before the handoff support does not check it. The handoff always records a coverage gap. Attempts in flight are closed as failed and never run again. Verdict records are not moved.
+
+If a confirmed run is interrupted or reports an unknown outcome, run the same command again before starting either service. Once either owner has gone on, the rerun can be refused and the source then stays unmarked.
 
 ## Activate and verify
 

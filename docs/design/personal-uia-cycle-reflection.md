@@ -6,7 +6,7 @@ Use the [V0 walkthrough's Bash helpers](../planning/pr180-persistent-uia/v0-walk
 
 ## Grant the report with reflection enabled
 
-Only `grant-result` accepts `--allow-reflection`. Existing grants require a new review. Set the expiry within 24 hours and no later than the current send grant's expiry.
+Only `grant-result` accepts `--allow-reflection`. Existing grants require a new review. On an Owner device `--expires-at` is optional, and without it the approval ends with the current device grant. Any other device needs a time within 24 hours and no later than the current send grant's expiry.
 
 ```bash
 memory=(uia memory --device "$PHONE_A" --instance "$INSTANCE")

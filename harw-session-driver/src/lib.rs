@@ -4,7 +4,8 @@
 //! The host decides when a turn runs; this crate decides how: it maps the
 //! core turn loop's events onto [`harw_session_host::driver::DriverEvent`]s
 //! pushed into the non-blocking sink, honours the cancel signal, parks on
-//! approvals and resumes them. It never blocks the sink (W00 D8).
+//! approvals and resumes them. It never blocks the sink (W00 D8). While the
+//! provider waits out a rate limit it reports the time until the next retry.
 //!
 //! Layout: [`bridge::CoreTurnDriver`] is the host-facing driver. It talks to
 //! the runtime through the [`bridge::CoreRuntime`] port;
@@ -17,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bridge;
+mod retry;
 
 pub use bridge::{
     CoreDriverConfig, CoreEvent, CoreEvents, CoreFuture, CoreRuntime, CoreSession,
@@ -36,6 +38,13 @@ pub enum DriverBridgeError {
     /// The core turn loop failed (model, tool or state-store error).
     #[error("core: {0}")]
     Core(String),
+    /// The model call failed for a known cause. The turn ends as a typed
+    /// failure, so clients see the category and the provider's own text.
+    #[error("model: {reason}")]
+    Model {
+        cause: harw_session_host::driver::FailureCause,
+        reason: String,
+    },
     /// The durable approval store failed.
     #[error("approval store: {0}")]
     Store(String),
@@ -60,6 +69,7 @@ impl From<DriverBridgeError> for harw_session_host::HostError {
             DriverBridgeError::Store(detail) => Self::Storage(detail),
             DriverBridgeError::Runtime(detail)
             | DriverBridgeError::Core(detail)
+            | DriverBridgeError::Model { reason: detail, .. }
             | DriverBridgeError::Approval(detail) => Self::Driver(detail),
         }
     }
