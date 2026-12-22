@@ -248,7 +248,7 @@ pub(super) fn draw_in(frame: &mut Frame<'_>, area: Rect, screen: &mut Screen, em
     } else if screen.picker.is_some() {
         tr(
             "personal.artifact_hint",
-            "Local path · ← → Type · Enter Draft · Esc Cancel",
+            "Local path · ← → Type · Enter Continue · Esc Cancel",
         )
         .to_owned()
     } else if strip.is_none()

@@ -52,7 +52,8 @@ use harw_types::{
 use crate::runtime_entry::{LocalMemory, local_principal, profile_sessions_root, runtime_spec};
 
 /// Slash-Befehle, die nur innerhalb einer laufenden Chat-Sitzung Sinn haben.
-const SESSION_BOUND_COMMANDS: [&str; 5] = ["/status", "/usage", "/new", "/compact", "/mode"];
+const SESSION_BOUND_COMMANDS: [&str; 6] =
+    ["/status", "/usage", "/new", "/compact", "/mode", "/budget"];
 
 /// Antwort des nie aufgerufenen Echo-Modells dieser Montage.
 const ECHO_REPLY: &str = "harw cli operation bridge";
@@ -509,8 +510,8 @@ fn open_memory(
     config: &ResolvedConfig,
     agents: &ConfigAgents,
 ) -> Option<Arc<dyn harw_memory::Memory>> {
-    let ordinary_root = uia_memory_root(config, agents)
-        .unwrap_or_else(|| context.profile_dir.join("memories"));
+    let ordinary_root =
+        uia_memory_root(config, agents).unwrap_or_else(|| context.profile_dir.join("memories"));
     open_tier_store(context, &ordinary_root).map(|store| store as Arc<dyn harw_memory::Memory>)
 }
 
@@ -637,8 +638,8 @@ mod tests {
             assert_eq!(local_memory.is_isolated(), isolated);
 
             assert!(open_memory(context, &config, &agents).is_some());
-            let plan = open_plan_services(folder, context, &config)
-                .map_err(TestError::Unexpected)?;
+            let plan =
+                open_plan_services(folder, context, &config).map_err(TestError::Unexpected)?;
             assert!(plan.is_some());
             let plans = context.project_home.plans_dir();
             assert!(plans.is_dir());
@@ -676,7 +677,12 @@ mod tests {
         .ok_or(TestError::Missing("refusal"))?;
         assert!(!error.is_empty());
         assert!(!world.profile_dir().join("jobs").exists());
-        assert!(!shop.join(".harw/plans").join(crate::DEFAULT_PLAN_SPACE).exists());
+        assert!(
+            !shop
+                .join(".harw/plans")
+                .join(crate::DEFAULT_PLAN_SPACE)
+                .exists()
+        );
         Ok(())
     }
 }

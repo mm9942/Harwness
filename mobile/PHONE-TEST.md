@@ -451,8 +451,8 @@ keeps a one-time selection. Use such an instance as a comparison.
    draft for a different UIA, cancel the proposed switch and check the
    original text and model. Choose the authorized server UIA under
    **Settings → Personal UIA → Cloud**, open Personal UIA on the Cloud tab,
-   tap **Open conversation for writing**, send a synthetic message and use
-   **Read latest messages**. Check the initial provider and model on the test
+   wait until the conversation has opened by itself, send a synthetic message
+   and use **Read latest messages**. Check the initial provider and model on the test
    server. Repeat with the one-time selection.
 2. Open **Settings → Cloud models and providers → Cloud → Rollen** and select
    the UIA role. Pick **Provider** and **Modell**, then **Änderung prüfen**.

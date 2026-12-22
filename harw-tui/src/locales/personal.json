@@ -5148,16 +5148,16 @@
     "hi": "Ctrl+A स्थानीय फ़ाइल · Enter भेजें · Ctrl+J नई पंक्ति"
   },
   "personal.artifact_hint": {
-    "en": "Local path · ← → Type · Enter Draft · Esc Cancel",
-    "de": "Lokaler Pfad · ← → Typ · Eingabe Entwurf · Esc Abbrechen",
-    "es": "Ruta local · ← → Tipo · Intro Borrador · Esc Cancelar",
-    "fr": "Chemin local · ← → Type · Entrée Brouillon · Échap Annuler",
-    "pt": "Caminho local · ← → Tipo · Enter Rascunho · Esc Cancelar",
-    "ja": "ローカルパス · ← → 種類 · Enter 下書き · Esc 中止",
-    "zh-CN": "本地路径 · ← → 类型 · Enter 草稿 · Esc 取消",
-    "ko": "로컬 경로 · ← → 유형 · Enter 초안 · Esc 취소",
-    "vi": "Đường dẫn cục bộ · ← → Loại · Enter Tạo nháp · Esc Hủy",
-    "hi": "स्थानीय पथ · ← → प्रकार · Enter मसौदा · Esc रद्द"
+    "en": "Local path · ← → Type · Enter Continue · Esc Cancel",
+    "de": "Lokaler Pfad · ← → Typ · Eingabe Weiter · Esc Abbrechen",
+    "es": "Ruta local · ← → Tipo · Intro Continuar · Esc Cancelar",
+    "fr": "Chemin local · ← → Type · Entrée Continuer · Échap Annuler",
+    "pt": "Caminho local · ← → Tipo · Enter Continuar · Esc Cancelar",
+    "ja": "ローカルパス · ← → 種類 · Enter 続行 · Esc 中止",
+    "zh-CN": "本地路径 · ← → 类型 · Enter 继续 · Esc 取消",
+    "ko": "로컬 경로 · ← → 유형 · Enter 계속 · Esc 취소",
+    "vi": "Đường dẫn cục bộ · ← → Loại · Enter Tiếp tục · Esc Hủy",
+    "hi": "स्थानीय पथ · ← → प्रकार · Enter जारी रखें · Esc रद्द"
   },
   "personal.artifact_text": {
     "en": "Text excerpt · max 2,048 UTF-8 bytes",
