@@ -8,7 +8,9 @@ use std::{
 };
 
 use harw_protocol::uia::{AssistantTurnRestriction, CoordinatorRef};
-use harw_session_host::{uia_catalog::PersonalUiaDeviceChoices, uia_grants::AssistantMembershipGate};
+use harw_session_host::{
+    uia_catalog::PersonalUiaDeviceChoices, uia_grants::AssistantMembershipGate,
+};
 use harw_types::{DeviceId, NodeId};
 
 use super::*;
@@ -88,11 +90,7 @@ impl Fixture {
             }),
             owner_device: member.device.clone(),
             membership_revision: 1,
-            destinations: [(
-                PROVIDER.to_owned(),
-                profile_destination(&config, PROVIDER)?,
-            )]
-            .into(),
+            destinations: [(PROVIDER.to_owned(), profile_destination(&config, PROVIDER)?)].into(),
         });
         let path = remote.join(STORE);
         Ok(Self {
@@ -284,11 +282,8 @@ fn a_reviewed_change_is_stored_once_and_found_again() -> TestResult {
     assert_eq!(fixture.settings()?.revision, 2);
 
     // The same request ID with another content is refused.
-    let (Action::Apply { request_id, .. }, _) = fixture.reviewed(
-        2,
-        &restrict(AssistantTurnRestriction::ReadOnly),
-        "one",
-    )?
+    let (Action::Apply { request_id, .. }, _) =
+        fixture.reviewed(2, &restrict(AssistantTurnRestriction::ReadOnly), "one")?
     else {
         return Err("expected a request".into());
     };
@@ -322,8 +317,7 @@ fn a_reviewed_change_is_stored_once_and_found_again() -> TestResult {
 #[test]
 fn a_review_holds_for_one_change_one_device_and_a_short_time() -> TestResult {
     let mut fixture = Fixture::new()?;
-    let (apply, _) =
-        fixture.reviewed(0, &restrict(AssistantTurnRestriction::NoTools), "one")?;
+    let (apply, _) = fixture.reviewed(0, &restrict(AssistantTurnRestriction::NoTools), "one")?;
     let mut other = apply.clone();
     if let Action::Apply { change, .. } = &mut other {
         *change = restrict(AssistantTurnRestriction::ReadOnly);
@@ -415,12 +409,7 @@ fn a_revoked_approval_ends_and_a_repeat_completes_an_interrupted_one() -> TestRe
         calls.set(calls.get() + 1);
         calls.get() == 1
     };
-    assert!(
-        fixture
-            .desk("phone", true)?
-            .run(&apply, &once)
-            .is_err()
-    );
+    assert!(fixture.desk("phone", true)?.run(&apply, &once).is_err());
     assert!(persona(&fixture.directory, &fixture.member).is_none());
     assert_eq!(fixture.settings()?.revision, 0);
     assert!(matches!(
@@ -431,7 +420,7 @@ fn a_revoked_approval_ends_and_a_repeat_completes_an_interrupted_one() -> TestRe
             ..
         }
     ));
-    assert!(fixture.settings()?.withdrawal.is_none());
+    assert!(fixture.settings()?.withdrawals.is_empty());
 
     // A newer approval has another reference, and the old request keeps it.
     let newer = fixture.approve_persona()?;
@@ -441,6 +430,47 @@ fn a_revoked_approval_ends_and_a_repeat_completes_an_interrupted_one() -> TestRe
         Outcome::Applied { replayed: true, .. }
     ));
     assert!(persona(&fixture.directory, &fixture.member).is_some());
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_revocation_is_found_again_after_another_change() -> TestResult {
+    let fixture = Fixture::new()?;
+    let reference = fixture.approve_persona()?;
+    let (revoke, _) = fixture.reviewed(0, &Change::RevokeDisclosure { reference }, "one")?;
+    let calls = Cell::new(0);
+    let once = || {
+        calls.set(calls.get() + 1);
+        calls.get() == 1
+    };
+    assert!(fixture.desk("phone", true)?.run(&revoke, &once).is_err());
+    assert!(persona(&fixture.directory, &fixture.member).is_none());
+
+    let change = restrict(AssistantTurnRestriction::NoTools);
+    let (other, _) = fixture.reviewed(0, &change, "two")?;
+    fixture.validated(&other, true)?;
+    let (next, _) = fixture.reviewed(1, &worker("second"), "three")?;
+    fixture.validated(&next, true)?;
+    assert_eq!(fixture.settings()?.withdrawals.len(), 1);
+
+    // The first request keeps its own result and lifts nothing newer.
+    for _ in 0..2 {
+        assert!(matches!(
+            fixture.validated(&revoke, true)?,
+            Outcome::Applied {
+                revision: 1,
+                replayed: true,
+                ..
+            }
+        ));
+    }
+    let settings = fixture.settings()?;
+    assert_eq!(settings.revision, 2);
+    assert!(settings.withdrawals.is_empty());
+    assert_eq!(
+        settings.restriction,
+        Some(AssistantTurnRestriction::NoTools)
+    );
     Ok(())
 }
 

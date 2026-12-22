@@ -17,7 +17,10 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    output::OutputFormat, personal_uia_grant::active_device, personal_uia_persona,
+    output::OutputFormat,
+    personal_uia_context::{ContextField, StandingContext},
+    personal_uia_grant::active_device,
+    personal_uia_persona,
     personal_uia_persona::remote_editor,
 };
 
@@ -126,7 +129,35 @@ enum PersonaAction {
         confirm: Option<String>,
     },
     /// Preview or revoke future Persona disclosure for this device and instance.
-    /// Covers the timed and the standing approval.
+    /// Covers the timed and the standing approval, not the working context.
+    Revoke {
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Show, grant or revoke the current work that every message from this device sends to the
+    /// model. Separate from any Persona approval. Needs --instance.
+    Context {
+        #[command(subcommand)]
+        action: ContextAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ContextAction {
+    /// Show whether the approval is on, off, outdated, revoked or missing.
+    Show,
+    /// Preview or grant the named kinds until revoked. Every source keeps its own release.
+    Grant {
+        /// Comma-separated kinds, for example goals,agenda,questions,work.
+        #[arg(long, value_enum, value_delimiter = ',', required = true)]
+        fields: Vec<ContextField>,
+        /// The provider may receive the data and repeat it in canonical replies.
+        #[arg(long)]
+        allow_canonical_readership: bool,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Preview or revoke the approval.
     Revoke {
         #[arg(long)]
         confirm: Option<String>,
@@ -323,6 +354,36 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
                 .into());
             }
             return remote_editor::manage(&home, &target, *access, confirm.as_deref());
+        }
+        PersonaAction::Context { action } => {
+            if args.instance.is_none() {
+                return Err(tr_for(
+                    language(&home),
+                    "personal.context_instance",
+                    "The working context approval needs an exact --instance.",
+                )
+                .into());
+            }
+            return match action {
+                ContextAction::Show => show_context(&home, &target),
+                ContextAction::Grant {
+                    fields,
+                    allow_canonical_readership,
+                    confirm,
+                } => {
+                    if !allow_canonical_readership {
+                        return Err(tr_for(
+                            language(&home),
+                            "personal.context_readership",
+                            "Confirm the readers of the canonical conversation with --allow-canonical-readership.",
+                        )
+                        .into());
+                    }
+                    let fields = fields.iter().copied().collect();
+                    grant_context(&home, &target, fields, confirm.as_deref())
+                }
+                ContextAction::Revoke { confirm } => revoke_context(&target, confirm.as_deref()),
+            };
         }
         PersonaAction::History { before, limit } => {
             let page = personal_uia_persona::history(&target, *before, usize::from(*limit))?;
@@ -523,9 +584,10 @@ fn grant_standing(
                 processor.clone(),
                 purposes,
                 fields,
-                next_standing_revision(current.as_ref())?,
+                next_standing_revision(current.as_ref().map(|row| row.revision))?,
             )?;
             let token = standing_token(
+                PERSONA_TOKEN,
                 target,
                 catalog,
                 current.as_ref(),
@@ -600,8 +662,15 @@ fn revoke_all(
     } else {
         None
     };
-    let next = standing.revoke(next_standing_revision(Some(standing))?);
-    let token = standing_token(target, catalog, Some(standing), &next, &timed_token)?;
+    let next = standing.revoke(next_standing_revision(Some(standing.revision))?);
+    let token = standing_token(
+        PERSONA_TOKEN,
+        target,
+        catalog,
+        Some(standing),
+        &next,
+        &timed_token,
+    )?;
     if let Some(confirmation) = confirmation {
         if confirmation != token {
             return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
@@ -625,23 +694,212 @@ fn revoke_all(
     }))
 }
 
-fn next_standing_revision(current: Option<&StandingPersona>) -> Result<NonZeroU64, HostError> {
+/// Preview or confirm which current work every ordinary message sends to the
+/// model until revoked. It covers the kinds shown here and none that appear later.
+fn grant_context(
+    home: &Path,
+    target: &Target,
+    fields: BTreeSet<ContextField>,
+    confirmation: Option<&str>,
+) -> Result<Value, String> {
+    target
+        .with_current_work_directory(|directory, catalog| {
+            let member = target.member();
+            if active_device(target.remote_dir(), member)?.tier != PermissionTier::Owner {
+                return Err(HostError::Denied(
+                    tr_for(
+                        language(home),
+                        "personal.context_owner",
+                        "The working context approval needs an active owner device.",
+                    )
+                    .into(),
+                ));
+            }
+            catalog.require_active()?;
+            let (_, config) = installed_base(home, target, catalog)?;
+            let processor = installed_processor(&config, catalog)?;
+            let send = target.current_send_grant()?;
+            let current = StandingContext::load(directory, &member.device)?;
+            let next = StandingContext::grant(
+                catalog,
+                member,
+                processor.clone(),
+                fields,
+                next_standing_revision(current.as_ref().map(|row| row.revision))?,
+            )?;
+            let token = standing_token(
+                CONTEXT_TOKEN,
+                target,
+                catalog,
+                current.as_ref(),
+                &next,
+                &(),
+            )?;
+            if let Some(confirmation) = confirmation {
+                if confirmation != token {
+                    return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
+                }
+                target.with_current_recall_grant(&send, || {
+                    StandingContext::publish(
+                        directory,
+                        &target.instance_dir(),
+                        current.as_ref(),
+                        &next,
+                    )
+                })?;
+            }
+            let preview = confirmation.is_none();
+            let language = language(home);
+            let contents: BTreeMap<_, _> = next
+                .fields()
+                .iter()
+                .map(|field| (*field, context_contents(language, *field)))
+                .collect();
+            Ok(json!({
+                "state": if preview { "preview" } else { "applied" },
+                "action": "grant",
+                "context": true,
+                "instance": catalog.instance.instance_id,
+                "device": member.device,
+                "fields": next.fields(),
+                "contents": contents,
+                "note": context_note(language),
+                "processor_route": processor,
+                "model_route": next.model(),
+                "revision": next.revision,
+                "expires_at": null,
+                "allow_canonical_readership": true,
+                "confirmation": preview.then_some(token),
+            }))
+        })
+        .map_err(|error| error.to_string())
+}
+
+/// End the working context of this device. This works without a readable
+/// configuration and for an assistant that is not active.
+fn revoke_context(target: &Target, confirmation: Option<&str>) -> Result<Value, String> {
+    target
+        .with_current_work_directory(|directory, catalog| {
+            let member = target.member();
+            let current = StandingContext::load(directory, &member.device)?
+                .filter(|row| !row.revoked)
+                .ok_or(HostError::NotFound)?;
+            let next = current.revoke(next_standing_revision(Some(current.revision))?);
+            let token = standing_token(
+                CONTEXT_TOKEN,
+                target,
+                catalog,
+                Some(&current),
+                &next,
+                &(),
+            )?;
+            if let Some(confirmation) = confirmation {
+                if confirmation != token {
+                    return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
+                }
+                StandingContext::publish(directory, &target.instance_dir(), Some(&current), &next)?;
+            }
+            let preview = confirmation.is_none();
+            Ok(json!({
+                "state": if preview { "preview" } else { "applied" },
+                "action": "revoke",
+                "context": true,
+                "instance": catalog.instance.instance_id,
+                "device": member.device,
+                "revision": next.revision,
+                "confirmation": preview.then_some(token),
+            }))
+        })
+        .map_err(|error| error.to_string())
+}
+
+fn show_context(home: &Path, target: &Target) -> Result<Value, String> {
+    target
+        .with_current_work_directory(|directory, catalog| {
+            let member = target.member();
+            let row = StandingContext::load(directory, &member.device)?;
+            // Without a readable processor the approval is not used either.
+            let current = |row: &StandingContext| {
+                installed_base(home, target, catalog)
+                    .and_then(|(_, config)| installed_processor(&config, catalog))
+                    .is_ok_and(|processor| row.binds(catalog, member, &processor))
+            };
+            let state = match &row {
+                None => "none",
+                Some(row) if row.revoked => "revoked",
+                Some(row) if !current(row) => "outdated",
+                Some(row) if row.is_off() => "off",
+                Some(_) => "on",
+            };
+            Ok(json!({
+                "state": state,
+                "context": true,
+                "instance": catalog.instance.instance_id,
+                "device": member.device,
+                "fields": row.as_ref().map(StandingContext::fields),
+                "model_route": row.as_ref().map(StandingContext::model),
+                "revision": row.as_ref().map(|row| row.revision),
+            }))
+        })
+        .map_err(|error| error.to_string())
+}
+
+/// Exactly what one approved kind sends.
+fn context_contents(language: harw_config::UiLanguage, field: ContextField) -> &'static str {
+    match field {
+        ContextField::Goals => tr_for(
+            language,
+            "personal.context_contents_goals",
+            "Text and status of the current goal, text and progress of its plan, and the open tasks.",
+        ),
+        ContextField::Agenda => tr_for(
+            language,
+            "personal.context_contents_agenda",
+            "Kind and time of the next scheduled entries, and the text of reminders.",
+        ),
+        ContextField::Questions => tr_for(
+            language,
+            "personal.context_contents_questions",
+            "Number, title, text and times of open questions and approvals.",
+        ),
+        ContextField::Work => tr_for(
+            language,
+            "personal.context_contents_work",
+            "Kind, title, state, waiting reason, times and number of verified criteria of current and recently finished jobs.",
+        ),
+    }
+}
+
+fn context_note(language: harw_config::UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "personal.context_note",
+        "This is sent with every ordinary message from this device to the shown model until you revoke it. Each source still needs its own release. A Persona approval does not include this. A conversation excluded from memory sends nothing.",
+    )
+}
+
+// Separate domains, so that no confirmation fits the other approval.
+const PERSONA_TOKEN: &str = "harw.personal-uia.persona-standing/v1";
+const CONTEXT_TOKEN: &str = "harw.personal-uia.context-standing/v1";
+
+fn next_standing_revision(current: Option<NonZeroU64>) -> Result<NonZeroU64, HostError> {
     current
-        .map_or(Some(NonZeroU64::MIN), |row| row.revision.checked_add(1))
+        .map_or(Some(NonZeroU64::MIN), |revision| revision.checked_add(1))
         .ok_or_else(|| HostError::Busy("Personal-UIA-Faktrevision ist ausgeschöpft.".into()))
 }
 
 /// Bind the exact transition and everything the owner reviewed with it.
-fn standing_token(
+fn standing_token<R: Serialize>(
+    domain: &str,
     target: &Target,
     catalog: &PersonalUiaRecord,
-    current: Option<&StandingPersona>,
-    next: &StandingPersona,
+    current: Option<&R>,
+    next: &R,
     reviewed: &impl Serialize,
 ) -> Result<String, HostError> {
     let member = target.member();
     let payload = serde_json::to_vec(&(
-        "harw.personal-uia.persona-standing/v1",
+        domain,
         target.profile_name(),
         target.directory_identity()?,
         &member.device,
@@ -872,6 +1130,39 @@ mod tests {
             vec!["grant", "--until-revoked", "--purposes", "everything"],
             [standing.as_slice(), &["--expires-at", DEADLINE]].concat(),
             [standing.as_slice(), &["--purpose", "plan"]].concat(),
+        ] {
+            assert!(parse(&rejected).is_err());
+        }
+    }
+
+    #[test]
+    fn the_context_approval_names_its_kinds() {
+        let readership = "--allow-canonical-readership";
+        assert!(matches!(
+            parse(&["context", "show"]),
+            Ok(PersonaAction::Context { action: ContextAction::Show })
+        ));
+        assert!(matches!(
+            parse(&["context", "grant", "--fields", "goals,work", readership]),
+            Ok(PersonaAction::Context {
+                action: ContextAction::Grant {
+                    fields,
+                    allow_canonical_readership: true,
+                    confirm: None,
+                },
+            }) if fields == [ContextField::Goals, ContextField::Work]
+        ));
+        assert!(matches!(
+            parse(&["context", "revoke", "--confirm", "code"]),
+            Ok(PersonaAction::Context {
+                action: ContextAction::Revoke { confirm: Some(code) },
+            }) if code == "code"
+        ));
+        for rejected in [
+            vec!["context"],
+            vec!["context", "grant", readership],
+            vec!["context", "grant", "--fields", "goals,everything", readership],
+            vec!["context", "grant", "--fields", "", readership],
         ] {
             assert!(parse(&rejected).is_err());
         }

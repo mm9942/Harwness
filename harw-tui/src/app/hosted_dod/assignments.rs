@@ -157,6 +157,7 @@ impl HostedDod {
         self.guide.clear_draw();
         if self.tab == Tab::Assignments {
             self.selected = 0;
+            self.evidence_scroll.take();
             self.row_action.invalidate();
         }
         true

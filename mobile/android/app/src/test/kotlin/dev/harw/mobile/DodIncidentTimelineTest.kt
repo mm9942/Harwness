@@ -7,6 +7,8 @@ import org.junit.Test
 import uniffi.harw_mobile_ffi.MobileDodAnswer
 import uniffi.harw_mobile_ffi.MobileDodAssignedIncident
 import uniffi.harw_mobile_ffi.MobileDodAssignmentAdvice
+import uniffi.harw_mobile_ffi.MobileDodAssignmentDetail
+import uniffi.harw_mobile_ffi.MobileDodCandidateState
 import uniffi.harw_mobile_ffi.MobileDodQuestion
 import uniffi.harw_mobile_ffi.MobileDodAnswerReceipt
 import uniffi.harw_mobile_ffi.MobileDodAnswerRequest
@@ -19,7 +21,9 @@ import uniffi.harw_mobile_ffi.MobileDodDispatchEvent
 import uniffi.harw_mobile_ffi.MobileDodDisposition
 import uniffi.harw_mobile_ffi.MobileDodFinding
 import uniffi.harw_mobile_ffi.MobileDodInbox
+import uniffi.harw_mobile_ffi.MobileDodIncidentEntry
 import uniffi.harw_mobile_ffi.MobileDodJournal
+import uniffi.harw_mobile_ffi.MobileDodPrior
 import uniffi.harw_mobile_ffi.MobileDodSnapshot
 import uniffi.harw_mobile_ffi.MobileDodSeverityCounts
 import uniffi.harw_mobile_ffi.MobileDodTicket
@@ -164,6 +168,71 @@ class DodIncidentTimelineTest {
         )) assertNull(invalid.assignedTicket(row, 1L))
         for (invalid in listOf(row.copy(ticket = null), row.copy(findingId = "other"), row.copy(recordDigest = other))) {
             assertNull(page.copy(assignments = listOf(invalid)).assignedTicket(invalid, 1L))
+        }
+    }
+
+    @Test
+    fun assignmentDetailsBelongToTheExactCurrentAssignmentAndNeverChangeItsTicket() {
+        val ticket = request.ticket
+        val row = MobileDodAssignedIncident(
+            "one", digest, "rule", "instance", "Emily", other, 11uL, "producer", 1uL,
+            1uL, 3uL, 12, MobileDodAssignmentAdvice.AWAITING_OWNER, ticket,
+        )
+        val question = MobileDodQuestion(ticket, "high", "sensor", null, null, 2, 11)
+        val current = inbox.copy(questions = listOf(question), pendingTotal = 1u, answerScope = null)
+        val page = snapshot.copy(assignments = listOf(row), inbox = current)
+        val detail = MobileDodAssignmentDetail(
+            "producer", 1uL, 8L, MobileDodCandidateState.NoneStored, emptyList(), emptyList(), false, emptyList(),
+            MobileDodPrior.NotGranted,
+        )
+        val told = page.copy(assignmentDetails = listOf(detail))
+        assertEquals(detail, told.assignmentDetail(row, 1L))
+        assertNull(told.assignmentDetail(row, 4_000L))
+        for (details in listOf(
+            null, emptyList<MobileDodAssignmentDetail>(), listOf(detail, detail), listOf(detail.copy(sentinel = "other")),
+            listOf(detail.copy(sequence = 2uL)), listOf(detail.copy(observedUnix = 7L)),
+        )) assertNull(page.copy(assignmentDetails = details).assignmentDetail(row, 1L))
+        assertEquals(ticket, told.assignedTicket(row, 1L))
+        assertEquals(page.assignedTicket(row, 1L), told.assignedTicket(row, 1L))
+    }
+
+    private val stored = MobileDodIncidentEntry(
+        "entry", "group", 9uL, "rule", "high", "summary", 2, 2, 1uL, listOf("one"), null, null,
+    )
+
+    @Test
+    fun aStoredGroupNeedsASharedFindingBecauseNumbersRestart() {
+        assertEquals(
+            dodIncidentTimeline(snapshot, 9uL, history).map { it.at to it::class },
+            dodEntryTimeline(snapshot, stored, history).map { it.at to it::class },
+        )
+        assertEquals(listOf(1L, 2L, 3L, 4L, 5L), dodEntryTimeline(snapshot, stored, history).map { it.at })
+        assertTrue(dodEntryTimeline(snapshot, stored.copy(findings = listOf("foreign")), history).isEmpty())
+        // The finding is there, but this log knows it under another number.
+        assertTrue(dodEntryTimeline(snapshot, stored.copy(incidentId = 8uL), history).isEmpty())
+    }
+
+    @Test
+    fun aSingleEntryIsLinkedOnlyByAFindingOutsideEveryGroup() {
+        val single = stored.copy(kind = "single", incidentId = null)
+        val notice = group.copy(kind = "notice", incidentId = null)
+        val ungrouped = snapshot.copy(inbox = inbox.copy(journal = journal.copy(rows = listOf(notice))))
+        assertEquals(listOf(1L, 2L, 3L, 4L, 5L), dodEntryTimeline(ungrouped, single, history).map { it.at })
+        assertTrue(dodEntryTimeline(ungrouped, single.copy(findings = listOf("foreign")), history).isEmpty())
+        assertTrue(dodEntryTimeline(snapshot, single, history).isEmpty())
+        // Without a log there are no log rows. The exact records still count.
+        val quiet = snapshot.copy(inbox = inbox.copy(journal = null))
+        assertEquals(listOf(1L, 3L, 4L, 5L), dodEntryTimeline(quiet, single, history).map { it.at })
+    }
+
+    @Test
+    fun anEntryHasNoStepsWithoutAVerifiedCurrentSource() {
+        for (page in listOf(
+            snapshot.copy(source = "other"),
+            snapshot.copy(inbox = null),
+            snapshot.copy(inbox = inbox.copy(sourceCurrent = false)),
+        )) for (entry in listOf(stored, stored.copy(kind = "single", incidentId = null))) {
+            assertTrue(dodEntryTimeline(page, entry, history).isEmpty())
         }
     }
 }

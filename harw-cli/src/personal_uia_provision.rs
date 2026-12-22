@@ -3,6 +3,7 @@
 pub(crate) mod access;
 pub(crate) mod device_list;
 mod files;
+mod migration;
 mod operations;
 pub(crate) mod remote;
 

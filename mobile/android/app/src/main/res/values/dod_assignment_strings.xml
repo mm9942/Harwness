@@ -8,8 +8,6 @@
     <string name="dod_assigned_owner">Waiting for the owner’s decision.</string>
     <string name="dod_assigned_until">Valid until %1$s</string>
     <string name="dod_assigned_open">Review original question</string>
-    <string name="dod_assigned_less">Hide assignment details</string>
-    <string name="dod_assigned_more">Show assignment details</string>
     <string name="dod_assigned_instance">Assistant %1$s\nAssignment revision %2$s · grant revision %3$s</string>
     <string name="dod_assigned_source">Source %1$s\nCoordinator epoch %2$s · Sentinel %3$s · sequence %4$s</string>
     <string name="dod_assigned_rights">This assignment is advisory. Answering a question requires separate permission and your confirmation.</string>
@@ -69,6 +67,8 @@
     <string name="dod_case_src_receipt">Defense receipt</string>
     <string name="dod_case_src_verdict">Triage result</string>
     <string name="dod_case_src_answer">Operator answer</string>
+    <string name="dod_case_src_snapshot">Preserved evidence</string>
+    <string name="dod_case_src_analysis">Isolated analysis</string>
     <string name="dod_case_time_unknown">time unknown</string>
     <string name="dod_case_mark_incomplete">incomplete</string>
     <string name="dod_case_mark_stale">outdated</string>

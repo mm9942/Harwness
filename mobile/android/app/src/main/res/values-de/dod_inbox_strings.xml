@@ -18,7 +18,6 @@
     <string name="dod_answer_allow">Diesen Fall erlauben</string>
     <string name="dod_answer_low">Als niedrig behandeln</string>
     <string name="dod_answer_normal">Normal prüfen</string>
-    <string name="dod_answer_confirm_skip">DoD-Triage für diesen Fall überspringen?</string>
-    <string name="dod_answer_confirm_normal">Normale DoD-Triage anfordern?</string>
-    <string name="dod_answer_skip_effect">„%1$s“ und „%2$s“ überspringen die Triage für diesen Fall. Solange DoD den gleichen Befund wiedererkennt, kann die Rückfrage bei unveränderten Wiederholungen entfallen. Befund und Schweregrad bleiben unverändert. Keine der beiden Antworten gewährt Netzwerkzugriff oder richtet eine dauerhafte Ausnahme ein.</string>
+    <string name="dod_answer_confirm_skip">Diesen Fall nicht weiter prüfen?</string>
+    <string name="dod_answer_confirm_normal">Diesen Fall an die normale automatische Prüfung geben?</string>
 </resources>

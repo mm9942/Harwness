@@ -36,7 +36,9 @@
 //!   Rückfall auf die sichtbare Menge.
 //!
 //! Orchestratoren regelt allein ihre exakte Freigabe, die schon in der
-//! sichtbaren Menge steckt; die Deklaration gilt für sie nicht.
+//! sichtbaren Menge steckt; die Deklaration gilt für sie nicht. Dasselbe gilt
+//! für einen Worker, den ein befristetes Recht dem Aufrufer öffnet: der Kern
+//! führt ihn nur als sichtbar, solange das Recht gilt.
 //!
 //! Ein abgelehntes Ziel erscheint als `"unavailable"` mit einer benannten,
 //! aufruferbezogenen Meldung: „Ziel X ist für dich nicht delegierbar;
@@ -44,7 +46,18 @@
 //! freigegebenes Ziel gerade nicht starten kann — in denselben Worten wie bei
 //! einer einzelnen Delegation
 //! ([`harw_core::turn_loop::unsuitable_target_message`]). Ungeeignet ist auch
-//! ein Ziel, dem die für die Welle verengte Sandbox ein nötiges Recht nimmt.
+//! ein Ziel, dem die für die Welle verengte Sandbox ein nötiges Recht nimmt;
+//! diese Sandbox weitet auch ein befristetes Recht nicht, die Meldung verweist
+//! deshalb auf die einzelne Delegation mit `agents.delegate`.
+//!
+//! Fehlt dem Aufrufer selbst etwas, das ein befristetes Recht geben könnte
+//! (die Freigabe des Ziels oder ein Recht, das es braucht), vermerkt die
+//! Laufzeit es, und der Eintrag trägt `missing_rights` mit der `request_id`
+//! für `parent.message {kind: "right_request"}`. Ist gar kein Ziel
+//! delegierbar, steht derselbe Inhalt als letzte Zeile in der Meldung. Ein
+//! unbekannter und ein verborgener Name werden gleich vermerkt; ein Ziel, das
+//! nur der Plan-Modus oder die Welle zurückhält, nie.
+//!
 //! Genannt werden nur Ziele, die der Aufrufer ohnehin sieht — kein
 //! Agentenkatalog-Orakel. Eine Welle wählt nicht: jedes Ziel behält genau
 //! seine genannte Rolle.
@@ -125,7 +138,9 @@ use std::task::Poll;
 
 use harw_authority::PermissionSet;
 use harw_core::child_controller::{AgentBudget, ChildRegistryFactory, JoinSemantics};
-use harw_extension_api::{DelegationTargetInfo, TargetGroup};
+use harw_extension_api::{
+    AgentSpawner, DelegationTargetInfo, MissingRights, RightRequestState, TargetGroup,
+};
 use harw_operations::context::OpContext;
 use harw_operations::error::OpError;
 use harw_operations::op_schema::{
@@ -140,7 +155,7 @@ use serde_json::{Map, Value, json};
 // Runde 5, Teil J: Fortsetzung budget-beendeter Kinder (`continue_from`).
 use harw_core::child_controller::ManagedAgentSpawner;
 use harw_core::child_handoff::{ContinuationSeed, continuation_task};
-use harw_types::SessionId;
+use harw_types::{SessionId, ToolCallId};
 
 use crate::agent_tool::{
     ChildReturnContract, VerdictWave, fanout_children_with, resolve_authority_reducer,
@@ -162,6 +177,10 @@ const MAX_TARGET_ID_CHARS: usize = 64;
 /// Meldung, wenn der Aufrufer sichtbare Ziele hat, aber keines davon für
 /// `delegate_wave` taugt oder überhaupt keines sieht.
 const NO_TARGETS: &str = "keine delegierbaren Ziele für dich";
+
+/// Feld eines Zieleintrags und Anfang der Meldungszeile mit dem Vermerk eines
+/// fehlenden Rechts; derselbe Name wie im Turn-Loop.
+const MISSING_RIGHTS_FIELD: &str = "missing_rights";
 
 /// Erlaubte Felder auf oberster Ebene.
 const TOP_LEVEL_FIELDS: &[&str] = &["targets", "join", "max_parallel"];
@@ -607,25 +626,30 @@ impl DeclaredTargets {
 ///
 /// # Beschreibung
 /// Sichtbare Rollen mit Reducer. Worker verengt zusätzlich die Deklaration;
-/// passt keine, bleibt die Liste leer. Die Namen in `orchestrators` hängen
-/// nur an ihrer Freigabe, die `visible` schon berücksichtigt; auch sie
-/// brauchen einen Reducer.
+/// passt keine, bleibt die Liste leer.
+///
+/// # Argumente
+/// - `visible`: die sichtbaren Ziele des Aufrufers.
+/// - `released`: Namen, deren Freigabe `visible` schon berücksichtigt
+///   (Orchestratoren und Worker, die ein befristetes Recht öffnet). Für sie
+///   gilt die Deklaration nicht; einen Reducer brauchen auch sie, und ein
+///   Name, der in `visible` fehlt, bewirkt nichts.
+/// - `declared`: die Deklaration des Aufrufers.
+/// - `policy`: liefert die Reducer-Kennungen.
 ///
 /// # Returns
 /// Sortiert (Cache-stabil, deterministische Meldungen).
 #[must_use]
 pub fn delegable_roles(
     visible: &BTreeSet<String>,
-    orchestrators: &BTreeSet<String>,
+    released: &BTreeSet<String>,
     declared: &DeclaredTargets,
     policy: &DelegateWavePolicy,
 ) -> Vec<String> {
     visible
         .iter()
         .filter(|role| (policy.reducer_for_role)(role.as_str()).is_some())
-        .filter(|role| {
-            orchestrators.contains(role.as_str()) || declared.admits(role.as_str(), policy)
-        })
+        .filter(|role| released.contains(role.as_str()) || declared.admits(role.as_str(), policy))
         .cloned()
         .collect()
 }
@@ -663,7 +687,9 @@ pub fn admit_targets(
                 return Err(message.clone());
             }
             if withheld.contains(role) {
-                return Err(harw_core::delegation_visibility::plan_mode_refusal(delegable));
+                return Err(harw_core::delegation_visibility::plan_mode_refusal(
+                    delegable,
+                ));
             }
             if !delegable.iter().any(|allowed| allowed == role) {
                 return Err(harw_core::delegation_visibility::not_delegable_message(
@@ -705,6 +731,42 @@ fn wave_permission_refusal(
         "Ziel {name} kann nicht in einer Welle laufen: ihrer verengten Sandbox fehlt \
          {permission:?}. Starte es einzeln mit `agents.delegate` (oder `transfer_to_{name}`)."
     ))
+}
+
+/// Vermerkt, was `session` zum Start eines Ziels fehlt.
+///
+/// # Beschreibung
+/// Ob und was vermerkt wird, entscheidet allein der Kern: nie für die Wurzel,
+/// nie ohne Politik für befristete Rechte. Ein `missing` nur mit Zielnamen
+/// meint ein freigegebenes, aber ungeeignetes Ziel; was ihm fehlt, ermittelt
+/// der Kern selbst und verlangt dafür eine Aufruf-ID. Der `OpContext` trägt
+/// keine, deshalb bekommt dieser Fall eine interne wie jeder Fan-out-Start.
+///
+/// # Returns
+/// Der offene Vermerk in der Form, die auch der Turn-Loop an eine abgelehnte
+/// Delegation hängt; `None`, wenn nichts vermerkt wurde.
+fn recorded_missing_right(
+    spawner: &ManagedAgentSpawner,
+    session: &SessionId,
+    missing: MissingRights,
+) -> Option<Value> {
+    let call_id = (!missing.target_not_granted).then(ToolCallId::new);
+    let id = AgentSpawner::record_missing_rights(spawner, session, call_id.as_ref(), missing)?;
+    let request = AgentSpawner::grant_view(spawner, session)
+        .requests
+        .into_iter()
+        .find(|request| {
+            request.id == id
+                && &request.session == session
+                && request.state == RightRequestState::Open
+        })?;
+    Some(json!({
+        "request_id": request.id,
+        "target": request.missing.target,
+        "target_not_granted": request.missing.target_not_granted,
+        "tools": request.missing.tools,
+        "permissions": request.missing.permissions,
+    }))
 }
 
 /// Das Restbudget eines Aufrufers als Deckel für ein einzelnes Kind.
@@ -779,6 +841,9 @@ pub struct TargetReport {
     pub role: String,
     /// Ausgang.
     pub status: TargetStatus,
+    /// Der Vermerk der Laufzeit über das fehlende Recht, um das der Aufrufer
+    /// bitten kann; `None`, wenn keiner entstand.
+    pub missing_rights: Option<Value>,
 }
 
 /// Die strukturierte Ergebnismenge einer Welle.
@@ -847,6 +912,9 @@ impl DelegateWaveReport {
                         }
                         TargetStatus::Cancelled => {}
                     }
+                    if let Some(missing) = &report.missing_rights {
+                        object.insert(MISSING_RIGHTS_FIELD.to_owned(), missing.clone());
+                    }
                 }
                 entry
             })
@@ -914,12 +982,8 @@ pub async fn delegate_wave(
     // Plan R9, Teil C/E1: die sichtbaren Ziele samt Plan-Modus-Regel; ein
     // Aufrufer ohne Ziele bekommt den benannten Grund (Resttiefe 0, kein
     // Spawn-Kontext, Plan-Modus), nie eine Pauschalmeldung.
-    let delegation = harw_extension_api::AgentSpawner::delegation_targets(
-        spawner.as_ref(),
-        ctx.session_id(),
-        false,
-    )
-    .map_err(|error| OpError::NotAvailable(format!("delegate_wave: {error}")))?;
+    let delegation = AgentSpawner::delegation_targets(spawner.as_ref(), ctx.session_id(), false)
+        .map_err(|error| OpError::NotAvailable(format!("delegate_wave: {error}")))?;
     let visible: BTreeSet<String> = delegation
         .targets
         .iter()
@@ -933,15 +997,24 @@ pub async fn delegate_wave(
     let caller = spawner.child_record(ctx.session_id());
     let declared =
         DeclaredTargets::for_caller(policy, caller.as_ref().map(|record| record.role.as_str()));
-    let orchestrators: BTreeSet<String> = delegation
+    // Orchestratoren und die Worker, die ein geltendes befristetes Recht genau
+    // diesem Aufrufer öffnet; ein nur durchgereichtes Recht zählt nicht.
+    let released: BTreeSet<String> = delegation
         .targets
         .iter()
         .filter(|target| {
             TargetGroup::of_role_label(&target.role) == Some(TargetGroup::Orchestrator)
         })
         .map(|target| target.name.clone())
+        .chain(
+            AgentSpawner::grant_view(spawner.as_ref(), ctx.session_id())
+                .rights
+                .into_iter()
+                .filter(|right| !right.in_transit && &right.receiver == ctx.session_id())
+                .flat_map(|right| right.targets),
+        )
         .collect();
-    let mut delegable = delegable_roles(&visible, &orchestrators, &declared, policy);
+    let mut delegable = delegable_roles(&visible, &released, &declared, policy);
     // Freigegebene, aber gerade nicht startbare Ziele: der Kern nennt sie mit
     // Grund; dazu kommen die, denen erst die Verengung der Welle ein Recht
     // nimmt.
@@ -968,6 +1041,27 @@ pub async fn delegate_wave(
         }
     }
     delegable.retain(|role| !unsuitable.contains_key(role));
+    // Vor der Pauschalmeldung: gerade ein Aufrufer ohne jedes Ziel braucht die
+    // Kennung. Ein sichtbares oder nur vom Plan-Modus zurückgehaltenes Ziel ist
+    // freigegeben und wird nie vermerkt, auch nicht, wenn erst die Welle es
+    // ablehnt.
+    let requested: BTreeSet<&String> = request.targets.iter().map(|target| &target.role).collect();
+    let missing_rights: BTreeMap<String, Value> = requested
+        .into_iter()
+        .filter(|role| !visible.contains(*role) && !withheld.contains(*role))
+        .filter_map(|role| {
+            let missing = MissingRights {
+                target: role.clone(),
+                target_not_granted: !delegation
+                    .unsuitable
+                    .iter()
+                    .any(|target| &target.name == role),
+                ..MissingRights::default()
+            };
+            recorded_missing_right(&spawner, ctx.session_id(), missing)
+                .map(|recorded| (role.clone(), recorded))
+        })
+        .collect();
     // Ein gefragtes ungeeignetes Ziel nennt seinen Grund je Ziel; die
     // Pauschalmeldung würde ihn verdecken.
     let names_unsuitable = request
@@ -980,7 +1074,11 @@ pub async fn delegate_wave(
         } else {
             harw_core::delegation_visibility::plan_mode_refusal(&[])
         };
-        return Err(OpError::NotAvailable(format!("delegate_wave: {reason}")));
+        let mut message = format!("delegate_wave: {reason}");
+        for missing in missing_rights.values() {
+            message.push_str(&format!("\n{MISSING_RIGHTS_FIELD}: {missing}"));
+        }
+        return Err(OpError::NotAvailable(message));
     }
     let admission = admit_targets(request, &delegable, &withheld, &unsuitable, policy);
 
@@ -1166,12 +1264,20 @@ pub async fn delegate_wave(
         .targets
         .iter()
         .zip(statuses)
-        .map(|(target, status)| TargetReport {
-            id: target.id.clone(),
-            role: target.role.clone(),
-            status: status.unwrap_or_else(|| {
+        .map(|(target, status)| {
+            let status = status.unwrap_or_else(|| {
                 TargetStatus::Failed("der Wellen-Scheduler lieferte kein Ergebnis".to_owned())
-            }),
+            });
+            let missing_rights = match &status {
+                TargetStatus::Unavailable(_) => missing_rights.get(&target.role).cloned(),
+                _ => None,
+            };
+            TargetReport {
+                id: target.id.clone(),
+                role: target.role.clone(),
+                status,
+                missing_rights,
+            }
         })
         .collect();
     let report = DelegateWaveReport {
@@ -1809,7 +1915,8 @@ mod tests {
     }
 
     /// Ein freigegebener Orchestrator steht in keiner Worker-Deklaration und
-    /// bleibt trotzdem zugelassen; einen Reducer braucht auch er.
+    /// bleibt trotzdem zugelassen, ebenso ein Worker, den ein befristetes Recht
+    /// öffnet; einen Reducer brauchen beide.
     #[test]
     fn test_granted_orchestrators_pass_the_worker_declaration() {
         let visible = set(&["explorer", "planner", "executor"]);
@@ -1823,6 +1930,21 @@ mod tests {
             delegable_roles(&visible, &set(&["planner", "executor"]), &declared, &policy),
             vec!["explorer", "planner"],
             "`executor` hat in dieser Politik keinen Reducer"
+        );
+        // Ein befristet geöffneter Worker: nur, solange er sichtbar ist.
+        let opened = set(&["researcher-web"]);
+        assert_eq!(
+            delegable_roles(
+                &set(&["explorer", "researcher-web"]),
+                &opened,
+                &declared,
+                &policy
+            ),
+            vec!["explorer", "researcher-web"]
+        );
+        assert_eq!(
+            delegable_roles(&visible, &opened, &declared, &policy),
+            vec!["explorer"]
         );
         // Eine Freigabe allein macht ein unsichtbares Ziel nicht sichtbar.
         assert!(
@@ -2008,6 +2130,7 @@ mod tests {
                     id: format!("t{}", index + 1),
                     role: "explorer".to_owned(),
                     status,
+                    missing_rights: None,
                 })
                 .collect(),
         }
@@ -2081,6 +2204,24 @@ mod tests {
         );
         assert!(rendered["results"][2].get("error").is_none());
         assert_eq!(rendered["satisfied"], json!(false));
+    }
+
+    /// Der Vermerk steht nur im Eintrag, wenn es einen gibt.
+    #[test]
+    fn test_report_json_carries_missing_rights_only_when_recorded() -> TestResult {
+        let refused = || TargetStatus::Unavailable("nicht delegierbar".to_owned());
+        let mut report = report(WaveJoin::Collect, vec![refused(), refused()]);
+        let recorded = json!({ "request_id": "r-1", "target": "explorer" });
+        report
+            .targets
+            .first_mut()
+            .ok_or(TestError::Missing("erstes Ziel"))?
+            .missing_rights = Some(recorded.clone());
+        let rendered = report.to_json();
+        assert_eq!(rendered["results"][0]["missing_rights"], recorded);
+        assert_eq!(rendered["results"][0]["error"], json!("nicht delegierbar"));
+        assert!(rendered["results"][1].get("missing_rights").is_none());
+        Ok(())
     }
 
     #[test]
@@ -2165,7 +2306,7 @@ mod tests {
             .map_err(ctx("Workspace auflösen"))?;
         let sandbox = SandboxSpec::from_resolved(
             binding,
-            PermissionSet::from_policy([Permission::ReadWorkspace]),
+            PermissionSet::from_policy([Permission::ReadWorkspace, Permission::WriteWorkspace]),
         );
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let spawner = Arc::new(ManagedAgentSpawner::new(
@@ -2246,6 +2387,324 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(tmp);
         Ok(())
+    }
+
+    // ── Fehlende Rechte: Vermerk und Kennung für den Orchestrator ────────────
+    //
+    // UIA (externe Wurzel) → Root-Orchestrator; der Worker `explorer` ist
+    // freigegeben. Kein Test startet ein Kind der Welle.
+    mod missing_rights {
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+
+        use harw_agent_dsl::roles::AgentRoleId;
+        use harw_authority::Permission;
+        use harw_catalog::AgentSuggestions;
+        use harw_core::child_controller::{ChildRegistryFactory, ManagedAgentSpawner};
+        use harw_core::{
+            ChildLimits, EchoModelProvider, InMemoryStateStore, ModelProvider, SessionActivation,
+            SessionManager, SpawnContext,
+        };
+        use harw_extension_api::{
+            AgentSpawnError, AgentSpawner, DelegationTargetInfo, ExtensionRegistry,
+            ExtensionRegistryBuilder, RightRequest, RightRequestState, SpawnInput,
+        };
+        use harw_operations::context::{OpContext, ServiceMap};
+        use harw_operations::error::OpError;
+        use harw_types::{AgentRole, ApprovalActor, SessionId, ToolCallId, TurnId};
+        use serde_json::{Value, json};
+
+        use super::super::{DelegateWavePolicy, DelegateWaveReport, NO_TARGETS, delegate_wave};
+        use super::{parse, runtime_ctx};
+        use crate::context_ext::OpContextCoreExt;
+        use crate::test_support::{TestError, TestResult, ctx};
+
+        /// Definition ohne Werkzeuge mit festem Modell.
+        struct PlainRole;
+
+        impl ChildRegistryFactory for PlainRole {
+            fn build_registry(
+                &self,
+                _role: &str,
+                _input: &SpawnInput,
+                _suggestions: Option<&AgentSuggestions>,
+            ) -> Result<ExtensionRegistry, AgentSpawnError> {
+                Ok(ExtensionRegistryBuilder::default().build())
+            }
+
+            fn model_for(&self, _role: &str) -> Result<Arc<dyn ModelProvider>, AgentSpawnError> {
+                Ok(Arc::new(EchoModelProvider::new("fertig")))
+            }
+        }
+
+        /// Kein Werkzeug hat eine bekannte Rechteklasse; fehlende Ziele und
+        /// Sandbox-Rechte brauchen keine.
+        fn no_permission(_tool: &str) -> Option<Permission> {
+            None
+        }
+
+        struct Tree {
+            spawner: Arc<ManagedAgentSpawner>,
+            /// Kontext der UIA-Wurzel.
+            root: OpContext,
+            /// Kontext des laufenden Root-Orchestrators.
+            orchestrator: OpContext,
+            tmp: PathBuf,
+            // Hält die Ereigniskanäle offen.
+            _events: Box<dyn std::any::Any>,
+        }
+
+        impl Tree {
+            fn requests(&self) -> Vec<RightRequest> {
+                AgentSpawner::grant_view(self.spawner.as_ref(), self.orchestrator.session_id())
+                    .requests
+            }
+
+            /// Der einzige Vermerk des Orchestrators.
+            fn only_request(&self) -> TestResult<RightRequest> {
+                let mut requests = self.requests();
+                match (requests.pop(), requests.is_empty()) {
+                    (Some(request), true) => Ok(request),
+                    other => Err(TestError::Unexpected(format!(
+                        "genau ein Vermerk erwartet: {other:?}"
+                    ))),
+                }
+            }
+        }
+
+        impl Drop for Tree {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.tmp);
+            }
+        }
+
+        /// Der Baum; `required` sind die nötigen Rechte des `explorer`.
+        async fn tree(grants: bool, required: &[Permission]) -> TestResult<Tree> {
+            let (plain, tmp, plain_events) = runtime_ctx()?;
+            let sandbox = plain.sandbox().clone();
+            let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let role = |name: &str| AgentRole::Agent {
+                name: name.to_owned(),
+            };
+            let root = SessionId::new();
+            let mut spawner = ManagedAgentSpawner::new(
+                Arc::new(Mutex::new(SessionManager::new(events))),
+                ChildLimits::conservative(),
+            )
+            .with_role(
+                "root-orchestrator",
+                role("root-orchestrator"),
+                AgentRoleId::RootOrchestrator,
+                Arc::new(PlainRole),
+            )
+            .with_role(
+                "explorer",
+                role("explorer"),
+                AgentRoleId::Worker,
+                Arc::new(PlainRole),
+            )
+            .with_delegation_catalog([DelegationTargetInfo {
+                role: "worker".to_owned(),
+                required_permissions: required.iter().copied().collect(),
+                ..DelegationTargetInfo::named("explorer".to_owned())
+            }]);
+            if grants {
+                spawner = spawner.with_grant_policy(no_permission, Vec::<String>::new());
+            }
+            let spawner = spawner
+                .with_external_root_parent(
+                    root.clone(),
+                    SpawnContext {
+                        sandbox: sandbox.clone(),
+                        suggestions: None,
+                        capability_snapshot: None,
+                        approval_actor: Some(ApprovalActor::Operator {
+                            id: "missing-rights-test-operator".to_owned(),
+                        }),
+                        organizational_role: AgentRoleId::UserInterface,
+                        allowed_child_orchestrators: Vec::new(),
+                        trace: None,
+                        ceiling: None,
+                    },
+                    None,
+                    SessionActivation::default(),
+                )
+                .map_err(ctx("die Wurzel registriert sich"))?;
+            let spawner = Arc::new(spawner);
+            let child = AgentSpawner::spawn_child(
+                spawner.as_ref(),
+                "root-orchestrator",
+                SpawnInput {
+                    parent_session_id: root.clone(),
+                    handoff_call_id: ToolCallId::new(),
+                    instructions: Some("Erkunde".to_owned()),
+                    context: Value::Null,
+                    ceiling: None,
+                },
+                sandbox.clone(),
+                None,
+            )
+            .await
+            .map_err(|error| TestError::Unexpected(error.message))?;
+            let context = |session: SessionId| {
+                let mut services = ServiceMap::new();
+                <OpContext as OpContextCoreExt>::register_agent_tool_services(
+                    &mut services,
+                    Arc::clone(&spawner),
+                    Arc::new(InMemoryStateStore::new()),
+                );
+                OpContext::new(session, TurnId::new(), sandbox.clone(), services)
+            };
+            let (root, orchestrator) = (context(root), context(child));
+            Ok(Tree {
+                spawner,
+                root,
+                orchestrator,
+                tmp,
+                _events: Box::new((plain_events, receiver)),
+            })
+        }
+
+        /// Die Politik des Orchestrators: `explorer` ist deklariert und hat
+        /// einen Reducer, außer `startable` ist falsch.
+        fn wave_policy(startable: bool) -> DelegateWavePolicy {
+            DelegateWavePolicy::new(
+                move |role| (startable && role == "explorer").then_some("reduce_to_read_explore"),
+                |caller| (caller == "root-orchestrator").then(|| vec!["explorer".to_owned()]),
+            )
+        }
+
+        async fn wave(
+            context: &OpContext,
+            roles: &[&str],
+            startable: bool,
+        ) -> TestResult<Result<DelegateWaveReport, OpError>> {
+            let targets: Vec<Value> = roles
+                .iter()
+                .map(|role| json!({ "role": role, "task": "Auftrag" }))
+                .collect();
+            let request = parse(json!({ "targets": targets, "join": "collect" }))?;
+            Ok(delegate_wave(context, &request, &wave_policy(startable)).await)
+        }
+
+        /// Ein nicht freigegebenes Ziel trägt die Kennung des einen offenen
+        /// Vermerks; Wiederholungen legen keinen zweiten an.
+        #[tokio::test]
+        async fn a_refused_target_names_its_recorded_request() -> TestResult {
+            let tree = tree(true, &[]).await?;
+            for _ in 0..2 {
+                let rendered = wave(&tree.orchestrator, &["geheim", "geheim"], true)
+                    .await?
+                    .map_err(ctx("die Welle läuft"))?
+                    .to_json();
+                let request = tree.only_request()?;
+                assert_eq!(request.state, RightRequestState::Open);
+                assert!(!request.asked, "gebeten hat noch niemand");
+                for index in 0..2_usize {
+                    let entry = &rendered["results"][index];
+                    assert_eq!(entry["status"], json!("unavailable"), "{rendered}");
+                    assert_eq!(
+                        entry["missing_rights"],
+                        json!({
+                            "request_id": request.id,
+                            "target": "geheim",
+                            "target_not_granted": true,
+                            "tools": [],
+                            "permissions": [],
+                        })
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        /// Auch ein Orchestrator ganz ohne Ziel erfährt die Kennung.
+        #[tokio::test]
+        async fn a_caller_without_any_target_still_learns_the_request() -> TestResult {
+            let tree = tree(true, &[]).await?;
+            let Err(error) = wave(&tree.orchestrator, &["geheim"], false).await? else {
+                return Err(TestError::Unexpected("ohne Ziel startet nichts".to_owned()));
+            };
+            let message = error.to_string();
+            let request = tree.only_request()?;
+            assert!(message.contains(NO_TARGETS), "{message}");
+            let (_, line) = message
+                .split_once("\nmissing_rights: ")
+                .ok_or(TestError::Missing("Zeile missing_rights"))?;
+            assert!(line.contains(&request.id), "{message}");
+            Ok(())
+        }
+
+        /// Ohne Politik für befristete Rechte und für die Wurzel ändert sich
+        /// die Ausgabe nicht.
+        #[tokio::test]
+        async fn nothing_is_reported_without_a_policy_or_for_the_root() -> TestResult {
+            let without = tree(false, &[]).await?;
+            let with = tree(true, &[]).await?;
+            for context in [&without.orchestrator, &without.root, &with.root] {
+                for startable in [true, false] {
+                    let text = match wave(context, &["geheim"], startable).await? {
+                        Ok(report) => report.to_json().to_string(),
+                        Err(error) => error.to_string(),
+                    };
+                    assert!(!text.contains("missing_rights"), "{text}");
+                }
+            }
+            assert!(without.requests().is_empty());
+            assert!(with.requests().is_empty());
+            Ok(())
+        }
+
+        /// Ein sichtbares Ziel ist freigegeben: lehnt es erst die verengte
+        /// Sandbox der Welle ab oder fehlt ihm der Reducer, wird nichts
+        /// vermerkt.
+        #[tokio::test]
+        async fn a_visible_target_is_never_recorded() -> TestResult {
+            let tree = tree(true, &[Permission::WriteWorkspace]).await?;
+            let rendered = wave(&tree.orchestrator, &["explorer"], true)
+                .await?
+                .map_err(ctx("das Ziel nennt seinen Grund"))?
+                .to_json();
+            let entry = &rendered["results"][0];
+            assert!(
+                entry["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("`agents.delegate`")),
+                "{rendered}"
+            );
+            assert!(entry.get("missing_rights").is_none(), "{rendered}");
+            let Err(error) = wave(&tree.orchestrator, &["explorer"], false).await? else {
+                return Err(TestError::Unexpected(
+                    "ohne Reducer startet nichts".to_owned(),
+                ));
+            };
+            assert!(!error.to_string().contains("missing_rights"), "{error}");
+            assert!(tree.requests().is_empty());
+            Ok(())
+        }
+
+        /// Ein freigegebenes Ziel, dessen nötiges Recht der Aufrufer nicht
+        /// hält: der Kern ermittelt, was fehlt.
+        #[tokio::test]
+        async fn an_unsuitable_target_names_the_missing_permission() -> TestResult {
+            let tree = tree(true, &[Permission::NetworkAccess]).await?;
+            let rendered = wave(&tree.orchestrator, &["explorer"], true)
+                .await?
+                .map_err(ctx("das Ziel nennt seinen Grund"))?
+                .to_json();
+            let request = tree.only_request()?;
+            assert!(!request.missing.target_not_granted);
+            assert!(
+                request
+                    .missing
+                    .permissions
+                    .contains(&Permission::NetworkAccess)
+            );
+            let recorded = &rendered["results"][0]["missing_rights"];
+            assert_eq!(recorded["request_id"], json!(request.id), "{rendered}");
+            assert_eq!(recorded["target_not_granted"], json!(false));
+            Ok(())
+        }
     }
 
     // ── PL-100 WP 2.3: gebundene Verdicts durch die ganze Welle ──────────────

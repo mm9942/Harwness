@@ -280,6 +280,59 @@ fn committed(instance: &File, scope: ContentDigest) -> Result<Option<Ledger>, Ho
     Ok(Some(ledger))
 }
 
+/// The learning approvals that have not expired, under the same rule as
+/// [`peek_learning`].
+pub(crate) fn learning_policies(
+    instance: &File,
+    record: &PersonalUiaRecord,
+) -> Result<usize, HostError> {
+    Ok(peek_learning(instance, record)?
+        .1
+        .live_policies(Timestamp::now()))
+}
+
+/// First step of a definition change. The caller holds the exclusive catalog
+/// lock and publishes `next` afterwards. Until then this copy is a draft and
+/// the earlier journal stays the valid one.
+///
+/// Entries, wishes, request marks, learned values and notes are copied as they
+/// are. The earlier journal is never removed.
+pub(crate) fn rebind(
+    instance: &File,
+    current: &PersonalUiaRecord,
+    next: &PersonalUiaRecord,
+) -> Result<(), HostError> {
+    let same_binding = current.instance == next.instance
+        && current.coordinator_node == next.coordinator_node
+        && current.coordinator_key == next.coordinator_key
+        && current.canonical_session == next.canonical_session
+        && current.definition.id == next.definition.id;
+    let (from, to) = (scope(current)?, scope(next)?);
+    if !same_binding || from == to {
+        return Err(HostError::Revoked);
+    }
+    let _lock = write_lock(instance)?;
+    let (_, mut ledger) = under_write_lock(instance, from)?;
+    ledger.scope = to;
+    ledger.learning.validate(ledger.revision())?;
+    let bytes = encode_ledger(&ledger)?;
+    // No published record ever named this scope. A file here comes from an
+    // attempt that ended early, so a damaged one must not block the next.
+    let draft = read_head(instance, to)
+        .ok()
+        .flatten()
+        .and_then(|head| head.journal);
+    let slot = Journal::alternate(draft);
+    write_private(instance, &slot.name(to), &bytes)?;
+    let head = Head::new(&ledger, Some(slot), &bytes);
+    write_head(instance, &head)?;
+    let stored = read_head(instance, to)?.ok_or_else(unavailable)?;
+    if stored != head || read_committed(instance, &stored)?.revision() != ledger.revision() {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
 /// Keep the reviewed Persona record stable through one bounded local check
 /// or publication. The action never performs inference or transport I/O.
 pub(super) fn with_current_snapshot<T>(
@@ -745,3 +798,235 @@ fn unavailable() -> HostError {
 
 #[cfg(test)]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod rebind_tests {
+    use serde_json::json;
+
+    use super::{
+        tests::{fixture, private_fixture_dir},
+        *,
+    };
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// The same instance on the next revision of its definition.
+    fn following(record: &PersonalUiaRecord) -> TestResult<PersonalUiaRecord> {
+        let mut next = record.clone();
+        next.definition.revision = next.definition.revision.checked_add(1).ok_or("revision")?;
+        next.definition.digest = ContentDigest::of(b"next compiled base");
+        next.config_revision = next.config_revision.checked_add(1).ok_or("revision")?;
+        Ok(next)
+    }
+
+    fn change(
+        instance: &File,
+        path: &Path,
+        record: &PersonalUiaRecord,
+        name: &str,
+        anniversary: Option<AnniversaryPreference>,
+    ) -> TestResult<Snapshot> {
+        let ledger = load(instance, record)?;
+        let before = ledger.current();
+        let wish = ledger.anniversary_at(before.revision);
+        let receipt = ContentDigest::of(name.as_bytes());
+        Ok(append_transition(
+            instance,
+            path,
+            record,
+            (&before, wish),
+            Transition {
+                fields: PersonalPersonaOverrides::new(Some(name.to_owned()), None, None)?,
+                anniversary,
+                receipt,
+                restored_revision: None,
+                source: Some(Recorded::OwnerEdit),
+                request: Some(RequestMark {
+                    id: receipt,
+                    content: ContentDigest::of(b"content"),
+                }),
+            },
+            &|| true,
+        )?)
+    }
+
+    /// One learned value, one approval, one pin and one note.
+    fn learned() -> TestResult<State> {
+        let source = ContentDigest::of(b"message");
+        let other = ContentDigest::of(b"other");
+        let slot = json!({"field": "communication-style", "scope": "converse"});
+        let claim = json!({
+            "field": "personality_profile",
+            "text": "Likes old maps",
+            "reason": "The owner said so.",
+            "sources": [{"kind": "owner_entry"}],
+            "assertion": "stated",
+            "scope": "instance",
+            "observed_at": Timestamp::UNIX_EPOCH,
+            "sensitivity": "normal",
+            "destination": "owner",
+            "state": "active",
+        });
+        let note: harw_runtime::personal_persona::claim::Claim =
+            serde_json::from_value(claim.clone())?;
+        Ok(serde_json::from_value(json!({
+            "generation": 3,
+            "paused": true,
+            "policies": [{
+                "slot": slot,
+                "binding": other,
+                "code": other,
+                "mode": "automatic",
+                "expires_at": Timestamp::MAX,
+                "remaining": 3,
+                "interval_seconds": 1,
+                "allow_model": false,
+                "processor": null,
+            }],
+            "pins": ["interests"],
+            "checks": [{
+                "id": source,
+                "witness": other,
+                "slot": slot,
+                "evidence": {"kind": "owner-message", "sequence": 1, "message": source},
+                "policy": other,
+                "checked_at": Timestamp::UNIX_EPOCH,
+                "before": 0,
+                "after": 1,
+                "verdict": "applied",
+                "receipt": other,
+            }],
+            "records": {source.to_string(): {
+                "source": source,
+                "scope": "converse",
+                "value": "concise",
+                "explicit": true,
+            }},
+            "versions": {"1": [source]},
+            "claims": {note.id()?.to_string(): claim},
+        }))?)
+    }
+
+    /// Everything of a ledger except the scope that names its definition.
+    fn content(instance: &File, record: &PersonalUiaRecord) -> TestResult<serde_json::Value> {
+        let mut value = serde_json::to_value(peek(instance, record)?)?;
+        value["scope"] = json!(null);
+        Ok(value)
+    }
+
+    #[test]
+    fn a_new_definition_keeps_history_wish_marks_and_learning() -> TestResult {
+        let folder = private_fixture_dir()?;
+        let instance = open_private(folder.path())?;
+        let record = fixture()?;
+        let next = following(&record)?;
+        change(
+            &instance,
+            folder.path(),
+            &record,
+            "Mira",
+            Some(AnniversaryPreference::Notify),
+        )?;
+        {
+            let _lock = write_lock(&instance)?;
+            let (head, mut ledger) = under_write_lock(&instance, scope(&record)?)?;
+            ledger.learning = learned()?;
+            ledger.learning.validate(ledger.revision())?;
+            let bytes = encode_ledger(&ledger)?;
+            let slot = Journal::alternate(head.journal);
+            write_private(&instance, &slot.name(scope(&record)?), &bytes)?;
+            write_head(&instance, &Head::new(&ledger, Some(slot), &bytes))?;
+        }
+        change(&instance, folder.path(), &record, "Nora", None)?;
+        let before = content(&instance, &record)?;
+        assert_eq!(before["entries"].as_array().map(Vec::len), Some(2));
+
+        rebind(&instance, &record, &next)?;
+        assert_eq!(content(&instance, &next)?, before);
+        assert_eq!(content(&instance, &record)?, before);
+        assert_eq!(peek(&instance, &next)?.current().fields.name(), Some("Nora"));
+        assert!(
+            peek(&instance, &next)?
+                .committed(ContentDigest::of(b"Mira"))
+                .is_some()
+        );
+
+        // Until the record is published the earlier journal goes on, and the
+        // next attempt replaces the draft.
+        change(&instance, folder.path(), &record, "Ada", None)?;
+        rebind(&instance, &record, &next)?;
+        assert_eq!(content(&instance, &next)?, content(&instance, &record)?);
+        Ok(())
+    }
+
+    #[test]
+    fn an_untouched_persona_gets_its_own_head() -> TestResult {
+        let folder = private_fixture_dir()?;
+        let instance = open_private(folder.path())?;
+        let record = fixture()?;
+        let next = following(&record)?;
+        rebind(&instance, &record, &next)?;
+        assert!(read_head(&instance, scope(&next)?)?.is_some());
+        assert_eq!(peek(&instance, &next)?.revision(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn an_interrupted_draft_never_blocks_the_next_attempt() -> TestResult {
+        let folder = private_fixture_dir()?;
+        let instance = open_private(folder.path())?;
+        let record = fixture()?;
+        let next = following(&record)?;
+        let to = scope(&next)?;
+        change(&instance, folder.path(), &record, "Mira", None)?;
+        let expected = content(&instance, &record)?;
+
+        // A journal without a head.
+        write_private(&instance, &Journal::A.name(to), b"{")?;
+        assert!(peek(&instance, &next).is_err());
+        rebind(&instance, &record, &next)?;
+        assert_eq!(content(&instance, &next)?, expected);
+
+        // A head whose journal has other content.
+        let slot = read_head(&instance, to)?
+            .and_then(|head| head.journal)
+            .ok_or("draft")?;
+        write_private(&instance, &slot.name(to), b"{}")?;
+        assert!(peek(&instance, &next).is_err());
+        rebind(&instance, &record, &next)?;
+        assert_eq!(content(&instance, &next)?, expected);
+
+        // A head that nobody can read.
+        write_private(&instance, &head_name(to), b"{")?;
+        rebind(&instance, &record, &next)?;
+        assert_eq!(content(&instance, &next)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_journal_or_another_binding_changes_nothing() -> TestResult {
+        let folder = private_fixture_dir()?;
+        let instance = open_private(folder.path())?;
+        let record = fixture()?;
+        let next = following(&record)?;
+        change(&instance, folder.path(), &record, "Mira", None)?;
+        let busy = write_lock(&instance)?;
+        assert!(matches!(
+            rebind(&instance, &record, &next),
+            Err(HostError::Busy(_))
+        ));
+        drop(busy);
+        let mut other_session = next.clone();
+        other_session.canonical_session = harw_types::SessionId::try_from_str("other-session")?;
+        let mut other_id = next.clone();
+        other_id.definition.id = "harwness.agent.other-uia@1".to_owned();
+        for refused in [&other_session, &other_id, &record] {
+            assert!(rebind(&instance, &record, refused).is_err());
+        }
+        for target in [&next, &other_session, &other_id] {
+            assert!(read_head(&instance, scope(target)?)?.is_none());
+        }
+        assert_eq!(current(&instance, &record)?.fields.name(), Some("Mira"));
+        Ok(())
+    }
+}

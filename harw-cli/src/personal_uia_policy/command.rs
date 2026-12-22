@@ -326,12 +326,18 @@ impl Desk<'_> {
     fn show(&self) -> Value {
         let now = Timestamp::now();
         let view = remote::view(self.remote, self.dir, self.catalog, self.record, now);
+        let revision = self
+            .catalog
+            .policy(self.record)
+            .ok()
+            .map(|policy| policy.revision);
         json!({
             "version": 1,
             "instance": self.record.instance.instance_id,
-            "revision": self.catalog.policy(self.record).ok().map(|policy| policy.revision),
+            "revision": revision,
             "policy": view,
-            "chat_metered": false,
+            // Without a stored and readable policy no reply is metered.
+            "chat_metered": revision.is_some_and(|revision| revision > 0),
             "notes": [
                 "Themen begrenzen Recherchen und Gesprächsanstöße. Aufträge tragen kein Thema, für sie gelten Projekte und Sitzungen.",
                 "Belege einer aktiven Recherche bleiben bis zu deren Ende.",
@@ -400,8 +406,7 @@ impl Desk<'_> {
         confirm: Option<&str>,
         device: ContentDigest,
     ) -> Result<Value, HostError> {
-        let next =
-            change::advance(old, next).ok_or_else(|| HostError::Denied(UNCHANGED.into()))?;
+        let next = change::advance(old, next).ok_or_else(|| HostError::Denied(UNCHANGED.into()))?;
         next.settings
             .validate()
             .map_err(|_| HostError::Denied(INVALID.into()))?;
@@ -413,7 +418,7 @@ impl Desk<'_> {
             "previous": shown(old),
             "next": shown(&next),
             "relaxes": change::relaxes(old, &next),
-            "chat_metered": false,
+            "chat_metered": true,
         });
         match confirm {
             None => {
@@ -730,7 +735,14 @@ mod tests {
         assert_eq!(settings.quiet_notices, [AssistantNoticeKind::Research]);
         assert_eq!(policy.zone.as_deref(), Some("Europe/Berlin"));
 
-        let open = set(&["--any-topic", "--any-source", "--wakes", "none", "--quiet", "none"])?;
+        let open = set(&[
+            "--any-topic",
+            "--any-source",
+            "--wakes",
+            "none",
+            "--quiet",
+            "none",
+        ])?;
         open.apply(&mut policy, |_| Err(HostError::NotFound))?;
         assert!(policy.settings.topics.is_none() && policy.settings.sources.is_none());
         assert!(policy.settings.budget.wakes.is_none());
@@ -761,7 +773,8 @@ mod tests {
             let args = set(refused)?;
             assert!(args.names_a_field());
             assert!(
-                args.apply(&mut policy, |_| Err(HostError::NotFound)).is_err(),
+                args.apply(&mut policy, |_| Err(HostError::NotFound))
+                    .is_err(),
                 "{refused:?}"
             );
         }
@@ -784,8 +797,10 @@ mod tests {
         };
         let device = ContentDigest::of(b"device");
         let mut args = set(&["--background", "off"])?;
+        assert_eq!(desk.show()["chat_metered"], false);
         let preview = desk.set(&args, device)?;
         assert_eq!(preview["state"], "preview");
+        assert_eq!(preview["chat_metered"], true);
         assert_eq!(preview["relaxes"], false);
         assert_eq!(preview["deletes"], Value::Null);
         assert_eq!(catalog.policy(&record)?.revision, 0);
@@ -795,6 +810,7 @@ mod tests {
         assert!(desk.set(&args, ContentDigest::of(b"other")).is_err());
         assert_eq!(desk.set(&args, device)?["state"], "applied");
         assert_eq!(catalog.policy(&record)?.revision, 1);
+        assert_eq!(desk.show()["chat_metered"], true);
         // The same fields change nothing more, and the token is used up.
         assert!(desk.set(&args, device).is_err());
 
@@ -839,6 +855,7 @@ mod tests {
         assert!(desk.set(&*set(&["--background", "off"])?, device).is_err());
         assert!(desk.pause(true).is_err());
         assert_eq!(desk.show()["revision"], Value::Null);
+        assert_eq!(desk.show()["chat_metered"], false);
         let preview = desk.set(&args, device)?;
         args.confirm = preview["confirmation"].as_str().map(str::to_owned);
         assert_eq!(desk.set(&args, device)?["state"], "applied");

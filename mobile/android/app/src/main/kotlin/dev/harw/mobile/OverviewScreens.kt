@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -26,6 +27,7 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -579,6 +581,12 @@ internal fun AgentsOverviewScreen(
     val state = targetState(target, cloudState, localState)
     val visit = state.overviewVisit()
     var data by remember(visit) { mutableStateOf<OverviewAgents?>(null) }
+    // Null until the host has answered.
+    var selectable by remember(visit) { mutableStateOf<Boolean?>(null) }
+    // Not bound to the current visit: if the connection drops meanwhile, the result must still be shown.
+    var starting by remember { mutableStateOf<Pair<OverviewVisit, OverviewAgentDef>?>(null) }
+    val handOff = remember { HandOffDesk.of(HandOffDesk.Overview) }
+    var handOffOpen by remember { mutableStateOf(false) }
     var loadError by remember(visit) { mutableStateOf<String?>(null) }
     var failure by remember(visit) { mutableStateOf<String?>(null) }
     var confirming by remember(visit) { mutableStateOf<OverviewAgent?>(null) }
@@ -593,15 +601,42 @@ internal fun AgentsOverviewScreen(
     LaunchedEffect(visit, refreshKey) {
         if (visit == null) return@LaunchedEffect
         while (true) {
-            connection.overviewCall(visit) { core, link -> core.overviewAgentsOnLink(link) }
-                .onSuccess {
-                    data = it
+            connection.overviewCall(visit) { core, link -> core.agentSelectionSupported() to core.overviewAgentsOnLink(link) }
+                .onSuccess { (supported, agents) ->
+                    selectable = supported
+                    data = agents
                     loadError = null
                 }
                 .onFailure { loadError = it.message ?: loadFailed }
             nowMs = System.currentTimeMillis()
             delay(REFRESH_MS)
         }
+    }
+
+    DisposableEffect(handOff) { onDispose { HandOffDesk.release(HandOffDesk.Overview) } }
+    if (handOffOpen) {
+        HandOffDialog(
+            server = cloud,
+            handOff = handOff,
+            onOpenChat = { id, serverVisit ->
+                handOffOpen = false
+                onOpenSession(id, serverVisit)
+            },
+            onDismiss = { handOffOpen = false },
+        )
+    }
+    starting?.let { (startVisit, agent) ->
+        StartAgentDialog(
+            agent = agent,
+            connection = connection,
+            state = state,
+            visit = startVisit,
+            onOpen = { id ->
+                starting = null
+                onOpenSession(id, startVisit)
+            },
+            onDismiss = { starting = null },
+        )
     }
 
     confirming?.takeIf { visit != null }?.let { agent ->
@@ -651,6 +686,10 @@ internal fun AgentsOverviewScreen(
         TargetTabs(target) { target = it }
         if (offline != null) {
             OfflineNotice(offline, target, state, local)
+            // The server may be reachable without this tab's host, and a result stays readable without either.
+            if (handOffBlock(cloudState) == null || handOff.running || handOff.outcome != null) {
+                HandOffButton(cloudState, handOff, Modifier.padding(12.dp)) { handOffOpen = true }
+            }
             return@Column
         }
         loadError?.let { StatusMessage(it, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), error = true) }
@@ -667,12 +706,14 @@ internal fun AgentsOverviewScreen(
                 stringResource(R.string.overview_agents_loading),
                 Modifier.padding(12.dp),
             )
+            HandOffButton(cloudState, handOff, Modifier.padding(12.dp)) { handOffOpen = true }
             return@Column
         }
         LazyColumn(
             contentPadding = PaddingValues(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            item { HandOffButton(cloudState, handOff) { handOffOpen = true } }
             item {
                 val active = agents.running.count { it.state == "running" || it.state == "waiting" }
                 OverviewSection(stringResource(R.string.overview_running_agents, active))
@@ -694,17 +735,20 @@ internal fun AgentsOverviewScreen(
                 )
             }
             item { OverviewSection(stringResource(R.string.overview_library, agents.library.size)) }
-            item {
-                if (target == OverviewTarget.Local) {
-                    OutlinedButton(onClick = onOpenUias) { Text(stringResource(R.string.overview_manage_uias)) }
-                } else {
-                    StatusMessage(stringResource(R.string.overview_activate_on_gateway))
-                }
+            if (target == OverviewTarget.Local) {
+                item { OutlinedButton(onClick = onOpenUias) { Text(stringResource(R.string.overview_manage_uias)) } }
+            } else if (selectable == false) {
+                item { StatusMessage(stringResource(R.string.overview_activate_on_gateway)) }
             }
             if (agents.library.isEmpty()) {
                 item { StatusMessage(stringResource(R.string.overview_library_empty)) }
             }
-            items(agents.library, key = { it.source + "/" + it.name }) { def -> AgentDefCard(def) }
+            items(libraryStartableFirst(agents.library, agents.startable), key = { it.source + "/" + it.name }) { def ->
+                AgentDefCard(
+                    def,
+                    onStart = if (visit != null && def.name in agents.startable) ({ starting = visit to def }) else null,
+                )
+            }
         }
     }
 }
@@ -762,7 +806,7 @@ private fun RunningAgentCard(
 }
 
 @Composable
-private fun AgentDefCard(def: OverviewAgentDef) {
+private fun AgentDefCard(def: OverviewAgentDef, onStart: (() -> Unit)?) {
     val colors = MaterialTheme.colorScheme
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp), color = colors.surfaceContainer) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -787,6 +831,11 @@ private fun AgentDefCard(def: OverviewAgentDef) {
             }
             def.description?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            }
+            if (onStart != null) {
+                Button(onClick = onStart, modifier = Modifier.padding(top = 4.dp)) {
+                    Text(stringResource(R.string.agent_start_chat))
+                }
             }
         }
     }

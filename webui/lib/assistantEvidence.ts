@@ -67,6 +67,8 @@ export const reversibilities = {
 export const approvals = {
   owner_review: "deine Prüfung",
   operator_answer: "eine Antwort auf die Originalfrage",
+  preserved_snapshot: "Gesicherter Beleg",
+  isolated_analysis: "Isolierte Auswertung",
   signed_operator_action: "eine unterschriebene Operatoraktion",
 };
 

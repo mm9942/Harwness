@@ -7,7 +7,10 @@ mod dod_reader;
 pub use dod_reader::DodReader;
 mod endpoint;
 mod session_context;
-pub use endpoint::{EndpointListing, EndpointVisit};
+pub use endpoint::{
+    ComparedEvent, Comparison, EndpointListing, EndpointVisit, Finding, STILL_MS, SourceState,
+    SourceView, merge_sources,
+};
 mod inbox;
 mod learning;
 mod lifecycle;

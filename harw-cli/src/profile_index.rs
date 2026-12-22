@@ -753,8 +753,10 @@ impl ProfileIndex for FsProfileIndex {
             .filter(|(row, _)| row.project_key.as_deref() == Some(project_key))
             .max_by_key(|(row, _)| row.updated_at.as_millisecond());
         let Some((_, entry)) = newest else {
-            // Ein echter Schlüssel ist nie der Name eines neuen Ordners.
+            // Ein echter Schlüssel ist nie der Name eines neuen Ordners, auch dann nicht,
+            // wenn er zu einem gesperrten oder verschobenen Projekt gehört.
             return Ok(match self.registered_project(project_key) {
+                Registered::No if key_prefix(project_key).is_some() => None,
                 Registered::No => self.create_new_project(project_key),
                 Registered::Ordinary(project) => Some(project),
                 Registered::Refused => None,
@@ -1460,10 +1462,7 @@ impl FsProfileIndex {
                 .transcript_path(id)
                 .ok()?;
             let sidecar = meta::meta_path(&self.sessions_root, id);
-            Some((
-                FileSig::read(&jsonl).ok()??,
-                FileSig::read(&sidecar).ok()?,
-            ))
+            Some((FileSig::read(&jsonl).ok()??, FileSig::read(&sidecar).ok()?))
         };
         let (sig, meta_sig) = inputs()?;
         let entry = self.build_entry(id, sig, meta_sig, None, None);
@@ -1497,11 +1496,7 @@ impl FsProfileIndex {
     /// Ordner, die wegen eines isolierten Projekts gesperrt sind: das Projekt selbst,
     /// verschobene oder kopierte Ordner unter `new_project_root` und eigenständige Ordner
     /// direkt in einem Projekt.
-    fn locked_folders(
-        &self,
-        scope: &ProjectScope,
-        records: &[ProjectRecord],
-    ) -> Vec<LockedFolder> {
+    fn locked_folders(&self, scope: &ProjectScope, records: &[ProjectRecord]) -> Vec<LockedFolder> {
         let isolated = || records.iter().filter(|record| record.is_isolated());
         let mut candidates: Vec<PathBuf> = isolated()
             .map(|record| record.canonical_root.clone())
@@ -1679,14 +1674,15 @@ impl FsProfileIndex {
         (parent.is_dir() && self.within_share_roots(&folder)).then_some(folder)
     }
 
+    /// `requests` und `records` stammen aus derselben Sperre.
     fn create_ordinary(
         &self,
         scope: &ProjectScope,
+        requests: &mut CreateRequests,
         records: &[ProjectRecord],
         params: &wire::ProjectCreateParams,
         admitted: Admitted<'_>,
     ) -> Result<ProjectCreateResult, HostError> {
-        let mut requests = scope.lock();
         if let Some(request) = requests.get(&params.request_id) {
             if request.name != params.name {
                 return Ok(refused(ProjectCreateRefusal::RequestMismatch));
@@ -1747,9 +1743,11 @@ impl FsProfileIndex {
         }
     }
 
+    /// `requests` und `records` stammen aus derselben Sperre.
     fn create_isolated(
         &self,
         scope: &ProjectScope,
+        requests: &CreateRequests,
         records: &[ProjectRecord],
         params: &wire::ProjectCreateParams,
         confirmed: bool,
@@ -1757,7 +1755,6 @@ impl FsProfileIndex {
     ) -> Result<ProjectMemoryOutcome<ProjectCreateResult>, HostError> {
         use ProjectMemoryOutcome::{ConfirmFirst, Done};
 
-        let requests = scope.lock();
         if requests.get(&params.request_id).is_some() {
             return Ok(Done(refused(ProjectCreateRefusal::RequestMismatch)));
         }
@@ -1913,7 +1910,9 @@ impl FsProfileIndex {
     fn create_refusal(&self, error: &ProjectMemoryError) -> ProjectCreateResult {
         match error {
             ProjectMemoryError::IsolationRefused(IsolationRefusal::Known {
-                relation, root, ..
+                relation,
+                root,
+                ..
             }) => ProjectCreateResult::Refused {
                 reason: match relation {
                     KnownRelation::Folder => ProjectCreateRefusal::KnownProject,
@@ -2109,7 +2108,11 @@ impl FsProfileIndex {
             tracing::warn!("profile index: interrupted project changes are not readable");
             return;
         };
-        let records = scope.records().unwrap_or_default();
+        // Ohne die Einträge ist nicht prüfbar, ob ein Teil einer gehosteten UIA mitmüsste.
+        let Ok(records) = scope.records() else {
+            tracing::warn!("profile index: project registry is not readable");
+            return;
+        };
         let admitted = || -> Result<(), HostError> { Ok(()) };
         for work in pending {
             let mut steps = Steps::new(&admitted);
@@ -2251,18 +2254,20 @@ impl ProjectMemoryAuthority for FsProfileIndex {
         admitted: Admitted<'_>,
     ) -> Result<ProjectMemoryOutcome<ProjectCreateResult>, HostError> {
         let scope = self.scope()?;
-        let records = scope.records();
-        let (None, Ok(records)) = (&params.instance_id, records) else {
+        // Erst sperren, dann lesen: sonst fehlt einer Wiederholung, was die erste Anfrage
+        // gerade noch angelegt hat.
+        let mut requests = scope.lock();
+        let (None, Ok(records)) = (&params.instance_id, scope.records()) else {
             return Ok(ProjectMemoryOutcome::Done(refused(
                 ProjectCreateRefusal::Unavailable,
             )));
         };
         match params.memory {
             wire::ProjectMemoryChoice::Normal => self
-                .create_ordinary(scope, &records, params, admitted)
+                .create_ordinary(scope, &mut requests, &records, params, admitted)
                 .map(ProjectMemoryOutcome::Done),
             wire::ProjectMemoryChoice::Isolated => {
-                self.create_isolated(scope, &records, params, confirmed, admitted)
+                self.create_isolated(scope, &requests, &records, params, confirmed, admitted)
             }
         }
     }
@@ -2304,17 +2309,18 @@ impl ProjectMemoryAuthority for FsProfileIndex {
     ) -> Result<ProjectMemoryOutcome<ProjectMemoryChange>, HostError> {
         let scope = self.scope()?;
         let _changes = scope.lock();
-        let Some((known, released)) = self.change_target(scope, &params.target)?.and_then(|known| {
-            let released = released_sources(&scope.home, &scope.principal).ok()?;
-            Some((known, released))
-        }) else {
+        let Some((known, released)) =
+            self.change_target(scope, &params.target)?
+                .and_then(|known| {
+                    let released = released_sources(&scope.home, &scope.principal).ok()?;
+                    Some((known, released))
+                })
+        else {
             return change_outcome(Err(Stop::Unavailable));
         };
-        if let Some(stop) = stale_target(
-            &known,
-            params.project_id.as_ref(),
-            params.expected_revision,
-        ) {
+        if let Some(stop) =
+            stale_target(&known, params.project_id.as_ref(), params.expected_revision)
+        {
             return change_outcome(Err(stop));
         }
 
@@ -2324,7 +2330,10 @@ impl ProjectMemoryAuthority for FsProfileIndex {
             read_projects: params.read_projects,
             released: params.released,
         };
-        let isolated = known.record.as_ref().is_some_and(ProjectRecord::is_isolated);
+        let isolated = known
+            .record
+            .as_ref()
+            .is_some_and(ProjectRecord::is_isolated);
         if !isolated && switches != PolicyChange::default() {
             return Err(HostError::Protocol(
                 "an ordinary project has no memory switches".into(),
@@ -2423,12 +2432,12 @@ impl ProjectMemoryAuthority for FsProfileIndex {
             let id = record.id.clone();
             // Erst enger, dann weiter: dazwischen gilt nie mehr als vorher oder nachher.
             if narrower != none {
-                record = steps
-                    .run(|| update_policy(home, &id, principal, record.revision, narrower))?;
+                record =
+                    steps.run(|| update_policy(home, &id, principal, record.revision, narrower))?;
             }
             for source in removed {
-                record = steps
-                    .run(|| deselect_source(home, &id, principal, record.revision, source))?;
+                record =
+                    steps.run(|| deselect_source(home, &id, principal, record.revision, source))?;
             }
             if wider != none {
                 record =
@@ -2444,8 +2453,7 @@ impl ProjectMemoryAuthority for FsProfileIndex {
                     .any(|pin| pin.project == *source && pin.epoch == *epoch);
                 if !pinned {
                     // Seit der Bestätigung gibt es eine andere Freigabe.
-                    steps
-                        .run(|| deselect_source(home, &id, principal, record.revision, source))?;
+                    steps.run(|| deselect_source(home, &id, principal, record.revision, source))?;
                     return Err(Stop::Uncertain);
                 }
             }
@@ -2556,8 +2564,7 @@ impl ProjectMemoryAuthority for FsProfileIndex {
             return change_outcome(Err(Stop::Unavailable));
         };
         let part = record.part_id(&scope.principal);
-        let active =
-            record.effective_policy(&scope.principal).part_state == PartState::Active;
+        let active = record.effective_policy(&scope.principal).part_state == PartState::Active;
         // Chats bleiben: für sie gibt es noch keinen sicheren Löschweg.
         if params.delete_chats
             || part.as_str() != params.part_id.as_str()
@@ -2794,7 +2801,10 @@ fn recorded_sessions(root: &Path, part: Option<&SessionPart>) -> Option<HashSet<
     };
     for entry in entries {
         let name = entry.ok()?.file_name();
-        let Some(id) = name.to_str().and_then(|name| name.strip_suffix(META_SUFFIX)) else {
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(META_SUFFIX))
+        else {
             continue;
         };
         let id = SessionId::from_str(id);
@@ -2867,8 +2877,8 @@ fn project_page(
             .then_with(|| a.project_key.cmp(&b.project_key))
     });
     if let Some(cursor) = params.cursor.as_deref() {
-        let (at, key) =
-            decode_cursor(cursor).ok_or_else(|| HostError::Protocol("invalid cursor".to_owned()))?;
+        let (at, key) = decode_cursor(cursor)
+            .ok_or_else(|| HostError::Protocol("invalid cursor".to_owned()))?;
         let cur_ms = at.as_millisecond();
         summaries.retain(|summary| {
             let ms = summary.last_activity.as_millisecond();
@@ -3000,16 +3010,14 @@ fn label_for(root: Option<&Path>, key: &str) -> String {
     {
         return name;
     }
-    match key.rsplit_once('-') {
-        Some((prefix, hash))
-            if hash.len() == 12
-                && hash.bytes().all(|b| b.is_ascii_hexdigit())
-                && !prefix.is_empty() =>
-        {
-            prefix.to_owned()
-        }
-        _ => key.to_owned(),
-    }
+    key_prefix(key).unwrap_or(key).to_owned()
+}
+
+/// Namensteil eines Schlüssels in der Form von [`project_key`]: `<name>-<12 hex>`.
+fn key_prefix(key: &str) -> Option<&str> {
+    let (prefix, hash) = key.rsplit_once('-')?;
+    let hashed = hash.len() == 12 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    (hashed && !prefix.is_empty()).then_some(prefix)
 }
 
 /// `~/…/<eltern>/<name>` (HOME ersetzt) bzw. `…/<eltern>/<name>` außerhalb von HOME.
@@ -4475,7 +4483,12 @@ mod tests {
         assert!(all(index)?.is_empty());
         assert!(index.newest(5)?.is_empty());
         assert!(index.row(&id)?.is_none());
-        assert!(index.projects(&ProjectsParams::default())?.projects.is_empty());
+        assert!(
+            index
+                .projects(&ProjectsParams::default())?
+                .projects
+                .is_empty()
+        );
         for key in ["garden", view.project_key.as_str()] {
             assert!(index.resolve_project(key)?.is_none());
             assert!(index.resolve_existing_project(key)?.is_none());
@@ -4494,7 +4507,10 @@ mod tests {
         let index = Shared::plain(&shared.sessions, &shared.parent);
 
         assert!(index.project_memory().is_none());
-        assert!(index.resolve_project("garden")?.is_none());
+        for key in ["garden", "orchard-0123456789ab"] {
+            assert!(index.resolve_project(key)?.is_none());
+        }
+        assert_eq!(children(&shared.parent)?, 1);
         assert!(index.workdir(&id)?.is_none());
         assert!(index.row_with_isolated(&id)?.is_none());
         assert!(index.session_badge(&id)?.is_none());
@@ -4579,7 +4595,12 @@ mod tests {
         assert!(index.row_with_isolated(&foreign)?.is_none());
         assert!(index.session_badge(&foreign)?.is_none());
         assert!(index.workdir(&foreign)?.is_none());
-        assert!(index.page_with_isolated(&PageParams::default())?.rows.is_empty());
+        assert!(
+            index
+                .page_with_isolated(&PageParams::default())?
+                .rows
+                .is_empty()
+        );
         assert!(matches!(
             index.bind_fork(&foreign, &SessionId::from_str("sess-copy")),
             Err(HostError::Denied(_))
@@ -4595,9 +4616,7 @@ mod tests {
         let copy = SessionId::from_str("sess-copy");
 
         shared.index.bind_fork(&source, &copy)?;
-        assert!(
-            session_part(&shared.sessions, &copy)? == session_part(&shared.sessions, &source)?
-        );
+        assert!(session_part(&shared.sessions, &copy)? == session_part(&shared.sessions, &source)?);
         Ok(())
     }
 
@@ -4671,7 +4690,12 @@ mod tests {
             existing.map(|name| name.project_key),
             Some(project_key(&notes))
         );
-        assert!(shared.index.resolve_project(&project_key(&notes))?.is_some());
+        assert!(
+            shared
+                .index
+                .resolve_project(&project_key(&notes))?
+                .is_some()
+        );
         Ok(())
     }
 
@@ -4860,6 +4884,7 @@ mod tests {
         let locked = shared.view(&project_key(&new))?;
         assert!(locked.state == ProjectMemoryState::Locked);
         assert!(locked.project_id == view.project_id);
+        assert!(shared.index.resolve_project(&locked.project_key)?.is_none());
         let mut params = wire::ProjectMemoryRelinkParams {
             project_key: view.project_key.clone(),
             project_id: locked.project_id.clone().ok_or("project id missing")?,
@@ -4878,6 +4903,9 @@ mod tests {
         assert!(moved.state == ProjectMemoryState::Isolated);
         assert_eq!(moved.project_key, params.project_key);
         assert_eq!(shared.index.workdir(&id)?, Some(new));
+        // Der alte Schlüssel eines Clients legt keinen gewöhnlichen Ordner an.
+        assert!(shared.index.resolve_project(&view.project_key)?.is_none());
+        assert_eq!(children(&shared.parent)?, 1);
         Ok(())
     }
 
@@ -4890,6 +4918,8 @@ mod tests {
         let key = project_key(&nested);
         let locked = shared.view(&key)?;
         assert!(locked.state == ProjectMemoryState::Locked);
+        assert!(shared.index.resolve_project(&key)?.is_none());
+        assert_eq!(children(&shared.parent)?, 1);
         let params = wire::ProjectMemoryRelinkParams {
             project_key: key.clone(),
             project_id: view.project_id.clone().ok_or("project id missing")?,

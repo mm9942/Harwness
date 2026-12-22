@@ -35,9 +35,11 @@ impl AccessKind {
             Op::Status => Some(Self::Status),
             Op::Snapshot { .. } => Some(Self::Events),
             Op::Subscribe { .. } | Op::Next { .. } => Some(Self::LiveView),
-            Op::StartCapture { .. } | Op::StartCaptureV2 { .. } | Op::CaptureStatus { .. } => {
-                Some(Self::Recording)
-            }
+            Op::StartCapture { .. }
+            | Op::StartCaptureV2 { .. }
+            | Op::StartCorrelated { .. }
+            | Op::ReadCorrelated { .. }
+            | Op::CaptureStatus { .. } => Some(Self::Recording),
             Op::StopCapture { .. }
             | Op::Unsubscribe { .. }
             | Op::Inspect { .. }

@@ -1,26 +1,35 @@
-//! Adding or retiring an assistant of the same owner. Every step carries its
-//! own typed input, so nothing is kept here. A change is previewed, confirmed
-//! and sent once. A lost answer is shown as unconfirmed and can be checked.
-//! There is no text entry, so a new assistant takes the name of its
-//! definition.
+//! Adding, updating or retiring an assistant of the same owner. Every step
+//! carries its own typed input, so nothing is kept here. A change is
+//! previewed, confirmed and sent once. A lost answer is shown as unconfirmed
+//! and can be checked. The kind of the change travels with its request ID,
+//! because a later answer does not name it.
 
 use std::{num::NonZeroU64, time::Instant};
 
 use harw_config::UiLanguage;
 use harw_tui::{
-    hosted::personal::slots::{
-        Domain,
-        provisioning::{Action, Confirmed, Retirement, area, refusal, title, work},
+    hosted::personal::{
+        NoteEditor, OwnerEditor,
+        slots::{
+            Domain,
+            persona_editor::{field, origin, value_text},
+            provisioning::{
+                Action, Confirmed, Input, Kind, Retirement, area, policy, refusal, title, work,
+            },
+        },
     },
     i18n::{tr_args_for, tr_for},
 };
 use harw_types::SessionId;
 use harwness_sdk::{
     AssistantInstalledDefinition as Definition, AssistantInstanceRef, AssistantOpenWorkDecision,
-    AssistantOpenWorkRow, AssistantProvisioningAction as Call,
+    AssistantOpenWorkRow, AssistantPersonaDifference as PersonaDifference,
+    AssistantPersonaOrigin as Origin, AssistantPersonaValue as PersonaValue,
+    AssistantPolicyDifference as PolicyDifference, AssistantProvisioningAction as Call,
     AssistantProvisioningChange as Change, AssistantProvisioningPreview as Preview,
     AssistantProvisioningReply as Reply, AssistantProvisioningResult as Outcome,
-    AssistantProvisioningStorage as Storage, AssistantRetirementArea as Area,
+    AssistantProvisioningStorage as Storage, AssistantProvisioningSubject as Subject,
+    AssistantRetirementArea as Area,
     AssistantRetirementInventory as Inventory, RemoteCallErrorKind, RemoteConnectErrorKind,
     RemoteConnectStage, RolloverFailure, SdkError,
 };
@@ -95,11 +104,12 @@ fn reload(language: UiLanguage) -> OptionRow {
     )
 }
 
-fn check(language: UiLanguage, request_id: &str) -> OptionRow {
+fn check(language: UiLanguage, request_id: &str, kind: Option<Kind>) -> OptionRow {
     offer(
         tr_for(language, "uia_provisioning.check_status", "Check status"),
         Action::Status {
             request_id: request_id.to_owned(),
+            kind,
         },
     )
 }
@@ -127,6 +137,18 @@ impl Chat {
                 };
                 self.provisioning_preview(change, Some(name), right).await
             }
+            Action::Update {
+                subject,
+                target,
+                name,
+                right,
+            } => {
+                let change = Change::Migrate {
+                    subject: *subject,
+                    target,
+                };
+                self.provisioning_preview(change, name, right).await
+            }
             Action::Inventory {
                 subject,
                 name,
@@ -150,7 +172,7 @@ impl Chat {
                         end: Vec::new(),
                         right,
                     }),
-                    result => self.provisioning_outcome(&result, "", right),
+                    result => self.provisioning_outcome(&result, "", Some(Kind::Retire), right),
                 }
             }
             Action::Decide(draft) => self.provisioning_loss(&draft),
@@ -164,33 +186,45 @@ impl Chat {
             }
             Action::Apply(ready) => {
                 self.require_grant(ready.grant)?;
+                let kind = Some(Kind::of(&ready.change));
                 let call = Call::Apply {
                     change: ready.change,
                     review: ready.review,
                     review_until: ready.review_until,
                     request_id: ready.request_id.clone(),
                 };
-                self.provisioning_send(call, &ready.request_id, ready.right)
+                self.provisioning_send(call, &ready.request_id, kind, ready.right)
                     .await
             }
-            Action::Resume { request_id, right } => {
+            Action::Resume {
+                request_id,
+                kind,
+                right,
+            } => {
                 let call = Call::Resume {
                     request_id: request_id.clone(),
                 };
-                self.provisioning_send(call, &request_id, right).await
+                self.provisioning_send(call, &request_id, kind, right).await
             }
-            Action::Status { request_id } => {
+            Action::Status { request_id, kind } => {
                 let call = Call::Status {
                     request_id: request_id.clone(),
                 };
-                match self.provisioning_call(None, call).await? {
-                    Answer::Reply(reply, _) => self.provisioning_outcome(
+                match self.provisioning_call(None, call).await {
+                    Ok(Answer::Reply(reply, _)) => self.provisioning_outcome(
                         &reply.result,
                         &request_id,
+                        kind,
                         reply.provisioning_revision,
                     ),
-                    Answer::Missing(missing) => self.provisioning_missing(missing, false).await,
-                    Answer::Lost => Err(UNAVAILABLE.into()),
+                    // The running gateway refuses an updated assistant until
+                    // its next start. That says nothing about the change.
+                    _ if kind == Some(Kind::Update) => {
+                        self.provisioning_unconfirmed(&request_id, kind)
+                    }
+                    Ok(Answer::Missing(missing)) => self.provisioning_missing(missing, false).await,
+                    Ok(Answer::Lost) => Err(UNAVAILABLE.into()),
+                    Err(error) => Err(error),
                 }
             }
         }
@@ -267,15 +301,12 @@ impl Chat {
             "no_right",
             self.label(
                 "uia_provisioning.no_right",
-                "This device may not add or retire UIAs. Run this on the server, check the preview, then repeat it with the --confirm value shown:",
+                "This device may not add, update or retire UIAs. Run this on the server, check the preview, then repeat it with the --confirm value shown:",
             )
             .into(),
         )?;
         // Runs on the server only. It is shown and never executed here.
-        report.view.rows.push(format!(
-            "harw uia provisioning --device {} --access allow",
-            self.source.enrollment.local.node_id().as_str()
-        ));
+        report.view.rows.push(self.provisioning_command());
         report.view.rows.push(
             self.label(
                 "uia_provisioning.right_until",
@@ -284,6 +315,13 @@ impl Chat {
             .into(),
         );
         Ok(report)
+    }
+
+    fn provisioning_command(&self) -> String {
+        format!(
+            "harw uia provisioning --device {} --access allow",
+            self.source.enrollment.local.node_id().as_str()
+        )
     }
 
     /// One sentence and the way back to a fresh read.
@@ -331,12 +369,27 @@ impl Chat {
                 ),
                 Action::Status {
                     request_id: request_id.clone(),
+                    kind: None,
                 },
             ));
         }
         let (rows, options) = definition_rows(language, definitions, right);
         report.view.rows.extend(rows);
         report.view.options.extend(options);
+        // The host never lists the speaking assistant, which can update too.
+        let speaking = self.selected()?;
+        let own = Subject {
+            instance: speaking.instance.clone(),
+            definition: speaking.definition.clone(),
+            config_revision: speaking.config_revision,
+        };
+        report.view.options.extend(update_row(
+            language,
+            definitions,
+            &own,
+            Some(&speaking.display_name),
+            right,
+        ));
         if let Some(offset) = *next_offset {
             report.view.options.push(offer(
                 tr_for(language, "uia_provisioning.more", "More definitions"),
@@ -345,6 +398,14 @@ impl Chat {
         }
         // Only the first page lists the assistants.
         if offset == 0 {
+            report.view.rows.push(
+                tr_for(
+                    language,
+                    "uia_provisioning.manage_hint",
+                    "To rename or pause a UIA, open it. The name is in its personality, pausing is in its details.",
+                )
+                .into(),
+            );
             report
                 .view
                 .rows
@@ -372,6 +433,13 @@ impl Chat {
                 )
             };
             report.view.rows.push(format!("{name}\n{state}"));
+            report.view.options.extend(update_row(
+                language,
+                definitions,
+                &row.subject,
+                row.name.as_deref(),
+                right,
+            ));
             if row.paused {
                 report.view.options.push(offer(
                     tr_args_for(
@@ -412,6 +480,7 @@ impl Chat {
         right: NonZeroU64,
     ) -> Result<Report, String> {
         let language = self.language;
+        let kind = Kind::of(&change);
         let call = Call::Preview {
             change: change.clone(),
         };
@@ -426,18 +495,21 @@ impl Chat {
             preview,
         } = reply.result
         else {
-            return self.provisioning_outcome(&reply.result, "", right);
+            return self.provisioning_outcome(&reply.result, "", Some(kind), right);
         };
         let until =
             projection_deadline(start, reply.checked_at, reply.expires_at.min(review_until))?;
         // Only a review shortens the page. Other pages keep the lease.
         self.valid_until = Some(self.valid_until.map_or(until, |lease| lease.min(until)));
         let rows = summary(language, &change, &preview, name.as_deref()).ok_or(CHANGED)?;
-        let label = match &change {
-            Change::Create { .. } => {
-                tr_for(language, "uia_provisioning.confirm_create", "Add this UIA")
-            }
-            Change::Retire { .. } | Change::Migrate { .. } => tr_for(
+        let label = match kind {
+            Kind::Create => tr_for(language, "uia_provisioning.confirm_create", "Add this UIA"),
+            Kind::Update => tr_for(
+                language,
+                "uia_provisioning.confirm_update",
+                "Update this UIA",
+            ),
+            Kind::Retire => tr_for(
                 language,
                 "uia_provisioning.confirm_retire",
                 "Retire this UIA for good",
@@ -472,12 +544,22 @@ impl Chat {
         &mut self,
         call: Call,
         request_id: &str,
+        kind: Option<Kind>,
         right: NonZeroU64,
     ) -> Result<Report, String> {
         let answer = self.provisioning_call(Some(right), call).await?;
         if let Answer::Reply(reply, _) = &answer {
-            return self.provisioning_outcome(&reply.result, request_id, right);
+            return self.provisioning_outcome(&reply.result, request_id, kind, right);
         }
+        self.provisioning_unconfirmed(request_id, kind)
+    }
+
+    /// Nothing is known about the change. It is only checked, never repeated.
+    fn provisioning_unconfirmed(
+        &self,
+        request_id: &str,
+        kind: Option<Kind>,
+    ) -> Result<Report, String> {
         let failure = self.label(
             "personal.review_lost",
             "Change unconfirmed. Reopen the current status before any retry.",
@@ -488,7 +570,10 @@ impl Chat {
             .report(title(self.language), json!({"status": "unconfirmed"}))
             .map_err(|_| failure)?;
         report.view.rows.push(failure.into());
-        report.view.options.push(check(self.language, request_id));
+        report
+            .view
+            .options
+            .push(check(self.language, request_id, kind));
         Ok(report)
     }
 
@@ -497,16 +582,27 @@ impl Chat {
         &self,
         result: &Outcome,
         request_id: &str,
+        kind: Option<Kind>,
         right: NonZeroU64,
     ) -> Result<Report, String> {
         let language = self.language;
         let mut report = self.report(title(language), json!({"result": result}))?;
-        let (text, options) = outcome_page(language, result, request_id, right).ok_or(CHANGED)?;
+        let (text, options) =
+            outcome_page(language, result, request_id, kind, right).ok_or(CHANGED)?;
         report.view.rows.push(text);
+        // Runs on the server only. It is shown and never executed here.
+        if needs_new_right(result, kind) {
+            report.view.rows.push(self.provisioning_command());
+        }
         report.view.options.extend(options);
         report.view.options.push(reload(language));
         Ok(report)
     }
+}
+
+/// The right of this device is older than updates and does not cover them.
+fn needs_new_right(result: &Outcome, kind: Option<Kind>) -> bool {
+    matches!(result, Outcome::Protected {}) && kind == Some(Kind::Update)
 }
 
 fn changed(language: UiLanguage) -> &'static str {
@@ -534,12 +630,50 @@ fn no_access(language: UiLanguage) -> &'static str {
     )
 }
 
+fn after_restart(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "uia_provisioning.after_restart",
+        "The new UIA appears only after the next start of the gateway.",
+    )
+}
+
+/// Offered only if this page shows another content of the same definition.
+fn update_row(
+    language: UiLanguage,
+    definitions: &[Definition],
+    subject: &Subject,
+    name: Option<&str>,
+    right: NonZeroU64,
+) -> Option<OptionRow> {
+    let target = definitions.iter().map(|row| &row.definition).find(|row| {
+        row.id == subject.definition.id && row.digest != subject.definition.digest
+    })?;
+    Some(offer(
+        tr_args_for(
+            language,
+            "uia_provisioning.update",
+            "Update: {name}",
+            &[("name", &named(language, name, &subject.instance))],
+        ),
+        Action::Update {
+            subject: Box::new(subject.clone()),
+            target: target.clone(),
+            name: name.map(str::to_owned),
+            right,
+        },
+    ))
+}
+
 fn definition_rows(
     language: UiLanguage,
     definitions: &[Definition],
     right: NonZeroU64,
 ) -> (Vec<String>, Vec<OptionRow>) {
-    let mut rows = vec![no_access(language).to_owned()];
+    let mut rows = vec![
+        no_access(language).to_owned(),
+        after_restart(language).to_owned(),
+    ];
     if definitions.is_empty() {
         rows.push(
             tr_for(
@@ -550,7 +684,7 @@ fn definition_rows(
             .to_owned(),
         );
     }
-    let mut options = Vec::with_capacity(definitions.len());
+    let mut options = Vec::with_capacity(2 * definitions.len());
     for row in definitions {
         let mut line = format!("{} ({})", row.name, row.definition.id);
         if let Some(description) = &row.description {
@@ -571,6 +705,21 @@ fn definition_rows(
                 right,
             },
         ));
+        // Opens a local editor, which only leads to the preview.
+        options.push(OptionRow {
+            label: tr_args_for(
+                language,
+                "uia_provisioning.add_named",
+                "Add with another name: {name}",
+                &[("name", &row.name)],
+            ),
+            command: Command::EditNote(NoteEditor::Owner(OwnerEditor::Provisioning(Input::new(
+                row.definition.clone(),
+                row.name.clone(),
+                right,
+            )))),
+            confirmation: None,
+        });
     }
     (rows, options)
 }
@@ -644,7 +793,7 @@ fn rules(language: UiLanguage, inventory: &Inventory) -> Vec<String> {
         tr_for(
             language,
             "uia_provisioning.final",
-            "A retirement is final. The history and notes stay stored on the server.",
+            "A retirement is final. Its device access, permissions, schedules and duties end. The conversation, notes, personality, learned values, stored memories and receipts stay stored on the server. Nothing is deleted.",
         )
         .to_owned(),
     );
@@ -731,6 +880,47 @@ fn decisions(draft: &Retirement) -> Vec<AssistantOpenWorkDecision> {
         .collect()
 }
 
+/// None means that the definition does not state the value.
+fn persona_line(language: UiLanguage, row: &PersonaDifference) -> String {
+    let side = |value: Option<&PersonaValue>| {
+        value.map_or_else(
+            || origin(language, Origin::Unset).to_owned(),
+            |value| value_text(language, value),
+        )
+    };
+    let name = field(language, row.field);
+    let name = row
+        .language
+        .as_deref()
+        .map_or_else(|| name.to_owned(), |tag| format!("{name} ({tag})"));
+    format!(
+        "{name}: {} → {}",
+        side(row.previous.as_ref()),
+        side(row.current.as_ref())
+    )
+}
+
+fn policy_line(language: UiLanguage, row: &PolicyDifference) -> String {
+    let side = |value: Option<&str>| match value {
+        None => origin(language, Origin::Unset).to_owned(),
+        // The host uses this word for a value that it no longer has.
+        Some("unknown") => number(language, None),
+        Some(value) => value.to_owned(),
+    };
+    let name = policy(language, &row.name).unwrap_or(&row.name);
+    let current = side(row.current.as_deref());
+    match row.name.as_str() {
+        "previous_definition" => tr_for(
+            language,
+            "uia_provisioning.previous_unknown",
+            "The server no longer has the earlier content of this definition. It cannot show what changes, and unknown does not mean unchanged.",
+        )
+        .to_owned(),
+        "tools_not_listed" | "persona_not_listed" => format!("{name}: {current}"),
+        _ => format!("{name}: {} → {current}", side(row.previous.as_deref())),
+    }
+}
+
 /// The whole effect as the host has previewed it.
 fn summary(
     language: UiLanguage,
@@ -774,6 +964,7 @@ fn summary(
             }
             .to_owned(),
             no_access(language).to_owned(),
+            after_restart(language).to_owned(),
         ]),
         (Change::Retire { subject, open_work }, Preview::Retire { inventory }) => {
             let mut rows = vec![named(language, name, &subject.instance)];
@@ -787,6 +978,102 @@ fn summary(
             rows.extend(rules(language, inventory));
             Some(rows)
         }
+        (
+            Change::Migrate { subject, .. },
+            Preview::Migrate {
+                from,
+                to,
+                persona,
+                policy,
+                tools_added,
+                tools_removed,
+                disclosures_ended,
+                grants_ended,
+            },
+        ) => {
+            let mut rows = vec![
+                named(language, name, &subject.instance),
+                tr_args_for(
+                    language,
+                    "uia_provisioning.update_from_to",
+                    "Definition {id}: revision {from} → {to}",
+                    &[
+                        ("id", &to.id),
+                        ("from", &from.revision.to_string()),
+                        ("to", &to.revision.to_string()),
+                    ],
+                ),
+            ];
+            if !persona.is_empty() {
+                rows.push(
+                    tr_for(
+                        language,
+                        "uia_provisioning.persona_changes",
+                        "Personality in the definition:",
+                    )
+                    .to_owned(),
+                );
+                rows.extend(persona.iter().map(|row| persona_line(language, row)));
+            }
+            if !policy.is_empty() {
+                rows.push(
+                    tr_for(
+                        language,
+                        "uia_provisioning.policy_changes",
+                        "Settings in the definition:",
+                    )
+                    .to_owned(),
+                );
+                rows.extend(policy.iter().map(|row| policy_line(language, row)));
+            }
+            for (key, english, tools) in [
+                (
+                    "uia_provisioning.tools_added",
+                    "Added tools: {tools}",
+                    tools_added,
+                ),
+                (
+                    "uia_provisioning.tools_removed",
+                    "Removed tools: {tools}",
+                    tools_removed,
+                ),
+            ] {
+                if !tools.is_empty() {
+                    rows.push(tr_args_for(
+                        language,
+                        key,
+                        english,
+                        &[("tools", &tools.join(", "))],
+                    ));
+                }
+            }
+            rows.push(tr_args_for(
+                language,
+                "uia_provisioning.approvals_ended",
+                "At least {memories} memory approvals and {grants} other approvals end. You have to give them again.",
+                &[
+                    ("memories", &disclosures_ended.to_string()),
+                    ("grants", &grants_ended.to_string()),
+                ],
+            ));
+            rows.push(
+                tr_for(
+                    language,
+                    "uia_provisioning.update_keeps",
+                    "The conversation, history, notes, your personality changes and learned values stay.",
+                )
+                .to_owned(),
+            );
+            rows.push(
+                tr_for(
+                    language,
+                    "uia_provisioning.update_effect",
+                    "The UIA is not available from then on until the next start of the gateway. An answer that is being written can stop.",
+                )
+                .to_owned(),
+            );
+            Some(rows)
+        }
         _ => None,
     }
 }
@@ -796,14 +1083,15 @@ fn outcome_page(
     language: UiLanguage,
     result: &Outcome,
     request_id: &str,
+    kind: Option<Kind>,
     right: NonZeroU64,
 ) -> Option<(String, Vec<OptionRow>)> {
-    let again = || vec![check(language, request_id)];
+    let again = || vec![check(language, request_id, kind)];
     Some(match result {
-        // A new assistant starts with its first configuration.
+        // Only a new assistant has its first configuration.
         Outcome::Applied {
             config_revision, ..
-        } if *config_revision == NonZeroU64::MIN => (
+        } if *config_revision == NonZeroU64::MIN || kind == Some(Kind::Create) => (
             tr_for(
                 language,
                 "uia_provisioning.created",
@@ -813,11 +1101,24 @@ fn outcome_page(
             Vec::new(),
         ),
         Outcome::Applied { .. } => (
-            tr_for(
-                language,
-                "uia_provisioning.retired",
-                "The UIA was retired for good.",
-            )
+            match kind {
+                Some(Kind::Update) => tr_for(
+                    language,
+                    "uia_provisioning.updated",
+                    "The UIA was updated. It is available again after the next start of the gateway.",
+                ),
+                Some(Kind::Retire) => tr_for(
+                    language,
+                    "uia_provisioning.retired",
+                    "The UIA was retired for good.",
+                ),
+                // The answer does not name what an earlier change did.
+                _ => tr_for(
+                    language,
+                    "uia_provisioning.done",
+                    "The confirmed change is done.",
+                ),
+            }
             .to_owned(),
             Vec::new(),
         ),
@@ -842,6 +1143,7 @@ fn outcome_page(
                     tr_for(language, "uia_provisioning.resume", "Continue"),
                     Action::Resume {
                         request_id: request_id.to_owned(),
+                        kind,
                         right,
                     },
                 )
@@ -869,6 +1171,15 @@ fn outcome_page(
         ),
         Outcome::Refused { reason } => (refusal(language, *reason).to_owned(), Vec::new()),
         Outcome::Conflict {} => (changed(language).to_owned(), Vec::new()),
+        Outcome::Protected {} if needs_new_right(result, kind) => (
+            tr_for(
+                language,
+                "uia_provisioning.update_right",
+                "The right of this device does not cover updates yet. Give it again: run this on the server, check the preview, then repeat it with the --confirm value shown.",
+            )
+            .to_owned(),
+            Vec::new(),
+        ),
         Outcome::Protected {} => (
             tr_for(
                 language,
@@ -886,7 +1197,7 @@ fn outcome_page(
 mod tests {
     use super::*;
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     const LANGUAGE: UiLanguage = UiLanguage::English;
 
@@ -990,6 +1301,7 @@ mod tests {
             "cannot end it",
             "is not stopped",
             "is final",
+            "Nothing is deleted",
         ] {
             assert!(text.to_lowercase().contains(&part.to_lowercase()), "{part}");
         }
@@ -1007,21 +1319,163 @@ mod tests {
             (Outcome::Unknown {}, false, true),
             (Outcome::Conflict {}, false, false),
         ] {
+            let kind = Some(Kind::Update);
             let (_, options) =
-                outcome_page(LANGUAGE, &result, "request-1", NonZeroU64::MIN).ok_or("outcome")?;
+                outcome_page(LANGUAGE, &result, "request-1", kind, NonZeroU64::MIN)
+                    .ok_or("outcome")?;
             let offers =
                 |wanted: fn(&Action) -> bool| options.iter().filter_map(action).any(wanted);
             assert_eq!(
-                offers(|action| matches!(action, Action::Resume { .. })),
+                offers(|action| matches!(
+                    action,
+                    Action::Resume {
+                        kind: Some(Kind::Update),
+                        ..
+                    }
+                )),
                 resumes
             );
             assert_eq!(
                 offers(|action| matches!(
                     action,
-                    Action::Status { request_id } if request_id == "request-1"
+                    Action::Status {
+                        request_id,
+                        kind: Some(Kind::Update),
+                    } if request_id == "request-1"
                 )),
                 checks
             );
+        }
+        Ok(())
+    }
+
+    fn definitions(digest: &str) -> serde_json::Result<Vec<Definition>> {
+        serde_json::from_value(json!([
+            {"definition": {"id": "other", "digest": "ef".repeat(32)}, "name": "Other"},
+            {"definition": {"id": "personal", "digest": digest.repeat(32)}, "name": "Personal"},
+        ]))
+    }
+
+    fn applied(revision: u64) -> TestResult<Outcome> {
+        let subject = draft(counts())?.subject;
+        Ok(serde_json::from_value(json!({
+            "kind": "applied", "instance": subject.instance, "definition": subject.definition,
+            "config_revision": revision, "receipt": "cd".repeat(32), "replayed": true,
+        }))?)
+    }
+
+    #[test]
+    fn an_update_is_offered_only_for_other_content_of_the_same_definition() -> TestResult {
+        let subject = draft(counts())?.subject;
+        let row = |rows: &[Definition]| {
+            update_row(LANGUAGE, rows, &subject, Some("Mira"), NonZeroU64::MIN)
+        };
+        assert!(row(&definitions("ab")?).is_none());
+        assert!(row(&definitions("cd")?[..1]).is_none());
+        let offered = definitions("cd")?;
+        let option = row(&offered).ok_or("no update")?;
+        assert_eq!(option.label, "Update: Mira (old-1)");
+        assert!(matches!(
+            action(&option),
+            Some(Action::Update { target, .. }) if *target == offered[1].definition
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_assistant_can_take_another_name_and_appears_later() -> TestResult {
+        let (rows, options) = definition_rows(LANGUAGE, &definitions("ab")?, NonZeroU64::MIN);
+        assert!(rows.iter().any(|row| row.contains("next start of the gateway")));
+        assert_eq!(options.len(), 4);
+        assert!(matches!(action(&options[2]), Some(Action::Create { .. })));
+        assert!(matches!(
+            options[3].command,
+            Command::EditNote(NoteEditor::Owner(OwnerEditor::Provisioning(_)))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn the_confirmation_names_every_effect_of_an_update() -> TestResult {
+        let subject = draft(counts())?.subject;
+        let target = definitions("cd")?.swap_remove(1).definition;
+        let change = Change::Migrate { subject, target };
+        let preview: Preview = serde_json::from_value(json!({
+            "kind": "migrate",
+            "from": {"id": "personal", "revision": 1, "digest": "ab".repeat(32)},
+            "to": {"id": "personal", "revision": 2, "digest": "cd".repeat(32)},
+            "persona": [{"field": "humor", "current": {"kind": "text", "text": "dry"}}],
+            "policy": [
+                {"name": "max_tokens", "previous": "100", "current": "200"},
+                {"name": "tools_not_listed", "current": "7"},
+                {"name": "added_later", "previous": "one"},
+            ],
+            "tools_added": ["send"],
+            "tools_removed": ["read", "write"],
+            "disclosures_ended": 3,
+            "grants_ended": 4,
+        }))?;
+        let text = summary(LANGUAGE, &change, &preview, Some("Mira"))
+            .ok_or("summary")?
+            .join("\n");
+        for part in [
+            "Mira (old-1)",
+            "revision 1 → 2",
+            "Not set → dry",
+            "Token limit: 100 → 200",
+            "not listed: 7",
+            "added_later: one → Not set",
+            "Added tools: send",
+            "Removed tools: read, write",
+            "At least 3 memory approvals and 4 other approvals",
+            "learned values stay",
+            "until the next start of the gateway",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+
+        let unknown: PolicyDifference =
+            serde_json::from_value(json!({"name": "previous_definition", "current": "unknown"}))?;
+        assert!(policy_line(LANGUAGE, &unknown).contains("does not mean unchanged"));
+        let unknown: PolicyDifference = serde_json::from_value(
+            json!({"name": "skills", "previous": "unknown", "current": "plan"}),
+        )?;
+        assert_eq!(policy_line(LANGUAGE, &unknown), "Skills: unknown → plan");
+        Ok(())
+    }
+
+    #[test]
+    fn a_result_names_only_a_known_kind() -> TestResult {
+        let text = |revision, kind| -> TestResult<String> {
+            let result = applied(revision)?;
+            let (text, options) =
+                outcome_page(LANGUAGE, &result, "request-1", kind, NonZeroU64::MIN)
+                    .ok_or("outcome")?;
+            assert!(options.is_empty());
+            Ok(text)
+        };
+        assert!(text(1, None)?.contains("was added"));
+        assert!(text(3, Some(Kind::Update))?.contains("was updated"));
+        assert!(text(3, Some(Kind::Retire))?.contains("was retired"));
+        assert_eq!(text(3, None)?, "The confirmed change is done.");
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_protected_update_asks_for_the_right_again() -> TestResult {
+        let page = |kind| {
+            outcome_page(LANGUAGE, &Outcome::Protected {}, "", kind, NonZeroU64::MIN)
+                .map(|(text, _)| text)
+        };
+        assert!(
+            page(Some(Kind::Update))
+                .ok_or("outcome")?
+                .contains("does not cover updates yet")
+        );
+        assert!(needs_new_right(&Outcome::Protected {}, Some(Kind::Update)));
+        for other in [None, Some(Kind::Create), Some(Kind::Retire)] {
+            assert!(!needs_new_right(&Outcome::Protected {}, other));
+            assert!(page(other).ok_or("outcome")?.contains("Nothing was changed"));
         }
         Ok(())
     }

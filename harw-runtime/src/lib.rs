@@ -5,6 +5,8 @@
 
 // Runde 5, Teil K: Hintergrund-Agenten (`agent.status`/`agent.cancel`, `[agents]`).
 pub mod agent_background_wiring;
+// Befristete Rechte: Montage von `agent.grant`/`agent.revoke_grant`.
+pub mod agent_grant_wiring;
 // Async-by-default delegation: durable agent work lives in the shared job ledger.
 pub mod agent_job_wiring;
 // Runde 5, Teil M: Montage von `agent.message`/`parent.message`.
@@ -65,9 +67,9 @@ mod test_support;
 pub use approval::ApprovalChain;
 pub use assembly::{
     PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnDisclosure,
-    PersonalTurnFuture, PersonalTurnLease, PersonalTurnMessage, PersonalUiaBinding,
-    PersonalUiaComposer, RootSession, RuntimeAssembly, RuntimeAssemblyBuilder, RuntimeNarrowing,
-    RuntimeStores, SessionLifecycleHook, TurnLimits, default_approval_mode,
+    PersonalTurnFuture, PersonalTurnLease, PersonalTurnMessage, PersonalTurnMeter,
+    PersonalUiaBinding, PersonalUiaComposer, RootSession, RuntimeAssembly, RuntimeAssemblyBuilder,
+    RuntimeNarrowing, RuntimeStores, SessionLifecycleHook, TurnLimits, default_approval_mode,
 };
 pub use assembly::{personal_data, personal_persona, personal_recall};
 // Runde 5, Teil E.

@@ -152,6 +152,23 @@ const CHECKPOINT_FORMAT: u8 = 1;
 /// at the next message.
 const MAX_SUMMARIES_PER_TURN: usize = 4;
 
+/// What the model calls of one turn used, summaries included.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PersonalTurnMeter {
+    pub model_calls: u64,
+    /// `None` once a call did not report its use. Unknown is never zero.
+    pub tokens: Option<u64>,
+}
+
+impl Default for PersonalTurnMeter {
+    fn default() -> Self {
+        Self {
+            model_calls: 0,
+            tokens: Some(0),
+        }
+    }
+}
+
 /// One private driver for the canonical personal transcript.
 pub struct PersonalUiaComposer {
     session: AgentSession,
@@ -169,6 +186,9 @@ pub struct PersonalUiaComposer {
     /// Consumed like the name, so no receiver reaches a later turn.
     next_reply: Option<OpenReply>,
     view: PersonalView,
+    meter: std::sync::Mutex<PersonalTurnMeter>,
+    /// The most tokens which one reply and its summaries can use together.
+    token_bound: u64,
 }
 
 /// What the model sees of the canonical transcript.
@@ -405,6 +425,10 @@ impl RuntimeAssembly {
                 checkpoint: None,
                 durable: OnceLock::new(),
             },
+            meter: std::sync::Mutex::default(),
+            token_bound: limits
+                .context_window
+                .saturating_mul(MAX_SUMMARIES_PER_TURN as u64 + 1),
         })
     }
 }
@@ -516,6 +540,23 @@ impl PersonalUiaComposer {
     pub fn keep_checkpoints(&self, load: LoadCheckpoint, save: SaveCheckpoint) {
         // A later registration names the same place, so it is dropped.
         let _ = self.view.durable.set((load, save));
+    }
+
+    /// The most tokens which one turn can use, summaries included.
+    #[must_use]
+    pub const fn turn_token_bound(&self) -> u64 {
+        self.token_bound
+    }
+
+    /// Use since the last call of this method. A caller resets it before a
+    /// turn, because a dropped turn leaves its count.
+    pub fn take_meter(&self) -> PersonalTurnMeter {
+        std::mem::take(
+            &mut *self
+                .meter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// Prepare explicit Owner-approved persona data for one exact foreground
@@ -810,6 +851,7 @@ impl PersonalUiaComposer {
             persona_provider_check,
             data_provider_check,
             live,
+            meter: &self.meter,
         };
         let full = lease.load_history().await.map_err(transcript_unavailable)?;
         // `run_turn` sees only the compacted view, so the whole transcript is
@@ -1148,6 +1190,7 @@ struct AdmittedModel<'a> {
     persona_provider_check: Option<PersonalPersonaSendCheck>,
     data_provider_check: Option<PersonalDataSendCheck>,
     live: Option<OpenReply>,
+    meter: &'a std::sync::Mutex<PersonalTurnMeter>,
 }
 
 /// Returns whether this is the foreground root reply. Compaction requests have
@@ -1198,6 +1241,16 @@ impl ModelProvider for AdmittedModel<'_> {
                 }))));
             }
             let send_disclosures = disclosures.clone();
+            // From here on the call may have been sent. Its use stays unknown
+            // until it is reported.
+            let known = {
+                let mut meter = self
+                    .meter
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                meter.model_calls = meter.model_calls.saturating_add(1);
+                meter.tokens.take()
+            };
             let response = ExactRequestAdmission::with_scope(
                 move || check() && send_disclosures.iter().flatten().all(|check| check()),
                 async { self.inner.respond(request).await },
@@ -1210,6 +1263,16 @@ impl ModelProvider for AdmittedModel<'_> {
                     error
                 }
             })?;
+            if response.usage != harw_types::TokenUsage::default() {
+                let used = response
+                    .usage
+                    .prompt_tokens()
+                    .saturating_add(response.usage.output_tokens);
+                self.meter
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .tokens = known.map(|sum| sum.saturating_add(used));
+            }
             if disclosures.iter().any(Option::is_some)
                 && !tokio::task::spawn_blocking(move || {
                     disclosures.iter().flatten().all(|check| check())
@@ -1355,6 +1418,8 @@ mod tests {
     struct Model {
         calls: Mutex<Vec<Call>>,
         on_summary: Mutex<OnSummary>,
+        /// Reported by every answered call. The default reports nothing.
+        usage: Mutex<harw_types::TokenUsage>,
         started: Notify,
         release: Notify,
     }
@@ -1391,8 +1456,12 @@ mod tests {
                         stream.emit(event);
                     }
                 }
+                let answer = |text: &str| ModelResponse {
+                    usage: lock(&self.usage).clone(),
+                    ..ModelResponse::text(text)
+                };
                 if !compaction {
-                    return Ok(ModelResponse::text(REPLY));
+                    return Ok(answer(REPLY));
                 }
                 let on_summary = *lock(&self.on_summary);
                 let first = self.compactions().iter().filter(|call| **call).count() == 1;
@@ -1407,7 +1476,7 @@ mod tests {
                         self.release.notified().await;
                     }
                 }
-                Ok(ModelResponse::text(SUMMARY))
+                Ok(answer(SUMMARY))
             })
         }
     }
@@ -1636,6 +1705,7 @@ mod tests {
             let model = Arc::new(Model {
                 calls: Mutex::default(),
                 on_summary: Mutex::new(on_summary),
+                usage: Mutex::default(),
                 started: Notify::new(),
                 release: Notify::new(),
             });
@@ -1802,6 +1872,61 @@ mod tests {
                 fixture.send("First new message").await?;
             }
         }
+        Ok(())
+    }
+
+    fn reported() -> harw_types::TokenUsage {
+        harw_types::TokenUsage {
+            input_tokens: 100,
+            output_tokens: 20,
+            ..harw_types::TokenUsage::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_meter_counts_the_reply_and_its_summary() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        assert_eq!(fixture.composer.turn_token_bound(), 16_384 * 5);
+        *lock(&fixture.model.usage) = reported();
+        fixture.send("First new message").await?;
+        assert_eq!(fixture.model.compactions(), [true, false]);
+        assert_eq!(
+            fixture.composer.take_meter(),
+            PersonalTurnMeter {
+                model_calls: 2,
+                tokens: Some(240),
+            }
+        );
+        // Nothing of this turn is charged again.
+        assert_eq!(fixture.composer.take_meter(), PersonalTurnMeter::default());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unreported_use_is_unknown_and_never_zero() -> Result {
+        let unknown = PersonalTurnMeter {
+            model_calls: 2,
+            tokens: None,
+        };
+        let mut silent = Fixture::new(OnSummary::Answer)?;
+        silent.send("First new message").await?;
+        assert_eq!(silent.composer.take_meter(), unknown);
+
+        // A reported reply does not hide the use of the failed summary.
+        let mut failed = Fixture::new(OnSummary::Fail)?;
+        *lock(&failed.model.usage) = reported();
+        failed.send("First new message").await?;
+        assert_eq!(failed.composer.take_meter(), unknown);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_turn_refused_before_any_call_used_nothing() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        let known = lock(&fixture.transcript.rows)[10].id().clone();
+        let refused = fixture.send_as(known, "Again", CancelToken::new()).await;
+        assert!(refused.is_err());
+        assert_eq!(fixture.composer.take_meter(), PersonalTurnMeter::default());
         Ok(())
     }
 
@@ -2148,10 +2273,7 @@ mod tests {
         };
         kept.mount(&fixture.composer);
         for text in ["First new message", "Second new message"] {
-            assert!(matches!(
-                fixture.send(text).await?,
-                TurnOutcome::Completed
-            ));
+            assert!(matches!(fixture.send(text).await?, TurnOutcome::Completed));
         }
         assert_eq!(fixture.model.compactions(), [true, false, false]);
         assert_eq!(kept.saves.load(Ordering::SeqCst), 1);

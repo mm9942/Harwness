@@ -11,7 +11,11 @@ export type Operation =
   // The target is the row of the phone.
   | { op: "preview_compare"; server: string; seconds: number }
   | { op: "start_compare"; review: string }
-  | { op: "stop_compare" };
+  | { op: "stop_compare" }
+  | { op: "preview_bundle"; seconds: number }
+  // Only the digest of the shown file is accepted.
+  | { op: "export_bundle"; digest: string }
+  | { op: "discard_bundle" };
 
 export const stages = {
   attached: "Angebunden", detached: "Getrennt", turn_started: "Runde begonnen",
@@ -109,6 +113,19 @@ export type SessionDetail = {
   request: Observed<typeof milestones[number]>;
 };
 
+export type Bundle = {
+  digest: string;
+  // The exact text of the file. It is shown and saved unchanged.
+  document: string;
+  size: number;
+  // The source keeps the reviewed content for this long.
+  seconds: number;
+  dropped: string;
+  omitted: string;
+  gap: boolean;
+  exported: boolean;
+};
+
 export type Inspection = {
   key: string;
   cursor: string;
@@ -123,6 +140,8 @@ export type Inspection = {
   status: { age: string | null; subscriptions: number; captures: number } | null;
   // The detail is missing on an older host.
   session: { id: string; age: string | null; state: string; detail?: SessionDetail | null } | null;
+  // Missing on an older server.
+  bundle?: Bundle | null;
 };
 
 export type Comparison = {
@@ -191,6 +210,7 @@ function counts(value: unknown): boolean {
 
 function detailed(detail: SessionDetail): boolean {
   const milestone = (value: unknown) => (milestones as readonly unknown[]).includes(value);
+  const display = (value: unknown) => (displays as readonly unknown[]).includes(value);
   return known(owners, detail.owner) && instant(detail.observed)
     && seen(detail.attached, value => typeof value === "boolean")
     && seen(detail.state, value => {
@@ -198,7 +218,7 @@ function detailed(detail: SessionDetail): boolean {
       return known(sessionStates, state)
         && (state === "queued" ? duration(depth as number, 0, 4_294_967_295) : depth === undefined);
     })
-    && seen(detail.stage, value => known(stages, value) && !milestone(value))
+    && seen(detail.stage, value => known(stages, value) && !milestone(value) && !display(value))
     && seen(detail.approval, value => {
       if (value === null) return true;
       const { id, kind } = (value ?? {}) as { id?: unknown; kind?: unknown };
@@ -259,6 +279,16 @@ function compared(value: Comparison, endpoints: Target[]): boolean {
       && (e.round === null || duration(e.round, 1, 65_535)));
 }
 
+function reviewed(bundle: Bundle, row: Target): boolean {
+  const { digest, document, size, seconds, dropped, omitted, gap, exported } = bundle;
+  return row.rights?.export === true
+    && typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest)
+    && typeof document === "string" && !!document && document.length <= 32 * 1024
+    && duration(size, 1, 32 * 1024) && new TextEncoder().encode(document).length === size
+    && duration(seconds) && counter(dropped) && counter(omitted)
+    && typeof gap === "boolean" && typeof exported === "boolean";
+}
+
 export function readDiagnostics(value: unknown): Diagnostics {
   const data = value as Diagnostics;
   const { endpoints, invitation, inspection } = data;
@@ -283,6 +313,7 @@ export function readDiagnostics(value: unknown): Diagnostics {
     || (proposal !== null && (!row.capture || !duration(proposal.seconds) || !isToken(proposal.review)))
     || (receipt !== null && (!row.capture || !duration(receipt.seconds, 0)
       || !["active", "expired", "stopped", "exhausted"].includes(receipt.state)))
+    || (inspection.bundle != null && !reviewed(inspection.bundle, row))
     || (inspection.session && row.kind !== "server")
     || (inspection.session?.detail && !detailed(inspection.session.detail))) throw Error();
   return data;

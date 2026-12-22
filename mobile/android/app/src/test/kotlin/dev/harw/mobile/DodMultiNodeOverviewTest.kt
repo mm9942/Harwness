@@ -100,4 +100,19 @@ class DodMultiNodeOverviewTest {
         assertNull(dodOverviewBudget(30_000uL, ULong.MAX_VALUE, 35_000L, 1_000L))
         assertNull(dodOverviewBudget(30_000uL, 500uL, 5L, Long.MAX_VALUE))
     }
+
+    @Test
+    fun sensorCountsKeepUnknownMissingAndAbsentApart() {
+        val complete = DodSensorInventory(5, 5, emptyList())
+        assertNull(dodSourceCounts(null, null))
+        assertNull(dodSourceCounts(null, DodSensorInventory(1, 0, listOf("cpu"))))
+        val quiet = DodReportedSensors(3, 6, false, notPresent = 2, notConfigured = 1)
+        assertEquals(DodSensorCounts(3, 0, 1, 2), dodSourceCounts(quiet, complete))
+        assertEquals(DodSensorCounts(3, 0, 1, 2), dodSourceCounts(quiet, null))
+        val faulty = quiet.copy(reported = 7)
+        assertEquals(DodSensorCounts(3, 1, 1, 2), dodSourceCounts(faulty, complete))
+        assertEquals(
+            DodSensorCounts(3, 2, 1, 2), dodSourceCounts(faulty, DodSensorInventory(6, 5, listOf("cpu"))),
+        )
+    }
 }

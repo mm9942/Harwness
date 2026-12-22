@@ -5,12 +5,7 @@ import androidx.annotation.StringRes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
@@ -102,31 +97,35 @@ internal fun DodAssignedIncident(
     ) return
     val ticket = snapshot.assignedTicket(row, elapsed)
     val expires = dispatch.questions.singleOrNull { it.ticket == ticket }?.expiresUnix
-    var details by remember(row) { mutableStateOf(false) }
+    val now = snapshot.asOfUnix + elapsed / 1_000L
+    val finding = dodRecordedFinding(snapshot, row.findingId, row.recordDigest)
     DodCard {
         Text(stringResource(R.string.dod_assigned_title, row.assistantName), style = MaterialTheme.typography.titleMedium)
-        Text(stringResource(R.string.dod_assigned_finding, row.findingId, row.rule))
+        Text(dodRuleTitle(row.rule)?.let { stringResource(it) } ?: dodVisibleText(row.rule))
+        finding?.let {
+            DodFactRow(stringResource(R.string.dod_question_source), dodOriginLine(it.origin, it.attribution))
+        }
         Text(stringResource(row.advice.dodAdviceLabel()))
-        Text(stringResource(R.string.dod_assigned_until, dodTime(row.expiresUnix)), style = MaterialTheme.typography.bodySmall)
+        DodFactRow(stringResource(R.string.dod_question_valid_until), dodUntilText(row.expiresUnix, now))
         // An older server offers no details. That is not the same as none for this incident.
         if (snapshot.assignmentDetails != null) {
-            DodAssessment(snapshot.assignmentDetail(row, elapsed), snapshot.asOfUnix + elapsed / 1_000L)
+            DodAssessment(snapshot.assignmentDetail(row, elapsed), now)
         }
         if (onOpen != null && ticket != null && expires != null &&
             currentSample(asOf, sample, requestedAt, plannedEnd = expires)
         ) {
             OutlinedButton(onClick = { onOpen(row) }) { Text(stringResource(R.string.dod_assigned_open)) }
         }
-        TextButton(onClick = { details = !details }) {
-            Text(stringResource(if (details) R.string.dod_assigned_less else R.string.dod_assigned_more))
-        }
-        if (details) {
+        Text(stringResource(R.string.dod_assigned_rights), style = MaterialTheme.typography.bodySmall)
+        DodTechnicalDetails("assignment:" + row.sentinel + ":" + row.sequence) {
+            val small = MaterialTheme.typography.bodySmall
+            Text(stringResource(R.string.dod_assigned_finding, row.findingId, dodVisibleText(row.rule)), style = small)
             Text(stringResource(R.string.dod_assigned_instance,
-                row.assistantInstance, row.assignmentRevision.toString(), row.grantRevision.toString()))
+                row.assistantInstance, row.assignmentRevision.toString(), row.grantRevision.toString()), style = small)
             Text(stringResource(R.string.dod_assigned_source,
-                row.source, row.coordinatorEpoch.toString(), row.sentinel, row.sequence.toString()))
-            Text(stringResource(R.string.dod_status_producer_digest, row.recordDigest))
-            Text(stringResource(R.string.dod_assigned_rights), style = MaterialTheme.typography.bodySmall)
+                row.source, row.coordinatorEpoch.toString(), row.sentinel, row.sequence.toString()), style = small)
+            Text(stringResource(R.string.dod_status_producer_digest, row.recordDigest), style = small)
+            Text(stringResource(R.string.dod_assigned_until, dodTime(row.expiresUnix)), style = small)
         }
     }
 }
@@ -304,6 +303,8 @@ private fun MobileDodEvidenceSource.label(): Int = when (this) {
     MobileDodEvidenceSource.DEFENSE_RECEIPT -> R.string.dod_case_src_receipt
     MobileDodEvidenceSource.TRIAGE_VERDICT -> R.string.dod_case_src_verdict
     MobileDodEvidenceSource.OPERATOR_ANSWER -> R.string.dod_case_src_answer
+    MobileDodEvidenceSource.PRESERVED_SNAPSHOT -> R.string.dod_case_src_snapshot
+    MobileDodEvidenceSource.ISOLATED_ANALYSIS -> R.string.dod_case_src_analysis
 }
 
 // Worded as a past fact, unlike the answer buttons.

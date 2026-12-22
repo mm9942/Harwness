@@ -100,6 +100,10 @@ pub enum EvidenceSource {
     DefenseReceipt,
     TriageVerdict,
     OperatorAnswer,
+    /// A sealed snapshot in the owner's evidence store.
+    PreservedSnapshot,
+    /// The checked result of one isolated analysis of a snapshot.
+    IsolatedAnalysis,
 }
 
 /// A commitment to one observation, without its content.

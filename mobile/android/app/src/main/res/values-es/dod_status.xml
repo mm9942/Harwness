@@ -55,7 +55,6 @@
     <string name="dod_status_history_next">Siguiente página conservada</string>
     <string name="dod_status_history_browse">Ver el historial conservado</string>
     <string name="dod_status_history_empty">No hay hallazgos en esta página (%1$s).</string>
-    <string name="dod_status_producer_severity">Gravedad según el origen · %1$s</string>
     <string name="dod_status_basis">Fundamento del hallazgo · %1$s</string>
     <string name="dod_status_sensor">Sensor de Sentinel · %1$s</string>
     <string name="dod_status_producer_digest">Huella del registro de origen · %1$s</string>
@@ -67,11 +66,7 @@
     <string name="dod_status_next">Siguientes</string>
     <string name="dod_status_incident">Incidente · %1$s</string>
     <string name="dod_status_finding">Hallazgo · %1$s</string>
-    <string name="dod_status_membership">Última asociación · %1$s</string>
     <string name="dod_status_annotation">Los dictámenes del modelo son anotaciones. Para confirmar la contención se necesitan pruebas independientes.</string>
-    <string name="dod_status_recent_answers">Respuestas recientes del operador</string>
-    <string name="dod_status_dispatch_history">Historial del distribuidor</string>
-    <string name="dod_status_triage_outcomes">Resultados de triaje conservados</string>
     <string name="dod_status_committed">Guardado hasta la secuencia de origen %1$s</string>
     <string name="dod_status_record">Registro · %1$s</string>
     <string name="dod_status_representative_finding">Hallazgo representativo · %1$s</string>
@@ -95,10 +90,8 @@
     <string name="dod_status_job">Tarea · %1$s</string>
     <string name="dod_status_merged_into">Combinada en · %1$s</string>
 
-    <string name="dod_status_operator_inbox">Bandeja de entrada del operador</string>
     <string name="dod_status_inbox_missing">Bandeja de entrada no disponible.</string>
     <string name="dod_status_inbox_counts">Pendientes · %1$s · En cola · %2$s · En curso · %3$s</string>
-    <string name="dod_status_source_stale">Fuente desactualizada. Respuestas desactivadas.</string>
     <string name="dod_status_skipped">Hallazgos sin atribución omitidos · %1$s</string>
     <string name="dod_status_questions_gap">Cambió el historial de preguntas. Selecciona la primera página.</string>
     <string name="dod_status_first_page">Primera página</string>
@@ -110,7 +103,6 @@
     <string name="dod_status_request">Solicitud · %1$s</string>
     <string name="dod_status_receipt_missing">No hay un comprobante que coincida en esta vista. Es posible que se haya guardado la respuesta anterior.</string>
     <string name="dod_status_check_receipt">Revisar el comprobante</string>
-    <string name="dod_status_recent_receipts">Comprobantes recientes guardados</string>
     <string name="dod_status_receipt_skipped">Respuesta guardada · Triaje actual omitido</string>
     <string name="dod_status_receipt_queued">Respuesta guardada · Triaje en cola, aún sin completar</string>
     <string name="dod_status_receipt_not_queued">Respuesta guardada · El triaje no se añadió a la cola</string>
@@ -120,7 +112,6 @@
     <string name="dod_status_answer_unknown">Resultado desconocido. Revisa el comprobante guardado en esta fuente.</string>
     <string name="dod_status_answer_unavailable">Respuesta no disponible antes del envío.</string>
     <string name="dod_status_answer_clear_failed">No se pudo borrar el estado cifrado de la respuesta. Revisa el comprobante guardado.</string>
-    <string name="dod_status_question">Pregunta sobre tráfico saliente por la interfaz de bucle local · %1$s</string>
     <string name="dod_status_sensor_uid">Sensor · %1$s · UID · %2$s</string>
     <string name="dod_status_cgroup">Cgroup · %1$s</string>
     <string name="dod_status_asked">Pregunta recibida · %1$s · Caduca · %2$s</string>

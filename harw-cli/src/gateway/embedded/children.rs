@@ -5,6 +5,10 @@
 //! reach the parent through `ChildIo` and never widen the worker's rights.
 //! The parent's messages are plain text the worker fetches, and change no
 //! permit, lease or budget.
+//!
+//! With an operator launch profile the gateway also starts the admitted
+//! worker itself and stops it afterwards. Without one it waits for a worker
+//! somebody else starts.
 use std::{
     fs::File,
     io::Read as _,
@@ -52,6 +56,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use super::worker_launch::{self, Attempt, Launch, LaunchRef, Profile, Step, Terms};
 use crate::{
     embedded_uia::profiled,
     job_worker::native_worker::{self, ChildApproval, ChildMailbox, WorkerLineage, execute_child},
@@ -86,6 +91,9 @@ struct Policy {
     /// Signed address records of this owner for exactly this worker.
     #[serde(default)]
     address: Option<Address>,
+    /// How this gateway starts the worker. Without it somebody else does.
+    #[serde(default)]
+    launch: Option<LaunchRef>,
 }
 
 /// Exchange directory of the worker's own recipient role and the commitment
@@ -267,6 +275,22 @@ impl Policy {
             serde_json::to_vec(&("harw.remote.child/v1", &self.root, self.revision)).ok()?;
         IdempotencyKey::parse(&ContentDigest::of(&bytes).to_string()).ok()
     }
+
+    /// What a launch takes from this policy. Nothing of it comes from a child.
+    fn terms(&self) -> Terms {
+        Terms {
+            revision: self.revision,
+            tenant: self.tenant.clone(),
+            workspace: self.workspace.clone(),
+            root: self.root.clone(),
+            job_root: self.job_root.clone(),
+            worker: self.worker.clone(),
+            worker_key: self.worker_key,
+            permit: self.permit.clone(),
+            wall_seconds: self.wall_seconds,
+            valid_until_ms: self.valid_until_ms,
+        }
+    }
 }
 
 type Directory = (u64, u64);
@@ -320,6 +344,7 @@ struct Selection {
     remote: PathBuf,
     withdrawn: AtomicBool,
     deadline: Instant,
+    launch: Option<Arc<Profile>>,
 }
 
 impl Selection {
@@ -331,6 +356,7 @@ impl Selection {
             && Instant::now() < self.deadline
             && roots(&self.policy.job_root) == Some(self.roots)
             && member(&self.remote, &self.policy).as_ref() == Some(&self.enrollment)
+            && self.launch.as_ref().is_none_or(|profile| profile.current())
             && u64::try_from(Timestamp::now().as_millisecond())
                 .is_ok_and(|now| now < self.policy.valid_until_ms.get());
         if !current {
@@ -380,6 +406,11 @@ pub(crate) fn worker_address(
     selection.address(after)
 }
 
+/// The profile under which this gateway starts workers itself, if any.
+pub(super) fn launch_profile() -> Option<Arc<Profile>> {
+    SELECTION.get()?.launch.clone()
+}
+
 /// Called after the deployment has retained the owner-only file and exact digest.
 pub(crate) fn prepare(path: PathBuf, digest: ContentDigest, remote: &Path) -> Result<(), String> {
     let parent = File::from(
@@ -401,6 +432,16 @@ pub(crate) fn prepare(path: PathBuf, digest: ContentDigest, remote: &Path) -> Re
     }
     let policy: Policy = serde_json::from_slice(&bytes).map_err(|_| REFUSED)?;
     let (_, wall) = policy.bounds().ok_or(REFUSED)?;
+    // A selected but unusable profile never falls back to a manual start.
+    let launch = match &policy.launch {
+        Some(reference) => {
+            let attempts = std::env::var_os("HARW_INTERNAL_ATTEMPT_DIRECTORY").ok_or(REFUSED)?;
+            Some(Arc::new(
+                Profile::load(reference, &policy.terms(), Path::new(&attempts)).ok_or(REFUSED)?,
+            ))
+        }
+        None => None,
+    };
     let now = Timestamp::now();
     let expiry = Timestamp::from_millisecond(
         policy
@@ -428,6 +469,7 @@ pub(crate) fn prepare(path: PathBuf, digest: ContentDigest, remote: &Path) -> Re
             digest,
             roots,
             deadline,
+            launch,
         }))
         .map_err(|_| REFUSED.into())
 }
@@ -554,6 +596,32 @@ struct RemoteChildBackend {
     actor: AdmissionContext,
 }
 
+/// Wait for the job's outcome while its worker is started and followed. The
+/// outcome always comes first. A failed or unproven start ends the run.
+async fn launched(
+    run: impl Future<Output = Option<JobOutcome>>,
+    mut launch: Launch,
+    io: &dyn ChildIo,
+) -> Option<JobOutcome> {
+    tokio::pin!(run);
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            outcome = &mut run => break outcome?,
+            step = launch.next() => match step {
+                Step::Stage(status) => {
+                    io.on_event(json!({"type": "remote_child", "status": status}));
+                }
+                Step::Failed | Step::Uncertain => return None,
+            },
+        }
+    };
+    if matches!(outcome, JobOutcome::Succeeded { .. }) {
+        launch.finish();
+    }
+    Some(outcome)
+}
+
 impl RemoteChildBackend {
     /// The digest and usage of the finished job, and the delivered answer if
     /// it is exactly the one the receipt names.
@@ -658,22 +726,44 @@ impl RemoteChildBackend {
             return None;
         }
         *reserved = tokens;
-        io.on_event(json!({"type": "remote_child", "status": "awaiting_worker"}));
+        let status = match &config.launch {
+            Some(_) => "admitted",
+            None => "awaiting_worker",
+        };
+        io.on_event(json!({"type": "remote_child", "status": status}));
         let (_guard, cancellation) = watch::channel(false);
         let mailbox = ChildMailbox {
             io,
             tools: &spec.rights.tools,
             messages: Some(messages),
         };
-        let outcome = execute_child(
+        let run = execute_child(
             claim,
             &record.input,
             jobs.clone(),
             approval,
             cancellation,
             mailbox,
-        )
-        .await?;
+        );
+        let outcome = match &config.launch {
+            None => run.await?,
+            Some(profile) => {
+                let control = config.clone();
+                let launch = worker_launch::start(Attempt {
+                    profile: profile.clone(),
+                    terms: policy.terms(),
+                    child: spec.child.clone(),
+                    parent: spec.parent.clone(),
+                    work: record.job.id.clone(),
+                    lease,
+                    lease_epoch: token.epoch,
+                    lease_until: expires,
+                    stop,
+                    current: Arc::new(move || control.current()),
+                });
+                launched(run, launch, io).await?
+            }
+        };
         let completed_at = Timestamp::now();
         if !current() || completed_at < admitted || completed_at >= stop {
             return None;
@@ -861,6 +951,7 @@ mod tests {
             wall_seconds: some_or(NonZeroU32::new(25), "wall")?,
             valid_until_ms: NonZeroU64::MAX,
             address: None,
+            launch: None,
             permit: Permit::StartWorker {
                 profile: WorkerProfile::AgentOutbound,
                 agent: "worker@1".into(),
@@ -897,6 +988,7 @@ mod tests {
             digest: ContentDigest::of(b"private grant"),
             roots: some_or(roots(&root), "private roots")?,
             deadline: Instant::now() + Duration::from_secs(60),
+            launch: None,
         };
         let expiry = Timestamp::now()
             .checked_add(SignedDuration::from_secs(60))
@@ -1166,6 +1258,71 @@ mod tests {
         assert!(parse(&value)?.bounds().is_none());
         value["address"]["key"] = json!("extra");
         assert!(parse(&value).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_launch_profile_is_optional_and_exact() -> TestResult {
+        let digest = |text: &str| ContentDigest::of(text.as_bytes()).to_string();
+        let mut value = json!({
+            "version": 1, "revision": 1, "tenant": "tenant", "device": "mobile",
+            "caller": "phone", "caller_key": digest("caller"), "root": "root",
+            "workspace": "workspace", "job_root": "/private/jobs", "role": "reviewer",
+            "worker": "worker", "worker_key": digest("worker key"),
+            "permit": {
+                "permit": "start_worker", "profile": "agent-outbound", "agent": "worker@1",
+                "artifact": digest("artifact"), "task": digest("task"),
+                "max_tokens": 40, "max_seconds": 5,
+            },
+            "wall_seconds": 25, "valid_until_ms": 9_000,
+        });
+        let parse = |value: &Value| serde_json::from_value::<Policy>(value.clone());
+        let policy = parse(&value).map_err(ctx("policy without a launch"))?;
+        assert!(policy.launch.is_none() && policy.bounds().is_some());
+        value["launch"] = json!({"path": "/private/launch.toml", "digest": digest("launch")});
+        let policy = parse(&value).map_err(ctx("policy with a launch"))?;
+        assert!(policy.launch.is_some() && policy.bounds().is_some());
+        for field in ["image", "network", "idle_seconds"] {
+            let mut wider = value.clone();
+            wider["launch"][field] = json!("extra");
+            assert!(parse(&wider).is_err(), "{field}");
+        }
+        value["launch"] = json!({"path": "/private/launch.toml"});
+        assert!(parse(&value).is_err());
+        Ok(())
+    }
+
+    /// Records the status of every event.
+    #[derive(Default)]
+    struct Statuses(std::sync::Mutex<Vec<Value>>);
+    impl ChildIo for Statuses {
+        fn on_event(&self, event: Value) {
+            if let Ok(mut seen) = self.0.lock() {
+                seen.push(event["status"].clone());
+            }
+        }
+        fn on_question<'a>(&'a self, _: String, _: String) -> ChildAnswerFuture<'a> {
+            Box::pin(async { String::new() })
+        }
+        fn on_approval_request<'a>(
+            &'a self,
+            _: String,
+            _: String,
+            _: String,
+        ) -> ChildAnswerFuture<'a> {
+            Box::pin(async { "deny".to_string() })
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_profile_the_run_still_awaits_a_foreign_worker() -> TestResult {
+        let (_home, backend, spec) = fixture()?;
+        let seen = Statuses::default();
+        // Nobody serves the job, so this run only ever announces its wait.
+        let waited = tokio::time::timeout(Duration::from_secs(1), backend.run(spec, &seen)).await;
+        assert!(waited.is_err());
+        let seen = seen.0.lock().map_err(ctx("events"))?;
+        assert_eq!(*seen, [json!("awaiting_worker")]);
         Ok(())
     }
 

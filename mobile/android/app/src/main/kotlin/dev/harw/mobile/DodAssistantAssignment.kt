@@ -38,6 +38,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -656,7 +658,9 @@ internal fun DodAssistantAssignmentDialog(connection: HarwConnection, onProtect:
                     key(preview, terms, duties, session.visit) {
                         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (interrupted) Text(stringResource(R.string.uia_management_unconfirmed))
-                            session.visit?.let { Text(it.name, style = MaterialTheme.typography.titleMedium) }
+                            session.visit?.let {
+                                Text(it.name, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+                            }
                             session.notice?.let { Text(stringResource(it)) }
                             val instance = session.instance
                             if (session.notice == R.string.uia_defense_not_shared && source != null && instance != null) {
@@ -795,7 +799,19 @@ private fun ShareCommand(source: PersonalUiaSource, instance: String) {
 
 @Composable
 private fun Fact(label: Int, value: String) {
-    Text(stringResource(R.string.uia_defense_value, stringResource(label), value))
+    DodFactRow(stringResource(label), value)
+}
+
+@Composable
+private fun SectionHeading(text: String) {
+    Text(text, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+}
+
+/** A known rule in plain words. The raw name stays visible, because it is what a choice sends. */
+@Composable
+private fun ruleText(name: String): String {
+    val raw = dodVisibleText(name)
+    return dodRuleTitle(name)?.let { stringResource(it) + " ($raw)" } ?: raw
 }
 
 @Composable
@@ -825,7 +841,7 @@ private fun processorText(processor: Processor?): String = if (processor == null
 
 @Composable
 private fun ScopeFacts(scope: Scope) {
-    if (scope.rules.isNotEmpty()) Fact(R.string.uia_defense_rules, scope.rules.joinToString())
+    if (scope.rules.isNotEmpty()) Fact(R.string.uia_defense_rules, scope.rules.map { ruleText(it) }.joinToString())
     if (scope.classes.isNotEmpty()) Fact(R.string.uia_defense_classes, scope.classes.joinToString())
     Fact(
         R.string.uia_defense_sources,
@@ -875,7 +891,7 @@ private fun AssignmentFacts(row: Assignment) {
     Fact(R.string.uia_defense_end, endText(row.expiresAt))
     val grant = row.grant
     if (grant == null) Text(stringResource(R.string.uia_defense_no_grant)) else {
-        Text(stringResource(R.string.uia_defense_effective), style = MaterialTheme.typography.titleSmall)
+        SectionHeading(stringResource(R.string.uia_defense_effective))
         DutyFacts(grant.duties)
         Fact(R.string.uia_defense_end, endText(grant.expiresAt))
     }
@@ -889,19 +905,27 @@ private fun Overview(
 ) {
     if (view.assignments.isEmpty()) Text(stringResource(R.string.uia_defense_none_assigned))
     view.assignments.forEachIndexed { index, row ->
-        Text(stringResource(R.string.uia_defense_assignment, index + 1), style = MaterialTheme.typography.titleSmall)
+        SectionHeading(stringResource(R.string.uia_defense_assignment, index + 1))
         AssignmentFacts(row)
         if (view.writable) {
-            OutlinedButton(onClick = { onTerms(row) }) { Text(stringResource(R.string.uia_defense_change_terms)) }
-            OutlinedButton(onClick = { onDuties(row) }) { Text(stringResource(R.string.uia_defense_change_duties)) }
-            if (row.grant != null) {
-                OutlinedButton(onClick = { onWithdraw(row) }) { Text(stringResource(R.string.uia_defense_withdraw)) }
+            OutlinedButton(onClick = { onTerms(row) }, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.uia_defense_change_terms))
             }
-            OutlinedButton(onClick = { onEnd(row) }) { Text(stringResource(R.string.uia_defense_end_assignment)) }
+            OutlinedButton(onClick = { onDuties(row) }, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.uia_defense_change_duties))
+            }
+            if (row.grant != null) {
+                OutlinedButton(onClick = { onWithdraw(row) }, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.uia_defense_withdraw))
+                }
+            }
+            OutlinedButton(onClick = { onEnd(row) }, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.uia_defense_end_assignment))
+            }
         }
     }
     if (view.assignments.isNotEmpty()) Text(stringResource(R.string.uia_defense_mandatory))
-    Text(stringResource(R.string.uia_defense_human_only), style = MaterialTheme.typography.titleSmall)
+    SectionHeading(stringResource(R.string.uia_defense_human_only))
     view.humanOnly.forEach { Text("• " + stringResource(defenseHumanLabel(it))) }
     when {
         !view.writable -> {
@@ -913,7 +937,9 @@ private fun Overview(
         }
         view.rules.isEmpty() && view.classes.isEmpty() -> Text(stringResource(R.string.uia_defense_no_choices))
         view.assignments.size < MAX_ASSIGNMENTS ->
-            Button(onClick = { onTerms(null) }) { Text(stringResource(R.string.uia_defense_new)) }
+            Button(onClick = { onTerms(null) }, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.uia_defense_new))
+            }
     }
 }
 
@@ -922,9 +948,8 @@ private fun Overview(
 private fun ChangeFacts(change: Change, row: Assignment?) {
     when (change) {
         is Change.Assign -> {
-            Text(
+            SectionHeading(
                 stringResource(if (change.replaces == null) R.string.uia_defense_new else R.string.uia_defense_change_terms),
-                style = MaterialTheme.typography.titleSmall,
             )
             ScopeFacts(change.scope)
             LimitFacts(change.limits)
@@ -934,19 +959,19 @@ private fun ChangeFacts(change: Change, row: Assignment?) {
             Text(stringResource(R.string.uia_defense_preview_ends_duties))
         }
         is Change.Grant -> {
-            Text(stringResource(R.string.uia_defense_change_duties), style = MaterialTheme.typography.titleSmall)
+            SectionHeading(stringResource(R.string.uia_defense_change_duties))
             row?.let { ScopeFacts(it.scope) }
             DutyFacts(change.duties)
             Fact(R.string.uia_defense_end, endText(change.expiresAt))
             Text(stringResource(R.string.uia_defense_preview_replaces_duties))
         }
         is Change.Revoke -> {
-            Text(stringResource(R.string.uia_defense_withdraw), style = MaterialTheme.typography.titleSmall)
+            SectionHeading(stringResource(R.string.uia_defense_withdraw))
             row?.let { ScopeFacts(it.scope) }
             Text(stringResource(R.string.uia_defense_preview_withdraw))
         }
         is Change.Unassign -> {
-            Text(stringResource(R.string.uia_defense_end_assignment), style = MaterialTheme.typography.titleSmall)
+            SectionHeading(stringResource(R.string.uia_defense_end_assignment))
             row?.let { ScopeFacts(it.scope) }
             Text(stringResource(R.string.uia_defense_preview_end))
         }
@@ -992,13 +1017,16 @@ private fun RadioRow(selected: Boolean, text: String, onSelect: () -> Unit) {
     }
 }
 
-/** [names] may include names that only the replaced assignment still has. */
+/** [names] may include names that only the replaced assignment still has. [text] is only shown, the raw name is chosen. */
 @Composable
-private fun NameChoices(title: Int, names: List<String>, chosen: List<String>, onChange: (List<String>) -> Unit) {
+private fun NameChoices(
+    title: Int, names: List<String>, chosen: List<String>, text: @Composable (String) -> String = { it },
+    onChange: (List<String>) -> Unit,
+) {
     if (names.isEmpty()) return
-    Text(stringResource(title), style = MaterialTheme.typography.titleSmall)
+    SectionHeading(stringResource(title))
     names.forEach { name ->
-        CheckRow(name in chosen, name) { onChange(if (it) chosen + name else chosen - name) }
+        CheckRow(name in chosen, text(name)) { onChange(if (it) chosen + name else chosen - name) }
     }
 }
 
@@ -1033,7 +1061,7 @@ private fun EndChoices(
     chosen: DefenseEnd, ownDays: String, unlimited: Int, retention: UInt?,
     onChoose: (DefenseEnd) -> Unit, onOwnDays: (String) -> Unit,
 ) {
-    Text(stringResource(R.string.uia_defense_end), style = MaterialTheme.typography.titleSmall)
+    SectionHeading(stringResource(R.string.uia_defense_end))
     DefenseEnd.entries.forEach { end ->
         val label = when (end) {
             DefenseEnd.UntilRevoked -> stringResource(unlimited)
@@ -1058,14 +1086,15 @@ private fun EndChoices(
 @Composable
 private fun TermsForm(draft: TermsDraft, view: Outcome.View) {
     val row = draft.row
-    Text(
+    SectionHeading(
         stringResource(if (row == null) R.string.uia_defense_new else R.string.uia_defense_change_terms),
-        style = MaterialTheme.typography.titleSmall,
     )
     if (row != null && row.limits == null) Text(stringResource(R.string.uia_defense_older_terms))
     Text(stringResource(R.string.uia_defense_preview_ends_duties))
     val kept = row?.scope
-    NameChoices(R.string.uia_defense_rules, (view.rules + kept?.rules.orEmpty()).distinct(), draft.rules) { draft.rules = it }
+    NameChoices(
+        R.string.uia_defense_rules, (view.rules + kept?.rules.orEmpty()).distinct(), draft.rules, { ruleText(it) },
+    ) { draft.rules = it }
     NameChoices(R.string.uia_defense_classes, (view.classes + kept?.classes.orEmpty()).distinct(), draft.classes) { draft.classes = it }
     NameChoices(R.string.uia_defense_sources, (view.sources + kept?.sources.orEmpty()).distinct(), draft.sources) { draft.sources = it }
     Text(stringResource(R.string.uia_defense_sources_hint))
@@ -1073,7 +1102,7 @@ private fun TermsForm(draft: TermsDraft, view: Outcome.View) {
         listOf(draft.rules, draft.classes, draft.sources).any { it.size > SCOPE_ROWS }
     ) Text(stringResource(R.string.uia_defense_choose_names))
 
-    Text(stringResource(R.string.uia_defense_limits), style = MaterialTheme.typography.titleSmall)
+    SectionHeading(stringResource(R.string.uia_defense_limits))
     NumberField(
         unitLabel(R.string.uia_defense_cadence, draft.cadenceUnit), draft.cadence, draft.cadenceUnit, MINUTE..DAY,
     ) { draft.cadence = it }
@@ -1110,7 +1139,7 @@ private fun TermsForm(draft: TermsDraft, view: Outcome.View) {
     }
     Text(stringResource(R.string.uia_defense_mandatory))
 
-    Text(stringResource(R.string.uia_defense_processor), style = MaterialTheme.typography.titleSmall)
+    SectionHeading(stringResource(R.string.uia_defense_processor))
     val models = (draft.tokens.trim().toUIntOrNull() ?: 0u) > 0u
     RadioRow(!models || draft.processor == null, stringResource(R.string.uia_defense_processor_local)) { draft.processor = null }
     when {
@@ -1138,7 +1167,7 @@ private fun TimeField(label: Int, text: String, valid: Boolean, onChange: (Strin
 @Composable
 private fun DutiesForm(draft: DutiesDraft) {
     val row = draft.row
-    Text(stringResource(R.string.uia_defense_change_duties), style = MaterialTheme.typography.titleSmall)
+    SectionHeading(stringResource(R.string.uia_defense_change_duties))
     ScopeFacts(row.scope)
     Fact(R.string.uia_defense_end, endText(row.expiresAt))
     Text(stringResource(R.string.uia_defense_preview_replaces_duties))

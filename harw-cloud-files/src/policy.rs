@@ -74,7 +74,7 @@ pub(crate) struct Policy {
     db: Mutex<Connection>,
     _dir: File,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Recipient {
     pub tenant: String,
     pub device: String,
@@ -202,6 +202,8 @@ pub(crate) enum UploadState {
 }
 #[allow(dead_code)] // Called by the host's change and transfer code.
 pub(crate) enum UploadEnd {
+    /// The journal holds the outcome, also an unknown one. The parts may go and
+    /// the transfer never runs again.
     Stored,
     Cancelled,
 }
@@ -672,6 +674,18 @@ impl Policy {
     pub(crate) fn may_write(&self, r: &Recipient, owner: bool, id: &str) -> io::Result<bool> {
         let db = self.lock()?;
         writable(&db, r, owner, id).map_err(db_err)
+    }
+    /// Whether the local command has blocked writing for this device, whatever
+    /// key it uses.
+    pub(crate) fn writing_blocked(&self, r: &Recipient, id: &str) -> io::Result<bool> {
+        self.lock()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM writers
+                 WHERE export_id=? AND tenant=? AND device=? AND state='blocked')",
+                params![id, r.tenant, r.device],
+                |row| row.get(0),
+            )
+            .map_err(db_err)
     }
     /// Valid until revoked. Only the local command can lift a local block.
     pub(crate) fn allow_writing(&self, consent: WriteConsent) -> Result<(), HostRefusal> {
@@ -1212,9 +1226,28 @@ impl Policy {
             }
         }
     }
-    /// Only for an open upload of this device key. Writes no audit row: the
-    /// commit of an upload runs through `finish_change` with the action
-    /// "upload", so each transfer has exactly one.
+    /// What `begin_upload` stored, open or done. `None` for an unknown ID and for
+    /// another device key.
+    pub(crate) fn upload_manifest(
+        &self,
+        r: &Recipient,
+        transfer_id: &str,
+    ) -> Result<Option<Vec<u8>>, HostRefusal> {
+        self.lock()
+            .map_err(unavailable)?
+            .query_row(
+                "SELECT manifest FROM uploads
+                 WHERE transfer_id=? AND tenant=? AND device=? AND fingerprint=?",
+                params![transfer_id, r.tenant, r.device, r.fingerprint.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(unavailable)
+    }
+    /// Only for an open upload of this device key. `Stored` means that the
+    /// journal holds the outcome. Writes no audit row: the commit of an upload
+    /// runs through `finish_change` with the action "upload", so each transfer
+    /// has exactly one.
     pub(crate) fn finish_upload(
         &self,
         r: &Recipient,
@@ -1647,7 +1680,11 @@ mod tests {
     #[test]
     fn only_the_local_command_lifts_a_local_block() -> io::Result<()> {
         let (_temp, policy, phone, id) = writable_folder()?;
+        assert!(!policy.writing_blocked(&phone, &id)?);
         policy.revoke_writing(&phone, &id)?;
+        assert!(policy.writing_blocked(&phone, &id)?);
+        assert!(policy.writing_blocked(&device("phone", 2), &id)?);
+        assert!(!policy.writing_blocked(&device("tablet", 1), &id)?);
         assert!(policy.authorized(&phone, &id)?.is_some());
         assert!(!policy.may_write(&phone, true, &id)?);
         assert!(policy.admin_list()?[0].ends_with("  phone  read, writing blocked"));
@@ -1659,6 +1696,7 @@ mod tests {
             assert_eq!(confirm(&policy, r, &id), Err(HostRefusal::NotWritable));
         }
         assert_eq!(allow(&policy, &rotated, &id), Ok(()));
+        assert!(!policy.writing_blocked(&rotated, &id)?);
         assert!(policy.may_write(&rotated, false, &id)?);
         // Withdrawal works for the device even with an outdated key.
         policy.revoke_writing(&phone, &id)?;
@@ -1838,6 +1876,8 @@ mod tests {
         assert_eq!(begin("u0", b"other"), Err(HostRefusal::Conflict));
         let rotated = device("phone", 2);
         assert_eq!(policy.upload_state(&rotated, true, "u0"), Ok(None));
+        assert_eq!(policy.upload_manifest(&rotated, "u0"), Ok(None));
+        assert_eq!(policy.upload_manifest(&phone, "u0"), Ok(Some(b"m".to_vec())));
         assert_eq!(
             policy.finish_upload(&rotated, "u0", UploadEnd::Cancelled),
             Err(HostRefusal::Conflict)
@@ -1847,6 +1887,7 @@ mod tests {
             Ok(())
         );
         assert_eq!(begin("u0", b"m"), Ok(UploadState::Done));
+        assert_eq!(policy.upload_manifest(&phone, "u0"), Ok(Some(b"m".to_vec())));
         assert_eq!(
             policy.finish_upload(&phone, "u0", UploadEnd::Cancelled),
             Err(HostRefusal::Conflict)

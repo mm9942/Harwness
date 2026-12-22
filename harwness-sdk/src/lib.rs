@@ -161,8 +161,9 @@ pub use assistant_live::{
 };
 #[cfg(feature = "onion")]
 pub use assistant_presentation::{
-    AssistantCooperationView, AssistantPresentationClient, DodReader, EndpointListing,
-    EndpointVisit, ResultComparison,
+    AssistantCooperationView, AssistantPresentationClient, ComparedEvent, Comparison, DodReader,
+    EndpointListing, EndpointVisit, Finding, ResultComparison, STILL_MS, SourceState, SourceView,
+    merge_sources,
 };
 #[cfg(feature = "onion")]
 pub use assistant_recall::{
@@ -246,7 +247,8 @@ pub use harw_protocol::uia::{
     AssistantContactAction, AssistantContactChange, AssistantContactKind, AssistantContactMode,
     AssistantContactQuiet, AssistantContactReason, AssistantContactReply, AssistantContactRequest,
     AssistantContactResult, AssistantContactRule, AssistantContactSource, AssistantContactTarget,
-    AssistantContactTopic, AssistantContactView, AssistantConversationMemory,
+    AssistantContactTopic, AssistantContactView, AssistantConversationClass,
+    AssistantConversationMemory,
     AssistantDecidableResult, AssistantDecisionRecord, AssistantDefenseAction,
     AssistantDefenseAssignment, AssistantDefenseChange, AssistantDefenseChoices,
     AssistantDefenseContact, AssistantDefenseDuty, AssistantDefenseGrant, AssistantDefensePolicy,
@@ -274,9 +276,13 @@ pub use harw_protocol::uia::{
     AssistantLearningScope, AssistantLearningSlot, AssistantLearningSlotRow,
     AssistantLearningSource, AssistantLearningValue, AssistantLifecycleAction,
     AssistantLifecycleChange, AssistantLifecycleReply, AssistantLifecycleRequest,
-    AssistantLinkedSchedule, AssistantMemoryAccess, AssistantMemoryAction, AssistantMemoryReply,
-    AssistantMemoryRequest, AssistantMemoryResult, AssistantMemoryRight, AssistantMemoryRow,
-    AssistantMemorySource, AssistantModelChoice, AssistantNoteAuthor, AssistantNoteContent,
+    AssistantLinkedSchedule, AssistantMemoryAccess, AssistantMemoryAction,
+    AssistantMemoryDisclosure, AssistantMemoryNarrowing, AssistantMemoryPreset,
+    AssistantMemoryProcessor, AssistantMemoryProfileAction, AssistantMemoryProfileSource,
+    AssistantMemoryProfileView, AssistantMemoryReply, AssistantMemoryRequest,
+    AssistantMemoryResult, AssistantMemoryRetention, AssistantMemoryRight, AssistantMemoryRow,
+    AssistantMemorySource, AssistantMemorySourceKind, AssistantMemorySourceResidence,
+    AssistantMemoryTranscript, AssistantModelChoice, AssistantNoteAuthor, AssistantNoteContent,
     AssistantNoteLink, AssistantNoteLinkKind, AssistantNoteLinkState, AssistantNoteRow,
     AssistantNoteSuggestion, AssistantNotebook2Action, AssistantNotebook2Change,
     AssistantNotebook2Edit, AssistantNotebook2Reply, AssistantNotebook2Request,
@@ -327,7 +333,8 @@ pub use harw_protocol::uia::{
     AssistantToolParity, AssistantToolRow, AssistantToolUnavailable, AssistantTopic,
     AssistantTopicChange, AssistantTopicContent, AssistantTopicEdit, AssistantTopicEvidence,
     AssistantTopicHypothesis, AssistantTopicRow, AssistantTopicState, AssistantTopicsAction,
-    AssistantTopicsReply, AssistantTopicsRequest, AssistantTopicsResult, AssistantTurnPurpose,
+    AssistantTopicsReply, AssistantTopicsRequest, AssistantTopicsResult,
+    AssistantTranscriptResidence, AssistantTurnPurpose,
     AssistantTurnRestriction, AssistantWatchChange, AssistantWatchEvent, AssistantWatchField,
     AssistantWatchFreshness, AssistantWatchGap, AssistantWatchGapReason, AssistantWatchPredicate,
     AssistantWatchRow, AssistantWatchSource, AssistantWatchStatus, AssistantWatchesAction,

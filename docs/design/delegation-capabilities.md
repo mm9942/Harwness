@@ -82,6 +82,70 @@ A definition can state tools it cannot work without (`requires`). If one of
 them does not reach the child, the child does not start. Other lost tools are
 only reported in the detail of the admission event.
 
+## Temporary rights
+
+A running orchestrator can get a right to pass on for a while, without a
+restart and without a change to its definition. There are two layers and one
+calculation:
+
+1. **Permanent:** `[delegation]` in the definition (`targets`,
+   `pass_on_tools`).
+2. **Temporary:** entries in a book that `ManagedAgentSpawner` keeps in memory.
+   No definition and no stored session ever holds one.
+
+```text
+what may reach this worker = permanent list ∪ valid temporary rights for this worker
+```
+
+The target list and the admission use the same result. The definition of the
+worker still limits what it gets, and the orchestrator can pass the right on but
+never use it itself.
+
+**Who gives.** Only the root assistant, with `agent.grant`, and only to a
+running orchestrator of its own tree. Orchestrators between the two see the
+right as "in transit" and cannot use it for their own workers. No child is ever
+offered `agent.grant` or `agent.revoke_grant`, nor is a root chosen with
+`--agent`, a one-shot run, a job or a gateway.
+
+**Who agrees.** The user, for each right. The runtime checks the call first; an
+invalid one is refused without a question. The runtime also writes the question,
+and only the quoted reason is the agent's. In full mode there is no question, but
+the check is the same. No answer means that nothing is given.
+
+**How long.** One worker start within 15 minutes, unless the call states another
+number of starts, a time, or "until the run ends". The first limit reached counts,
+and a right never outlives the run of its receiver.
+
+**What can be given.** Tools the assistant may use itself or may already have
+passed on, workers the role matrix allows, and the permissions these tools need,
+if the assistant's own sandbox holds them. Further network hosts must be named
+one by one. Never: the two grant tools, detached work (`job.start`, `job.resume`,
+`work_driver.enqueue`), writing or committing definitions and skills, gateway
+changes, `host.sudo_exec`, and tools whose permission is not known. Budget, depth
+and model are not rights in this sense and stay as they are.
+
+**Taking back.** `agent.revoke_grant` or `/agent revoke <id>` ends a right at
+once. Workers started with it are cancelled, together with everything below them;
+the orchestrator and its other workers go on. `/agent grants` shows the rights and
+the open requests. There is no command for giving: the user asks the assistant.
+
+**Asking.** A refused start carries `missing_rights.request_id`. The orchestrator
+sends it with `parent.message` (`kind: "right_request"`) and goes on with other
+work; if nothing is left to do, it waits for the answer for a bounded time. The
+assistant answers with `agent.grant {request_id, reason}`, which may narrow the
+request, or refuses it with `agent.revoke_grant {id}`. The rights come from the
+record of the runtime, never from the text of the message.
+
+| Case | Rule |
+| --- | --- |
+| Continuation | A new run starts without temporary rights. |
+| Restart of harw | The book is empty. Permanent rights stay. |
+| Remote worker | Allowed; it gets the same calculated rights. |
+| Remote orchestrator | Refused with a reason. |
+| Plan mode | `agent.grant` is not offered and only reading targets start. The time of a right keeps running. |
+| `delegate_wave` | Its narrower sandbox is not widened. The refusal points to `agents.delegate`. |
+| Leaving full mode | Active rights stay until their end, visible and revocable. |
+
 ## Role projections
 
 | Role | May know via delegation |
@@ -140,7 +204,10 @@ Other roots:
 
 - **Personal UIA turn**: delegates nothing.
 - **Hosted session without a definition**: acts as a root orchestrator and may
-  start every child orchestrator.
+  start every child orchestrator. It is offered the tools for temporary rights
+  and always asks, because it never runs in full mode. At present the spawner
+  accepts only a user interface as the giver, so until it also accepts this root
+  each such call is refused before any question.
 - **Root chosen with `--agent`**: the definition runs in the form the agent
   roster admitted, clamped to its base role, as it would as a child. The full
   id and a unique short name both work. An ambiguous name is refused with the

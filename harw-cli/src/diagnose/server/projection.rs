@@ -11,13 +11,15 @@ use std::{
 use harw_protocol::{
     HostedState,
     endpoint::{
-        CaptureBudget, CapturePurpose, CaptureState, CorrelatedPage, CorrelationId,
-        DiagnosticEvent, DiagnosticEventV2, DiagnosticOperation as Op, DiagnosticResult as Reply,
-        DiagnosticStage as Stage, LastProgress, MAX_PAGE_EVENTS, Observed, SessionInspect,
+        BUNDLE_FORMAT, BundleCapture, BundleInspection, BundleManifest, CaptureBudget,
+        CapturePurpose, CaptureState, CorrelatedPage, CorrelationId, DiagnosticBundle,
+        DiagnosticDestination, DiagnosticDomain, DiagnosticEvent, DiagnosticEventV2,
+        DiagnosticOperation as Op, DiagnosticResult as Reply, DiagnosticStage as Stage,
+        EndpointKind, LastProgress, MAX_BUNDLE_CAPTURES, MAX_PAGE_EVENTS, Observed, SessionInspect,
     },
 };
 use harw_session_host::host::EndpointSessionSample;
-use harw_types::{SessionId, TurnId};
+use harw_types::{ContentDigest, SessionId, TurnId};
 
 use super::super::random_id;
 
@@ -38,6 +40,11 @@ struct Lease {
     left: CaptureBudget,
     /// The last event before a correlated capture. `None` for any other lease.
     correlated: Option<u64>,
+    /// How many captures were started before this one. Their ids are random.
+    order: usize,
+    /// The last event before this capture and the last one during it.
+    after: u64,
+    until: u64,
 }
 
 impl Lease {
@@ -52,6 +59,9 @@ impl Lease {
             limits: CaptureBudget::default(),
             left: CaptureBudget::default(),
             correlated: None,
+            order: 0,
+            after: 0,
+            until: 0,
         }
     }
 
@@ -126,8 +136,19 @@ impl Recorded {
     }
 }
 
+/// The one bundle under review. It is no capture and records nothing.
+struct Frozen {
+    digest: ContentDigest,
+    bundle: DiagnosticBundle,
+    deadline: Instant,
+    current: Current,
+}
+
 pub(super) struct Projection {
     start: Instant,
+    /// Of the grant behind this recording. Nothing is exported while one is 0.
+    runtime_epoch: u64,
+    revision: u64,
     /// Random name of this recording. 0 if there is none, and then no
     /// correlated capture can be read.
     epoch: u64,
@@ -149,12 +170,15 @@ pub(super) struct Projection {
     /// The budget of the whole grant, as granted and what is left of it.
     limits: CaptureBudget,
     budget: CaptureBudget,
+    frozen: Option<Frozen>,
 }
 
 impl Projection {
     pub(super) fn new(start: Instant, budget: CaptureBudget) -> Self {
         Self {
             start,
+            runtime_epoch: 0,
+            revision: 0,
             epoch: random_id().unwrap_or_default(),
             recent: VecDeque::new(),
             events: VecDeque::new(),
@@ -170,10 +194,26 @@ impl Projection {
             captures: BTreeMap::new(),
             limits: budget,
             budget,
+            frozen: None,
         }
     }
 
+    pub(super) fn named(mut self, runtime_epoch: u64, revision: u64) -> Self {
+        self.runtime_epoch = runtime_epoch;
+        self.revision = revision;
+        self
+    }
+
+    /// Also true while a bundle is frozen, so that sampling goes on until it
+    /// is removed.
     pub(super) fn active(&mut self, now: Instant) -> bool {
+        if self
+            .frozen
+            .as_ref()
+            .is_some_and(|frozen| now >= frozen.deadline || !(frozen.current)())
+        {
+            self.frozen = None;
+        }
         for entry in self
             .subscriptions
             .values_mut()
@@ -182,6 +222,7 @@ impl Projection {
             entry.expire(now);
         }
         self.tracing()
+            || self.frozen.is_some()
             || self
                 .subscriptions
                 .values()
@@ -242,6 +283,7 @@ impl Projection {
         }
         for (id, lease) in &mut self.captures {
             if lease.state == CaptureState::Active {
+                lease.until = recorded.event.sequence;
                 match lease.correlated.and(CorrelationId::new(*id)) {
                     Some(id) => lease.left.charge(&longer(id)),
                     None => lease.left.charge(&recorded.event),
@@ -260,10 +302,7 @@ impl Projection {
                 stage,
                 elapsed_ms: millis(now.saturating_duration_since(self.start)),
             },
-            wall_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .map(millis),
+            wall_ms: wall_ms(),
             late_ms: self.late_ms,
             turn: self.turn.clone(),
         };
@@ -442,9 +481,93 @@ impl Projection {
         if lease.exceeds(&self.budget) || lease.exceeds(&lease.left) {
             lease.end(CaptureState::Exhausted);
         }
+        lease.order = self.captures.len();
+        lease.after = self.total;
+        lease.until = self.total;
         let result = capture(id, &lease, now);
         self.captures.insert(id, lease);
         result
+    }
+
+    /// Without ids, everything readable now and the latest captures. An
+    /// unknown id freezes nothing.
+    fn freeze(
+        &self,
+        now: Instant,
+        ids: &[u64],
+        destination: DiagnosticDestination,
+        retention_secs: u16,
+        current: Current,
+    ) -> Option<Frozen> {
+        if self.runtime_epoch == 0 || self.revision == 0 {
+            return None;
+        }
+        let leases: Vec<&Lease> = if ids.is_empty() {
+            let mut known: Vec<_> = self.captures.values().collect();
+            known.sort_by_key(|lease| lease.order);
+            known.split_off(known.len().saturating_sub(MAX_BUNDLE_CAPTURES))
+        } else {
+            ids.iter()
+                .map(|id| self.captures.get(id))
+                .collect::<Option<_>>()?
+        };
+        let events = self
+            .events
+            .iter()
+            .map(|recorded| recorded.event)
+            .filter(|event| {
+                ids.is_empty()
+                    || leases.iter().any(|lease| {
+                        event.sequence > lease.after && event.sequence <= lease.until
+                    })
+            })
+            .collect();
+        let manifest = BundleManifest {
+            format: BUNDLE_FORMAT,
+            kind: EndpointKind::Server,
+            domain: DiagnosticDomain::Chat,
+            runtime_epoch: self.runtime_epoch,
+            grant_revision: self.revision,
+            created_at: wall_ms().filter(|ms| *ms != 0),
+            elapsed_ms: millis(now.saturating_duration_since(self.start)),
+            destination,
+            retention_secs,
+            captures: leases
+                .iter()
+                .map(|lease| BundleCapture {
+                    purpose: lease.purpose,
+                    state: lease.state,
+                    after: lease.after,
+                    until: lease.until,
+                    complete: false,
+                })
+                .collect(),
+            dropped: self.dropped,
+            omitted: 0,
+            gap: false,
+        };
+        let inspection = self
+            .previous
+            .as_ref()
+            .map(|sample| BundleInspection::from(&sample.detail));
+        let bundle = DiagnosticBundle::fit(manifest, inspection, events)?;
+        Some(Frozen {
+            digest: bundle.digest()?,
+            bundle,
+            deadline: now + Duration::from_secs(u64::from(retention_secs)),
+            current,
+        })
+    }
+
+    /// Exactly the bundle which was reviewed, as often as it is asked for.
+    fn exported(&self, digest: ContentDigest) -> Reply {
+        self.frozen
+            .as_ref()
+            .filter(|frozen| frozen.digest == digest)
+            .map_or(Reply::Unavailable, |frozen| Reply::Bundle {
+                digest,
+                bundle: Box::new(frozen.bundle.clone()),
+            })
     }
 
     pub(super) fn query(&mut self, now: Instant, op: Op, current: Current) -> Reply {
@@ -566,6 +689,18 @@ impl Projection {
                 }
                 capture(id, lease, now)
             }
+            Op::BundlePreview {
+                captures,
+                destination,
+                retention_secs,
+            } => {
+                self.frozen = self.freeze(now, &captures, destination, retention_secs, current);
+                self.frozen
+                    .as_ref()
+                    .map(|frozen| frozen.digest)
+                    .map_or(Reply::Unavailable, |digest| self.exported(digest))
+            }
+            Op::BundleExport { digest } => self.exported(digest),
         }
     }
 }
@@ -613,6 +748,13 @@ fn count(leases: &BTreeMap<u64, Lease>) -> u8 {
             .count(),
     )
     .unwrap_or(u8::MAX)
+}
+
+fn wall_ms() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(millis)
 }
 
 fn millis(duration: Duration) -> u64 {
@@ -1259,5 +1401,156 @@ mod tests {
             ended(7, CaptureState::Exhausted)
         );
         Ok(())
+    }
+
+    fn preview(captures: Vec<u64>) -> Op {
+        Op::BundlePreview {
+            captures,
+            destination: DiagnosticDestination::File,
+            retention_secs: 30,
+        }
+    }
+
+    /// Ask for a bundle or its export and check it like the relay does.
+    fn bundle(
+        projection: &mut Projection,
+        now: Instant,
+        op: Op,
+        current: &Current,
+    ) -> Option<(ContentDigest, DiagnosticBundle)> {
+        let reply = projection.query(now, op.clone(), Arc::clone(current));
+        assert!(reply.valid_for(&op));
+        match reply {
+            Reply::Bundle { digest, bundle } => Some((digest, *bundle)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn only_the_reviewed_bundle_is_exported_until_its_deadline() -> Result<(), &'static str> {
+        let start = Instant::now();
+        let mut projection = projection(start).named(3, 9);
+        let alive = Arc::new(AtomicBool::new(true));
+        let current: Current = {
+            let alive = Arc::clone(&alive);
+            Arc::new(move || alive.load(Ordering::Acquire))
+        };
+        let empty =
+            bundle(&mut projection, start, preview(Vec::new()), &current).ok_or("empty")?;
+        assert_eq!(empty.1.inspection, None);
+        assert!(!empty.1.manifest.gap && empty.1.events.is_empty());
+
+        projection.observe(start, progress(1, &TurnId::from_str("private-turn")));
+        let reviewed =
+            bundle(&mut projection, start, preview(Vec::new()), &current).ok_or("bundle")?;
+        let export = |digest| Op::BundleExport { digest };
+        // A new preview replaces the one before.
+        assert_eq!(
+            bundle(&mut projection, start, export(empty.0), &current),
+            None
+        );
+        let manifest = &reviewed.1.manifest;
+        assert_eq!((manifest.runtime_epoch, manifest.grant_revision), (3, 9));
+        let text = reviewed.1.document().ok_or("document")?;
+        assert!(!text.contains("private") && !text.contains("\"session\""));
+
+        // It neither records nor changes with later events.
+        assert!(projection.active(start) && !projection.tracing());
+        projection.stop_captures(start);
+        projection.event(start, Stage::Idle);
+        for _ in 0..2 {
+            assert_eq!(
+                bundle(&mut projection, start, export(reviewed.0), &current),
+                Some(reviewed.clone())
+            );
+        }
+        let late = start + Duration::from_secs(30);
+        assert_eq!(
+            bundle(&mut projection, late, export(reviewed.0), &current),
+            None
+        );
+        assert!(!projection.active(late));
+
+        let again = bundle(&mut projection, start, preview(Vec::new()), &current).ok_or("again")?;
+        assert_ne!(again.0, reviewed.0);
+        alive.store(false, Ordering::Release);
+        let other: Current = Arc::new(|| true);
+        assert_eq!(
+            bundle(&mut projection, start, export(again.0), &other),
+            None
+        );
+        assert!(!projection.active(start));
+        Ok(())
+    }
+
+    #[test]
+    fn a_bundle_covers_exactly_the_chosen_captures() -> Result<(), &'static str> {
+        let now = Instant::now();
+        let mut projection = projection(now).named(3, 9);
+        let current: Current = Arc::new(|| true);
+        projection.event(now, Stage::Idle);
+        projection.query(now, limited(8, CapturePurpose::Slow, 2), current.clone());
+        for _ in 0..3 {
+            projection.event(now, Stage::Idle);
+        }
+        projection.query(now, limited(5, CapturePurpose::Other, 9), current.clone());
+        projection.event(now, Stage::Idle);
+
+        let (_, chosen) =
+            bundle(&mut projection, now, preview(vec![8]), &current).ok_or("chosen")?;
+        let sequences =
+            |bundle: &DiagnosticBundle| bundle.events.iter().map(|e| e.sequence).collect::<Vec<_>>();
+        assert_eq!(sequences(&chosen), [2, 3]);
+        assert_eq!(
+            chosen.manifest.captures,
+            [BundleCapture {
+                purpose: Some(CapturePurpose::Slow),
+                state: CaptureState::Exhausted,
+                after: 1,
+                until: 3,
+                complete: true,
+            }]
+        );
+        assert!(!chosen.manifest.gap);
+
+        // Without a choice everything, with the captures as they started.
+        let (_, all) = bundle(&mut projection, now, preview(Vec::new()), &current).ok_or("all")?;
+        assert_eq!(sequences(&all), [1, 2, 3, 4, 5]);
+        let ranges: Vec<_> = all
+            .manifest
+            .captures
+            .iter()
+            .map(|row| (row.after, row.until))
+            .collect();
+        assert_eq!(ranges, [(1, 3), (4, 5)]);
+
+        // An unknown capture leaves nothing frozen, also not the last one.
+        assert_eq!(
+            bundle(&mut projection, now, preview(vec![8, 6]), &current),
+            None
+        );
+        assert!(projection.frozen.is_none());
+
+        for _ in 0..RETAINED {
+            projection.event(now, Stage::Idle);
+        }
+        let (_, lost) = bundle(&mut projection, now, preview(vec![8]), &current).ok_or("lost")?;
+        assert!(lost.events.is_empty() && lost.manifest.gap);
+        assert!(!lost.manifest.captures[0].complete && lost.manifest.dropped > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_recording_without_its_grant_exports_nothing() {
+        let now = Instant::now();
+        let current: Current = Arc::new(|| true);
+        for (runtime_epoch, revision) in [(0, 0), (0, 9), (3, 0)] {
+            let mut projection = projection(now).named(runtime_epoch, revision);
+            assert_eq!(
+                bundle(&mut projection, now, preview(Vec::new()), &current),
+                None
+            );
+            assert!(!projection.active(now));
+        }
     }
 }

@@ -35,7 +35,9 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
@@ -64,10 +66,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.harw_mobile_ffi.Domain
 import uniffi.harw_mobile_ffi.MobileCore
 import uniffi.harw_mobile_ffi.MobileEndpoint
@@ -78,10 +82,14 @@ import uniffi.harw_mobile_ffi.MobileEndpointActivity
 import uniffi.harw_mobile_ffi.MobileEndpointApprovalKind
 import uniffi.harw_mobile_ffi.MobileEndpointCapabilities
 import uniffi.harw_mobile_ffi.MobileEndpointCertainty
+import uniffi.harw_mobile_ffi.MobileEndpointCompared
+import uniffi.harw_mobile_ffi.MobileEndpointComparedEvent
 import uniffi.harw_mobile_ffi.MobileEndpointDestination
 import uniffi.harw_mobile_ffi.MobileEndpointEvent
 import uniffi.harw_mobile_ffi.MobileEndpointFeature
+import uniffi.harw_mobile_ffi.MobileEndpointFinding
 import uniffi.harw_mobile_ffi.MobileEndpointInspection
+import uniffi.harw_mobile_ffi.MobileEndpointLane
 import uniffi.harw_mobile_ffi.MobileEndpointMark
 import uniffi.harw_mobile_ffi.MobileEndpointOperation as Action
 import uniffi.harw_mobile_ffi.MobileEndpointOwner
@@ -91,6 +99,8 @@ import uniffi.harw_mobile_ffi.MobileEndpointPurpose
 import uniffi.harw_mobile_ffi.MobileEndpointReply
 import uniffi.harw_mobile_ffi.MobileEndpointReview
 import uniffi.harw_mobile_ffi.MobileEndpointSensitivity
+import uniffi.harw_mobile_ffi.MobileEndpointSource
+import uniffi.harw_mobile_ffi.MobileEndpointSourceState
 import uniffi.harw_mobile_ffi.MobileEndpointStage
 import uniffi.harw_mobile_ffi.MobileEndpointStatus as Status
 import uniffi.harw_mobile_ffi.MobileEndpointVisit
@@ -385,6 +395,9 @@ internal fun EndpointDialog(
     var endpoints by remember(source) { mutableStateOf<List<MobileEndpoint>?>(null) }
     var truncated by remember(source) { mutableStateOf(false) }
     var selected by remember(source) { mutableStateOf<MobileEndpoint?>(null) }
+    var comparing by remember(source) { mutableStateOf<EndpointComparePlan?>(null) }
+    // Set while a comparison still has to end its recordings before the view goes.
+    var leaving by remember(source) { mutableStateOf<(() -> Unit)?>(null) }
     var failed by remember(source) { mutableStateOf(false) }
     var held by remember(source) { mutableStateOf<MobileStandingShares?>(null) }
     var unconfirmed by remember(source) { mutableStateOf(false) }
@@ -407,6 +420,8 @@ internal fun EndpointDialog(
                         visit = null
                         endpoints = null
                         selected = null
+                        comparing = null
+                        leaving = null
                         invitation = null
                         held = null
                         failed = true
@@ -468,9 +483,13 @@ internal fun EndpointDialog(
         if (invitation == issued) invitation = null
     }
     LaunchedEffect(access) { access.standing.refresh() }
+    // A second tap closes without waiting for the end of the recordings.
+    fun close() {
+        if (comparing == null || leaving != null) onClose() else leaving = onClose
+    }
     AlertDialog(
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-        onDismissRequest = onClose,
+        onDismissRequest = ::close,
         title = { Text(stringResource(R.string.endpoint_title)) },
         text = {
             Column(
@@ -479,6 +498,7 @@ internal fun EndpointDialog(
             ) {
                 val open = visit
                 val choice = selected
+                val plan = comparing
                 val rows = endpoints
                 when {
                     source == null -> Text(stringResource(R.string.endpoint_offline))
@@ -488,6 +508,15 @@ internal fun EndpointDialog(
                         EndpointReader(open, choice, state, access.captures, lookupStarted, { current(open) }) {
                             selected = null
                             scope.launch { refresh(open) }
+                        }
+                    }
+                    plan != null -> key(plan) {
+                        EndpointComparison(open, plan, access.captures, lookupStarted, leaving, { current(open) }) {
+                            leaving = {
+                                comparing = null
+                                leaving = null
+                                scope.launch { refresh(open) }
+                            }
                         }
                     }
                     else -> {
@@ -502,6 +531,9 @@ internal fun EndpointDialog(
                             }
                         }
                         if (truncated) Text(stringResource(R.string.endpoint_truncated))
+                        EndpointCompareOffer(rows, lookupStarted, !working) { next ->
+                            if (current(open) && !working) comparing = next
+                        }
                         TextButton(enabled = !working, onClick = { scope.launch { refresh(open) } }) {
                             Text(stringResource(R.string.harw_diagnostics_refresh))
                         }
@@ -541,14 +573,14 @@ internal fun EndpointDialog(
                         }
                     }
                 }
-                if (choice == null) {
+                if (choice == null && plan == null) {
                     EndpointStandingSection(
                         access.standing, connected = source != null, sharing = active != null, authorization, confirming,
                     )
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.harw_diagnostics_close)) } },
+        confirmButton = { TextButton(onClick = ::close) { Text(stringResource(R.string.harw_diagnostics_close)) } },
     )
 }
 
@@ -706,6 +738,7 @@ private fun EndpointStandingOffer(
                 )
             }
         }
+        if (domain == Domain.UI) Text(stringResource(R.string.harw_diagnostics_ui_consent))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(checked = subscribe, enabled = !working, onCheckedChange = { subscribe = it })
             Text(stringResource(R.string.endpoint_subscribe_consent))
@@ -907,6 +940,7 @@ private fun EndpointOffer(
                 )
             }
         }
+        if (domain == Domain.UI) Text(stringResource(R.string.harw_diagnostics_ui_consent))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(checked = subscribe, enabled = ready, onCheckedChange = { subscribe = it })
             Text(stringResource(R.string.endpoint_subscribe_consent))
@@ -972,6 +1006,20 @@ private val EndpointPurposes = listOf(
     MobileEndpointPurpose.STALLED, MobileEndpointPurpose.SLOW,
     MobileEndpointPurpose.CONNECTION, MobileEndpointPurpose.OTHER,
 )
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EndpointPurposeChoice(purpose: MobileEndpointPurpose, onChoose: (MobileEndpointPurpose) -> Unit) {
+    Text(stringResource(R.string.endpoint_purpose_choice), style = MaterialTheme.typography.titleSmall)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (choice in EndpointPurposes) {
+            FilterChip(
+                selected = purpose == choice, onClick = { onChoose(choice) },
+                label = { Text(stringResource(choice.endpointLabel)) },
+            )
+        }
+    }
+}
 
 private fun diagnosticId(): ULong = SecureRandom().nextLong().toULong().coerceAtLeast(1uL)
 
@@ -1226,15 +1274,7 @@ private fun EndpointReader(
                     approvedDuration.toString(),
                 ))
                 if (limited) {
-                    Text(stringResource(R.string.endpoint_purpose_choice), style = MaterialTheme.typography.titleSmall)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        for (choice in EndpointPurposes) {
-                            FilterChip(
-                                selected = purpose == choice, onClick = { purpose = choice },
-                                label = { Text(stringResource(choice.endpointLabel)) },
-                            )
-                        }
-                    }
+                    EndpointPurposeChoice(purpose) { purpose = it }
                     capabilities?.let { EndpointBudget(it) }
                 }
             }
@@ -1248,6 +1288,278 @@ private fun EndpointReader(
         dismissButton = {
             TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.harw_diagnostics_close)) }
         },
+    )
+}
+
+/** A reviewed comparison. Both devices record under one number for at most [seconds]. */
+private class EndpointComparePlan(
+    val phone: MobileEndpoint, val server: MobileEndpoint, val purpose: MobileEndpointPurpose, val seconds: UShort,
+)
+
+private val MobileEndpoint.comparable: Boolean
+    get() = readable && rights?.capture == true && (protocol ?: 1u.toUShort()) >= 2u.toUShort() &&
+        (!android || domain == Domain.UI)
+
+private fun endpointCompareDuration(
+    phone: MobileEndpoint, server: MobileEndpoint, lookupStarted: Long,
+): UShort {
+    val now = SystemClock.elapsedRealtime()
+    return minOf(
+        endpointDuration(phone.remainingSecs, lookupStarted, now),
+        endpointDuration(server.remainingSecs, lookupStarted, now),
+    )
+}
+
+/** Shows nothing unless a phone shares its display and a server its steps, both with recording. */
+@Composable
+private fun EndpointCompareOffer(
+    rows: List<MobileEndpoint>, lookupStarted: Long, enabled: Boolean, onStart: (EndpointComparePlan) -> Unit,
+) {
+    val phones = rows.filter { it.comparable && it.android }
+    val servers = rows.filter { it.comparable && !it.android }
+    if (phones.isEmpty() || servers.isEmpty()) return
+    var phone by remember(rows) { mutableStateOf(phones.first()) }
+    var server by remember(rows) { mutableStateOf(servers.firstOrNull { it.domain == Domain.STREAM } ?: servers.first()) }
+    var purpose by remember(rows) { mutableStateOf(MobileEndpointPurpose.STALLED) }
+    // Null while no confirmation is open.
+    var seconds by remember(rows) { mutableStateOf<UShort?>(null) }
+    TextButton(enabled = enabled, onClick = { seconds = endpointCompareDuration(phone, server, lookupStarted) }) {
+        Text(stringResource(R.string.harw_diagnostics_compare_open))
+    }
+    val shown = seconds ?: return
+    AlertDialog(
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        onDismissRequest = { seconds = null },
+        title = { Text(stringResource(R.string.harw_diagnostics_compare_open)) },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                EndpointCompareChoice(R.string.endpoint_phone, phones, phone) {
+                    phone = it
+                    seconds = endpointCompareDuration(phone, server, lookupStarted)
+                }
+                EndpointCompareChoice(R.string.endpoint_server, servers, server) {
+                    server = it
+                    seconds = endpointCompareDuration(phone, server, lookupStarted)
+                }
+                Text(stringResource(
+                    R.string.harw_diagnostics_compare_review,
+                    phone.device ?: phone.node, server.device ?: server.node, shown.toString(),
+                ))
+                EndpointPurposeChoice(purpose) { purpose = it }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = enabled && shown > 0u.toUShort(), onClick = {
+                seconds = null
+                onStart(EndpointComparePlan(phone, server, purpose, shown))
+            }) { Text(stringResource(R.string.endpoint_start_capture)) }
+        },
+        dismissButton = {
+            TextButton(onClick = { seconds = null }) { Text(stringResource(R.string.harw_diagnostics_close)) }
+        },
+    )
+}
+
+/** A single candidate needs no choice. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EndpointCompareChoice(
+    @StringRes title: Int, candidates: List<MobileEndpoint>, chosen: MobileEndpoint,
+    onChoose: (MobileEndpoint) -> Unit,
+) {
+    if (candidates.size < 2) return
+    Text(stringResource(title), style = MaterialTheme.typography.titleSmall)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (choice in candidates) {
+            FilterChip(
+                selected = chosen == choice, onClick = { onChoose(choice) },
+                label = { Text("${choice.device ?: choice.node} · ${stringResource(choice.domain.diagnosticLabel)}") },
+            )
+        }
+    }
+}
+
+/** Owns the visit while it is shown, because a visit carries one request at a time. A recording
+ * whose end is not confirmed keeps its receipt, so the device view can still stop it.
+ * [leaving] runs once the recordings were asked to stop, whether that is confirmed or not. */
+@Composable
+private fun EndpointComparison(
+    visit: MobileEndpointVisit, plan: EndpointComparePlan, receipts: EndpointCaptureReceipts, lookupStarted: Long,
+    leaving: (() -> Unit)?, current: () -> Boolean, onBack: () -> Unit,
+) {
+    val going by rememberUpdatedState(leaving)
+    var shown by remember { mutableStateOf<MobileEndpointCompared?>(null) }
+    var refused by remember { mutableStateOf(false) }
+    // Requests a stop until one was sent.
+    var stopping by remember { mutableStateOf(false) }
+    var unconfirmed by remember { mutableStateOf(false) }
+    var finished by remember { mutableStateOf(false) }
+
+    suspend fun run() {
+        val id = diagnosticId()
+        val now = SystemClock.elapsedRealtime()
+        val seconds = minOf(plan.seconds, endpointCompareDuration(plan.phone, plan.server, lookupStarted))
+        if (seconds == 0u.toUShort() || !current() || !receipts.reserve(plan.phone, id, now)) {
+            refused = true
+            return
+        }
+        if (!receipts.reserve(plan.server, id, now)) {
+            receipts.resolved(plan.phone, id)
+            refused = true
+            return
+        }
+        val comparison = try {
+            visit.compare(plan.phone, plan.server, id, plan.purpose, seconds)
+        } catch (_: Exception) {
+            // Nothing was sent.
+            receipts.resolved(plan.phone, id)
+            receipts.resolved(plan.server, id)
+            refused = true
+            return
+        }
+        var phoneOpen = true
+        var serverOpen = true
+        fun settle(phone: Boolean, server: Boolean) {
+            if (phone && phoneOpen) {
+                receipts.resolved(plan.phone, id)
+                phoneOpen = false
+            }
+            if (server && serverOpen) {
+                receipts.resolved(plan.server, id)
+                serverOpen = false
+            }
+        }
+        try {
+            comparison.start()
+            var stop = false
+            while (current()) {
+                if (stop) {
+                    val ended = comparison.stop()
+                    settle(ended.phone, ended.server)
+                    stopping = false
+                    unconfirmed = phoneOpen || serverOpen
+                    if (going != null || !current()) return
+                }
+                val next = comparison.read()
+                if (!current()) return
+                shown = next
+                settle(next.phoneSource.state.ended, next.serverSource.state.ended)
+                if (!phoneOpen && !serverOpen) {
+                    unconfirmed = false
+                    return
+                }
+                val reading = next.phoneSource.state == MobileEndpointSourceState.READING ||
+                    next.serverSource.state == MobileEndpointSourceState.READING
+                stop = when {
+                    reading -> {
+                        withTimeoutOrNull(1_500L) { snapshotFlow { stopping }.first { it } }
+                        stopping
+                    }
+                    // One stop by itself settles a source that was lost or never started.
+                    !unconfirmed -> true
+                    else -> {
+                        snapshotFlow { stopping }.first { it }
+                        true
+                    }
+                }
+            }
+        } finally {
+            comparison.close()
+        }
+    }
+    LaunchedEffect(plan) {
+        try {
+            run()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            unconfirmed = true
+        }
+        stopping = false
+        finished = true
+    }
+    LaunchedEffect(leaving, finished) {
+        val leave = leaving ?: return@LaunchedEffect
+        if (finished) leave() else stopping = true
+    }
+
+    EndpointLabel(plan.phone)
+    EndpointLabel(plan.server)
+    if (refused) Text(stringResource(R.string.endpoint_unavailable), color = MaterialTheme.colorScheme.error)
+    val compared = shown
+    if (compared != null) EndpointCompared(compared)
+    else if (!finished) Text(stringResource(R.string.harw_diagnostics_refreshing))
+    if (unconfirmed) {
+        Text(stringResource(R.string.harw_diagnostics_compare_unconfirmed), color = MaterialTheme.colorScheme.error)
+    }
+    if (!finished) {
+        TextButton(enabled = !stopping, onClick = { stopping = true }) { Text(stringResource(R.string.endpoint_stop_capture)) }
+    }
+    TextButton(enabled = leaving == null, onClick = onBack) { Text(stringResource(R.string.endpoint_devices)) }
+}
+
+@Composable
+private fun EndpointCompared(compared: MobileEndpointCompared) {
+    val small = MaterialTheme.typography.bodySmall
+    Text(stringResource(compared.finding.endpointLabel), style = MaterialTheme.typography.titleMedium)
+    EndpointCompareLane(R.string.harw_diagnostics_domain_ui, compared.ui)
+    EndpointCompareLane(R.string.harw_diagnostics_compare_connection, compared.stream)
+    EndpointCompareLane(R.string.endpoint_server, compared.server)
+    EndpointCompareSource(R.string.endpoint_phone, compared.phoneSource)
+    EndpointCompareSource(R.string.endpoint_server, compared.serverSource)
+    if (compared.phoneSource.gap || compared.serverSource.gap) {
+        Text(stringResource(R.string.endpoint_gap), color = MaterialTheme.colorScheme.error)
+    }
+    if (compared.sameChat == false) Text(stringResource(R.string.harw_diagnostics_compare_chats))
+    Text(stringResource(R.string.harw_diagnostics_compare_clocks), style = small)
+    // Already in order. Each device keeps its own, so nothing is sorted here.
+    for (event in compared.events.takeLast(48)) Text(endpointComparedEvent(event), style = small)
+}
+
+/** An unknown step has no age, which is never shown as zero. */
+@Composable
+private fun EndpointCompareLane(@StringRes label: Int, lane: MobileEndpointLane) {
+    val stage = lane.stage
+    val age = lane.ageMs
+    val certainty = when (lane.certainty) {
+        MobileEndpointCertainty.KNOWN -> R.string.harw_diagnostics_compare_known
+        MobileEndpointCertainty.PARTIAL -> R.string.harw_diagnostics_compare_partial
+        MobileEndpointCertainty.STALE -> R.string.harw_diagnostics_compare_stale
+        MobileEndpointCertainty.UNKNOWN -> null
+    }
+    Column {
+        Text(stringResource(
+            R.string.endpoint_fact, stringResource(label),
+            stringResource(stage?.endpointLabel ?: R.string.endpoint_value_unknown),
+        ))
+        if (certainty != null && age != null) {
+            Text(stringResource(certainty, (age / 1_000uL).toString()), style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun EndpointCompareSource(@StringRes label: Int, source: MobileEndpointSource) {
+    Text(
+        stringResource(R.string.endpoint_fact, stringResource(label), stringResource(source.state.endpointLabel)),
+        style = MaterialTheme.typography.bodySmall,
+    )
+}
+
+@Composable
+private fun endpointComparedEvent(event: MobileEndpointComparedEvent): String {
+    val locale = LocalConfiguration.current.locales[0]
+    fun seconds(ms: Long) = String.format(locale, "%.1f", ms / 1_000.0)
+    val earliest = event.earliestMs
+    val time = if (earliest == null) stringResource(R.string.harw_diagnostics_compare_until, seconds(event.latestMs))
+    else stringResource(R.string.harw_diagnostics_compare_range, seconds(earliest), seconds(event.latestMs))
+    return stringResource(
+        if (event.certain) R.string.harw_diagnostics_compare_event_proven else R.string.harw_diagnostics_compare_event,
+        stringResource(if (event.phone) R.string.endpoint_phone else R.string.endpoint_server),
+        stringResource(event.stage.endpointLabel), time,
     )
 }
 
@@ -1446,6 +1758,37 @@ private val MobileEndpointProvider.endpointLabel: Int
         MobileEndpointProvider.REMOTE -> R.string.endpoint_provider_remote
     }
 
+/** A place, never a cause. */
+private val MobileEndpointFinding.endpointLabel: Int
+    get() = when (this) {
+        MobileEndpointFinding.PHONE -> R.string.harw_diagnostics_compare_finding_phone
+        MobileEndpointFinding.CONNECTION -> R.string.harw_diagnostics_compare_finding_connection
+        MobileEndpointFinding.SERVER -> R.string.harw_diagnostics_compare_finding_server
+        MobileEndpointFinding.WAITING -> R.string.harw_diagnostics_compare_finding_waiting
+        MobileEndpointFinding.MOVING -> R.string.harw_diagnostics_compare_finding_moving
+        MobileEndpointFinding.OTHER_CHAT -> R.string.harw_diagnostics_compare_finding_other_chat
+        MobileEndpointFinding.UNKNOWN -> R.string.harw_diagnostics_compare_finding_unknown
+    }
+
+/** The recording is known to be over. */
+private val MobileEndpointSourceState.ended: Boolean
+    get() = when (this) {
+        MobileEndpointSourceState.STOPPED, MobileEndpointSourceState.EXPIRED,
+        MobileEndpointSourceState.EXHAUSTED -> true
+        MobileEndpointSourceState.WAITING, MobileEndpointSourceState.READING,
+        MobileEndpointSourceState.LOST -> false
+    }
+
+private val MobileEndpointSourceState.endpointLabel: Int
+    get() = when (this) {
+        MobileEndpointSourceState.WAITING -> R.string.harw_diagnostics_compare_source_waiting
+        MobileEndpointSourceState.READING -> R.string.endpoint_reply_capturing
+        MobileEndpointSourceState.STOPPED -> R.string.endpoint_reply_stopped
+        MobileEndpointSourceState.EXPIRED -> R.string.endpoint_reply_expired
+        MobileEndpointSourceState.EXHAUSTED -> R.string.endpoint_reply_exhausted
+        MobileEndpointSourceState.LOST -> R.string.harw_diagnostics_compare_source_lost
+    }
+
 private val MobileEndpointStage.endpointLabel: Int
     get() = when (this) {
         MobileEndpointStage.ATTACHED -> R.string.endpoint_stage_attached
@@ -1473,5 +1816,8 @@ private val MobileEndpointStage.endpointLabel: Int
         MobileEndpointStage.PROVIDER_REQUEST_STARTED -> R.string.endpoint_stage_provider_request_started
         MobileEndpointStage.PROVIDER_FIRST_BYTE -> R.string.endpoint_stage_provider_first_byte
         MobileEndpointStage.PROVIDER_STREAM_FINISHED -> R.string.endpoint_stage_provider_stream_finished
+        MobileEndpointStage.REDUCER_APPLIED -> R.string.harw_diagnostics_stage_applied
+        MobileEndpointStage.FRAME_RENDERED -> R.string.harw_diagnostics_stage_rendered
+        MobileEndpointStage.UI_STALLED -> R.string.harw_diagnostics_stage_stalled
     }
 

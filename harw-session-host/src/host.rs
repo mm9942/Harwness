@@ -290,6 +290,9 @@ const DENIED_NO_WORKDIR: &str = "Session hat keinen gültigen Arbeitsordner";
 /// Busy: the loaded core of the session is in use, so it cannot change folder.
 const BUSY_PROJECT_CHANGE: &str =
     "the project cannot be changed while a turn runs or an approval waits";
+/// Busy: the loaded core of the session still has running child agents.
+const BUSY_PROJECT_AGENTS: &str =
+    "the project cannot be changed while agents of this session run";
 /// Denied: the metadata of a fork source is unreadable.
 const DENIED_FORK_PROJECT_UNKNOWN: &str =
     "the project of the source chat cannot be read; nothing was copied";
@@ -361,6 +364,13 @@ struct SlotState {
     /// Transcript head the driver's cached state reflects (set when a host
     /// turn ends). `None`: the driver hydrates from the transcript.
     driver_head: Option<u64>,
+    /// Last move of `durable_head` that only this process's own bookkeeping
+    /// caused, as `(from, to)`. Clients get no frame for it. It counts only
+    /// while `durable_head` is still `to`.
+    own_advance: Option<(u64, u64)>,
+    /// The loaded core no longer fits, for example after a change to its
+    /// project. It is dropped once its child agents have ended.
+    core_outdated: bool,
     /// Lease holder last announced to `projects` attachments.
     seen_holder: Option<HolderInfo>,
     /// Principal and `client_msg_id` of the last compaction that was started;
@@ -400,6 +410,8 @@ impl SlotState {
             ephemeral,
             lease: None,
             driver_head: None,
+            own_advance: None,
+            core_outdated: false,
             seen_holder: None,
             last_compact: None,
             limits_reset: false,
@@ -432,6 +444,8 @@ struct HostInner {
     approvals: Arc<dyn ApprovalBackend>,
     driver: Arc<dyn TurnDriver>,
     execution_creators: Mutex<HashMap<SessionId, ClientIdentity>>,
+    /// Sessions that may continue with results from before a restart.
+    handoffs: Mutex<agent_sessions::HandoffSearch>,
     archive_checkpoint_storage: Mutex<()>,
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
     cloud_files: std::sync::OnceLock<Arc<harw_cloud_files::Publisher>>,
@@ -568,6 +582,7 @@ impl SessionHost {
                 approvals,
                 driver,
                 execution_creators: Mutex::new(HashMap::new()),
+                handoffs: Mutex::default(),
                 archive_checkpoint_storage: Mutex::new(()),
                 #[cfg(all(target_os = "linux", feature = "onion-files"))]
                 cloud_files: std::sync::OnceLock::new(),
@@ -814,6 +829,16 @@ impl SessionHost {
             .overview
             .set(overview)
             .map_err(|_| HostError::Protocol("overview already installed".into()))
+    }
+
+    /// Let sessions continue with results that their child agents left before
+    /// a restart. Call it once the host is set up; later calls do nothing.
+    ///
+    /// A session whose execution needs its creator waits until that client
+    /// says hello. Without a Tokio runtime the search starts with the next
+    /// hello.
+    pub fn resume_handoffs(&self) {
+        agent_sessions::resume_handoffs(&self.inner);
     }
 
     /// Mount a locally initialized, source-bound Cloud Files policy.
@@ -1801,7 +1826,9 @@ impl HostInner {
     /// Take the session lease for a host turn (plan §3.5). No-op without
     /// sharing or when the slot holds it already. Afterwards the head check:
     /// a transcript that moved since the driver's last turn here makes the
-    /// driver drop its cached state and hydrate again.
+    /// driver drop its cached state and hydrate again, unless the driver is
+    /// certain that only its own bookkeeping (the state changes of running
+    /// child agents) was added.
     ///
     /// # Errors
     /// [`HostError::Busy`] with the display reason when another process
@@ -1823,14 +1850,37 @@ impl HostInner {
                 }
                 Err(error) => return Err(error.into()),
             };
-        let head = self.transcripts.head(id)?;
-        if state.driver_head.is_some_and(|seen| seen != head) {
-            tracing::info!(
-                session = %id.as_str(),
-                "session host: transcript changed outside the host; rehydrating"
-            );
+        let mut head = self.transcripts.head(id)?;
+        if let Some(seen) = state.driver_head
+            && seen != head
+        {
+            match self.driver.own_head_since(id, seen) {
+                Ok(Some(own)) if own >= head => {
+                    let from = match state.own_advance {
+                        Some((from, to)) if to == seen => from,
+                        _ => seen,
+                    };
+                    state.own_advance = Some((from, own));
+                    state.driver_head = Some(own);
+                    head = own;
+                }
+                // Unknown counts as a foreign change.
+                Ok(_) | Err(_) => {
+                    tracing::info!(
+                        session = %id.as_str(),
+                        "session host: transcript changed outside the host; rehydrating"
+                    );
+                    self.forget_driver_state(id)?;
+                    state.core_dropped();
+                }
+            }
+        }
+        if state.core_outdated && !self.driver.has_running_agents(id) {
             self.forget_driver_state(id)?;
-            state.driver_head = None;
+            // What the head check found out about the clients stays true.
+            let advance = state.own_advance;
+            state.core_dropped();
+            state.own_advance = advance;
         }
         state.durable_head = head;
         let holder = Some(wire_holder(lease.holder()));
@@ -1946,6 +1996,22 @@ impl HostInner {
 }
 
 impl SlotState {
+    /// The driver has no core of this session any more.
+    fn core_dropped(&mut self) {
+        self.driver_head = None;
+        self.own_advance = None;
+        self.core_outdated = false;
+    }
+
+    /// The durable head a client can know: without this process's own
+    /// bookkeeping, for which nobody gets a frame.
+    fn settled_head(&self) -> u64 {
+        match self.own_advance {
+            Some((from, to)) if to == self.durable_head => from,
+            _ => self.durable_head,
+        }
+    }
+
     fn head_cursor(&self) -> Cursor {
         Cursor {
             generation: self.record.generation,
@@ -4752,11 +4818,17 @@ impl HostConnection {
         let head = Cursor {
             generation: state.record.generation,
             // A background turn moves the head without any action of the
-            // client: a message written before it is queued, not stale.
-            durable: state
-                .background_base
-                .filter(|_| state.arbiter.is_background() && input.rewind_before.is_none())
-                .unwrap_or(state.durable_head),
+            // client: a message written before it is queued, not stale. The
+            // same goes for records about its child agents. An exact edit
+            // always needs the exact head.
+            durable: if input.rewind_before.is_some() {
+                state.durable_head
+            } else {
+                state
+                    .background_base
+                    .filter(|_| state.arbiter.is_background())
+                    .unwrap_or_else(|| state.settled_head())
+            },
             live: 0,
         };
         let SlotState {
@@ -4878,13 +4950,17 @@ impl HostConnection {
     fn resume_sync(&self, id: &SessionId) -> Result<Option<Arc<Slot>>, HostError> {
         let slot = self.admitted_slot(id, Need::Steer)?;
         let mut state = slot.lock()?;
-        if state.record.state == HostedState::Interrupted {
+        let resumed = state.record.state == HostedState::Interrupted;
+        if resumed {
             state.set_state(HostedState::Idle);
             self.host.save(&mut state);
         }
         let run =
             (state.arbiter.depth() > 0 || state.background_ready) && !state.arbiter.is_running();
         drop(state);
+        if resumed {
+            agent_sessions::session_resumed(&self.host, id);
+        }
         Ok(run.then_some(slot))
     }
 
@@ -6007,8 +6083,9 @@ impl HostConnection {
     /// a slot itself.
     ///
     /// # Errors
-    /// [`HostError::Busy`] while a turn runs, waits or is parked here, or
-    /// while another process holds the session; nothing is written then.
+    /// [`HostError::Busy`] while a turn runs, waits or is parked here, while
+    /// child agents of the session run, or while another process holds the
+    /// session; nothing is written then.
     fn change_project(
         &self,
         share: &ProfileShare,
@@ -6043,6 +6120,10 @@ impl HostConnection {
         {
             return Err(HostError::Busy(BUSY_PROJECT_CHANGE.into()));
         }
+        // They work in the old folder and would be cancelled with the core.
+        if self.host.driver.has_running_agents(id) {
+            return Err(HostError::Busy(BUSY_PROJECT_AGENTS.into()));
+        }
         // Local, not the slot's turn lease: that one would announce a holder
         // and skip records another writer appended.
         let _lease = SessionLease::acquire(root, id, HolderKind::Gateway)?;
@@ -6050,7 +6131,9 @@ impl HostConnection {
         // After the write, so a core that loads right now cannot keep the old
         // folder; also when it failed, because it may have reached the disk.
         let forgotten = self.host.forget_driver_state(id);
-        state.driver_head = None;
+        let outdated = forgotten.is_err() && state.core_outdated;
+        state.core_dropped();
+        state.core_outdated = outdated;
         written?;
         forgotten
     }
@@ -7517,7 +7600,11 @@ impl SessionPort for HostConnection {
         {
             return Box::pin(self.hello_wake(params));
         }
-        port(self.hello_sync(params))
+        let ack = self.hello_sync(params);
+        if ack.is_ok() {
+            agent_sessions::client_arrived(&self.host);
+        }
+        port(ack)
     }
 
     fn list(&self) -> PortFuture<'_, Vec<SessionSummary>> {
@@ -8211,7 +8298,7 @@ mod share_tests {
     use std::collections::HashMap;
     use std::io::Write as _;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
 
@@ -9622,9 +9709,24 @@ mod share_tests {
         root: OnceLock<PathBuf>,
         built: Mutex<Vec<Option<SessionMeta>>>,
         forgotten: Mutex<Vec<SessionId>>,
+        /// Answer about the driver's own records. Unset, it cannot tell.
+        own: Mutex<Option<Option<u64>>>,
+        /// Child agents run.
+        running: AtomicBool,
     }
 
     impl TurnDriver for FolderDriver {
+        fn own_head_since(&self, _: &SessionId, _: u64) -> Result<Option<u64>, HostError> {
+            self.own
+                .lock()
+                .map_err(|_| HostError::Driver("poisoned".into()))?
+                .ok_or_else(|| HostError::Storage("scripted failure".into()))
+        }
+
+        fn has_running_agents(&self, _: &SessionId) -> bool {
+            self.running.load(Ordering::SeqCst)
+        }
+
         fn archive_journal_binding(
             &self,
             _: &SessionId,
@@ -9725,6 +9827,7 @@ mod share_tests {
     struct Folders {
         fx: Share,
         driver: Arc<FolderDriver>,
+        transcripts: Arc<MemoryTranscripts>,
         caller: Arc<HostConnection>,
     }
 
@@ -9738,12 +9841,15 @@ mod share_tests {
                 root: OnceLock::new(),
                 built: Mutex::new(Vec::new()),
                 forgotten: Mutex::new(Vec::new()),
+                own: Mutex::new(None),
+                running: AtomicBool::new(false),
             });
+            let transcripts = Arc::new(MemoryTranscripts::new());
             let fx = share_fixture_over(
                 ShareMode::Continue,
                 100,
                 Arc::clone(&driver) as Arc<dyn TurnDriver>,
-                Arc::new(MemoryTranscripts::new()),
+                Arc::clone(&transcripts),
                 approvals,
             )?;
             let caller = connect(
@@ -9759,6 +9865,7 @@ mod share_tests {
             Ok(Self {
                 fx,
                 driver,
+                transcripts,
                 caller: Arc::new(caller),
             })
         }
@@ -9855,6 +9962,34 @@ mod share_tests {
             Ok(self.fx.host.inner.loaded_slot(id).ok_or("slot missing")?)
         }
 
+        /// A chat after one turn, and the head its client saw then.
+        async fn settled_chat(&self) -> TestResult<(SessionId, Cursor)> {
+            let folder = self.folder("project")?;
+            let id = self.session_in(&folder, Some((&folder, "key")))?;
+            self.caller.submit(submit(&id)).await?;
+            self.settled(&id).await?;
+            let head = self.slot(&id)?.lock()?.head_cursor();
+            assert!(self.forgotten()?.is_empty());
+            Ok((id, head))
+        }
+
+        async fn settled(&self, id: &SessionId) -> TestResult {
+            self.until(id, |state| {
+                state.lease.is_none() && !state.arbiter.is_running() && state.arbiter.depth() == 0
+            })
+            .await
+        }
+
+        /// `count` records appear after the last turn, and the driver says
+        /// about its own ones what `own` says.
+        fn grow(&self, id: &SessionId, count: u64, own: Option<Option<u64>>) -> TestResult {
+            for _ in 0..count {
+                append_record(&self.transcripts, id)?;
+            }
+            *self.driver.own.lock().map_err(|_| "poisoned")? = own;
+            Ok(())
+        }
+
         async fn until(&self, id: &SessionId, reached: impl Fn(&SlotState) -> bool) -> TestResult {
             let slot = self.slot(id)?;
             for _ in 0..200 {
@@ -9943,6 +10078,141 @@ mod share_tests {
             assert_eq!(t.slot(&id)?.lock()?.driver_head, None);
             assert!(t.is_free(&id));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn records_about_running_agents_keep_the_core_and_the_clients_head() -> TestResult {
+        let t = Folders::open(Leg::Complete).await?;
+        let (id, settled) = t.settled_chat().await?;
+        t.driver.running.store(true, Ordering::SeqCst);
+
+        // An exact edit is bound to the exact head and stays refused.
+        t.grow(&id, 2, Some(Some(2)))?;
+        t.caller.exact_rewind.store(true, Ordering::SeqCst);
+        let edit = SubmitParams {
+            rewind_before: Some("item-1".into()),
+            ..submit_at(&id, "edit", settled)
+        };
+        let refused = t.caller.submit(edit).await?;
+        assert!(
+            matches!(refused, SubmitResult::Stale { head } if head.durable == 2),
+            "{refused:?}"
+        );
+        assert!(t.is_free(&id));
+
+        // The refused edit moved the head already; one more record follows.
+        t.grow(&id, 1, Some(Some(3)))?;
+        let next = t.caller.submit(submit_at(&id, "m2", settled)).await?;
+        assert!(matches!(next, SubmitResult::Accepted { .. }), "{next:?}");
+        t.settled(&id).await?;
+        assert!(t.forgotten()?.is_empty());
+        assert_eq!(t.slot(&id)?.lock()?.driver_head, Some(3));
+
+        // A client that saw the newer records is as welcome.
+        t.grow(&id, 1, Some(Some(4)))?;
+        let newer = Cursor {
+            durable: 4,
+            ..settled
+        };
+        let next = t.caller.submit(submit_at(&id, "m3", newer)).await?;
+        assert!(matches!(next, SubmitResult::Accepted { .. }), "{next:?}");
+        t.settled(&id).await?;
+        assert!(t.forgotten()?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_change_that_may_be_foreign_drops_the_core_and_is_stale() -> TestResult {
+        // No proof, a failed question, a head below the file's.
+        for own in [Some(None), None, Some(Some(1))] {
+            let t = Folders::open(Leg::Complete).await?;
+            let (id, settled) = t.settled_chat().await?;
+            t.driver.running.store(true, Ordering::SeqCst);
+            t.grow(&id, 2, own)?;
+            let stale = t.caller.submit(submit_at(&id, "m2", settled)).await?;
+            assert!(
+                matches!(stale, SubmitResult::Stale { head } if head.durable == 2),
+                "{own:?}: {stale:?}"
+            );
+            assert_eq!(t.forgotten()?, [id.clone()], "{own:?}");
+            assert_eq!(t.slot(&id)?.lock()?.driver_head, None, "{own:?}");
+            assert!(t.is_free(&id));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_own_advance_ends_with_the_next_other_record() -> TestResult {
+        let t = Folders::open(Leg::Complete).await?;
+        let (id, settled) = t.settled_chat().await?;
+        t.grow(&id, 1, Some(Some(1)))?;
+        let next = t.caller.submit(submit_at(&id, "m2", settled)).await?;
+        assert!(matches!(next, SubmitResult::Accepted { .. }), "{next:?}");
+        t.settled(&id).await?;
+
+        t.grow(&id, 1, Some(None))?;
+        let stale = t.caller.submit(submit_at(&id, "m3", settled)).await?;
+        assert!(matches!(stale, SubmitResult::Stale { .. }), "{stale:?}");
+        assert_eq!(t.forgotten()?, [id]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_outdated_core_is_dropped_once_its_agents_ended() -> TestResult {
+        let t = Folders::open(Leg::Complete).await?;
+        let (id, settled) = t.settled_chat().await?;
+        t.driver.running.store(true, Ordering::SeqCst);
+        t.slot(&id)?.lock()?.core_outdated = true;
+        t.caller.submit(submit_at(&id, "m2", settled)).await?;
+        t.settled(&id).await?;
+        assert!(t.forgotten()?.is_empty(), "its agents still run");
+        assert!(t.slot(&id)?.lock()?.core_outdated);
+
+        t.driver.running.store(false, Ordering::SeqCst);
+        // Their last records do not make the client stale.
+        t.grow(&id, 1, Some(Some(1)))?;
+        for msg in ["m3", "m4"] {
+            let next = t.caller.submit(submit_at(&id, msg, settled)).await?;
+            assert!(matches!(next, SubmitResult::Accepted { .. }), "{next:?}");
+            t.settled(&id).await?;
+            assert_eq!(t.forgotten()?, [id.clone()], "{msg}");
+            assert!(!t.slot(&id)?.lock()?.core_outdated);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn running_agents_keep_the_project_until_they_ended() -> TestResult {
+        let t = Folders::open(Leg::Complete).await?;
+        let (old, new) = (t.folder("old")?, t.folder("new")?);
+        t.offer("new-key", &new)?;
+        let id = t.session_in(&old, Some((&old, "old-key")))?;
+        t.caller.adopt(id.clone()).await?;
+        t.driver.running.store(true, Ordering::SeqCst);
+        let sidecar = meta::meta_path(t.root(), &id);
+        let before = std::fs::read(&sidecar)?;
+        for (key, existing) in [
+            ("new-key", false),
+            (NO_PROJECT_KEY, false),
+            ("new-key", true),
+        ] {
+            let changed = t.change(&id, key, existing)?;
+            assert!(
+                matches!(changed, Err(PortError::Busy(_))),
+                "{key:?} {existing}: {changed:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&sidecar)?, before);
+        assert!(t.forgotten()?.is_empty());
+        assert!(t.is_free(&id));
+
+        t.driver.running.store(false, Ordering::SeqCst);
+        t.slot(&id)?.lock()?.core_outdated = true;
+        t.change(&id, "new-key", false)??;
+        assert_eq!(t.stored(&id)?.project_key.as_deref(), Some("new-key"));
+        assert_eq!(t.forgotten()?, [id.clone()]);
+        assert!(!t.slot(&id)?.lock()?.core_outdated);
         Ok(())
     }
 

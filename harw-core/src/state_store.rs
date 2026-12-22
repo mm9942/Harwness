@@ -573,6 +573,24 @@ pub trait StateStore: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Declares that `child` is cancelled only because the core of its hosted
+    /// session is replaced, so its ending can record [`CORE_REPLACED_REASON`].
+    ///
+    /// # Description
+    /// Default: no-op. A declaration lives only in this process and must be
+    /// made before the cancellation is requested.
+    ///
+    /// # Errors
+    /// Backend-specific, see [`StateStoreError`].
+    fn declare_core_replaced(&self, _child: &SessionId) -> StateStoreResult<()> {
+        Ok(())
+    }
+
+    /// Whether [`Self::declare_core_replaced`] was called for `child` here.
+    fn core_replaced(&self, _child: &SessionId) -> bool {
+        false
+    }
+
     /// Persistiert ein einzelnes `TurnItem` für die gegebene Session.
     fn save_turn<'a>(
         &'a self,
@@ -645,6 +663,15 @@ pub trait StateStore: Send + Sync {
     /// Next sequence published by this process only after a completed sync.
     /// An unsupported or not-yet-observed journal has no trusted cursor.
     fn committed_fork_head(&self, _sid: &SessionId) -> StateStoreResult<Option<u64>> {
+        Ok(None)
+    }
+
+    /// The next sequence of this process if every record from `seen` on is
+    /// known to be its own bookkeeping, which changes nothing a core holds.
+    ///
+    /// `None` when that is not certain: another writer, an own record with
+    /// conversation content, a failed write, or a journal not written here.
+    fn own_head_since(&self, _sid: &SessionId, _seen: u64) -> StateStoreResult<Option<u64>> {
         Ok(None)
     }
 
@@ -853,6 +880,204 @@ struct SequenceSlot {
     title_users_plus_one: AtomicU64,
     // Set by `declare_internal_session`; read when the transcript is opened.
     declared_internal: AtomicBool,
+    // Set by `declare_core_replaced` on the slot of a child agent.
+    core_replaced: AtomicBool,
+    // Proof of an unbroken run of own records up to the end of the file. Only
+    // touched while `next` is held (lock order: `next`, then `own_run`).
+    own_run: Mutex<Option<OwnRun>>,
+}
+
+/// Identity and length of a transcript file at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileStamp {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            len: metadata.len(),
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+        }
+    }
+}
+
+/// What a look at the transcript path showed. `Unknown` certifies nothing and
+/// never fails a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileState {
+    Unknown,
+    Missing,
+    Present(FileStamp),
+}
+
+impl FileState {
+    fn read(store: &TranscriptStore, sid: &SessionId) -> Self {
+        let Ok(path) = store.transcript_path(sid) else {
+            return Self::Unknown;
+        };
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => Self::Present(FileStamp::of(&metadata)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Missing,
+            Ok(_) | Err(_) => Self::Unknown,
+        }
+    }
+
+    // The stamp after a write of exactly `bytes`, or `None` if anything else
+    // (a foreign append, a repaired tail, a replaced file) happened as well.
+    fn grown_by(self, bytes: u64, after: Self) -> Option<FileStamp> {
+        let Self::Present(after) = after else {
+            return None;
+        };
+        let expected = match self {
+            Self::Unknown => return None,
+            Self::Missing => FileStamp {
+                len: bytes,
+                ..after
+            },
+            Self::Present(before) => FileStamp {
+                len: before.len.checked_add(bytes)?,
+                ..before
+            },
+        };
+        (expected == after).then_some(after)
+    }
+}
+
+/// Every record from `covered_from` up to the end of the file described by
+/// `stamp` was written by this store and changes nothing a core holds.
+#[derive(Debug, Clone, Copy)]
+struct OwnRun {
+    stamp: FileStamp,
+    covered_from: u64,
+}
+
+/// State of the transcript directly before an own write.
+#[derive(Debug, Clone, Copy)]
+struct OwnWrite {
+    before: FileState,
+    // `covered_from` of the run that this write continues.
+    run: Option<u64>,
+    // The sequence was read from a file that did not change meanwhile.
+    scan_clean: bool,
+}
+
+// Encoded length of the own records, `None` when it cannot be certified.
+fn encoded_len<'a>(
+    records: impl IntoIterator<Item = &'a harw_session_store::TranscriptRecord>,
+) -> Option<u64> {
+    records.into_iter().try_fold(0_u64, |sum, record| {
+        let line = record.to_jsonl_line().ok()?;
+        sum.checked_add(u64::try_from(line.len()).ok()?)
+    })
+}
+
+impl SequenceSlot {
+    // The run if it still ends at `state`; a broken one is dropped. A poisoned
+    // lock counts as no run, so it never fails a write.
+    fn current_run(&self, state: FileState) -> Option<u64> {
+        let mut run = self.own_run.lock().ok()?;
+        if run.is_some_and(|run| state != FileState::Present(run.stamp)) {
+            *run = None;
+        }
+        run.map(|run| run.covered_from)
+    }
+
+    fn clear_run(&self) {
+        if let Ok(mut run) = self.own_run.lock() {
+            *run = None;
+        }
+    }
+
+    // The sequence for the next own record. Without an unbroken own run the
+    // cached one may already be taken by another process, so the file decides.
+    fn begin_own_write(
+        &self,
+        store: &TranscriptStore,
+        sid: &SessionId,
+        thread: &ThreadRef,
+        opening: OpeningPurpose,
+        writer_next: &mut Option<u64>,
+    ) -> StateStoreResult<(u64, OwnWrite)> {
+        let state = FileState::read(store, sid);
+        let run = self.current_run(state);
+        let cached = *writer_next;
+        if let (Some(run), Some(sequence)) = (run, cached) {
+            let write = OwnWrite {
+                before: state,
+                run: Some(run),
+                scan_clean: false,
+            };
+            return Ok((sequence, write));
+        }
+        self.clear_run();
+        *writer_next = None;
+        let rescan = || -> StateStoreResult<(u64, OwnWrite)> {
+            if cached.is_some() {
+                // The append cuts a torn foreign tail anyway, but the scan
+                // refuses it.
+                match store.repair_tail(sid) {
+                    Ok(_) | Err(SessionStoreError::NotFound { .. }) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let scanned = FileState::read(store, sid);
+            let sequence = recover_writer_sequence(store, sid, thread, opening)?;
+            let before = FileState::read(store, sid);
+            let write = OwnWrite {
+                before,
+                run: None,
+                scan_clean: before != FileState::Unknown && before == scanned,
+            };
+            Ok((sequence, write))
+        };
+        let found = rescan();
+        if let Some(cached) = cached {
+            if found.is_err() {
+                self.committed_next.store(0, Ordering::Release);
+            }
+            if !matches!(&found, Ok((sequence, _)) if *sequence == cached) {
+                self.title_users_plus_one.store(0, Ordering::Release);
+            }
+        }
+        found
+    }
+
+    // Records what a successful own write proves. `first..next` are its
+    // sequences; `bookkeeping` is true only for a single lifecycle record.
+    fn finish_own_write(
+        &self,
+        store: &TranscriptStore,
+        sid: &SessionId,
+        write: OwnWrite,
+        own_bytes: Option<u64>,
+        (first, next): (u64, u64),
+        bookkeeping: bool,
+    ) {
+        let stamp = own_bytes
+            .and_then(|bytes| write.before.grown_by(bytes, FileState::read(store, sid)));
+        let covered_from = match write.run {
+            _ if !bookkeeping => next,
+            Some(covered_from) => covered_from,
+            None if write.scan_clean => first,
+            None => next,
+        };
+        if let Ok(mut run) = self.own_run.lock() {
+            *run = stamp.map(|stamp| OwnRun {
+                stamp,
+                covered_from,
+            });
+        }
+    }
 }
 
 /// How a session's transcript is labelled when this process first writes it.
@@ -867,6 +1092,11 @@ enum OpeningPurpose {
     /// record is marked; an existing one stays as it is and stays writable.
     DeclaredInternal,
 }
+
+/// Recorded reason of a child agent that ended only because the core of its
+/// hosted session was replaced. Compared as a whole, never as a part of a text.
+pub const CORE_REPLACED_REASON: &str =
+    "the core of the hosted session was replaced while this agent ran";
 
 const TITLE_USER_OBSERVATION_CAP: u64 = 4;
 
@@ -1126,10 +1356,8 @@ impl TranscriptStateStore {
         let sid = sid.clone();
         run_blocking("transcript_save_turn", move || {
             let mut writer_next = lock_state(&slot.next, "transcript_save_turn")?;
-            let sequence = match *writer_next {
-                Some(sequence) => sequence,
-                None => recover_writer_sequence(&store, &sid, &thread, opening)?,
-            };
+            let (sequence, write) =
+                slot.begin_own_write(&store, &sid, &thread, opening, &mut writer_next)?;
             let next =
                 sequence
                     .checked_add(1)
@@ -1145,6 +1373,7 @@ impl TranscriptStateStore {
                 payload,
             );
             let is_user = is_title_user_record(record.kind, &record.payload);
+            let own_bytes = encoded_len([&record]);
             let location = match if capture {
                 store.append_title_item(&record)
             } else {
@@ -1156,6 +1385,7 @@ impl TranscriptStateStore {
                     // An append can fail after reaching disk. Rehydrate before reusing a
                     // sequence or certifying any count.
                     *writer_next = None;
+                    slot.clear_run();
                     slot.title_users_plus_one.store(0, Ordering::Release);
                     return Err(error.into());
                 }
@@ -1171,6 +1401,14 @@ impl TranscriptStateStore {
             }
             *writer_next = Some(next);
             slot.committed_next.store(next, Ordering::Release);
+            slot.finish_own_write(
+                &store,
+                &record.session_id,
+                write,
+                own_bytes,
+                (sequence, next),
+                record.kind == RecordKind::Lifecycle,
+            );
             Ok(location)
         })
         .await
@@ -1187,6 +1425,21 @@ impl StateStore for TranscriptStateStore {
                 .declared_internal
                 .store(true, Ordering::Release);
             Ok(())
+        })
+    }
+
+    fn declare_core_replaced(&self, child: &SessionId) -> StateStoreResult<()> {
+        self.session_slot(child)?
+            .core_replaced
+            .store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn core_replaced(&self, child: &SessionId) -> bool {
+        lock_state(&self.sessions, "transcript_core_replaced").is_ok_and(|sessions| {
+            sessions
+                .get(child.as_str())
+                .is_some_and(|slot| slot.core_replaced.load(Ordering::Acquire))
         })
     }
 
@@ -1338,6 +1591,26 @@ impl StateStore for TranscriptStateStore {
             .get(sid.as_str())
             .map(|slot| slot.committed_next.load(Ordering::Acquire));
         Ok(head.filter(|head| *head != 0))
+    }
+
+    fn own_head_since(&self, sid: &SessionId, seen: u64) -> StateStoreResult<Option<u64>> {
+        let slot = lock_state(&self.sessions, "transcript_own_head")?
+            .get(sid.as_str())
+            .map(Arc::clone);
+        let Some(slot) = slot else {
+            return Ok(None);
+        };
+        // Waits at most for own file work on a blocking thread, never for a
+        // turn; otherwise an own record in flight would look foreign.
+        let writer_next = lock_state(&slot.next, "transcript_own_head")?;
+        let run = *lock_state(&slot.own_run, "transcript_own_head")?;
+        let (Some(next), Some(run)) = (*writer_next, run) else {
+            return Ok(None);
+        };
+        let unbroken = run.covered_from <= seen
+            && seen <= next
+            && FileState::read(&self.transcript_store, sid) == FileState::Present(run.stamp);
+        Ok(unbroken.then_some(next))
     }
 
     fn record_skill_injection<'a>(
@@ -1571,6 +1844,8 @@ impl StateStore for TranscriptStateStore {
                     }
                     *writer_next = Some(sequence);
                     slot.committed_next.store(sequence, Ordering::Release);
+                    // Nothing was written: a run survives only an untouched file.
+                    slot.current_run(FileState::read(&archive, &sid));
                     return Ok(false);
                 }
                 let next =
@@ -1587,8 +1862,17 @@ impl StateStore for TranscriptStateStore {
                     RecordKind::Item,
                     payload,
                 );
+                // The snapshot scan above replaces the cached sequence, so only
+                // the state directly before the fenced append matters here.
+                let write = OwnWrite {
+                    before: FileState::read(&archive, &record.session_id),
+                    run: None,
+                    scan_clean: false,
+                };
+                let own_bytes = encoded_len([&record]);
                 if let Err(error) = archive.append_after_snapshot(&record, snapshot.as_ref()) {
                     *writer_next = None;
+                    slot.clear_run();
                     slot.committed_next.store(0, Ordering::Release);
                     slot.title_users_plus_one.store(0, Ordering::Release);
                     return Err(error.into());
@@ -1598,6 +1882,14 @@ impl StateStore for TranscriptStateStore {
                 }
                 *writer_next = Some(next);
                 slot.committed_next.store(next, Ordering::Release);
+                slot.finish_own_write(
+                    &archive,
+                    &record.session_id,
+                    write,
+                    own_bytes,
+                    (sequence, next),
+                    false,
+                );
                 Ok(true)
             })
             .await
@@ -1652,10 +1944,9 @@ impl StateStore for TranscriptStateStore {
                     title_seed::invalidate_title_seed(store.root(), &sid)?;
                 }
                 let mut writer_next = lock_state(&slot.next, "transcript_save_history")?;
-                let mut sequence = match *writer_next {
-                    Some(sequence) => sequence,
-                    None => recover_writer_sequence(&store, &sid, &thread, opening)?,
-                };
+                let (first, write) =
+                    slot.begin_own_write(&store, &sid, &thread, opening, &mut writer_next)?;
+                let mut sequence = first;
                 let mut records = Vec::with_capacity(payloads.len());
                 for (kind, payload) in payloads {
                     records.push(harw_session_store::TranscriptRecord::new(
@@ -1672,14 +1963,24 @@ impl StateStore for TranscriptStateStore {
                         }
                     })?;
                 }
+                let own_bytes = encoded_len(&records);
                 if let Err(error) = store.append_group(&records) {
                     // A failed write can leave a durable start marker.
                     *writer_next = None;
+                    slot.clear_run();
                     slot.committed_next.store(0, Ordering::Release);
                     return Err(error.into());
                 }
                 *writer_next = Some(sequence);
                 slot.committed_next.store(sequence, Ordering::Release);
+                slot.finish_own_write(
+                    &store,
+                    &sid,
+                    write,
+                    own_bytes,
+                    (first, sequence),
+                    false,
+                );
                 Ok(())
             })
             .await
@@ -2421,6 +2722,160 @@ mod tests {
             Some(4),
             "start/item/commit all fsynced"
         );
+        Ok(())
+    }
+
+    // One more store on the same directory, like another process.
+    fn store_at(root: &std::path::Path) -> TranscriptStateStore {
+        TranscriptStateStore::new(TranscriptStore::new(root), transcript_thread)
+    }
+
+    async fn bookkeeping(store: &TranscriptStateStore, sid: &SessionId) -> TestResult {
+        store
+            .save_session_state(sid, &snapshot(InteractionMode::Work, 3))
+            .await?;
+        Ok(())
+    }
+
+    fn sequences(root: &std::path::Path, sid: &SessionId) -> Result<Vec<u64>, TestError> {
+        Ok(TranscriptStore::new(root)
+            .reader(sid)?
+            .map(|record| record.map(|record| record.sequence))
+            .collect::<harw_session_store::SessionStoreResult<Vec<_>>>()?)
+    }
+
+    #[tokio::test]
+    async fn own_bookkeeping_after_a_turn_is_recognised() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let sid = session();
+        let store = store_at(temp.path());
+        assert_eq!(store.own_head_since(&sid, 0)?, None, "nothing written yet");
+        store.save_turn(&sid, &error_item("turn")).await?;
+        assert_eq!(store.own_head_since(&sid, 1)?, Some(1));
+        for next in 2..5 {
+            bookkeeping(&store, &sid).await?;
+            assert_eq!(store.own_head_since(&sid, 1)?, Some(next));
+        }
+        assert_eq!(store.own_head_since(&sid, 0)?, None, "the item came later");
+        assert_eq!(store.own_head_since(&sid, 5)?, None, "past the end");
+
+        // Conversation content is never skipped, only a later cursor is good.
+        store.save_turn(&sid, &error_item("outside")).await?;
+        assert_eq!(store.own_head_since(&sid, 4)?, None);
+        assert_eq!(store.own_head_since(&sid, 5)?, Some(5));
+        let history = ConversationHistory::from_items(vec![error_item("short")]);
+        store.save_history(&sid, &history).await?;
+        assert_eq!(store.own_head_since(&sid, 5)?, None);
+        assert_eq!(store.own_head_since(&sid, 8)?, Some(8));
+        bookkeeping(&store, &sid).await?;
+        assert_eq!(store.own_head_since(&sid, 8)?, Some(9));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_record_of_another_writer_is_never_taken_for_an_own_one() -> TestResult {
+        for (before, after) in [(0, 1), (0, 3), (1, 0), (3, 0), (1, 1)] {
+            let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+            let sid = session();
+            let store = store_at(temp.path());
+            store.save_turn(&sid, &error_item("turn")).await?;
+            let foreign = store_at(temp.path());
+            for _ in 0..before {
+                bookkeeping(&foreign, &sid).await?;
+            }
+            bookkeeping(&store, &sid).await?;
+            for _ in 0..after {
+                bookkeeping(&foreign, &sid).await?;
+            }
+            assert_eq!(store.own_head_since(&sid, 1)?, None, "{before}/{after}");
+
+            // The next own record continues after the foreign ones.
+            let taken = sequences(temp.path(), &sid)?;
+            bookkeeping(&store, &sid).await?;
+            let now = sequences(temp.path(), &sid)?;
+            assert!(now.last().is_some_and(|last| !taken.contains(last)));
+            assert_eq!(store.own_head_since(&sid, 1)?, None, "{before}/{after}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_first_own_record_after_a_restart_starts_a_run() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let sid = session();
+        let earlier = store_at(temp.path());
+        earlier.save_turn(&sid, &error_item("before")).await?;
+        earlier.save_turn(&sid, &error_item("restart")).await?;
+        drop(earlier);
+
+        let store = store_at(temp.path());
+        assert_eq!(store.own_head_since(&sid, 2)?, None, "nothing written here");
+        bookkeeping(&store, &sid).await?;
+        assert_eq!(store.own_head_since(&sid, 2)?, Some(3));
+        assert_eq!(store.own_head_since(&sid, 1)?, None, "below the run");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_own_write_ends_the_proof() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let sid = session();
+        let store = store_at(temp.path());
+        store.save_turn(&sid, &error_item("turn")).await?;
+        bookkeeping(&store, &sid).await?;
+
+        // A folder at the lock path refuses every writer.
+        let lock = TranscriptStore::new(temp.path())
+            .transcript_path(&sid)?
+            .with_extension("jsonl.lock");
+        std::fs::remove_file(&lock)?;
+        std::fs::create_dir(&lock)?;
+        assert!(bookkeeping(&store, &sid).await.is_err());
+        assert_eq!(store.own_head_since(&sid, 1)?, None);
+        std::fs::remove_dir(&lock)?;
+
+        bookkeeping(&store_at(temp.path()), &sid).await?;
+        assert_eq!(store.own_head_since(&sid, 1)?, None);
+        // Now committed cursor and file head agree again, the proof does not.
+        bookkeeping(&store, &sid).await?;
+        assert_eq!(store.committed_fork_head(&sid)?, Some(4));
+        assert_eq!(store.own_head_since(&sid, 1)?, None);
+        assert_eq!(store.own_head_since(&sid, 3)?, Some(4));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_own_write_still_heals_a_torn_foreign_tail() -> TestResult {
+        use std::io::Write as _;
+
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let sid = session();
+        let store = store_at(temp.path());
+        store.save_turn(&sid, &error_item("turn")).await?;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(TranscriptStore::new(temp.path()).transcript_path(&sid)?)?
+            .write_all(b"{\"torn")?;
+        assert_eq!(store.own_head_since(&sid, 1)?, None);
+        bookkeeping(&store, &sid).await?;
+        assert_eq!(sequences(temp.path(), &sid)?, [0, 1]);
+        assert_eq!(store.own_head_since(&sid, 1)?, Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_core_is_declared_per_child() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let store = store_at(temp.path());
+        let child = SessionId::from_str("replaced-child");
+        assert!(!store.core_replaced(&child));
+        store.declare_core_replaced(&child)?;
+        assert!(store.core_replaced(&child));
+        assert!(!store.core_replaced(&session()));
+
+        let other = InMemoryStateStore::new();
+        other.declare_core_replaced(&child)?;
+        assert!(!other.core_replaced(&child), "the default knows nothing");
         Ok(())
     }
 

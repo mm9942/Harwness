@@ -12,7 +12,7 @@ use std::{collections::HashMap, fs::File, path::Path, sync::Arc};
 
 use harw_knowledge::workbench::assistant::{Author, ChecklistItem, Note, NoteChange, NoteContent};
 use harw_ops::workbench::agenda::{
-    Action, Binding, Delta, Entry, LinkChoice, Notification, Status,
+    Action, Binding, Delta, Entry, LinkChoice, Notification, Question, Status,
 };
 use harw_protocol::uia::{
     ASSISTANT_DOMAIN_REVIEW_SECS, ASSISTANT_NOTE_SCHEDULES, ASSISTANT_NOTEBOOK2_PAGE,
@@ -133,7 +133,8 @@ impl Source {
                     .agenda
                     .entries
                     .iter()
-                    .filter(|entry| entry.binding == binding)
+                    // The first notebook version cannot represent wakes.
+                    .filter(|entry| entry.binding == binding && !entry.plan.thinks())
                     .skip(usize::from(*offset));
                 let rows = visible
                     .by_ref()
@@ -279,6 +280,8 @@ pub(super) fn schedule(entry: &Entry) -> Result<AssistantScheduleRow, HostError>
         Action::SetupHealth { .. } => Kind::SetupHealth,
         Action::Research { .. } => Kind::Research,
         Action::PersonaAnniversary { .. } => Kind::PersonaAnniversary,
+        // The first notebook version has no word for these kinds.
+        Action::Briefing { .. } | Action::Reflect { .. } => return Err(HostError::Revoked),
     };
     let status = match entry.status {
         Status::Scheduled => StateLabel::Scheduled,
@@ -573,6 +576,12 @@ fn linked(
                 Action::SetupHealth { .. } => AssistantAutomationKind::SetupHealth,
                 Action::Research { .. } => AssistantAutomationKind::Research,
                 Action::PersonaAnniversary { .. } => AssistantAutomationKind::PersonaAnniversary,
+                Action::Briefing { .. } => AssistantAutomationKind::Briefing,
+                Action::Reflect {
+                    about: Question::Goal { .. },
+                    ..
+                } => AssistantAutomationKind::GoalRevisit,
+                Action::Reflect { .. } => AssistantAutomationKind::Reflect,
             },
             status: match entry.status {
                 Status::Scheduled => AssistantAutomationStatus::Scheduled,

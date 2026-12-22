@@ -24,12 +24,12 @@ use harw_session_host::{
 
 pub(crate) use remote::{Served, install};
 pub(crate) use storage::Settings;
-pub(crate) use turn::{PersonalTurnUsage, TurnBudget, TurnRefusal, reserve_turn};
+pub(crate) use turn::{PersonalTurnUsage, TurnBudget, reserve_turn};
 
 use crate::{
     personal_uia_model::approved_choice,
     personal_uia_provision::{STORE, open_private},
-    session_serve_remote::{personal_uia::load_profile, remote_state_dir_for_profile},
+    session_serve_remote::personal_uia::load_profile,
 };
 
 fn unavailable() -> HostError {
@@ -114,17 +114,17 @@ pub(crate) fn turn_defaults(
     })
 }
 
-/// [`turn_defaults`] for a caller which knows only the home directory. A
-/// missing instance directory is an error and is never created.
+/// [`turn_defaults`] for a caller which knows only the remote directory of
+/// its mount. A missing directory is an error and is never created.
 pub(crate) fn turn_defaults_at(
-    home: &Path,
+    remote_dir: &Path,
     record: &PersonalUiaRecord,
 ) -> Result<TurnDefaults, HostError> {
     let key = &record.instance;
-    let profile = harw_home::active_profile_name(home);
-    let remote = remote_state_dir_for_profile(home, &profile).map_err(|_| HostError::NotFound)?;
-    let remote = open_private(&remote)?;
-    let slot = load_profile(&remote)?.slot(key).ok_or(HostError::NotFound)?;
+    let remote = open_private(remote_dir)?;
+    let slot = load_profile(&remote)?
+        .slot(key)
+        .ok_or(HostError::NotFound)?;
     let state = open_dir_at(remote.as_fd(), Path::new(STORE))?;
     turn_defaults(&slot.open_root(&state, key)?, record)
 }

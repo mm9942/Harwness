@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_sensors_group_attention">Requiere atención</string>
+    <string name="dod_sensors_group_not_configured">Sin configurar</string>
+    <string name="dod_sensors_group_not_available">No disponible en este equipo</string>
+    <string name="dod_sensors_last_known">%1$s (último estado conocido)</string>
+    <string name="dod_sensors_stale_note">Este informe es antiguo o no se sabe de cuándo es. Los estados de abajo son los últimos conocidos.</string>
+    <string name="dod_sensors_cut">La lista está recortada. Aquí no aparecen todos los sensores.</string>
+    <string name="dod_sensors_roster_unknown">No se sabe qué sensores deberían aparecer aquí. No se notaría si falta uno.</string>
+    <string name="dod_sensors_state_retrying">Reintentando</string>
+    <string name="dod_sensors_state_degraded">No funciona bien</string>
+    <string name="dod_sensors_state_unknown">Estado desconocido</string>
+    <string name="dod_sensors_retrying">La última lectura falló. El servidor lo vuelve a intentar por sí solo.</string>
+    <string name="dod_sensors_reason_missing">El servidor no dice por qué.</string>
+    <string name="dod_sensors_reason_unknown">El servidor indica un motivo que esta aplicación no conoce. Está en los detalles técnicos.</string>
+    <string name="dod_sensors_not_configured">Este sensor no está configurado en este servidor, por eso no comprueba nada.</string>
+    <string name="dod_sensors_absent">Este equipo no tiene el hardware para este sensor.</string>
+    <string name="dod_sensors_counts_missing">El servidor no dice cuántas veces ha enviado datos este sensor.</string>
+    <string name="dod_sensors_missing">Este sensor debería informar, pero falta en el informe.</string>
+    <string name="dod_sensors_last_reading">Última lectura: %1$s</string>
+    <string name="dod_sensors_no_reading">Todavía no hay ninguna lectura correcta.</string>
+    <string name="dod_sensors_lost_title">Se han perdido algunas observaciones</string>
+    <string name="dod_sensors_lost_text">Perdidas desde que se inició el servicio de seguridad: %1$s</string>
+    <string name="dod_sensors_empty_title">No hay datos de sensores</string>
+    <string name="dod_sensors_empty_text">El servidor no ha enviado datos de sensores.</string>
+    <string name="dod_sensors_coverage_title">Cómo se recogen los datos</string>
+    <string name="dod_sensors_id">Nombre en el servidor · %1$s</string>
+    <string name="dod_sensors_raw_state">Estado indicado · %1$s</string>
+    <string name="dod_sensors_raw_reason">Motivo indicado · %1$s</string>
+    <string name="dod_sensors_name_with_id">%1$s (%2$s)</string>
+
+    <string name="dod_sensors_name_drives">Unidades de disco</string>
+    <string name="dod_sensors_name_programs">Programas y servicios</string>
+    <string name="dod_sensors_name_ports">Puertos abiertos</string>
+    <string name="dod_sensors_name_traffic">Tráfico de red</string>
+    <string name="dod_sensors_name_project">Componentes del proyecto</string>
+    <string name="dod_sensors_name_scans">Resultados de análisis</string>
+    <string name="dod_sensors_name_changes">Cambios inesperados</string>
+    <string name="dod_sensors_name_logins">Inicios de sesión</string>
+    <string name="dod_sensors_name_probe">Sensor adicional</string>
+    <string name="dod_sensors_name_sandbox">Protección del servicio de seguridad</string>
+
+    <string name="dod_sensors_watches_cpu">Cuánto trabaja el procesador.</string>
+    <string name="dod_sensors_watches_memory">Cuánta memoria está en uso.</string>
+    <string name="dod_sensors_watches_thermal">Qué temperatura tiene el equipo.</string>
+    <string name="dod_sensors_watches_gpu">Cuánto trabaja la tarjeta gráfica y qué temperatura tiene.</string>
+    <string name="dod_sensors_watches_drives">Cuánto se lee y se escribe en las unidades de disco.</string>
+    <string name="dod_sensors_watches_programs">Cuánto consumen los grupos de programas y servicios.</string>
+    <string name="dod_sensors_watches_ports">Qué puertos aceptan conexiones.</string>
+    <string name="dod_sensors_watches_traffic">Cuántos datos pasan por la red y sus errores.</string>
+    <string name="dod_sensors_watches_network">Conexiones y tráfico de red.</string>
+    <string name="dod_sensors_watches_project">Si cambian los componentes de software de un proyecto.</string>
+    <string name="dod_sensors_watches_scans">Informes que otras herramientas de análisis dejaron en el servidor.</string>
+    <string name="dod_sensors_watches_changes">Si cambian archivos o componentes.</string>
+    <string name="dod_sensors_watches_containers">Los contenedores y cómo están protegidos.</string>
+    <string name="dod_sensors_watches_advisory">Si los componentes de software tienen fallos conocidos.</string>
+    <string name="dod_sensors_watches_logins">Inicios de sesión en el servidor.</string>
+    <string name="dod_sensors_watches_probe">Datos de un programa auxiliar independiente.</string>
+    <string name="dod_sensors_watches_sandbox">Si el propio servicio de seguridad está aislado.</string>
+    <string name="dod_sensors_watches_unknown">Esta aplicación no sabe qué vigila este sensor.</string>
+</resources>

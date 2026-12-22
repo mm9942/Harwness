@@ -82,6 +82,7 @@ impl Daemon {
         )
         .map_err(|e| DaemonError::Host(e.to_string()))?;
         let server = UdsServer::bind(uds).await?;
+        host.resume_handoffs();
         Ok(Self { server, host })
     }
 

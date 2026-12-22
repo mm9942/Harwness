@@ -36,6 +36,8 @@ pub const MAX_LABEL_CHARS: usize = 64;
 /// Busy detail when a change may or may not have been written. It travels the
 /// wire unchanged, so both sides recognize the same text.
 pub const OUTCOME_UNKNOWN: &str = "device access outcome unknown";
+/// Busy detail when the request is no longer what the caller saw. Nothing was changed.
+pub const CHANGED: &str = "the device access request has changed";
 
 /// An ML-DSA-65 public key: 1952 bytes in hex.
 const PUBLIC_KEY_HEX_LEN: usize = 3904;

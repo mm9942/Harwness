@@ -1,5 +1,7 @@
 //! The [`Executor`] over a container engine.
 
+use std::os::fd::OwnedFd;
+use std::process::ChildStdin;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +16,7 @@ use harw_job_core::{ExitOutcome, JobSpec, ResourceRequest, SandboxProfileName, S
 use harw_job_runtime::RuntimeError;
 use harw_job_runtime::coordinator::{
     AttemptContext, AttemptControl, AttemptEvent, AttemptEventSender, AttemptEvents, AttemptRun,
-    Executor, Probe, StartedAttempt, check_requirement,
+    Executor, HandedStdio, Probe, StartedAttempt, check_requirement,
 };
 
 use crate::config::OciConfig;
@@ -44,6 +46,32 @@ impl OciExecutor {
             engine: Engine::new(Arc::new(config)),
         })
     }
+
+    /// Checks that the image of `profile` exists locally with exactly the
+    /// pinned digest. Nothing is pulled or created.
+    ///
+    /// # Errors
+    /// [`OciError::Unsupported`] without an image for the profile,
+    /// [`OciError::ImageMissing`] for another or no local image, otherwise
+    /// the engine error.
+    pub fn verify_image(&self, profile: SandboxProfileName) -> Result<(), OciError> {
+        let image = self
+            .engine
+            .config()
+            .image_for(profile)
+            .ok_or_else(|| OciError::Unsupported("no image configured for the profile".into()))?;
+        self.engine.require_image(image).map(drop)
+    }
+
+    /// Whether the engine holds no container of this owner and tenant, in
+    /// any state.
+    ///
+    /// # Errors
+    /// The engine could not list its containers. That proves nothing about
+    /// a container that may still run.
+    pub fn owned_absent(&self) -> Result<bool, OciError> {
+        self.list_owned().map(|ids| ids.is_empty())
+    }
 }
 
 fn profile_name(profile: SandboxProfileName) -> String {
@@ -53,9 +81,16 @@ fn profile_name(profile: SandboxProfileName) -> String {
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
-fn network_for(profile: SandboxProfileName) -> (&'static str, NetworkIntent) {
+/// The engine's default network, which it may attach under another name.
+const DEFAULT_NETWORK: &str = "bridge";
+
+/// A configured network reaches only the profile that allows one.
+fn network_for(cfg: &OciConfig, profile: SandboxProfileName) -> (&str, NetworkIntent) {
     match profile {
-        SandboxProfileName::WorkspaceBuild => ("bridge", NetworkIntent::Allowed),
+        SandboxProfileName::WorkspaceBuild => (
+            cfg.network.as_deref().unwrap_or(DEFAULT_NETWORK),
+            NetworkIntent::Allowed,
+        ),
         SandboxProfileName::ReadOnlyAnalysis | SandboxProfileName::NoNetwork => {
             ("none", NetworkIntent::None)
         }
@@ -146,6 +181,7 @@ fn create_body(
     image_ref: &str,
     labels: &OwnerLabels,
     network: &str,
+    stdin: bool,
 ) -> Result<serde_json::Value, OciError> {
     let env: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut host = serde_json::json!({
@@ -173,18 +209,34 @@ fn create_body(
     if let Some(pids) = resources.pids_max {
         host["PidsLimit"] = pids.into();
     }
-    Ok(serde_json::json!({
+    let mut body = serde_json::json!({
         "Image": image_ref,
         "Entrypoint": [spec.program],
         "Cmd": spec.args,
         "Env": env,
         "WorkingDir": work_dir(spec)?,
         "Labels": labels.to_map(),
-        "AttachStdin": false,
-        "OpenStdin": false,
+        "AttachStdin": stdin,
+        "OpenStdin": stdin,
         "Tty": false,
         "HostConfig": host,
-    }))
+    });
+    if stdin {
+        // The first attached stream ends the container's stdin when it closes.
+        body["StdinOnce"] = true.into();
+    }
+    if let Some(signal) = &cfg.stop_signal {
+        body["StopSignal"] = signal.as_str().into();
+    }
+    Ok(body)
+}
+
+/// Whether the container is attached to exactly this network.
+fn attached_only_to(doc: &InspectDoc, network: &str) -> bool {
+    doc.network_settings
+        .as_ref()
+        .and_then(|settings| settings.networks.as_ref())
+        .is_some_and(|networks| networks.len() == 1 && networks.contains_key(network))
 }
 
 fn parse_created(doc: &InspectDoc) -> Result<i64, OciError> {
@@ -437,7 +489,8 @@ impl OciExecutor {
             ))
         })?;
         let labels = self.labels_for(spec, ctx)?;
-        let (network, intent) = network_for(spec.sandbox_profile);
+        let (network, intent) = network_for(cfg, spec.sandbox_profile);
+        let stdin = ctx.stdio_handoff.as_ref().is_some_and(|h| h.stdin);
         let requested = Requested {
             engine: cfg.engine,
             network: intent,
@@ -446,7 +499,7 @@ impl OciExecutor {
             pids: spec.resources.pids_max,
             unmapped_limits: unmapped_limits(&spec.resources),
         };
-        let body = create_body(cfg, spec, &image.reference(), &labels, network)?;
+        let body = create_body(cfg, spec, &image.reference(), &labels, network, stdin)?;
 
         let image_id = self.engine.require_image(image)?;
         let id = self.engine.create(&body)?;
@@ -482,6 +535,16 @@ impl OciExecutor {
                 OciError::Protocol("the engine did not keep the ownership labels".into()).into(),
             );
         }
+        if intent == NetworkIntent::Allowed
+            && network != DEFAULT_NETWORK
+            && !attached_only_to(&doc, network)
+        {
+            self.discard(&id);
+            return Err(OciError::Protocol(
+                "the engine did not attach the configured network".into(),
+            )
+            .into());
+        }
         Ok(Prepared {
             report: report_from_inspect(&doc, &requested),
             id,
@@ -499,15 +562,39 @@ impl Executor for OciExecutor {
         spec: &JobSpec,
         ctx: &AttemptContext,
     ) -> Result<StartedAttempt<Self::Identity>, RuntimeError> {
+        let handoff = ctx.stdio_handoff.as_ref();
+        if handoff.is_some_and(|handoff| handoff.stdout) {
+            return Err(RuntimeError::Unsupported {
+                operation: "stdio handoff",
+                detail: "the OCI executor hands over only the container's stdin".to_owned(),
+            });
+        }
         let prepared = self.create_and_readback(spec, ctx)?;
         let id = prepared.id.clone();
         if let Err(error) = check_requirement(spec.sandbox, &prepared.report) {
             self.discard(&id);
             return Err(error);
         }
+        // Attached before the start, so the body never sees a closed stdin.
+        let stdin = match handoff.filter(|handoff| handoff.stdin) {
+            Some(handoff) => match self.engine.attach_stdin(&id) {
+                Ok(stream) => Some((handoff, stream)),
+                Err(error) => {
+                    self.discard(&id);
+                    return Err(error.into());
+                }
+            },
+            None => None,
+        };
         if let Err(error) = self.engine.start(&id) {
             self.discard(&id);
             return Err(error.into());
+        }
+        if let Some((handoff, stream)) = stdin {
+            handoff.deliver(HandedStdio {
+                stdin: Some(ChildStdin::from(OwnedFd::from(stream))),
+                stdout: None,
+            });
         }
         let identity = ContainerInstance {
             engine: self.engine.config().engine,

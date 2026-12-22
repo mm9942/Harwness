@@ -1,5 +1,7 @@
 //! Explicit per-turn disclosure of a bounded, catalog-bound Persona.
 
+pub mod catalog;
+pub mod claim;
 mod fields;
 mod preference;
 

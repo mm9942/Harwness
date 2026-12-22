@@ -88,6 +88,8 @@ pub(crate) async fn run(
     if let Some(connector) = sources.assistant.as_ref() {
         app.assistant.mount(Arc::clone(connector));
     }
+    view.access.set_waker(wake.clone());
+    view.local_access = sources.access.clone();
     let _ = sources;
     let reader = crate::input_reader::spawn_input_reader(
         tui_tx,
@@ -313,6 +315,13 @@ struct View {
     export: Option<(SessionRef, session_export::ExportRequest)>,
     /// A change of the settings that waits for its confirmation.
     stepup: Option<Rc<stepup::Panel>>,
+    /// Requests for device access as a question.
+    access: AccessPrompt,
+    /// The requests of this machine's own gateway, for a connection that does
+    /// not offer them itself.
+    local_access: Option<Arc<dyn access_prompt::AccessSource>>,
+    /// The current connection offers the requests.
+    wire_access: bool,
     /// Drafts refused while a worker switch is pending. The switch replaces
     /// both the composer and the transcript, so they are placed afterwards.
     refused: Vec<(AttachmentRef, String)>,
@@ -357,8 +366,43 @@ impl View {
             own_messages: Vec::new(),
             export: None,
             stepup: None,
+            access: AccessPrompt::default(),
+            local_access: None,
+            wire_access: false,
             refused: Vec::new(),
         }
+    }
+
+    /// Whether a request for device access may be asked: the chat waits for
+    /// nothing and nothing waits for the user.
+    fn access_may_ask(&self, app: &ChatApp) -> bool {
+        !self.switching
+            && self.connection == "connected"
+            && self.active.is_none()
+            && !matches!(
+                self.state,
+                Some(
+                    HostedState::Running
+                        | HostedState::WaitingForApproval
+                        | HostedState::WaitingForChild
+                        | HostedState::Queued { .. }
+                )
+            )
+            && self.approvals.front().is_none()
+            && !self.approvals.has_conflicts()
+            && self.question.is_none()
+            && self.deciding.is_none()
+            && self.stepup.is_none()
+            && self.export.is_none()
+            && self.refused.is_empty()
+            && self.workers.is_empty()
+            && self.attachments.title(app.language).is_empty()
+            && access_idle(app, &self.access)
+    }
+
+    fn poll_access(&mut self, app: &mut ChatApp) -> bool {
+        let idle = self.access_may_ask(app);
+        self.access.poll(app, idle)
     }
 
     fn accepts_input(&self, captured: Option<Instant>) -> bool {
@@ -415,7 +459,14 @@ impl View {
                     self.close_stepup(app, Some(stepup::ControlNote::Gone));
                     self.clear_approvals(app);
                     self.set_rate_limit(app, None);
+                } else if !self.wire_access {
+                    self.access.mount(app, self.local_access.clone());
                 }
+            }
+            DriverEvent::Access(visit, source) if visit.same(&self.visit) => {
+                self.wire_access = source.is_some();
+                let source = source.or_else(|| self.local_access.clone());
+                self.access.mount(app, source);
             }
             DriverEvent::Notice(text) => Self::notice(app, &text),
             DriverEvent::PlanStatus(ticket, snapshot) => self.receive_status(&ticket, snapshot),
@@ -497,6 +548,7 @@ impl View {
                         .as_ref()
                         .is_some_and(|target| target.same(&reference)) =>
             {
+                self.access.step_aside(app);
                 self.open_stepup(app, reference, *challenge)
             }
             DriverEvent::Settings(reference, entries)
@@ -532,6 +584,7 @@ impl View {
             _ => {}
         }
         self.dismiss_stale_status(app);
+        self.poll_access(app);
         self.refresh_title(app);
     }
 
@@ -567,6 +620,8 @@ impl View {
         self.clear_approvals(app);
         self.set_rate_limit(app, None);
         if attached.reset {
+            // Its dialog would go with the replaced screen.
+            self.access.step_aside(app);
             self.workers.clear();
             self.turns = TurnEventState::default();
             self.items.clear();
@@ -648,6 +703,7 @@ impl View {
             Self::notice(app, "There are no other enrolled, pinned workers.");
             return;
         }
+        self.access.step_aside(app);
         app.session_ui.overlay = Some(Overlay::SessionPicker(SessionPicker::for_workers(
             workers
                 .iter()
@@ -695,6 +751,7 @@ impl View {
     ) {
         if self.send(app, driver, Action::Switch(source)) {
             self.close_stepup(app, None);
+            self.access.step_aside(app);
             app.session_ui.overlay = None;
             self.switching = true;
             self.input_after = None;
@@ -733,7 +790,12 @@ impl View {
         let refused = std::mem::take(&mut self.refused);
         let root = self.attachments.root();
         self.close_stepup(app, None);
+        self.access.step_aside(app);
+        let access = std::mem::take(&mut self.access);
+        // The local requests stay behind: they belong to this machine, not to
+        // the server that is shown from now on.
         *self = Self::new(source_label(source.as_ref()), visit);
+        self.access = access;
         self.attachments = attachments::Attachments::at(root);
         #[cfg(any(
             feature = "onion-dod",
@@ -762,6 +824,8 @@ impl View {
             app,
             "Choose a session, or enter /new to create one. Review pending outcomes with /receipts.",
         );
+        // What was put off or still waits belongs to the previous server.
+        self.access.mount(app, None);
         for (reference, text) in refused {
             self.submit_refused(app, &reference, &text);
         }
@@ -772,6 +836,7 @@ impl View {
         if !self.workers.is_empty() || auxiliary_pane_open(app) {
             return;
         }
+        self.access.step_aside(app);
         if self.sessions.is_empty() {
             app.session_ui.overlay = None;
             Self::notice(
@@ -1056,6 +1121,9 @@ impl View {
         {
             return self.stepup_event(app, event, input_time, driver);
         }
+        if let Some(redraw) = self.access.event(app, &event, input_time) {
+            return redraw;
+        }
         if let Some(redraw) = scroll_routing::route_scroll_input(app, &event) {
             return redraw;
         }
@@ -1164,6 +1232,7 @@ impl View {
                 }
                 self.approval_shown = None;
                 self.stepup_resized();
+                self.access.resized();
                 app.viewport.full_redraw.set(true);
                 app.refresh_cell_aspect();
                 true
@@ -1565,6 +1634,9 @@ impl View {
     }
 
     fn show_approval(&mut self, app: &mut ChatApp) {
+        if self.approvals.front().is_some() {
+            self.access.step_aside(app);
+        }
         self.close_question(app);
         self.approval_shown = None;
         self.deciding = self.front_id().filter(|id| self.approvals.is_deciding(id));
@@ -1634,6 +1706,7 @@ impl View {
             view.did_draw();
         }
         self.stepup_drawn();
+        self.access.did_draw();
         if !self.switching {
             self.input_after.get_or_insert_with(Instant::now);
         }
@@ -1736,6 +1809,7 @@ impl View {
             self.refresh_title(app);
             redraw = true;
         }
+        redraw |= self.poll_access(app);
         self.sync_spinner(spinner);
         if self.active.is_some()
             || self.rate_limit.is_some()
@@ -2680,5 +2754,97 @@ mod context_tests {
                     ExportEntry::System(text) if text.contains("17 Tokens")
                 ))
         );
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    use crate::app::access_prompt::tests::one_request;
+    use crate::test_support::TestResult;
+
+    async fn settle(view: &mut View, app: &mut ChatApp) {
+        for _ in 0..12 {
+            view.poll_access(app);
+            tokio::task::yield_now().await;
+        }
+        view.poll_access(app);
+    }
+
+    fn worker() -> (View, ChatApp) {
+        let view = View::new("worker".into(), Visit::new());
+        let app = ChatApp::hosted(SessionId::new(), view.title());
+        (view, app)
+    }
+
+    #[tokio::test]
+    async fn an_offering_connection_asks_only_while_the_chat_is_idle() -> TestResult {
+        let (mut view, mut app) = worker();
+        let visit = view.visit.clone();
+        // An answer of the server that was left before.
+        view.apply(
+            &mut app,
+            DriverEvent::Access(Visit::new(), Some(one_request(true)?)),
+        );
+        view.apply(&mut app, DriverEvent::Connection("connected"));
+        settle(&mut view, &mut app).await;
+        assert!(!view.access.is_open());
+
+        view.apply(
+            &mut app,
+            DriverEvent::Access(visit, Some(one_request(true)?)),
+        );
+        app.interaction.input.insert_str("a draft");
+        settle(&mut view, &mut app).await;
+        assert!(!view.access.is_open());
+        app.interaction.input.clear();
+        settle(&mut view, &mut app).await;
+        assert!(view.access.is_open());
+
+        // A turn on the server, then a lost connection.
+        view.active = Some(TurnId::new());
+        view.poll_access(&mut app);
+        assert!(app.session_ui.overlay.is_none());
+        view.active = None;
+        view.poll_access(&mut app);
+        assert!(view.access.is_open());
+        view.apply(&mut app, DriverEvent::Connection("disconnected"));
+        assert!(app.session_ui.overlay.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn without_the_feature_or_owner_rights_nothing_is_asked() -> TestResult {
+        let (mut view, mut app) = worker();
+        view.apply(&mut app, DriverEvent::Connection("connected"));
+        settle(&mut view, &mut app).await;
+        assert!(!view.access.is_open());
+        let visit = view.visit.clone();
+        view.apply(
+            &mut app,
+            DriverEvent::Access(visit, Some(one_request(false)?)),
+        );
+        settle(&mut view, &mut app).await;
+        assert!(!view.access.is_open());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_local_source_serves_only_a_connection_without_its_own() -> TestResult {
+        let (mut view, mut app) = worker();
+        view.local_access = Some(one_request(true)?);
+        view.apply(&mut app, DriverEvent::Connection("connected"));
+        settle(&mut view, &mut app).await;
+        assert!(view.access.is_open());
+        // The connection decides itself, and here it may not.
+        let visit = view.visit.clone();
+        view.apply(
+            &mut app,
+            DriverEvent::Access(visit, Some(one_request(false)?)),
+        );
+        view.apply(&mut app, DriverEvent::Connection("connected"));
+        settle(&mut view, &mut app).await;
+        assert!(!view.access.is_open());
+        Ok(())
     }
 }

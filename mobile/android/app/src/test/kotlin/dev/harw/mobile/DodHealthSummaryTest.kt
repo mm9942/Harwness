@@ -6,8 +6,17 @@ import org.junit.Test
 import uniffi.harw_mobile_ffi.MobileDodDispatchEvent
 import uniffi.harw_mobile_ffi.MobileDodJournal
 import uniffi.harw_mobile_ffi.MobileDodSensor
+import uniffi.harw_mobile_ffi.MobileDodSensorDetail
 
 class DodHealthSummaryTest {
+    private fun sensor(id: String, state: String, configured: Boolean?) = MobileDodSensor(
+        id, state, null, null, null, null,
+        MobileDodSensorDetail(
+            family = null, capability = null, configured = configured, provenance = null,
+            lastPollUnix = null, dropped = null, history = null,
+        ),
+    )
+
     @Test
     fun healthAgeIncludesTheTripAndAnUnchangedPageCannotRefreshItsOwnDeadline() {
         assertEquals(120_001L, dodHealthRemaining(100, 100, 0))
@@ -60,6 +69,33 @@ class DodHealthSummaryTest {
             val fault = MobileDodSensor("gpu-0", state, null, null, null, null)
             assertEquals(1, dodReportedSensors("readable", rows + fault, false)?.attention)
         }
+    }
+
+    @Test fun onlyAnExplicitStatementOfTheHostMakesASensorNeutral() {
+        for (configured in listOf(true, false, null)) {
+            assertEquals(DodSensorGroup.Working, dodSensorGroup(sensor("cpu-0", "bound", configured)))
+            assertEquals(DodSensorGroup.NotAvailable, dodSensorGroup(sensor("cpu-0", "not_present", configured)))
+        }
+        for (state in listOf("degraded", "retrying", "unknown", "future-state")) {
+            assertEquals(state, DodSensorGroup.NotConfigured, dodSensorGroup(sensor("cpu-0", state, false)))
+            assertEquals(state, DodSensorGroup.NeedsAttention, dodSensorGroup(sensor("cpu-0", state, true)))
+            assertEquals(state, DodSensorGroup.NeedsAttention, dodSensorGroup(sensor("cpu-0", state, null)))
+            val older = MobileDodSensor("cpu-0", state, null, null, null, null)
+            assertEquals(state, DodSensorGroup.NeedsAttention, dodSensorGroup(older))
+        }
+    }
+
+    @Test fun aSensorThatIsNotSetUpNeedsNoAttentionAndIsCountedOnce() {
+        val virtual = listOf(sensor("cpu-0", "bound", true), sensor("thermal-0", "not_present", true))
+        assertEquals(DodReportedSensors(1, 2, false, notPresent = 1), dodReportedSensors("readable", virtual, false))
+        val counts = dodReportedSensors("readable", virtual + sensor("scanreport-0", "degraded", false), false)
+        assertEquals(DodReportedSensors(1, 3, false, notPresent = 1, notConfigured = 1), counts)
+        assertEquals(0, counts?.attention)
+        assertEquals(1, counts?.applicable)
+        val both = dodReportedSensors("readable", virtual + sensor("gpu-0", "not_present", false), false)
+        assertEquals(DodReportedSensors(1, 3, false, notPresent = 2), both)
+        assertEquals(0, both?.attention)
+        assertEquals(1, both?.applicable)
     }
 
     @Test fun producerSeveritiesCoverExactlyTheVisibleRowsIncludingUnrecognizedValues() {

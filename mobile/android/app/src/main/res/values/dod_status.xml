@@ -55,7 +55,6 @@
     <string name="dod_status_history_next">Next retained page</string>
     <string name="dod_status_history_browse">Browse retained history</string>
     <string name="dod_status_history_empty">No findings on this page (%1$s).</string>
-    <string name="dod_status_producer_severity">Producer severity · %1$s</string>
     <string name="dod_status_basis">Evidence basis · %1$s</string>
     <string name="dod_status_sensor">Sentinel sensor · %1$s</string>
     <string name="dod_status_producer_digest">Producer record digest · %1$s</string>
@@ -67,11 +66,7 @@
     <string name="dod_status_next">Next</string>
     <string name="dod_status_incident">Incident · %1$s</string>
     <string name="dod_status_finding">Finding · %1$s</string>
-    <string name="dod_status_membership">Last membership event · %1$s</string>
     <string name="dod_status_annotation">Model verdicts are annotations. Verifying containment requires independent evidence.</string>
-    <string name="dod_status_recent_answers">Recent operator answers</string>
-    <string name="dod_status_dispatch_history">Dispatcher history</string>
-    <string name="dod_status_triage_outcomes">Retained triage outcomes</string>
     <string name="dod_status_committed">Committed through source sequence %1$s</string>
     <string name="dod_status_record">Record · %1$s</string>
     <string name="dod_status_representative_finding">Representative finding · %1$s</string>
@@ -95,10 +90,8 @@
     <string name="dod_status_job">Job · %1$s</string>
     <string name="dod_status_merged_into">Merged into · %1$s</string>
 
-    <string name="dod_status_operator_inbox">Operator inbox</string>
     <string name="dod_status_inbox_missing">Inbox unavailable.</string>
     <string name="dod_status_inbox_counts">Pending · %1$s · Queued · %2$s · In progress · %3$s</string>
-    <string name="dod_status_source_stale">Source outdated. Answers disabled.</string>
     <string name="dod_status_skipped">Unattributed findings skipped · %1$s</string>
     <string name="dod_status_questions_gap">Question history changed. Select the first page.</string>
     <string name="dod_status_first_page">First page</string>
@@ -110,7 +103,6 @@
     <string name="dod_status_request">Request · %1$s</string>
     <string name="dod_status_receipt_missing">No matching receipt in this view. The previous answer may have been saved.</string>
     <string name="dod_status_check_receipt">Check receipt</string>
-    <string name="dod_status_recent_receipts">Recent saved receipts</string>
     <string name="dod_status_receipt_skipped">Answer saved · Current triage skipped</string>
     <string name="dod_status_receipt_queued">Answer saved · Triage queued, not completed</string>
     <string name="dod_status_receipt_not_queued">Answer saved · Triage not queued</string>
@@ -120,7 +112,6 @@
     <string name="dod_status_answer_unknown">Outcome unknown. Check the saved receipt on this source.</string>
     <string name="dod_status_answer_unavailable">Answer unavailable before sending.</string>
     <string name="dod_status_answer_clear_failed">Could not clear the encrypted answer status. Check the saved receipt.</string>
-    <string name="dod_status_question">Loopback egress question · %1$s</string>
     <string name="dod_status_sensor_uid">Sensor · %1$s · UID · %2$s</string>
     <string name="dod_status_cgroup">Cgroup · %1$s</string>
     <string name="dod_status_asked">Asked · %1$s · Expires · %2$s</string>

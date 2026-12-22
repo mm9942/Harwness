@@ -61,20 +61,23 @@ internal fun DodWakeControls(connection: HarwConnection, scope: DodAlertScope? =
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(stringResource(R.string.dod_wake_label))
+            Text(stringResource(R.string.dod_overview_wake_label))
             val text = when {
                 status.busy -> stringResource(R.string.dod_status_loading)
                 !enabled -> stringResource(R.string.dod_wake_disabled)
-                status.rotating -> stringResource(R.string.dod_wake_rotating)
-                else -> stringResource(R.string.dod_wake_until, dodTime(status.grant?.expires))
+                status.rotating -> stringResource(R.string.dod_overview_wake_rotating)
+                // An end time is absolute: dodWhenText would call the last minute before it "just now".
+                else -> stringResource(
+                    R.string.dod_wake_until, dodValue(status.grant?.let { dodNoticeTime(it.expires) }),
+                )
             }
             Text(text, style = MaterialTheme.typography.bodySmall)
         }
         Switch(checked = enabled, enabled = canChange, onCheckedChange = null)
     }
-    if (scope != null && visit == null) Text(stringResource(R.string.dod_wake_unavailable))
-    if (enabled && DodWakeVisit.of(state) == null) Text(stringResource(R.string.dod_wake_offline))
-    if (!allowed) Text(stringResource(R.string.dod_alert_muted_os), color = MaterialTheme.colorScheme.error)
+    if (scope != null && visit == null) Text(stringResource(R.string.dod_overview_wake_unavailable))
+    if (enabled && DodWakeVisit.of(state) == null) Text(stringResource(R.string.dod_overview_wake_offline))
+    if (!allowed) Text(stringResource(R.string.dod_alert_muted_os), color = MaterialTheme.colorScheme.onSurfaceVariant)
     status.error?.let {
         Text(stringResource(it), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     }
@@ -87,7 +90,7 @@ internal fun DodWakeControls(connection: HarwConnection, scope: DodAlertScope? =
     if (expected != null && expected === status && visit != null && canChange) {
         AlertDialog(
             onDismissRequest = { prompt = null },
-            title = { Text(stringResource(R.string.dod_wake_label)) },
+            title = { Text(stringResource(R.string.dod_overview_wake_label)) },
             text = { Text(stringResource(R.string.dod_wake_consent, state.profile?.serverNodeId.orEmpty())) },
             dismissButton = {
                 TextButton(onClick = { prompt = null }) { Text(stringResource(android.R.string.cancel)) }

@@ -20,8 +20,6 @@
     <string name="dod_alert_defense_channel">DoD · Enforcement history</string>
     <string name="dod_alert_defense_title">Harw protection update</string>
     <string name="dod_alert_defense_message">The security journal has a new outcome. Review it in DoD.</string>
-    <string name="dod_alert_controls">Notifications for this node</string>
-    <string name="dod_alert_controls_note">Only while connected. Turning off alerts leaves the inbox and journal unchanged.</string>
     <string name="dod_alert_save_failed">Notification settings unavailable. Check device storage and try again.</string>
     <string name="dod_alert_muted_os">Muted in Android</string>
     <string name="dod_alert_test">Test</string>
@@ -45,7 +43,4 @@
     <string name="dod_sensor_findings">Show findings for %1$s</string>
     <string name="dod_sensor_filter">Sensor %1$s · %2$d matches on this page</string>
     <string name="dod_sensor_all">Show all sensors</string>
-    <string name="dod_timeline_show">Show timeline</string>
-    <string name="dod_timeline_hide">Hide timeline</string>
-    <string name="dod_timeline_partial">Only verified links on the current pages are included. Missing entries may be outside this view.</string>
 </resources>

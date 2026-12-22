@@ -2,8 +2,9 @@
 //! durable cursors and recheck policy before each individual effect. For
 //! finished and blocked work the stored inbox entry itself is that receipt.
 //! A watch keeps its position in the notebook, and the entry of an event is
-//! the receipt there too. Timers are hints: a delayed tick must never create
-//! a second occurrence.
+//! the receipt there too. The security consumer reserves an occurrence before
+//! its optional message and is independent of the mandatory alerts. Timers are
+//! hints: a delayed tick must never create a second occurrence.
 
 use std::{
     fs::File,
@@ -15,6 +16,7 @@ use std::{
 
 use harw_fsutil::open_dir_at;
 use harw_protocol::uia::AssistantInstanceRef;
+use harw_runtime::dod_watch::DodOwnerHandle;
 use harw_session_host::{HostError, SessionHost, uia_catalog::PersonalUiaCatalog};
 use tokio::{
     sync::watch,
@@ -33,6 +35,8 @@ pub(in crate::session_serve_remote) struct EventMount {
     remote_state: Arc<File>,
     instances: Vec<MountedInstance>,
     catalog: Arc<PersonalUiaCatalog>,
+    /// None without a mounted dispatcher, whose findings nobody could verify.
+    dod_watch: Option<DodOwnerHandle>,
 }
 
 #[derive(Clone, Copy)]
@@ -41,6 +45,7 @@ enum Consumer {
     Outreach,
     Work,
     Watches,
+    Security,
 }
 
 pub(in crate::session_serve_remote) struct EventDrivers {
@@ -48,6 +53,7 @@ pub(in crate::session_serve_remote) struct EventDrivers {
     outreach: JoinHandle<()>,
     work: JoinHandle<()>,
     watches: JoinHandle<()>,
+    security: JoinHandle<()>,
 }
 
 impl EventMount {
@@ -64,7 +70,13 @@ impl EventMount {
             remote_state: Arc::new(remote_state),
             instances: instances.into(),
             catalog,
+            dod_watch: None,
         }
+    }
+
+    pub(super) fn with_dod_watch(mut self, owner: Option<DodOwnerHandle>) -> Self {
+        self.dod_watch = owner;
+        self
     }
 
     pub(in crate::session_serve_remote) fn start(
@@ -87,6 +99,7 @@ impl EventMount {
             outreach: start(Consumer::Outreach),
             work: start(Consumer::Work),
             watches: start(Consumer::Watches),
+            security: start(Consumer::Security),
         }
     }
 
@@ -252,6 +265,22 @@ impl EventMount {
                 .await
                 .is_ok_and(|result| result.is_ok())
             }
+            Consumer::Security => {
+                let mount = Arc::clone(self);
+                let host = Arc::clone(host);
+                tokio::task::spawn_blocking(move || {
+                    crate::personal_uia_outreach::notices::report_security(
+                        &mount.home,
+                        &host,
+                        &mount.remote,
+                        &mount.catalog,
+                        mount.dod_watch.as_ref(),
+                        &instances,
+                    )
+                })
+                .await
+                .is_ok_and(|result| result.is_ok())
+            }
         }
     }
 }
@@ -263,6 +292,7 @@ impl Consumer {
             Self::Outreach => "outreach",
             Self::Work => "work",
             Self::Watches => "watches",
+            Self::Security => "security",
         }
     }
 }
@@ -270,9 +300,19 @@ impl Consumer {
 impl EventDrivers {
     pub(in crate::session_serve_remote) async fn join(self) {
         // Do not detach a started blocking write during listener shutdown.
-        let (notebook, outreach, work, watches) =
-            tokio::join!(self.notebook, self.outreach, self.work, self.watches);
-        if notebook.is_err() || outreach.is_err() || work.is_err() || watches.is_err() {
+        let (notebook, outreach, work, watches, security) = tokio::join!(
+            self.notebook,
+            self.outreach,
+            self.work,
+            self.watches,
+            self.security
+        );
+        if notebook.is_err()
+            || outreach.is_err()
+            || work.is_err()
+            || watches.is_err()
+            || security.is_err()
+        {
             tracing::warn!("Personal UIA event task stopped unexpectedly");
         }
     }

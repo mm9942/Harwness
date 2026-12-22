@@ -2,9 +2,7 @@
 <resources>
     <string name="dod_wake_channel">DoD · Avisos en segundo plano</string>
     <string name="dod_wake_public">Desbloquea Harw para consultar tu bandeja de entrada.</string>
-    <string name="dod_wake_label">Avisos en segundo plano mediante Google (FCM)</string>
     <string name="dod_wake_disabled">Desactivados. Solo recibes avisos directos mientras tengas conexión.</string>
-    <string name="dod_wake_rotating">El token del dispositivo ha cambiado. Se espera la misma conexión autorizada.</string>
     <string name="dod_wake_until">Registro válido hasta %1$s. La entrega puede fallar.</string>
     <string name="dod_wake_expired">El registro ha caducado. Vuelve a activar los avisos para renovarlo.</string>
     <string name="dod_wake_changed">El permiso o el registro ha cambiado. Revísalo antes de volver a activar los avisos.</string>

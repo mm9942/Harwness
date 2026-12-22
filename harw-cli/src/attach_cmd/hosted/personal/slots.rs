@@ -26,6 +26,7 @@ mod watches;
 mod work_control;
 mod work_list;
 
+pub(super) use approvals::Arguments as ApprovalsArguments;
 pub(super) use contact::Arguments as ContactArguments;
 pub(super) use defense::State as DefenseState;
 pub(super) use result_decision::Arguments as ResultArguments;

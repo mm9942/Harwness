@@ -775,6 +775,7 @@ The larger files the services write themselves have these limits:
 | listener history | at most 1 MiB |
 | `spool` | 14 days and 1 GiB, applied at most once a minute; at most 65,536 records of 64 KiB (4 GiB) if deletion fails |
 | `escalator-spool` (opt-in) | the same limits as `spool`, in addition to it |
+| DoD owner history (`history.v1` in `/var/lib/harw-dod-watch/owner/watch-v1`) | 512 entries and 4 MiB; the oldest entry leaves first. A damaged file is kept once as `history.v1.damaged`, at its own size |
 | Warden action ledger | no size limit. It grows with each action; its hash chain is checked at every start, so never truncate or rotate it by hand |
 
 **Journal limit per service.** Every service file under `deploy/systemd` sets

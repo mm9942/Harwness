@@ -1,26 +1,36 @@
 //! Resolve exactly one selected source, its active Persona and their current
 //! processing destination. Never hold these locks across a provider call.
+//! An optional security message has its own guard, without model or Persona.
 
-use std::{fs::File, path::Path, sync::Arc};
+use std::{fs::File, num::NonZeroU64, path::Path, sync::Arc};
 
+use harw_protocol::uia::AssistantBackgroundMode;
 use harw_runtime::{
     personal_persona::PersonalPersonaOverrides, personal_recall::processor_route_for_config,
 };
-use harw_session_host::{HostError, uia_catalog::PersonalUiaRecord};
+use harw_session_host::{
+    HostError, SessionHost,
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
+    uia_grants::PersonalUiaGrantState,
+};
 use harw_types::{ContentDigest, PermissionTier};
 use jiff::Timestamp;
 
 use super::{
     digest, owner,
-    policy::{Authorization, Topic},
+    policy::{Authorization, Outbox, Topic},
+    storage,
 };
 use crate::{
     personal_uia_cycle::require_local_writer,
     personal_uia_grant::{Target, active_device},
+    personal_uia_lifecycle::hosted_here,
     personal_uia_memory::{
         PERSONA_DISCLOSURE_SLOT, RecallDirectory, installed_persona_base, with_outreach_fact,
     },
     personal_uia_persona::{current, disclosure_digest, with_current_snapshot},
+    personal_uia_policy,
+    personal_uia_workbench::setup::{Source, identity},
 };
 
 pub(super) fn require_owner(target: &Target) -> Result<(), HostError> {
@@ -152,6 +162,69 @@ pub(super) fn with_evidence<T>(
             })
         },
     )
+}
+
+/// What one optional security message may use while every guard is held.
+pub(super) struct SecurityWriter<'a> {
+    pub dir: &'a File,
+    pub catalog: &'a PersonalUiaCatalog,
+    pub record: &'a PersonalUiaRecord,
+    pub epoch: NonZeroU64,
+    pub grant: PersonalUiaGrantState,
+}
+
+/// Hold the exact Owner device, instance, epoch, catalog and send grant for one
+/// security message. None while the owner paused contact or background work.
+/// The switch for conversational openings does not count here.
+pub(super) fn with_security_writer<T>(
+    host: &SessionHost,
+    source: &Source,
+    target: &Target,
+    effect: impl FnOnce(&SecurityWriter<'_>) -> Result<T, HostError>,
+) -> Result<Option<T>, HostError> {
+    let Source {
+        home,
+        remote,
+        instance,
+        directory,
+        ..
+    } = source;
+    target.with_current_work_directory_at_live_epoch(|dir, catalog, record, epoch| {
+        if target.remote_dir() != remote.as_path()
+            || target.directory_identity()? != source.identity
+            || epoch != instance.coordinator.epoch
+            || !host.admits_owner_epoch(epoch)
+            || record.instance != instance.key
+            || record.coordinator_node != instance.coordinator.node
+            || record.coordinator_key != instance.coordinator.key_fingerprint
+            || !record.is_active()
+            || !record.lifecycle.visible_at(epoch)
+            || !hosted_here(home, record)
+            || harw_home::active_profile_name(home) != target.profile_name()
+            || identity(dir)? != identity(directory)?
+        {
+            return Err(HostError::Revoked);
+        }
+        require_owner(target)?;
+        // An unreadable pause is an error, so nothing is sent.
+        if !personal_uia_policy::current(catalog, record).runs(AssistantBackgroundMode::Observe)
+            || storage::read::<Outbox>(dir, &record.instance)?.paused(Timestamp::now())
+        {
+            return Ok(None);
+        }
+        let grant = target.current_send_grant()?;
+        let (revision, expires_at) = (grant.revision, grant.expires_at);
+        let writer = SecurityWriter {
+            dir,
+            catalog,
+            record,
+            epoch,
+            grant,
+        };
+        target
+            .with_current_work_grant(epoch, revision, expires_at, || effect(&writer))
+            .map(Some)
+    })
 }
 
 pub(super) fn catalog_digest(record: &PersonalUiaRecord) -> Result<ContentDigest, HostError> {

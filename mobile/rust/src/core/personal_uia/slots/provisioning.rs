@@ -1,23 +1,26 @@
-//! Adding or retiring an assistant of the same owner. Each change has its own
-//! host preview and one confirmation. The app names rows by position on one
-//! page and supplies only a name and the work to end. It never supplies a
-//! stored identity, a revision or a review token. The request ID of a preview
-//! is the one value it keeps, so that it can ask for a lost outcome.
+//! Adding, retiring or updating an assistant of the same owner. An update
+//! moves an assistant to the installed content of the same definition ID. Each
+//! change has its own host preview and one confirmation. The app names rows by
+//! position on one page and supplies only a name and the work to end. It never
+//! supplies a stored identity, a revision or a review token. The request ID of
+//! a preview is the one value it keeps, so that it can ask for a lost outcome.
 
 use super::super::MobilePersonalUiaSettingsStatus as Status;
 use super::MobilePersonalUiaVisit;
+use super::persona_editor::MobilePersonaDifference;
 use std::sync::Arc;
 
 #[cfg(feature = "onion")]
 use {
     super::super::{PersonalUiaReader, valid_interval},
     harw_protocol::uia::{
-        AssistantCapability, AssistantDefinitionChoice, AssistantOpenWorkDecision,
-        AssistantOpenWorkRow, AssistantOpenWorkState, AssistantPermissionsRequest,
-        AssistantProvisioningAction, AssistantProvisioningChange, AssistantProvisioningPreview,
-        AssistantProvisioningRefusal, AssistantProvisioningReply, AssistantProvisioningRequest,
-        AssistantProvisioningResult, AssistantProvisioningStorage, AssistantProvisioningSubject,
-        AssistantRetirementArea, AssistantRetirementInventory, CoordinatorRef,
+        AssistantCapability, AssistantDefinitionChoice, AssistantInstalledDefinition,
+        AssistantOpenWorkDecision, AssistantOpenWorkRow, AssistantOpenWorkState,
+        AssistantPermissionsRequest, AssistantProvisioningAction, AssistantProvisioningChange,
+        AssistantProvisioningPreview, AssistantProvisioningRefusal, AssistantProvisioningReply,
+        AssistantProvisioningRequest, AssistantProvisioningResult, AssistantProvisioningStorage,
+        AssistantProvisioningSubject, AssistantRetirementArea, AssistantRetirementInventory,
+        CoordinatorRef,
     },
     harw_types::SessionId,
     jiff::Timestamp,
@@ -101,6 +104,25 @@ pub struct MobileProvisioningAssistant {
     pub paused: bool,
 }
 
+/// An assistant whose definition is installed with other content than it uses.
+/// Its position selects it.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileProvisioningUpdate {
+    pub assistant: MobileProvisioningAssistant,
+    /// Name of the installed definition.
+    pub definition: String,
+    /// The assistant of this visit.
+    pub own: bool,
+}
+
+/// None means that the rule is not set on that side.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileProvisioningPolicyDifference {
+    pub name: String,
+    pub previous: Option<String>,
+    pub current: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct MobileOpenWork {
     pub state: MobileOpenWorkState,
@@ -140,6 +162,8 @@ pub enum MobileProvisioningCommand {
     Inventory { assistant: u32 },
     /// Preview the retirement. The named work ends, all other work stays open.
     Retire { end: Vec<u32> },
+    /// Preview the move to the installed definition.
+    Update { update: u32 },
     /// Send exactly the previewed change once.
     Apply,
     /// Ask for the outcome of a request. Needs no review and never acts.
@@ -155,6 +179,8 @@ pub enum MobileProvisioningResult {
         definitions: Vec<MobileProvisioningDefinition>,
         /// None on a later page, which lists only definitions.
         assistants: Option<Vec<MobileProvisioningAssistant>>,
+        /// Only for the definitions of this page.
+        updates: Vec<MobileProvisioningUpdate>,
         more: bool,
         /// The request to check first, for example after a restart.
         last_request: Option<String>,
@@ -177,9 +203,31 @@ pub enum MobileProvisioningResult {
         /// Positions of the open work that ends.
         end: Vec<u32>,
     },
+    ReviewUpdate {
+        assistant: MobileProvisioningAssistant,
+        /// True for the assistant of this visit, which must be opened again
+        /// afterwards.
+        own: bool,
+        /// Definition ID.
+        definition: String,
+        from_revision: u64,
+        to_revision: u64,
+        persona: Vec<MobilePersonaDifference>,
+        policy: Vec<MobileProvisioningPolicyDifference>,
+        tools_added: Vec<String>,
+        tools_removed: Vec<String>,
+        /// Approvals that end and must be given again.
+        disclosures_ended: u16,
+        grants_ended: u16,
+    },
     /// The new assistant appears after the next start of the gateway.
     Created,
     Retired,
+    /// The gateway refuses the assistant until its next start.
+    Updated,
+    /// Carried out. The answer to a status check or a continuation does not
+    /// name the change, so only an app that still knows it can name it.
+    Done,
     /// Not finished. Only `Resume` continues an interrupted change.
     InProgress {
         interrupted: bool,
@@ -192,8 +240,13 @@ pub enum MobileProvisioningResult {
     /// The state changed in the meantime. This request changed nothing.
     Changed,
     Protected,
-    /// This device has no right to add or retire assistants. The command runs
-    /// only on the host and gives the right after its own preview.
+    /// The host does not allow this update now. The right of this device can
+    /// also be older than updates. Then the command gives it again on the host.
+    UpdateProtected {
+        command: String,
+    },
+    /// This device has no right to add, retire or update assistants. The
+    /// command runs only on the host and gives the right after its own preview.
     RightMissing {
         command: String,
     },
@@ -237,8 +290,8 @@ impl MobileProvisioningPage {
 
 #[uniffi::export]
 impl MobilePersonalUiaVisit {
-    /// One step of adding or retiring an assistant. A review is consumed even
-    /// if this fails. `RefreshRequired` means that nothing was sent. After
+    /// One step of adding, retiring or updating an assistant. A review is
+    /// consumed even if this fails. `RefreshRequired` means that nothing was sent. After
     /// `Unconfirmed` the change may have been stored, so check the status of
     /// `request_id` and never repeat the change.
     pub async fn provisioning(
@@ -269,17 +322,17 @@ struct Authority {
     state: Bound,
 }
 
-/// The assistant that a retirement names, with its shown name.
+/// The assistant that a change names, with its shown name.
 #[cfg(feature = "onion")]
 #[derive(Clone)]
-struct Retiree {
+struct Chosen {
     subject: AssistantProvisioningSubject,
     name: Option<String>,
     paused: bool,
 }
 
 #[cfg(feature = "onion")]
-impl Retiree {
+impl Chosen {
     fn shown(&self) -> MobileProvisioningAssistant {
         MobileProvisioningAssistant {
             instance_id: self.subject.instance.key.instance_id.as_str().to_owned(),
@@ -289,15 +342,48 @@ impl Retiree {
     }
 }
 
+/// One offered move to the installed content of the same definition ID.
+#[cfg(feature = "onion")]
+#[derive(Clone)]
+struct Update {
+    chosen: Chosen,
+    target: AssistantDefinitionChoice,
+    /// Name of the installed definition.
+    name: String,
+}
+
+/// What an answer is about, taken from the page behind its request.
+#[cfg(feature = "onion")]
+enum About {
+    Nothing,
+    One(Box<Chosen>),
+    /// The assistants of the first page, for the definitions of a later one.
+    Others(Vec<Chosen>),
+}
+
+#[cfg(feature = "onion")]
+impl About {
+    fn one(self) -> Result<Chosen, Status> {
+        match self {
+            Self::One(chosen) => Ok(*chosen),
+            Self::Nothing | Self::Others(_) => Err(Status::Unavailable),
+        }
+    }
+}
+
 #[cfg(feature = "onion")]
 enum Bound {
     View {
         definitions: Vec<AssistantDefinitionChoice>,
-        assistants: Vec<Retiree>,
+        /// A later page keeps them for its updates but does not show them.
+        assistants: Vec<Chosen>,
+        /// Whether this page shows the assistants, so that a step can name one.
+        first: bool,
+        updates: Vec<Update>,
         next: Option<u16>,
     },
     Inventory {
-        retiree: Retiree,
+        chosen: Chosen,
         work: Vec<AssistantOpenWorkRow>,
     },
     Reviewed {
@@ -308,14 +394,14 @@ enum Bound {
     },
 }
 
-/// The next request, and the assistant that it is about to retire.
+/// The next request, and what its answer is about.
 #[cfg(feature = "onion")]
 struct Call {
     grant: NonZeroU64,
     right: Option<NonZeroU64>,
     until: Instant,
     action: AssistantProvisioningAction,
-    retiree: Option<Retiree>,
+    about: About,
 }
 
 #[cfg(feature = "onion")]
@@ -334,15 +420,20 @@ impl Bound {
         self,
         command: MobileProvisioningCommand,
         coordinator: &CoordinatorRef,
-    ) -> Result<(AssistantProvisioningAction, Option<Retiree>), Status> {
+    ) -> Result<(AssistantProvisioningAction, About), Status> {
         use MobileProvisioningCommand as Command;
         Ok(match (self, command) {
             (
                 Self::View {
-                    next: Some(offset), ..
+                    assistants,
+                    next: Some(offset),
+                    ..
                 },
                 Command::More,
-            ) => (AssistantProvisioningAction::Inspect { offset }, None),
+            ) => (
+                AssistantProvisioningAction::Inspect { offset },
+                About::Others(assistants),
+            ),
             (Self::View { definitions, .. }, Command::Create { definition, name }) => {
                 let change = AssistantProvisioningChange::Create {
                     definition: at(&definitions, definition)?.clone(),
@@ -351,17 +442,38 @@ impl Bound {
                     model: None,
                     coordinator: coordinator.clone(),
                 };
-                (AssistantProvisioningAction::Preview { change }, None)
-            }
-            (Self::View { assistants, .. }, Command::Inventory { assistant }) => {
-                let retiree = at(&assistants, assistant)?.clone();
-                let subject = retiree.subject.clone();
                 (
-                    AssistantProvisioningAction::Inventory { subject },
-                    Some(retiree),
+                    AssistantProvisioningAction::Preview { change },
+                    About::Nothing,
                 )
             }
-            (Self::Inventory { retiree, work }, Command::Retire { end }) => {
+            (Self::View { updates, .. }, Command::Update { update }) => {
+                let Update { chosen, target, .. } = at(&updates, update)?.clone();
+                let change = AssistantProvisioningChange::Migrate {
+                    subject: chosen.subject.clone(),
+                    target,
+                };
+                (
+                    AssistantProvisioningAction::Preview { change },
+                    About::One(Box::new(chosen)),
+                )
+            }
+            (
+                Self::View {
+                    assistants,
+                    first: true,
+                    ..
+                },
+                Command::Inventory { assistant },
+            ) => {
+                let chosen = at(&assistants, assistant)?.clone();
+                let subject = chosen.subject.clone();
+                (
+                    AssistantProvisioningAction::Inventory { subject },
+                    About::One(Box::new(chosen)),
+                )
+            }
+            (Self::Inventory { chosen, work }, Command::Retire { end }) => {
                 for index in &end {
                     if at(&work, *index)?.keep_only {
                         return Err(Status::Denied);
@@ -376,12 +488,12 @@ impl Bound {
                     })
                     .collect();
                 let change = AssistantProvisioningChange::Retire {
-                    subject: retiree.subject.clone(),
+                    subject: chosen.subject.clone(),
                     open_work,
                 };
                 (
                     AssistantProvisioningAction::Preview { change },
-                    Some(retiree),
+                    About::One(Box::new(chosen)),
                 )
             }
             (
@@ -399,7 +511,7 @@ impl Bound {
                     review_until,
                     request_id,
                 },
-                None,
+                About::Nothing,
             ),
             _ => return Err(Status::RefreshRequired),
         })
@@ -448,15 +560,45 @@ fn ended(rows: &[AssistantOpenWorkRow], decisions: &[AssistantOpenWorkDecision])
         .collect()
 }
 
+/// Every assistant whose definition is installed here with other content, in
+/// page order and with the own assistant first. A digest does not say which
+/// content is newer. The host decides whether the move is possible.
+#[cfg(feature = "onion")]
+fn updates(
+    own: &Chosen,
+    assistants: &[Chosen],
+    definitions: &[AssistantInstalledDefinition],
+) -> Vec<Update> {
+    definitions
+        .iter()
+        .flat_map(|row| {
+            std::iter::once(own)
+                .chain(assistants)
+                .filter(move |chosen| {
+                    let used = &chosen.subject.definition;
+                    used.id == row.definition.id && used.digest != row.definition.digest
+                })
+                .map(move |chosen| Update {
+                    chosen: chosen.clone(),
+                    target: row.definition.clone(),
+                    name: row.name.clone(),
+                })
+        })
+        .collect()
+}
+
 /// The shown answer, and what a following step may name. The reply was already
-/// checked against its request.
+/// checked against its request. `change` is the one that this request sent, and
+/// `own` is the assistant of this visit, which the host does not list.
 #[cfg(feature = "onion")]
 fn project(
     result: AssistantProvisioningResult,
     writable: bool,
     first: bool,
     change: Option<AssistantProvisioningChange>,
-    retiree: Option<Retiree>,
+    about: About,
+    own: &Chosen,
+    command: String,
 ) -> Result<(MobileProvisioningResult, Option<Bound>), Status> {
     use AssistantProvisioningResult as Host;
     use MobileProvisioningResult as Shown;
@@ -468,14 +610,19 @@ fn project(
             last_request,
             ..
         } => {
-            let assistants: Vec<_> = assistants
-                .into_iter()
-                .map(|row| Retiree {
-                    subject: row.subject,
-                    name: row.name,
-                    paused: row.paused,
-                })
-                .collect();
+            let assistants: Vec<_> = match about {
+                _ if first => assistants
+                    .into_iter()
+                    .map(|row| Chosen {
+                        subject: row.subject,
+                        name: row.name,
+                        paused: row.paused,
+                    })
+                    .collect(),
+                About::Others(assistants) => assistants,
+                About::Nothing | About::One(_) => Vec::new(),
+            };
+            let updates = updates(own, &assistants, &definitions);
             let shown = Shown::View {
                 definitions: definitions
                     .iter()
@@ -485,7 +632,15 @@ fn project(
                         description: row.description.clone(),
                     })
                     .collect(),
-                assistants: first.then(|| assistants.iter().map(Retiree::shown).collect()),
+                assistants: first.then(|| assistants.iter().map(Chosen::shown).collect()),
+                updates: updates
+                    .iter()
+                    .map(|row| MobileProvisioningUpdate {
+                        assistant: row.chosen.shown(),
+                        definition: row.name.clone(),
+                        own: row.chosen.subject.instance == own.subject.instance,
+                    })
+                    .collect(),
                 more: next_offset.is_some(),
                 last_request,
                 writable,
@@ -493,18 +648,20 @@ fn project(
             let next = Bound::View {
                 definitions: definitions.into_iter().map(|row| row.definition).collect(),
                 assistants,
+                first,
+                updates,
                 next: next_offset,
             };
             (shown, Some(next))
         }
         Host::Inventory { inventory: item } => {
-            let retiree = retiree.ok_or(Status::Unavailable)?;
+            let chosen = about.one()?;
             let shown = Shown::Inventory {
-                assistant: retiree.shown(),
+                assistant: chosen.shown(),
                 inventory: inventory(&item),
             };
             let next = item.complete().then_some(Bound::Inventory {
-                retiree,
+                chosen,
                 work: item.open_work,
             });
             (shown, next)
@@ -533,10 +690,45 @@ fn project(
                     AssistantProvisioningChange::Retire { open_work, .. },
                     AssistantProvisioningPreview::Retire { inventory: item },
                 ) => Shown::ReviewRetire {
-                    assistant: retiree.ok_or(Status::Unavailable)?.shown(),
+                    assistant: about.one()?.shown(),
                     end: ended(&item.open_work, open_work),
                     inventory: inventory(&item),
                 },
+                (
+                    AssistantProvisioningChange::Migrate { .. },
+                    AssistantProvisioningPreview::Migrate {
+                        from,
+                        to,
+                        persona,
+                        policy,
+                        tools_added,
+                        tools_removed,
+                        disclosures_ended,
+                        grants_ended,
+                    },
+                ) => {
+                    let chosen = about.one()?;
+                    Shown::ReviewUpdate {
+                        assistant: chosen.shown(),
+                        own: chosen.subject.instance == own.subject.instance,
+                        definition: to.id,
+                        from_revision: from.revision.get(),
+                        to_revision: to.revision.get(),
+                        persona: persona.into_iter().map(Into::into).collect(),
+                        policy: policy
+                            .into_iter()
+                            .map(|row| MobileProvisioningPolicyDifference {
+                                name: row.name,
+                                previous: row.previous,
+                                current: row.current,
+                            })
+                            .collect(),
+                        tools_added,
+                        tools_removed,
+                        disclosures_ended,
+                        grants_ended,
+                    }
+                }
                 _ => return Err(Status::Unavailable),
             };
             let next = Bound::Reviewed {
@@ -548,11 +740,16 @@ fn project(
             };
             (shown, Some(next))
         }
-        // A new assistant starts with its first configuration.
-        Host::Applied {
-            config_revision, ..
-        } if config_revision == NonZeroU64::MIN => (Shown::Created, None),
-        Host::Applied { .. } => (Shown::Retired, None),
+        // Only the sent change names itself. No revision tells its kind.
+        Host::Applied { .. } => {
+            let shown = match change {
+                Some(AssistantProvisioningChange::Create { .. }) => Shown::Created,
+                Some(AssistantProvisioningChange::Retire { .. }) => Shown::Retired,
+                Some(AssistantProvisioningChange::Migrate { .. }) => Shown::Updated,
+                None => Shown::Done,
+            };
+            (shown, None)
+        }
         Host::InProgress { interrupted } => (Shown::InProgress { interrupted }, None),
         Host::Unknown {} => (Shown::Unknown, None),
         Host::Refused { reason } => (
@@ -562,7 +759,15 @@ fn project(
             None,
         ),
         Host::Conflict {} => (Shown::Changed, None),
-        Host::Protected {} => (Shown::Protected, None),
+        Host::Protected {} => {
+            let shown = match change {
+                Some(AssistantProvisioningChange::Migrate { .. }) => {
+                    Shown::UpdateProtected { command }
+                }
+                _ => Shown::Protected,
+            };
+            (shown, None)
+        }
     })
 }
 
@@ -627,7 +832,7 @@ impl MobilePersonalUiaVisit {
                     right: None,
                     until,
                     action,
-                    retiree: None,
+                    about: About::Nothing,
                 })
                 .await?;
             let interrupted = matches!(
@@ -642,7 +847,7 @@ impl MobilePersonalUiaVisit {
                         right: Some(right),
                         until,
                         action: AssistantProvisioningAction::Resume { request_id },
-                        retiree: None,
+                        about: About::Nothing,
                     })
                     .await
                     .map(|(page, _)| page),
@@ -660,7 +865,7 @@ impl MobilePersonalUiaVisit {
             .and_then(|mut slot| slot.take())
             .filter(|saved| started < saved.until)
             .ok_or(Status::RefreshRequired)?;
-        let (action, retiree) = saved
+        let (action, about) = saved
             .state
             .action(command, &self.reader.expected.coordinator)?;
         self.provisioning_answer(Call {
@@ -668,7 +873,7 @@ impl MobilePersonalUiaVisit {
             right: Some(saved.right),
             until: saved.until,
             action,
-            retiree,
+            about,
         })
         .await
         .map(|(page, _)| page)
@@ -714,8 +919,10 @@ impl MobilePersonalUiaVisit {
         );
         let (change, asked) = match &call.action {
             AssistantProvisioningAction::Preview { change } => (Some(change.clone()), None),
-            AssistantProvisioningAction::Apply { request_id, .. }
-            | AssistantProvisioningAction::Status { request_id }
+            AssistantProvisioningAction::Apply {
+                change, request_id, ..
+            } => (Some(change.clone()), Some(request_id.clone())),
+            AssistantProvisioningAction::Status { request_id }
             | AssistantProvisioningAction::Resume { request_id } => {
                 (None, Some(request_id.clone()))
             }
@@ -731,7 +938,9 @@ impl MobilePersonalUiaVisit {
         };
         if request.validate().is_err() {
             // A chosen name is the only free input of a preview.
-            return if matches!(change, Some(AssistantProvisioningChange::Create { .. })) {
+            return if asked.is_none()
+                && matches!(change, Some(AssistantProvisioningChange::Create { .. }))
+            {
                 Ok((
                     MobileProvisioningPage {
                         result: Some(MobileProvisioningResult::Refused {
@@ -780,7 +989,24 @@ impl MobilePersonalUiaVisit {
                 ));
             }
         };
-        let (result, next) = project(result, writable, first, change, call.retiree)?;
+        let own = Chosen {
+            subject: AssistantProvisioningSubject {
+                instance: self.reader.expected.clone(),
+                definition: self.definition.clone(),
+                config_revision: self.config_revision,
+            },
+            name: Some(self.verified_presentation.display_name.clone()),
+            paused: false,
+        };
+        let (result, next) = project(
+            result,
+            writable,
+            first,
+            change,
+            call.about,
+            &own,
+            self.provisioning_command(),
+        )?;
         let mut page = MobileProvisioningPage {
             result: Some(result),
             request_id: asked,
@@ -877,13 +1103,14 @@ projection!(
 
 #[cfg(all(test, feature = "onion"))]
 mod tests {
+    use super::super::persona_editor::{MobilePersonaField, MobilePersonaValue};
     use super::*;
     use serde_json::json;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    fn retiree() -> serde_json::Result<Retiree> {
-        Ok(Retiree {
+    fn chosen(id: &str) -> serde_json::Result<Chosen> {
+        Ok(Chosen {
             subject: serde_json::from_value(json!({
                 "instance": {
                     "key": {
@@ -891,7 +1118,7 @@ mod tests {
                             "issuer": "host", "issuer_key_fingerprint": vec![1u8; 32],
                             "tenant": "tenant", "user_id": "owner",
                         },
-                        "instance_id": "old-1",
+                        "instance_id": id,
                     },
                     "coordinator": {
                         "node": "host", "key_fingerprint": vec![1u8; 32], "epoch": 1,
@@ -914,10 +1141,10 @@ mod tests {
     }
 
     fn retire(end: Vec<u32>) -> Result<AssistantProvisioningAction, Box<dyn std::error::Error>> {
-        let retiree = retiree()?;
-        let coordinator = retiree.subject.instance.coordinator.clone();
+        let chosen = chosen("old-1")?;
+        let coordinator = chosen.subject.instance.coordinator.clone();
         Bound::Inventory {
-            retiree,
+            chosen,
             work: work()?,
         }
         .action(MobileProvisioningCommand::Retire { end }, &coordinator)
@@ -947,11 +1174,13 @@ mod tests {
 
     #[test]
     fn a_page_accepts_only_the_steps_it_offered() -> TestResult {
-        let retiree = retiree()?;
-        let coordinator = retiree.subject.instance.coordinator.clone();
-        let view = || Bound::View {
+        let chosen = chosen("old-1")?;
+        let coordinator = chosen.subject.instance.coordinator.clone();
+        let view = |first| Bound::View {
             definitions: Vec::new(),
-            assistants: vec![retiree.clone()],
+            assistants: vec![chosen.clone()],
+            first,
+            updates: Vec::new(),
             next: None,
         };
         for command in [
@@ -963,11 +1192,252 @@ mod tests {
                 name: "Mira".into(),
             },
             MobileProvisioningCommand::Inventory { assistant: 1 },
+            MobileProvisioningCommand::Update { update: 0 },
         ] {
-            assert!(view().action(command, &coordinator).is_err());
+            assert!(view(true).action(command, &coordinator).is_err());
         }
         let command = MobileProvisioningCommand::Inventory { assistant: 0 };
-        assert!(view().action(command, &coordinator).is_ok());
+        assert!(view(true).action(command.clone(), &coordinator).is_ok());
+        // A later page keeps the assistants but does not show them.
+        assert!(view(false).action(command, &coordinator).is_err());
+        Ok(())
+    }
+
+    /// Installed definitions by ID and digest byte. The assistants use
+    /// `personal` with `ab`.
+    fn view(rows: &[(&str, &str)]) -> serde_json::Result<AssistantProvisioningResult> {
+        let definitions: Vec<_> = rows
+            .iter()
+            .map(|(id, digest)| {
+                json!({
+                    "definition": {"id": id, "digest": digest.repeat(32)}, "name": "Personal",
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "kind": "view", "definitions": definitions, "models": [],
+        }))
+    }
+
+    fn command() -> String {
+        "command".into()
+    }
+
+    type Offered = (Vec<MobileProvisioningUpdate>, Vec<Update>);
+
+    /// The offered updates of a later page behind a first page with `old-1`.
+    fn offered(rows: &[(&str, &str)]) -> Result<Offered, Box<dyn std::error::Error>> {
+        let about = About::Others(vec![chosen("old-1")?]);
+        let own = chosen("own-1")?;
+        let (shown, next) = project(view(rows)?, true, false, None, about, &own, command())
+            .map_err(|status| format!("{status:?}"))?;
+        let (
+            MobileProvisioningResult::View {
+                assistants: None,
+                updates: shown,
+                ..
+            },
+            Some(Bound::View { updates, .. }),
+        ) = (shown, next)
+        else {
+            return Err("no later page".into());
+        };
+        Ok((shown, updates))
+    }
+
+    #[test]
+    fn only_other_content_of_the_same_definition_is_offered() -> TestResult {
+        for rows in [[("personal", "ab")], [("other", "ef")]] {
+            let (shown, updates) = offered(&rows)?;
+            assert!(shown.is_empty() && updates.is_empty());
+        }
+        // The first page lists the assistants itself.
+        let target = &chosen("old-1")?.subject;
+        let mut page = serde_json::to_value(view(&[("personal", "ef")])?)?;
+        page["assistants"] = json!([{"subject": target, "name": "Mira", "paused": true}]);
+        let result = serde_json::from_value(page)?;
+        let own = chosen("own-1")?;
+        let (shown, _) = project(result, true, true, None, About::Nothing, &own, command())
+            .map_err(|status| format!("{status:?}"))?;
+        let MobileProvisioningResult::View {
+            assistants: Some(assistants),
+            updates,
+            ..
+        } = shown
+        else {
+            return Err("no first page".into());
+        };
+        assert_eq!(assistants, [chosen("old-1")?.shown()]);
+        let rows: Vec<_> = updates
+            .iter()
+            .map(|row| (row.assistant.instance_id.as_str(), row.own))
+            .collect();
+        assert_eq!(rows, [("own-1", true), ("old-1", false)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_later_page_offers_the_update_of_an_assistant_from_the_first() -> TestResult {
+        let (shown, updates) = offered(&[("other", "ef"), ("personal", "ef")])?;
+        assert_eq!(updates.len(), 2);
+        let row = shown.last().ok_or("no update")?;
+        assert_eq!(row.assistant.instance_id, "old-1");
+        assert_eq!(row.definition, "Personal");
+        assert!(!row.own);
+        Ok(())
+    }
+
+    #[test]
+    fn an_update_previews_exactly_the_offered_move() -> TestResult {
+        let subject = chosen("old-1")?.subject;
+        let coordinator = subject.instance.coordinator.clone();
+        let page = || -> Result<Bound, Box<dyn std::error::Error>> {
+            Ok(Bound::View {
+                definitions: Vec::new(),
+                assistants: Vec::new(),
+                first: false,
+                updates: offered(&[("personal", "ef")])?.1,
+                next: None,
+            })
+        };
+        let command = MobileProvisioningCommand::Update { update: 1 };
+        let (action, about) = page()?
+            .action(command, &coordinator)
+            .map_err(|status| format!("{status:?}"))?;
+        let expected = serde_json::from_value(json!({
+            "kind": "migrate", "subject": &subject,
+            "target": {"id": "personal", "digest": "ef".repeat(32)},
+        }))?;
+        assert!(action == AssistantProvisioningAction::Preview { change: expected });
+        let about = about.one().map_err(|status| format!("{status:?}"))?;
+        assert!(about.subject == subject);
+        let command = MobileProvisioningCommand::Update { update: 2 };
+        assert!(page()?.action(command, &coordinator).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_update_review_shows_every_difference_and_binds_a_request() -> TestResult {
+        let own = chosen("own-1")?;
+        let change = serde_json::from_value(json!({
+            "kind": "migrate", "subject": &own.subject,
+            "target": {"id": "personal", "digest": "ef".repeat(32)},
+        }))?;
+        let result = serde_json::from_value(json!({
+            "kind": "review", "review": "cd".repeat(32),
+            "review_until": "2026-12-22T12:00:00Z",
+            "preview": {
+                "kind": "migrate",
+                "from": {"id": "personal", "revision": 1, "digest": "ab".repeat(32)},
+                "to": {"id": "personal", "revision": 2, "digest": "ef".repeat(32)},
+                "persona": [{"field": "humor", "current": {"kind": "text", "text": "dry"}}],
+                "policy": [{"name": "learning", "previous": "off"}],
+                "tools_added": ["web_search"], "tools_removed": ["shell"],
+                "disclosures_ended": 2, "grants_ended": 0,
+            },
+        }))?;
+        let about = About::One(Box::new(own.clone()));
+        let (shown, next) = project(result, true, false, Some(change), about, &own, command())
+            .map_err(|status| format!("{status:?}"))?;
+        assert_eq!(
+            shown,
+            MobileProvisioningResult::ReviewUpdate {
+                assistant: own.shown(),
+                own: true,
+                definition: "personal".into(),
+                from_revision: 1,
+                to_revision: 2,
+                persona: vec![MobilePersonaDifference {
+                    field: MobilePersonaField::Humor,
+                    language: None,
+                    previous: None,
+                    current: Some(MobilePersonaValue::Text { text: "dry".into() }),
+                }],
+                policy: vec![MobileProvisioningPolicyDifference {
+                    name: "learning".into(),
+                    previous: Some("off".into()),
+                    current: None,
+                }],
+                tools_added: vec!["web_search".into()],
+                tools_removed: vec!["shell".into()],
+                disclosures_ended: 2,
+                grants_ended: 0,
+            }
+        );
+        let Some(Bound::Reviewed {
+            change: AssistantProvisioningChange::Migrate { .. },
+            request_id,
+            ..
+        }) = next
+        else {
+            return Err("no review".into());
+        };
+        assert!(!request_id.is_empty());
+        Ok(())
+    }
+
+    /// One change of each kind.
+    fn changes(own: &Chosen) -> serde_json::Result<[AssistantProvisioningChange; 3]> {
+        serde_json::from_value(json!([
+            {
+                "kind": "create", "definition": {"id": "personal", "digest": "ab".repeat(32)},
+                "name": "Mira", "coordinator": &own.subject.instance.coordinator,
+            },
+            {"kind": "retire", "subject": &own.subject, "open_work": []},
+            {
+                "kind": "migrate", "subject": &own.subject,
+                "target": {"id": "personal", "digest": "ef".repeat(32)},
+            },
+        ]))
+    }
+
+    #[test]
+    fn only_the_sent_change_names_a_finished_one() -> TestResult {
+        let own = chosen("own-1")?;
+        let [create, retire, migrate] = changes(&own)?;
+        for (change, expected) in [
+            (Some(create), MobileProvisioningResult::Created),
+            (Some(retire), MobileProvisioningResult::Retired),
+            (Some(migrate), MobileProvisioningResult::Updated),
+            (None, MobileProvisioningResult::Done),
+        ] {
+            for (definition, config) in [(1, 1), (1, 3), (2, 3)] {
+                let result = serde_json::from_value(json!({
+                    "kind": "applied", "instance": &own.subject.instance,
+                    "definition": {
+                        "id": "personal", "revision": definition, "digest": "ab".repeat(32),
+                    },
+                    "config_revision": config, "receipt": "ef".repeat(32), "replayed": true,
+                }))?;
+                let about = About::Nothing;
+                let (shown, next) =
+                    project(result, true, false, change.clone(), about, &own, command())
+                        .map_err(|status| format!("{status:?}"))?;
+                assert_eq!(shown, expected);
+                assert!(next.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_protected_update_names_the_command_for_the_right() -> TestResult {
+        let own = chosen("own-1")?;
+        let [create, retire, migrate] = changes(&own)?;
+        let update = MobileProvisioningResult::UpdateProtected { command: command() };
+        for (change, expected) in [
+            (Some(create), MobileProvisioningResult::Protected),
+            (Some(retire), MobileProvisioningResult::Protected),
+            (Some(migrate), update),
+            (None, MobileProvisioningResult::Protected),
+        ] {
+            let result = AssistantProvisioningResult::Protected {};
+            let about = About::Nothing;
+            let (shown, next) = project(result, true, false, change, about, &own, command())
+                .map_err(|status| format!("{status:?}"))?;
+            assert_eq!(shown, expected);
+            assert!(next.is_none());
+        }
         Ok(())
     }
 
@@ -980,7 +1450,9 @@ mod tests {
                 "counts": [{"area": "groups", "count": 0}],
             },
         }))?;
-        let (shown, next) = project(result, true, false, None, Some(retiree()?))
+        let own = chosen("own-1")?;
+        let about = About::One(Box::new(chosen("old-1")?));
+        let (shown, next) = project(result, true, false, None, about, &own, command())
             .map_err(|status| format!("{status:?}"))?;
         assert!(next.is_none());
         let MobileProvisioningResult::Inventory { inventory, .. } = shown else {
@@ -999,7 +1471,6 @@ mod tests {
     fn a_refused_write_is_open_and_a_refused_read_names_the_right() {
         assert_eq!(lost(Status::Revoked), Status::Unconfirmed);
         assert_eq!(lost(Status::RefreshRequired), Status::RefreshRequired);
-        let command = || "command".to_owned();
         assert_eq!(
             refused(Status::Revoked, false, command()),
             Ok(MobileProvisioningResult::RightMissing { command: command() })

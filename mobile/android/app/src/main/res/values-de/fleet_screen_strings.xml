@@ -113,6 +113,10 @@
     <string name="fleet_screen_qr_scan_heading">Kopplungscode scannen</string>
     <string name="fleet_screen_qr_scan_hint">Richte die Kamera auf den QR-Code deines harw-Servers.</string>
     <string name="fleet_screen_qr_invalid">Kein gültiger Kopplungscode: %1$s</string>
+    <string name="fleet_screen_qr_reason_enrollment">Dieser Code gehört zu einem neuen Telefon, nicht zu einem Server.</string>
+    <string name="fleet_screen_qr_reason_unknown">Dieser Code ist kein Harw-Servercode oder braucht eine neuere App.</string>
+    <string name="fleet_screen_qr_reason_server">Die Serverangaben im Code sind ungültig.</string>
+    <string name="fleet_screen_qr_reason_damaged">Der Code ist beschädigt oder unvollständig.</string>
     <string name="fleet_screen_qr_step_scan">1 Scannen</string>
     <string name="fleet_screen_qr_step_confirm">2 Bestätigen</string>
     <string name="fleet_screen_qr_step_import">3 Importieren</string>

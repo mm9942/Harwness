@@ -22,10 +22,11 @@ use harw_protocol::{
         AssistantInstanceKey, AssistantLiveAction, AssistantLiveCursor, AssistantLiveEnd,
         AssistantLiveEvent, AssistantLiveFrame, AssistantLiveReply, AssistantLiveRequest,
         AssistantLiveResult, AssistantLiveStreamId, AssistantProviderError, AssistantQueueChoice,
-        AssistantQueuedMessage, AssistantStopOutcome, AssistantSubmitV2Outcome,
-        AssistantSubmitV2Request, AssistantTurnPurpose, AssistantWithdrawOutcome,
-        MAX_ASSISTANT_LIVE_BATCH_EVENTS, MAX_ASSISTANT_LIVE_BATCH_TEXT_BYTES,
-        MAX_ASSISTANT_LIVE_BUFFER_BYTES, MAX_ASSISTANT_LIVE_DELTA_BYTES, MAX_ASSISTANT_LIVE_QUEUE,
+        AssistantQueuedMessage, AssistantStopOutcome, AssistantSubmitOutcome,
+        AssistantSubmitV2Outcome, AssistantSubmitV2Request, AssistantTurnPurpose,
+        AssistantWithdrawOutcome, MAX_ASSISTANT_LIVE_BATCH_EVENTS,
+        MAX_ASSISTANT_LIVE_BATCH_TEXT_BYTES, MAX_ASSISTANT_LIVE_BUFFER_BYTES,
+        MAX_ASSISTANT_LIVE_DELTA_BYTES, MAX_ASSISTANT_LIVE_QUEUE,
     },
 };
 use harw_session_host::{
@@ -139,6 +140,31 @@ impl TurnEnd {
                 assistant_message: assistant_message.clone(),
             },
             Self::Failed { .. } | Self::RefreshRequired => AssistantStopOutcome::Unknown,
+        }
+    }
+
+    /// The answer of the first submit version, which cannot name a failure.
+    /// After a stop, `RefreshRequired` promises that no reply was committed.
+    /// An uncertain end must not confirm it.
+    pub(super) fn first_version(
+        self,
+        cancelled: bool,
+    ) -> Result<AssistantSubmitOutcome, PortError> {
+        match self {
+            Self::Committed {
+                user_message,
+                assistant_message,
+            } => Ok(AssistantSubmitOutcome::Completed {
+                user_message,
+                assistant_message,
+            }),
+            Self::Stopped { .. } | Self::Failed { .. } => {
+                Ok(AssistantSubmitOutcome::RefreshRequired)
+            }
+            Self::RefreshRequired if cancelled => Err(PortError::Transport(
+                "personal UIA turn outcome is uncertain".into(),
+            )),
+            Self::RefreshRequired => Ok(AssistantSubmitOutcome::RefreshRequired),
         }
     }
 }
@@ -918,8 +944,13 @@ const fn applied_purpose(purpose: PersonalTurnPurpose) -> AssistantTurnPurpose {
 /// A message that opens with a disclosure directive carries its purpose
 /// itself. The approval of that disclosure is bound to it, so a requested
 /// purpose would refuse the whole message. An invalid one is refused as in
-/// the first version.
-fn selected_purpose(text: &str, requested: &[AssistantTurnPurpose]) -> Option<PersonalTurnPurpose> {
+/// the first version. The stored default counts only when the message names no
+/// purpose at all.
+pub(super) fn selected_purpose(
+    text: &str,
+    requested: &[AssistantTurnPurpose],
+    stored: Option<AssistantTurnPurpose>,
+) -> Option<PersonalTurnPurpose> {
     let directive = text
         .split_once(char::is_whitespace)
         .map_or(text, |(directive, _)| directive);
@@ -932,6 +963,7 @@ fn selected_purpose(text: &str, requested: &[AssistantTurnPurpose]) -> Option<Pe
     Some(
         requested
             .iter()
+            .chain(stored.iter().filter(|_| requested.is_empty()))
             .find_map(|purpose| supported_purpose(*purpose))
             .unwrap_or(PersonalTurnPurpose::Converse),
     )
@@ -1102,7 +1134,7 @@ impl AssistantSubmitV2Provider for Provider {
             if admission.instance() != &instance {
                 return Err(PortError::Revoked);
             }
-            let purpose = selected_purpose(&request.text, &request.purposes)
+            let purpose = selected_purpose(&request.text, &request.purposes, None)
                 .ok_or_else(|| PortError::Protocol("invalid personal UIA purpose".into()))?;
             let conversation = self
                 .routes
@@ -1133,6 +1165,11 @@ impl AssistantSubmitV2Provider for Provider {
             let Some(submission) = self.routes.get(&instance) else {
                 return Ok(AssistantSubmitV2Outcome::RefreshRequired);
             };
+            // Read here, so a queued message uses the settings at its start.
+            let defaults = submission.turn_defaults().await?;
+            let purpose = selected_purpose(&request.text, &request.purposes, defaults.purpose)
+                .unwrap_or(purpose);
+            let restriction = defaults.restricted(request.restriction);
             // This composer has no tools. A restricted message also teaches
             // nothing and starts no follow-up.
             let message = Message {
@@ -1140,7 +1177,7 @@ impl AssistantSubmitV2Provider for Provider {
                 text: request.text,
                 config_revision: request.config_revision,
                 purpose,
-                learn: request.restriction.is_none(),
+                learn: restriction.is_none(),
             };
             let end = submission
                 .compose(connection, admission, horizon, turn, message, cancel)
@@ -1154,7 +1191,7 @@ impl AssistantSubmitV2Provider for Provider {
                     assistant_message,
                     turn: AssistantEffectiveTurn {
                         purposes: vec![applied_purpose(purpose)],
-                        restriction: request.restriction,
+                        restriction,
                     },
                 },
                 TurnEnd::Stopped { user_message } => {
@@ -1619,9 +1656,44 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_reply_ends_clearly_in_both_versions() -> TestResult {
+        let conversation = conversation()?;
+        let start = conversation.origin();
+        let limit = AssistantProviderError::new("harw".to_owned(), None, Some(60), Some("limit"))
+            .map_err(|_| "limit text")?;
+        let end = TurnEnd::Failed {
+            user_message: None,
+            error: limit.clone(),
+        };
+        begin(&conversation, "request-1")?.finish(end.clone());
+        assert!(matches!(
+            read(&conversation, start)?.0.as_slice(),
+            [
+                AssistantLiveFrame::Started { .. },
+                AssistantLiveFrame::Ended {
+                    reason: AssistantLiveEnd::Failed { error },
+                    ..
+                }
+            ] if *error == limit
+        ));
+        // The refused turn holds nothing back.
+        begin(&conversation, "request-2")?.finish(committed());
+
+        // The first version has no failure, but its turn ends for certain.
+        for cancelled in [false, true] {
+            assert!(matches!(
+                end.clone().first_version(cancelled),
+                Ok(AssistantSubmitOutcome::RefreshRequired)
+            ));
+        }
+        assert!(TurnEnd::RefreshRequired.first_version(true).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn only_supported_purposes_are_applied() {
         use AssistantTurnPurpose as Wire;
-        let choose = |text: &str, requested: &[Wire]| selected_purpose(text, requested);
+        let choose = |text: &str, requested: &[Wire]| selected_purpose(text, requested, None);
         assert_eq!(choose("hi", &[]), Some(PersonalTurnPurpose::Converse));
         assert_eq!(
             choose("hi", &[Wire::Research, Wire::Draft, Wire::Plan]),
@@ -1646,6 +1718,37 @@ mod tests {
             choose("please /recall tea", &[Wire::Plan]),
             Some(PersonalTurnPurpose::Plan)
         );
+        // The stored default never overrides what the message itself says.
+        let cases: [(&str, &[Wire], Wire, PersonalTurnPurpose); 6] = [
+            ("hi", &[], Wire::Plan, PersonalTurnPurpose::Plan),
+            ("hi", &[Wire::Draft], Wire::Plan, PersonalTurnPurpose::Draft),
+            (
+                "hi",
+                &[Wire::Execute],
+                Wire::Plan,
+                PersonalTurnPurpose::Converse,
+            ),
+            ("hi", &[], Wire::Research, PersonalTurnPurpose::Converse),
+            (
+                "/recall tea hi",
+                &[],
+                Wire::Plan,
+                PersonalTurnPurpose::Converse,
+            ),
+            (
+                "/persona --purpose=draft x",
+                &[],
+                Wire::Plan,
+                PersonalTurnPurpose::Draft,
+            ),
+        ];
+        for (text, requested, stored, expected) in cases {
+            assert_eq!(
+                selected_purpose(text, requested, Some(stored)),
+                Some(expected),
+                "{text}"
+            );
+        }
         for purpose in [Wire::Converse, Wire::Explain, Wire::ExploreIdea] {
             assert_eq!(
                 supported_purpose(purpose).map(applied_purpose),

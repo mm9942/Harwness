@@ -1,7 +1,7 @@
-//! Adding or retiring an assistant of the same owner. The browser only sees
-//! random handles. Request ids, revisions and the review token stay in this
-//! bridge. A change is previewed, confirmed on the enrolled device and sent
-//! once. Its outcome is only ever asked for, never sent again.
+//! Adding, updating or retiring an assistant of the same owner. The browser
+//! only sees random handles. Request ids, revisions of a right and the review
+//! token stay in this bridge. A change is previewed, confirmed on the enrolled
+//! device and sent once. Its outcome is only ever asked for, never sent again.
 
 use std::{
     num::NonZeroU64,
@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use harw_tui::hosted::HostedConnector as _;
+use harw_tui::hosted::{HostedConnector as _, personal::slots::provisioning::Kind};
 use harwness_sdk::{
     AssistantDefinitionChoice as Definition, AssistantOpenWorkDecision,
     AssistantProvisioningAction as Call, AssistantProvisioningChange as Change,
@@ -42,8 +42,9 @@ const LEASE: Duration = Duration::from_secs(90);
 pub(in super::super) struct State {
     visit: Option<Visit>,
     proposal: Option<Proposal>,
-    /// Requests without a final outcome, the newest last.
-    requests: Vec<String>,
+    /// Requests without a final outcome, the newest last. No answer names the
+    /// kind of a change, and the kind of an older one is not known.
+    requests: Vec<(String, Option<Kind>)>,
 }
 
 impl State {
@@ -54,13 +55,13 @@ impl State {
     }
 
     /// Makes this the next request to check. An earlier one stays.
-    fn track(&mut self, request_id: &str) {
+    fn track(&mut self, request_id: &str, kind: Option<Kind>) {
         self.settle(request_id);
-        self.requests.push(request_id.to_owned());
+        self.requests.push((request_id.to_owned(), kind));
     }
 
     fn settle(&mut self, request_id: &str) {
-        self.requests.retain(|known| known != request_id);
+        self.requests.retain(|(known, _)| known != request_id);
     }
 }
 
@@ -69,12 +70,17 @@ struct Visit {
     grant: NonZeroU64,
     right: NonZeroU64,
     definitions: Vec<(String, Definition)>,
-    /// The last field is exactly what the browser shows.
-    assistants: Vec<(String, Subject, Value)>,
+    assistants: Vec<Assistant>,
+    /// The speaking assistant while it can be updated. It cannot be retired
+    /// here, so it is not one of the others.
+    speaking: Option<Assistant>,
     next: Option<(String, u16)>,
     /// The inventory which was read last, for exactly one shown assistant.
     inventory: Option<(String, Vec<OpenWork>)>,
 }
+
+/// The handle, the exact target and what the browser shows of it.
+type Assistant = (String, Subject, Value);
 
 /// One item of open work: its handle, its id and whether it can only stay.
 struct OpenWork {
@@ -89,7 +95,9 @@ enum Step {
         review: String,
         review_until: Timestamp,
     },
-    Resume,
+    Resume {
+        kind: Option<Kind>,
+    },
 }
 
 /// One review for the enrolled device. It is sent at most once.
@@ -121,6 +129,11 @@ enum Wish {
     Create {
         definition: String,
         name: String,
+    },
+    /// The move to the installed content of the same definition.
+    Update {
+        assistant: String,
+        definition: String,
     },
     /// Work which is not named here stays open.
     Retire {
@@ -372,11 +385,12 @@ async fn open(
         }));
         definitions.push((handle, row.definition));
     }
-    let assistants = match shown {
+    let mut assistants = match shown {
         Some(shown) => shown.assistants,
         None => {
             if session.provisioning.requests.is_empty() {
-                session.provisioning.requests.extend(last_request);
+                let last = last_request.map(|request_id| (request_id, None));
+                session.provisioning.requests.extend(last);
             }
             let mut rows = Vec::with_capacity(others.len());
             for row in others {
@@ -390,10 +404,29 @@ async fn open(
             rows
         }
     };
+    // An update needs its definition on this page.
+    for (_, subject, shown) in &mut assistants {
+        shown["update"] = json!(successor(&definitions, subject));
+    }
+    let speaking = match session.selection.presentation() {
+        Some(current) => {
+            let subject = Subject {
+                instance: current.instance.clone(),
+                definition: current.definition.clone(),
+                config_revision: current.config_revision,
+            };
+            speaking_row(&definitions, subject, &current.display_name)?
+        }
+        None => None,
+    };
     let next = next_offset
         .map(|offset| token().map(|handle| (handle, offset)))
         .transpose()?;
-    let listed: Vec<_> = assistants.iter().map(|(_, _, shown)| shown).collect();
+    let listed: Vec<_> = speaking
+        .iter()
+        .chain(&assistants)
+        .map(|(_, _, shown)| shown)
+        .collect();
     let data = json!({
         "status":"view", "valid_ms":millis(until), "definitions":offered,
         "next":next.as_ref().map(|(handle, _)| handle), "assistants":listed,
@@ -404,10 +437,41 @@ async fn open(
         right: reply.provisioning_revision,
         definitions,
         assistants,
+        speaking,
         next,
         inventory: None,
     });
     Ok(data)
+}
+
+/// The shown definition with the same id and another content.
+fn successor<'a>(definitions: &'a [(String, Definition)], subject: &Subject) -> Option<&'a str> {
+    definitions
+        .iter()
+        .find(|(_, definition)| updates(definition, subject))
+        .map(|(handle, _)| handle.as_str())
+}
+
+fn updates(definition: &Definition, subject: &Subject) -> bool {
+    definition.id == subject.definition.id && definition.digest != subject.definition.digest
+}
+
+/// The host never lists the speaking assistant. It only gets a row for its
+/// own update.
+fn speaking_row(
+    definitions: &[(String, Definition)],
+    subject: Subject,
+    name: &str,
+) -> Result<Option<Assistant>> {
+    let Some(update) = successor(definitions, &subject) else {
+        return Ok(None);
+    };
+    let handle = token()?;
+    let shown = json!({
+        "assistant":handle, "name":name, "paused":false, "current":true, "update":update,
+        "instance":subject.instance.key.instance_id.as_str(),
+    });
+    Ok(Some((handle, subject, shown)))
 }
 
 /// The rows on display, unless the grant has changed since.
@@ -474,7 +538,7 @@ async fn preview(session: &mut Session, home: &Path, wish: &Wish) -> Result<Valu
     else {
         // The form can go on after a refusal.
         session.provisioning.visit = Some(visit);
-        return outcome(&reply.result);
+        return outcome(&reply.result, Some(Kind::of(&change)));
     };
     let until = deadline(session, &reply, reply.expires_at.min(*review_until), start)?;
     let shown = match (preview.as_ref(), wish) {
@@ -494,9 +558,14 @@ async fn preview(session: &mut Session, home: &Path, wish: &Wish) -> Result<Valu
             shown["end"] = json!(end);
             shown
         }
+        (Preview::Migrate { .. }, Wish::Update { assistant, .. }) => {
+            let mut shown = show_update(preview).ok_or(Failure::Changed)?;
+            shown["assistant"] = json!(assistant);
+            shown
+        }
         _ => return Err(Failure::Changed),
     };
-    let text = summary(&change);
+    let text = summary(&change, preview).ok_or(Failure::Changed)?;
     let request_id = token()?;
     let step = Step::Change {
         change,
@@ -526,7 +595,7 @@ fn propose(
     let handle = token()?;
     let change = match &step {
         Step::Change { change, review, .. } => Some((change, review)),
-        Step::Resume => None,
+        Step::Resume { .. } => None,
     };
     let bytes = serde_json::to_vec(&(
         "web/provisioning/v1",
@@ -584,8 +653,12 @@ async fn confirm(
         .map_err(|_| Failure::Review)?;
     // Known before anything is sent, so that a lost answer can be checked.
     let request_id = proposal.request_id.clone();
-    session.provisioning.track(&request_id);
-    let resumed = matches!(proposal.step, Step::Resume);
+    let resumed = matches!(proposal.step, Step::Resume { .. });
+    let kind = match &proposal.step {
+        Step::Change { change, .. } => Some(Kind::of(change)),
+        Step::Resume { kind } => *kind,
+    };
+    session.provisioning.track(&request_id, kind);
     let action = match proposal.step {
         Step::Change {
             change,
@@ -597,7 +670,7 @@ async fn confirm(
             review_until,
             request_id: proposal.request_id,
         },
-        Step::Resume => Call::Resume {
+        Step::Resume { .. } => Call::Resume {
             request_id: proposal.request_id,
         },
     };
@@ -626,12 +699,12 @@ async fn confirm(
     if finished(&reply.result) {
         session.provisioning.settle(&request_id);
     }
-    outcome(&reply.result)
+    outcome(&reply.result, kind)
 }
 
 /// Only asks. It never sends or continues a change.
 async fn status(session: &mut Session, home: &Path) -> Result<Value> {
-    let Some(request_id) = session.provisioning.requests.last().cloned() else {
+    let Some((request_id, kind)) = session.provisioning.requests.last().cloned() else {
         return Ok(plain("unknown"));
     };
     let action = Call::Status {
@@ -639,19 +712,22 @@ async fn status(session: &mut Session, home: &Path) -> Result<Value> {
     };
     let (reply, start) = match exchange(session, home, None, action, None).await? {
         Answer::Reply(reply, start) => (*reply, start),
+        // The running gateway refuses an updated assistant until its next
+        // start. That says nothing about the change.
+        Answer::Status(_) if kind == Some(Kind::Update) => return Ok(plain("uncertain")),
         Answer::Status(status) => return Ok(status),
     };
     if finished(&reply.result) {
         session.provisioning.settle(&request_id);
     }
     if !matches!(reply.result, Outcome::InProgress { interrupted: true }) {
-        return outcome(&reply.result);
+        return outcome(&reply.result, kind);
     }
     let until = deadline(session, &reply, reply.expires_at, start)?;
     let (handle, fingerprint) = propose(
         session,
         home,
-        Step::Resume,
+        Step::Resume { kind },
         request_id,
         reply.provisioning_revision,
         until,
@@ -671,7 +747,7 @@ fn finished(result: &Outcome) -> bool {
     )
 }
 
-fn outcome(result: &Outcome) -> Result<Value> {
+fn outcome(result: &Outcome, kind: Option<Kind>) -> Result<Value> {
     Ok(match result {
         Outcome::Applied {
             instance,
@@ -679,8 +755,14 @@ fn outcome(result: &Outcome) -> Result<Value> {
             ..
         } => json!({
             "status":"applied", "instance":instance.key.instance_id.as_str(),
-            // A new assistant starts with its first configuration.
-            "created":*config_revision == NonZeroU64::MIN,
+            "effect":match kind {
+                // Only a new assistant has its first configuration.
+                _ if *config_revision == NonZeroU64::MIN => "created",
+                Some(Kind::Create) => "created",
+                Some(Kind::Update) => "updated",
+                Some(Kind::Retire) => "retired",
+                None => "changed",
+            },
         }),
         Outcome::InProgress { interrupted: false } => plain("in_progress"),
         // The status offers the review to continue.
@@ -688,6 +770,8 @@ fn outcome(result: &Outcome) -> Result<Value> {
         Outcome::Unknown {} => plain("unknown"),
         Outcome::Refused { reason } => json!({"status":"refused", "reason":reason}),
         Outcome::Conflict {} => plain("changed"),
+        // The right of this device is older than updates.
+        Outcome::Protected {} if kind == Some(Kind::Update) => plain("update_right"),
         Outcome::Protected {} => plain("protected"),
         Outcome::View { .. } | Outcome::Inventory { .. } | Outcome::Review { .. } => {
             return Err(Failure::Changed);
@@ -733,31 +817,86 @@ fn show_inventory(inventory: &Inventory, work: &[OpenWork]) -> Value {
     })
 }
 
-/// Shown on the enrolled device next to the checksum.
-fn summary(change: &Change) -> String {
-    match change {
+/// A side without a value stays null. The host names an unknown one itself.
+fn show_update(preview: &Preview) -> Option<Value> {
+    let Preview::Migrate {
+        from,
+        to,
+        persona,
+        policy,
+        tools_added,
+        tools_removed,
+        disclosures_ended,
+        grants_ended,
+    } = preview
+    else {
+        return None;
+    };
+    let persona: Vec<_> = persona
+        .iter()
+        .map(|row| {
+            json!({
+                "field":row.field, "language":row.language,
+                "previous":row.previous, "current":row.current,
+            })
+        })
+        .collect();
+    let policy: Vec<_> = policy
+        .iter()
+        .map(|row| json!({"name":row.name, "previous":row.previous, "current":row.current}))
+        .collect();
+    Some(json!({
+        // JavaScript would round a large revision.
+        "kind":"update", "from":from.revision.to_string(), "to":to.revision.to_string(),
+        "persona":persona, "policy":policy,
+        "tools_added":tools_added, "tools_removed":tools_removed,
+        "disclosures_ended":disclosures_ended, "grants_ended":grants_ended,
+    }))
+}
+
+/// Shown on the enrolled device next to the checksum. None if the preview
+/// belongs to another kind of change.
+fn summary(change: &Change, preview: &Preview) -> Option<String> {
+    Some(match change {
         Change::Create {
             definition, name, ..
         } => format!(
-            "Neue UIA anlegen: {name} · Definition {} · ohne Modell und ohne Gerätezugriff",
+            "Neue UIA anlegen: {name} · Definition {} · ohne Modell und ohne Gerätezugriff · erscheint nach dem nächsten Start des Gateways",
             definition.id
         ),
         Change::Retire { subject, open_work } => {
             let ended = open_work.iter().filter(|row| !row.keep).count();
             format!(
-                "UIA {} endgültig stilllegen · offene Arbeit beenden: {ended}, offen lassen: {}",
+                "UIA {} endgültig stilllegen · offene Arbeit beenden: {ended}, offen lassen: {} · gespeicherte Daten bleiben auf dem Server",
                 subject.instance.key.instance_id.as_str(),
                 open_work.len() - ended
             )
         }
-        Change::Migrate { subject, .. } => format!(
-            "UIA {} umstellen",
-            subject.instance.key.instance_id.as_str()
-        ),
-    }
+        Change::Migrate { subject, .. } => {
+            let Preview::Migrate {
+                from,
+                to,
+                disclosures_ended,
+                grants_ended,
+                ..
+            } = preview
+            else {
+                return None;
+            };
+            format!(
+                "UIA {} auf die neue Fassung ihrer Definition umstellen · Definition {}, Fassung {} auf {} · mindestens {} Freigaben enden · wirksam nach dem nächsten Start des Gateways",
+                subject.instance.key.instance_id.as_str(),
+                to.id,
+                from.revision,
+                to.revision,
+                u32::from(*disclosures_ended) + u32::from(*grants_ended)
+            )
+        }
+    })
 }
 
 impl Visit {
+    /// Never the speaking assistant.
     fn assistant(&self, handle: &str) -> Option<&Subject> {
         self.assistants
             .iter()
@@ -778,6 +917,24 @@ impl Visit {
                 model: None,
                 coordinator,
             }),
+            Wish::Update {
+                assistant,
+                definition,
+            } => {
+                let (_, subject, _) = self
+                    .assistants
+                    .iter()
+                    .chain(&self.speaking)
+                    .find(|(known, ..)| known == assistant)?;
+                let (_, target) = self
+                    .definitions
+                    .iter()
+                    .find(|(known, _)| known == definition)?;
+                updates(target, subject).then(|| Change::Migrate {
+                    subject: subject.clone(),
+                    target: target.clone(),
+                })
+            }
             Wish::Retire { assistant, end } => {
                 let (read, work) = self.inventory.as_ref()?;
                 let known = |handle: &String| work.iter().any(|row| row.handle == *handle);
@@ -807,7 +964,7 @@ impl Visit {
 mod tests {
     use super::*;
 
-    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     fn subject(id: &str) -> serde_json::Result<Subject> {
         serde_json::from_value(json!({
@@ -837,7 +994,7 @@ mod tests {
         }))
     }
 
-    fn shown() -> std::result::Result<Visit, Box<dyn std::error::Error>> {
+    fn shown() -> TestResult<Visit> {
         let row = |handle: &str, work: &str, keep_only| OpenWork {
             handle: handle.into(),
             work: work.into(),
@@ -858,6 +1015,7 @@ mod tests {
                     json!({"assistant":"other"}),
                 ),
             ],
+            speaking: None,
             next: None,
             inventory: Some((
                 "old".into(),
@@ -874,6 +1032,12 @@ mod tests {
             (json!({"op":"inventory", "assistant":"a"}), false),
             (
                 json!({"op":"preview", "change":{"kind":"retire", "assistant":"a", "end":[]}}),
+                false,
+            ),
+            (
+                json!({"op":"preview", "change":{
+                    "kind":"update", "assistant":"a", "definition":"d",
+                }}),
                 false,
             ),
             (json!({"op":"apply", "review":"r"}), true),
@@ -894,6 +1058,7 @@ mod tests {
             json!({"op":"status", "request_id":"r"}),
             json!({"op":"apply", "review":"r", "change":{}}),
             json!({"op":"preview", "change":{"kind":"migrate", "assistant":"a"}}),
+            json!({"op":"preview", "change":{"kind":"update", "assistant":"a"}}),
             json!({"op":"preview", "change":{
                 "kind":"create", "definition":"d", "name":"Mira", "model":"m",
             }}),
@@ -929,6 +1094,128 @@ mod tests {
         ] {
             assert!(change(refused)?.is_none());
         }
+        Ok(())
+    }
+
+    fn definition(id: &str, digest: &str) -> serde_json::Result<Definition> {
+        serde_json::from_value(json!({"id":id, "digest":digest.repeat(32)}))
+    }
+
+    #[test]
+    fn an_update_names_other_content_of_the_same_definition() -> TestResult {
+        let mut visit = shown()?;
+        visit.definitions = vec![
+            ("same".into(), definition("personal", "ab")?),
+            ("foreign".into(), definition("other", "cd")?),
+            ("new".into(), definition("personal", "cd")?),
+        ];
+        visit.speaking =
+            speaking_row(&visit.definitions, subject("self")?, "Mira").map_err(|_| "no row")?;
+        let (speaking, _, row) = visit.speaking.as_ref().ok_or("not offered")?;
+        let speaking = speaking.clone();
+        assert_eq!(row["update"], json!("new"));
+        assert_eq!(row["current"], json!(true));
+
+        let coordinator = subject("old-1")?.instance.coordinator;
+        let change = |assistant: &str, definition: &str| {
+            let wish = Wish::Update {
+                assistant: assistant.into(),
+                definition: definition.into(),
+            };
+            visit.change(&wish, coordinator.clone())
+        };
+        for assistant in ["old", speaking.as_str()] {
+            assert!(matches!(
+                change(assistant, "new"),
+                Some(Change::Migrate { target, .. }) if target == visit.definitions[2].1
+            ));
+        }
+        for (assistant, definition) in [
+            ("old", "same"),
+            ("old", "foreign"),
+            ("old", "unknown"),
+            ("unknown", "new"),
+        ] {
+            assert!(change(assistant, definition).is_none());
+        }
+        // Its open work is never read, so it cannot be retired either.
+        assert!(visit.assistant(&speaking).is_none());
+        // Without new content it has no row.
+        assert!(
+            speaking_row(&visit.definitions[..2], subject("self")?, "Mira")
+                .map_err(|_| "no row")?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_browser_and_the_device_see_what_an_update_does() -> TestResult {
+        let preview: Preview = serde_json::from_value(json!({
+            "kind":"migrate",
+            "from":{"id":"personal", "revision":1, "digest":"ab".repeat(32)},
+            "to":{"id":"personal", "revision":2, "digest":"cd".repeat(32)},
+            "persona":[{"field":"humor", "current":{"kind":"text", "text":"dry"}}],
+            "policy":[{"name":"previous_definition", "current":"unknown"}],
+            "tools_added":["send"], "tools_removed":[],
+            "disclosures_ended":3, "grants_ended":4,
+        }))?;
+        let data = show_update(&preview).ok_or("no display")?;
+        assert_eq!(data["from"], json!("1"));
+        assert_eq!(data["to"], json!("2"));
+        assert_eq!(
+            data["persona"][0],
+            json!({
+                "field":"humor", "language":null, "previous":null,
+                "current":{"kind":"text", "text":"dry"},
+            })
+        );
+        assert_eq!(
+            data["policy"][0],
+            json!({"name":"previous_definition", "previous":null, "current":"unknown"})
+        );
+        assert_eq!(data["tools_added"], json!(["send"]));
+
+        let change = Change::Migrate {
+            subject: subject("old-1")?,
+            target: definition("personal", "cd")?,
+        };
+        let text = summary(&change, &preview).ok_or("no summary")?;
+        for part in [
+            "UIA old-1",
+            "Fassung 1 auf 2",
+            "mindestens 7 Freigaben enden",
+            "nach dem nächsten Start des Gateways",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let other = Preview::Retire {
+            inventory: stored()?,
+        };
+        assert!(summary(&change, &other).is_none());
+        assert!(show_update(&other).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_result_names_only_a_known_kind() -> TestResult {
+        let effect = |revision: u64, kind| -> TestResult<Value> {
+            let subject = subject("old-1")?;
+            let result: Outcome = serde_json::from_value(json!({
+                "kind":"applied", "instance":subject.instance, "definition":subject.definition,
+                "config_revision":revision, "receipt":"cd".repeat(32), "replayed":false,
+            }))?;
+            let shown = outcome(&result, kind).map_err(|_| "no display")?;
+            Ok(shown["effect"].clone())
+        };
+        assert_eq!(effect(1, None)?, "created");
+        assert_eq!(effect(3, Some(Kind::Update))?, "updated");
+        assert_eq!(effect(3, Some(Kind::Retire))?, "retired");
+        assert_eq!(effect(3, None)?, "changed");
+        let protected = |kind| outcome(&Outcome::Protected {}, kind).map_err(|_| "no display");
+        assert_eq!(protected(Some(Kind::Update))?, plain("update_right"));
+        assert_eq!(protected(Some(Kind::Retire))?, plain("protected"));
+        assert_eq!(protected(None)?, plain("protected"));
         Ok(())
     }
 
@@ -969,7 +1256,7 @@ mod tests {
         ] {
             assert!(!finished(&open));
         }
-        let status = |result: Outcome| outcome(&result).map_err(|_| "no display");
+        let status = |result: Outcome| outcome(&result, None).map_err(|_| "no display");
         assert_eq!(status(Outcome::Unknown {})?, plain("unknown"));
         assert_eq!(status(Outcome::Conflict {})?, plain("changed"));
         Ok(())
@@ -980,11 +1267,14 @@ mod tests {
         let mut state = State {
             visit: Some(shown()?),
             proposal: None,
-            requests: vec!["request-1".into()],
+            requests: vec![("request-1".into(), Some(Kind::Update))],
         };
         state.withdraw();
         assert!(state.visit.is_none());
-        assert_eq!(state.requests, ["request-1"]);
+        assert_eq!(
+            state.requests,
+            [("request-1".to_owned(), Some(Kind::Update))]
+        );
         Ok(())
     }
 
@@ -992,10 +1282,13 @@ mod tests {
     fn a_settled_request_leaves_an_earlier_unknown_one() {
         let mut state = State::default();
         for request in ["request-1", "request-2", "request-1"] {
-            state.track(request);
+            state.track(request, Some(Kind::Create));
         }
-        assert_eq!(state.requests, ["request-2", "request-1"]);
+        let known = |state: &State| -> Vec<String> {
+            state.requests.iter().map(|(known, _)| known.clone()).collect()
+        };
+        assert_eq!(known(&state), ["request-2", "request-1"]);
         state.settle("request-1");
-        assert_eq!(state.requests, ["request-2"]);
+        assert_eq!(known(&state), ["request-2"]);
     }
 }

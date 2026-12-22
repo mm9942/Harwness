@@ -39,10 +39,13 @@ const RESULT_PURPOSE: &str = "workbench-result";
 
 pub(super) struct Attempt {
     pub(super) reservation: Reservation,
-    epoch: NonZeroU64,
+    pub(super) epoch: NonZeroU64,
     token: LeaseToken,
     started_at: Timestamp,
     previous_wall: SignedDuration,
+    /// Measured tokens of a model call. The job record has no word for unknown
+    /// use, the result of a wake does.
+    pub(super) tokens: u64,
 }
 
 pub(super) struct Receipt {
@@ -53,6 +56,8 @@ pub(super) struct Receipt {
 
 pub(super) enum Step {
     Fetch(Attempt, research::Started),
+    /// The claimed attempt of a wake. Its result comes from `wake.rs`.
+    Think(Attempt),
     Committed(Receipt),
     Waiting,
     Cancelled,
@@ -132,6 +137,7 @@ fn job(
     action: &Action,
 ) -> Result<StoredJob, HostError> {
     let research = matches!(action, Action::Research { .. });
+    let thinks = matches!(action, Action::Briefing { .. } | Action::Reflect { .. });
     let mut job = Job::new(
         schedule.occurrence_id().ok_or_else(unavailable)?,
         JobKind::Custom(
@@ -139,11 +145,13 @@ fn job(
                 Action::Research { .. } => "personal-uia.researcher-web",
                 Action::Reminder | Action::PersonaAnniversary { .. } => "personal-uia.reminder",
                 Action::SetupHealth { .. } => "personal-uia.setup-health",
+                Action::Briefing { .. } | Action::Reflect { .. } => "personal-uia.wake",
             }
             .into(),
         ),
         Budget {
-            max_tokens: Some(0),
+            // The scheduler reserves the upper bound of a wake.
+            max_tokens: (!thinks).then_some(0),
             max_wall: Some(if research {
                 LEASE
             } else {
@@ -152,7 +160,8 @@ fn job(
             max_tool_calls: Some(u32::from(research)),
         },
         RetryPolicy::try_new(
-            if research { 1 } else { 2 },
+            // Neither a request nor a model call is ever repeated.
+            if research || thinks { 1 } else { 2 },
             SignedDuration::from_secs(1),
             2.0,
             SignedDuration::from_secs(5),
@@ -314,7 +323,7 @@ impl Occurrence {
             return Err(HostError::Revoked);
         }
         let usage = BudgetUsage {
-            tokens: 0,
+            tokens: attempt.tokens,
             wall: attempt
                 .previous_wall
                 .saturating_add(now.duration_since(attempt.started_at)),
@@ -442,7 +451,7 @@ pub(super) fn begin(
         JobState::Ready if stored.not_before > now => return Ok(Step::Waiting),
         JobState::Ready
             if stored.job.attempts < stored.job.retry.max_attempts
-                && (!row.plan.research()
+                && (!(row.plan.research() || row.plan.thinks())
                     || (stored.lease_epoch == 0 && stored.job.usage == BudgetUsage::default())) => {
         }
         _ => return Err(HostError::Revoked),
@@ -455,7 +464,11 @@ pub(super) fn begin(
             &stored,
             &ClaimRequest {
                 worker_id: format!("notebook-{}", owner.epoch),
-                lease_ttl: LEASE,
+                lease_ttl: if row.plan.thinks() {
+                    LEASE.saturating_add(LEASE)
+                } else {
+                    LEASE
+                },
                 now,
             },
         )
@@ -466,8 +479,10 @@ pub(super) fn begin(
         reservation: row.reservation.ok_or_else(unavailable)?,
         started_at: now,
         previous_wall: stored.job.usage.wall,
+        tokens: 0,
     };
     let observed = match &row.plan.action {
+        Action::Briefing { .. } | Action::Reflect { .. } => return Ok(Step::Think(attempt)),
         Action::Reminder | Action::PersonaAnniversary { .. } => Observation::Reminder,
         Action::SetupHealth { receipt, .. } => {
             owner.require_live(row.plan.expires_at)?;
@@ -554,3 +569,75 @@ pub(super) fn cancel(owner: &Owner<'_>, row: &Entry) -> Result<(), HostError> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wake_tests {
+    use harw_ops::workbench::agenda::Question;
+    use harw_session_store::TriggerKey;
+    use harw_types::TenantId;
+
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn draft(action: &Action) -> TestResult<StoredJob> {
+        let now = Timestamp::now();
+        let schedule = TriggerSchedule {
+            key: TriggerKey {
+                tenant: TenantId::try_from_str("tenant")?,
+                instance: WorkId::try_from_str("instance")?,
+                trigger: WorkId::try_from_str("reviewed-source")?,
+            },
+            fence: TriggerFence {
+                owner_epoch: 1,
+                trigger_revision: 1,
+                grant_revision: 1,
+            },
+            source: ContentDigest::of(b"note"),
+            source_revision: 1,
+            approval: ContentDigest::of(b"review"),
+            due_at: Some(now),
+        };
+        let reserved = Reservation {
+            due_at: now,
+            reserved_at: now,
+            revision: 1,
+        };
+        Ok(job(
+            &schedule,
+            ContentDigest::of(b"scope"),
+            ContentDigest::of(b"owner"),
+            reserved,
+            action,
+        )?)
+    }
+
+    #[test]
+    fn a_wake_is_one_attempt_without_tools() -> TestResult {
+        let processor = ContentDigest::of(b"route");
+        for action in [
+            Action::Briefing { processor },
+            Action::Reflect {
+                about: Question::Note {},
+                memories: Vec::new(),
+                processor,
+            },
+        ] {
+            let wake = draft(&action)?;
+            assert_eq!(wake.job.kind, JobKind::Custom("personal-uia.wake".into()));
+            assert_eq!(wake.job.retry.max_attempts, 1);
+            assert_eq!(wake.job.budget.max_tool_calls, Some(0));
+            // Without a bound, never a promise of zero tokens.
+            assert_eq!(wake.job.budget.max_tokens, None);
+            assert_eq!(
+                wake.job.budget.max_wall,
+                Some(SignedDuration::try_from(super::super::wake::WALL)?)
+            );
+            assert!(!serde_json::to_string(&wake)?.contains(&processor.to_string()));
+        }
+        let reminder = draft(&Action::Reminder)?;
+        assert_eq!(reminder.job.budget.max_tokens, Some(0));
+        assert_eq!(reminder.job.retry.max_attempts, 2);
+        Ok(())
+    }
+}

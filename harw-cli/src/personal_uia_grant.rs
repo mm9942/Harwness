@@ -26,7 +26,7 @@ use harw_session_host::membership::{UserMembershipResolver as _, VerifiedUserMem
 use harw_session_host::uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord};
 pub(crate) use harw_session_host::uia_grants::permits_personal_cycle as exact_delegate_capabilities;
 use harw_session_host::uia_grants::{
-    AssistantMembershipGate, MAX_TIMED_GRANT, MAX_WORK_STARTS, PersonalUiaGrantState,
+    AssistantMembershipGate, HostRights, MAX_TIMED_GRANT, MAX_WORK_STARTS, PersonalUiaGrantState,
     PersonalUiaGrantStore, UNTIL_REVOKED, WorkStart, review_scopes, valid_start_name, valid_starts,
 };
 use harw_session_host::{AssistantGrantAuthority as _, HostError};
@@ -73,7 +73,7 @@ const DELEGATE_TASKS: &[AssistantCapability] = &[
 const CONFIRM_ABSOLUTE: &str = "Ohne Ablaufzeitpunkt lässt sich diese Freigabe nicht bestätigen. Erstelle die Vorschau erneut ohne --confirm und verwende den dort genannten vollständigen Befehl.";
 const DELEGATION_SCOPE: &str =
     "Start vorab freigegebener, rein lesender Intent Cycles (nur für Owner-Geräte mit approve)";
-const WORK_RIGHTS_PERMANENT: &str = "Aufträge stoppen, steuern und starten gilt nur bis zum Widerruf und nur für Owner-Geräte mit approve.";
+const WORK_RIGHTS_PERMANENT: &str = "Aufträge stoppen, steuern und starten sowie Rückfragen beantworten gilt nur bis zum Widerruf und nur für Owner-Geräte mit approve.";
 
 #[derive(Clone, Copy)]
 enum Action<'a> {
@@ -85,6 +85,9 @@ enum Action<'a> {
         capabilities: &'a [AssistantCapability],
         /// Directories for new work. Empty without the right to start any.
         start: &'a [WorkStart],
+        /// The right to answer the questions and approvals of the work. No
+        /// capability names it.
+        answer: bool,
     },
     /// An explicit choice for a device that is not an Owner device. It holds
     /// only together with the stored permanent approval for exactly this role.
@@ -131,9 +134,18 @@ impl<'a> Action<'a> {
         }
     }
 
-    /// Whether this grants a right to stop, to steer or to start work.
+    fn answer(self) -> bool {
+        match self {
+            Self::OwnerUntilRevoked { answer, .. } => answer,
+            Self::Grant { .. } | Self::DeviceUntilRevoked { .. } | Self::Revoke => false,
+        }
+    }
+
+    /// Whether this grants a right to stop, to steer or to start work or to
+    /// answer what it asks.
     fn controls_work(self) -> bool {
         !self.start().is_empty()
+            || self.answer()
             || [
                 AssistantCapability::CancelTasks,
                 AssistantCapability::SteerTasks,
@@ -235,6 +247,8 @@ pub(crate) struct GrantPermissions {
     pub(crate) cancel_tasks: bool,
     /// Also permits to pause and resume.
     pub(crate) steer_tasks: bool,
+    /// Answers the questions and approvals of the work. Not a capability.
+    pub(crate) answer_approvals: bool,
 }
 
 impl GrantPermissions {
@@ -251,6 +265,7 @@ impl GrantPermissions {
             (self.manage_devices, "--allow-manage-devices"),
             (self.cancel_tasks, "--allow-cancel-tasks"),
             (self.steer_tasks, "--allow-steer-tasks"),
+            (self.answer_approvals, "--allow-approval-answers"),
         ]
         .into_iter()
         .filter_map(|(chosen, flag)| chosen.then_some(flag))
@@ -300,6 +315,10 @@ impl GrantPermissions {
                 self.require_observation(flag)?;
                 capabilities.push(capability);
             }
+        }
+        if self.answer_approvals {
+            // The grant keeps this right as its own scope, so nothing is added.
+            self.require_observation("--allow-approval-answers")?;
         }
         Ok(capabilities)
     }
@@ -571,6 +590,7 @@ fn run(
         term: GrantTerm::new(action.expiry()),
         capabilities: action.capabilities(),
         work_start: action.start(),
+        answer_approvals: action.answer(),
         delegation_scope: action.delegation_scope(),
         confirmation: confirm.is_none().then_some(token.as_str()),
         role: action.bound_role(),
@@ -739,6 +759,8 @@ pub(crate) async fn apply_reviewed(
         (PermissionTier::Owner, End::UntilRevoked) => Action::OwnerUntilRevoked {
             capabilities,
             start: &[],
+            // A remote access review never shows this right.
+            answer: false,
         },
         (_, End::At(unix)) => Action::Grant {
             expires_at: Timestamp::from_second(unix)
@@ -768,6 +790,7 @@ pub(crate) fn normalized_permissions(
         manage_devices: false,
         cancel_tasks: false,
         steer_tasks: false,
+        answer_approvals: false,
     }
     .capabilities()
     .map_err(HostError::Denied)?;
@@ -1318,9 +1341,9 @@ impl Target {
     ) -> Result<Action<'a>, String> {
         let Request::Grant {
             capabilities,
+            permissions,
             start,
             term,
-            ..
         } = request
         else {
             return Ok(Action::Revoke);
@@ -1337,7 +1360,10 @@ impl Target {
         chosen_action(
             Timestamp::now(),
             capabilities,
-            start,
+            HostRights {
+                start,
+                answer: permissions.answer_approvals,
+            },
             term,
             tier,
             default,
@@ -1520,6 +1546,7 @@ impl Target {
         ))
         .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
         let exact = bind_start(exact, action.start())?;
+        let exact = bind_answer(exact, action.answer())?;
         review_token(&exact, action, &self.record).map(|token| token.to_string())
     }
 
@@ -1644,7 +1671,10 @@ impl Target {
                                     expected,
                                     expires_at,
                                     capabilities,
-                                    action.start(),
+                                    HostRights {
+                                        start: action.start(),
+                                        answer: action.answer(),
+                                    },
                                     &self.record,
                                 );
                             }
@@ -1757,7 +1787,7 @@ pub(crate) fn require_delegate_owner(
 fn chosen_action<'a>(
     now: Timestamp,
     capabilities: &'a [AssistantCapability],
-    start: &'a [WorkStart],
+    rights: HostRights<'a>,
     term: ChosenTerm,
     tier: PermissionTier,
     default: Option<Term>,
@@ -1769,12 +1799,13 @@ fn chosen_action<'a>(
             ChosenTerm::UntilRevoked | ChosenTerm::RoleDefault => {
                 Ok(Action::OwnerUntilRevoked {
                     capabilities,
-                    start,
+                    start: rights.start,
+                    answer: rights.answer,
                 })
             }
         };
     }
-    if !start.is_empty() {
+    if !rights.start.is_empty() || rights.answer {
         return Err(WORK_RIGHTS_PERMANENT.into());
     }
     let permanent = Action::DeviceUntilRevoked {
@@ -1820,6 +1851,18 @@ fn bind_start(exact: Vec<u8>, start: &[WorkStart]) -> Result<Vec<u8>, String> {
         "harw.personal-uia.work-start-grant/v1",
         ContentDigest::of(&exact),
         start,
+    ))
+    .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.".into())
+}
+
+/// Grants without the answer right keep their earlier confirmation.
+fn bind_answer(exact: Vec<u8>, answer: bool) -> Result<Vec<u8>, String> {
+    if !answer {
+        return Ok(exact);
+    }
+    serde_json::to_vec(&(
+        "harw.personal-uia.approval-answer-grant/v1",
+        ContentDigest::of(&exact),
     ))
     .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.".into())
 }
@@ -2045,6 +2088,8 @@ struct Report<'a> {
     capabilities: &'a [AssistantCapability],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     work_start: &'a [WorkStart],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    answer_approvals: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     delegation_scope: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2187,6 +2232,11 @@ impl Report<'_> {
                 directories.join(", ")
             )
         };
+        let answer = if self.answer_approvals {
+            "\nOffene Rückfragen und Freigaben der Aufträge dieser Instanz beantworten: erlaubt"
+        } else {
+            ""
+        };
         let expiry = self
             .term
             .label()
@@ -2225,7 +2275,7 @@ impl Report<'_> {
             .or(self.expected_grant_revision)
             .map_or_else(|| "keine".to_owned(), |revision| revision.to_string());
         format!(
-            "Personal UIA · {action}\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {} (Mitgliedschaftsrevision {})\nFreigaberevision: {revision}{start}{expiry}{permanent}{previous}{catalog}\n{confirm}",
+            "Personal UIA · {action}\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {} (Mitgliedschaftsrevision {})\nFreigaberevision: {revision}{start}{answer}{expiry}{permanent}{previous}{catalog}\n{confirm}",
             self.profile.escape_default(),
             self.node.escape_default(),
             self.instance_id.escape_default(),
@@ -2262,6 +2312,7 @@ mod tests {
                 term: GrantTerm::new(None),
                 capabilities,
                 work_start: &[],
+                answer_approvals: false,
                 delegation_scope: capabilities
                     .contains(&AssistantCapability::DelegateTasks)
                     .then_some(DELEGATION_SCOPE),
@@ -2609,6 +2660,7 @@ mod tests {
                 manage_devices: bits & 128 != 0,
                 cancel_tasks: bits & 256 != 0,
                 steer_tasks: bits & 512 != 0,
+                answer_approvals: false,
             };
             let Ok(capabilities) = permissions.capabilities() else {
                 continue;
@@ -2621,6 +2673,7 @@ mod tests {
             let permanent = Action::OwnerUntilRevoked {
                 capabilities: &capabilities,
                 start: &[],
+                answer: false,
             };
             assert_eq!(permanent.label(), timed.label());
             assert_eq!(permanent.capabilities(), timed.capabilities());
@@ -2719,7 +2772,11 @@ mod tests {
         // Only an Owner device can get the right, and only without an end.
         let now = Timestamp::now();
         let choose = |term, tier| {
-            chosen_action(now, SEND_MESSAGES, &start, term, tier, None, false)
+            let rights = HostRights {
+                start: &start,
+                answer: false,
+            };
+            chosen_action(now, SEND_MESSAGES, rights, term, tier, None, false)
         };
         assert!(
             choose(ChosenTerm::UntilRevoked, PermissionTier::Owner)
@@ -2727,6 +2784,85 @@ mod tests {
         );
         assert!(choose(ChosenTerm::UntilRevoked, PermissionTier::Operator).is_err());
         assert!(choose(ChosenTerm::At(now), PermissionTier::Operator).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_answer_right_is_no_capability_and_has_its_own_confirmation() -> TestResult {
+        use clap::Parser as _;
+
+        let without = GrantPermissions {
+            read_conversation: true,
+            send_messages: true,
+            observe_activity: true,
+            ..GrantPermissions::default()
+        };
+        let with = GrantPermissions {
+            answer_approvals: true,
+            ..without
+        };
+        let capabilities = with.capabilities().map_err(ctx("answer right"))?;
+        assert_eq!(
+            capabilities,
+            without.capabilities().map_err(ctx("previous rights"))?
+        );
+        for incomplete in [
+            GrantPermissions {
+                observe_activity: false,
+                ..with
+            },
+            GrantPermissions {
+                send_messages: false,
+                ..with
+            },
+        ] {
+            assert!(
+                incomplete
+                    .capabilities()
+                    .is_err_and(|error| error.contains("--allow-approval-answers"))
+            );
+        }
+
+        // Only an Owner device can get the right, and only without an end.
+        let now = Timestamp::now();
+        let choose = |term, tier| {
+            let rights = HostRights {
+                start: &[],
+                answer: true,
+            };
+            chosen_action(now, &capabilities, rights, term, tier, None, false)
+        };
+        let action = choose(ChosenTerm::UntilRevoked, PermissionTier::Owner)
+            .map_err(ctx("owner until revoked"))?;
+        assert!(action.answer() && action.controls_work() && action.requires_catalog_review());
+        for (term, tier) in [
+            (ChosenTerm::UntilRevoked, PermissionTier::Operator),
+            (ChosenTerm::At(now), PermissionTier::Operator),
+            (ChosenTerm::For(3600), PermissionTier::Operator),
+            (ChosenTerm::At(now), PermissionTier::Owner),
+            (ChosenTerm::For(3600), PermissionTier::Owner),
+        ] {
+            assert!(choose(term, tier).is_err());
+        }
+
+        // Without the right every earlier confirmation stays the same.
+        let bind = |answer| bind_answer(b"exact".to_vec(), answer).map_err(ctx("confirmation"));
+        assert_eq!(bind(false)?, b"exact");
+        assert_ne!(bind(true)?, b"exact");
+
+        let device = DeviceId::try_from_str("phone").map_err(ctx("device"))?;
+        let token = ContentDigest::of(b"token").to_string();
+        let shown = confirm_command(
+            &GlobalArgs::default(),
+            &device,
+            Some("assistant"),
+            with,
+            action,
+            &token,
+        )
+        .ok_or(crate::test_support::TestError::Missing("confirm command"))?;
+        assert!(shown.contains(" --allow-approval-answers --until-revoked "));
+        crate::cli::Cli::try_parse_from(shown.split(' ')).map_err(ctx("shown command"))?;
         Ok(())
     }
 
@@ -2832,7 +2968,8 @@ mod tests {
             .and_then(|now| now.checked_add(SignedDuration::from_millis(750)))
             .map_err(ctx("fixture time"))?;
         let choose = |term, tier, default, confirmed| {
-            chosen_action(now, SEND_MESSAGES, &[], term, tier, default, confirmed)
+            let rights = HostRights::default();
+            chosen_action(now, SEND_MESSAGES, rights, term, tier, default, confirmed)
         };
         let (owner, device) = (PermissionTier::Owner, PermissionTier::Operator);
 
@@ -2902,6 +3039,7 @@ mod tests {
         let owner = Action::OwnerUntilRevoked {
             capabilities: SEND_MESSAGES,
             start: &[],
+            answer: false,
         };
         let role = |role| Action::DeviceUntilRevoked {
             capabilities: SEND_MESSAGES,
@@ -2997,8 +3135,9 @@ mod tests {
             manage_devices: true,
             cancel_tasks: true,
             steer_tasks: true,
+            answer_approvals: true,
         };
-        assert_eq!(all.flags().len(), 10);
+        assert_eq!(all.flags().len(), 11);
         assert!(GrantPermissions::default().flags().is_empty());
 
         let start = [WorkStart {
@@ -3010,6 +3149,7 @@ mod tests {
             Action::OwnerUntilRevoked {
                 capabilities: &capabilities,
                 start: &start,
+                answer: false,
             },
         )?;
         assert!(shown.contains(" --allow-start-tasks '/srv/it'\\''s/notes' --until-revoked "));
@@ -3121,6 +3261,7 @@ mod tests {
                 term: GrantTerm::new(expiry),
                 capabilities,
                 work_start: &[],
+                answer_approvals: false,
                 delegation_scope: None,
                 confirmation: Some("review-token"),
                 previous_capabilities: None,
@@ -3255,6 +3396,7 @@ mod tests {
             term: GrantTerm::new(None),
             capabilities: &[Discover, ObserveActivity],
             work_start: &[],
+            answer_approvals: false,
             delegation_scope: None,
             confirmation: Some("review-token"),
             previous_capabilities: Some(SEND_MESSAGES),
@@ -3282,6 +3424,13 @@ mod tests {
         assert!(json.get("previous_capabilities").is_none());
         assert!(json.get("reviewed_catalog").is_none());
         assert!(json.get("delegation_scope").is_none());
+        assert!(json.get("answer_approvals").is_none());
+        assert!(!review.contains("beantworten: erlaubt"));
+        report.answer_approvals = true;
+        assert!(report.text().contains("beantworten: erlaubt"));
+        let json = serde_json::to_value(&report).map_err(ctx("answer review report"))?;
+        assert_eq!(json["answer_approvals"], true);
+        report.answer_approvals = false;
 
         let delegated = Action::Grant {
             capabilities: DELEGATE_TASKS,

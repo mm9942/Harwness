@@ -24,18 +24,12 @@ pub fn detail_lines(language: UiLanguage, detail: Option<&AssignedIncidentDetail
             "No details released or confirmed for this incident.",
         )];
     };
-    let mut lines = vec![text.label(
-        "uia_defense.advice_heading",
-        "Assessment for this incident",
-    )];
+    let mut lines = vec![text.label("uia_defense.advice_heading", "Assessment for this incident")];
     text.recommendation(&detail.candidate, &mut lines);
     let evidence = &detail.evidence;
     lines.push(text.label("uia_defense.advice_supporting", "Supporting evidence"));
     text.references(&evidence.supporting, false, &mut lines);
-    lines.push(text.label(
-        "uia_defense.advice_contradicting",
-        "Contradicting evidence",
-    ));
+    lines.push(text.label("uia_defense.advice_contradicting", "Contradicting evidence"));
     text.references(
         &evidence.contradicting,
         evidence.answers_withheld,
@@ -315,6 +309,12 @@ impl Text {
             EvidenceSource::OperatorAnswer => {
                 self.label("uia_defense.advice_src_answer", "Operator answer")
             }
+            EvidenceSource::PreservedSnapshot => {
+                self.label("uia_defense.advice_src_snapshot", "Preserved evidence")
+            }
+            EvidenceSource::IsolatedAnalysis => {
+                self.label("uia_defense.advice_src_analysis", "Isolated analysis")
+            }
         }
     }
 
@@ -399,7 +399,10 @@ impl Text {
             lines.push(format!("- {more}"));
         }
         if !preferences.is_empty() {
-            let list: Vec<_> = preferences.iter().map(|row| self.preference(*row)).collect();
+            let list: Vec<_> = preferences
+                .iter()
+                .map(|row| self.preference(*row))
+                .collect();
             lines.push(self.fill(
                 "uia_defense.advice_preferences",
                 "Your reviewed preferences: {list}",

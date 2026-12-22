@@ -101,6 +101,12 @@ private class DodAlertObservation(
     private var activeQuestion: DodAlertDestination? = null
     private var questionDeadline = 0L
     private var lastPolicy = -1L
+    private var seen = DodDismissals()
+    private var lastSeen = -1L
+    // Source alerts already handed over, so a refused post or a failing store cannot repeat them on every poll.
+    private val offeredSource = mutableSetOf<String>()
+    // Categories whose slot shows a source alert. Any other alert there is never cancelled for it.
+    private val shownSource = mutableSetOf<DodNotificationKind>()
 
     private suspend fun refreshPolicy() {
         val revision = dodAlertPolicyRevision.value
@@ -114,7 +120,21 @@ private class DodAlertObservation(
             questions.invalidateDelivery()
             activeQuestion = null
         }
-        if (policy != null) lastPolicy = revision
+        if (policy != null) {
+            lastPolicy = revision
+            offeredSource.clear()
+        }
+    }
+
+    /** What the user dismissed on this phone. It only quiets alerts about the source. */
+    private suspend fun refreshSeen() {
+        val key = checkpointScope ?: return
+        val revision = dodDismissalRevision.value
+        if (revision == lastSeen) return
+        val loaded = withContext(Dispatchers.IO) { store.readDodDismissals(key) }
+        if (!current()) return
+        seen = loaded
+        lastSeen = revision
     }
 
     suspend fun run() {
@@ -160,12 +180,15 @@ private class DodAlertObservation(
             includeInbox = true,
             journalAfter = journalAfter,
             questionAfter = null,
+            includeAssignedDetails = false,
         )
         val requestedAt = android.os.SystemClock.elapsedRealtime()
         val result = connection.readDod(scope, query)
         if (!current()) return false
         return when (result) {
             is DodReadResult.Ready -> {
+                refreshSeen()
+                if (!current()) return false
                 val transit = android.os.SystemClock.elapsedRealtime() - requestedAt
                 val update = if (result.value.feedSupported) findings.update(dodAlertFrame(result.value.snapshot, transit))
                 else {
@@ -173,7 +196,7 @@ private class DodAlertObservation(
                     previousDrops = null
                     notifications.cancel(scope, DodNotificationKind.High)
                     notifications.cancel(scope, DodNotificationKind.Medium)
-                    notifications.cancel(scope, DodNotificationKind.Coverage)
+                    if (DodNotificationKind.Coverage !in shownSource) notifications.cancel(scope, DodNotificationKind.Coverage)
                     DodAlertUpdate(emptySet())
                 }
                 val snapshot = result.value.snapshot
@@ -196,8 +219,12 @@ private class DodAlertObservation(
                         minOf(snapshot.asOfUnix, inbox.asOfUnix), transit),
                         dodHealthRemaining(snapshot.asOfUnix, snapshot.healthWrittenUnix, transit))
                 } else 0L
+                val now = snapshot.asOfUnix + transit / 1_000L
+                val states = dodSourceStates(snapshot, now)
                 val hasMore = updateInbox(inbox, remaining = remaining,
-                    observed = snapshot.asOfUnix, transit = transit)
+                    observed = snapshot.asOfUnix, transit = transit,
+                    explained = states.any { it.rank == DodRankAction } || seen.hidesAll(states, now))
+                postSource(states, now)
                 // This checkpoint records an authenticated observation, not Android delivery.
                 // A crash between posting and saving can re-observe the same page.
                 val checkpoint = DodReconnectCheckpoint(findings.checkpoint, journal.cursor, defense.checkpoint)
@@ -207,6 +234,7 @@ private class DodAlertObservation(
             }
             DodReadResult.Unsupported -> {
                 notifications.cancelAll(scope)
+                shownSource.clear()
                 lastPolicy = -1L
                 clearPendingQuestions()
                 questions.invalidateDelivery()
@@ -231,12 +259,33 @@ private class DodAlertObservation(
                 notifications.cancel(scope, DodNotificationKind.High)
                 notifications.cancel(scope, DodNotificationKind.Medium)
                 notifications.cancel(scope, DodNotificationKind.Dispatch)
+                shownSource -= DodNotificationKind.Dispatch
                 notifications.cancel(scope, DodNotificationKind.Enforcement)
                 updateInbox(null, authoritative = false)
                 postFindings(findings.unavailable())
                 false
             }
         }
+    }
+
+    /** Independent of the inbox: a stopped check sends none. */
+    private suspend fun postSource(states: List<DodSourceState>, now: Long) {
+        val posted = seen.unannounced(states, now).filter { state ->
+            current() && offeredSource.add(state.key) && notifications.post(scope, state.notification, DodSourceAlert,
+                key = dodDeliveryKey("source", state.key), message = R.string.dod_notice_alert_message,
+                title = state.title)
+        }
+        shownSource += posted.map { it.notification }
+        for (kind in shownSource.toList()) {
+            if (states.any { it.rank == DodRankAction && it.notification == kind && !seen.hides(it, now) }) continue
+            notifications.cancel(scope, kind)
+            shownSource -= kind
+        }
+        val key = checkpointScope ?: return
+        if (seen.announce(posted, now).prune(states, now) == seen) return
+        withContext(Dispatchers.IO) {
+            store.saveDodDismissals(key, ::current) { it.announce(posted, now).prune(states, now) }
+        }?.let { seen = it }
     }
 
     private fun postFindings(
@@ -262,8 +311,10 @@ private class DodAlertObservation(
                 }
                 DodNotice.Coverage -> {
                     val target = dodCoverageDestination(snapshot, after, oldDrops)
-                    notifications.post(scope, DodNotificationKind.Coverage, target,
-                        key = dodDeliveryKey("coverage", target.sensorId))
+                    if (notifications.post(scope, DodNotificationKind.Coverage, target,
+                            key = dodDeliveryKey("coverage", target.sensorId))) {
+                        shownSource -= DodNotificationKind.Coverage
+                    }
                 }
             }
         }
@@ -286,6 +337,7 @@ private class DodAlertObservation(
         remaining: Long = 0L,
         observed: Long = 0L,
         transit: Long = 0L,
+        explained: Boolean = false,
     ): Boolean {
         val update = journal.update(inbox?.journalFrame())
         questionDeadline = android.os.SystemClock.elapsedRealtime() + remaining
@@ -295,7 +347,8 @@ private class DodAlertObservation(
             clearPendingQuestions()
         }
         val sourceRecovered = ownerCurrent == false && inbox?.sourceCurrent == true
-        val sourceLost = when (inbox?.sourceCurrent) {
+        // A red source alert says the same with a reason, and a dismissed cause stays quiet.
+        val sourceLost = !explained && when (inbox?.sourceCurrent) {
             false -> ownerCurrent != false
             null -> authoritative && ownerCurrent == true
             true -> false
@@ -306,8 +359,10 @@ private class DodAlertObservation(
             val incident = target.row?.incidentId
             val key = if (incident != null) dodDeliveryKey("incident", target.epoch, incident.toString())
                 else dodDeliveryKey("dispatch", target.epoch, target.row?.findingId, sourceLost.toString())
-            notifications.post(scope, DodNotificationKind.Dispatch, target, key,
-                message = dispatchMessage(update.notices, sourceLost))
+            if (notifications.post(scope, DodNotificationKind.Dispatch, target, key,
+                    message = dispatchMessage(update.notices, sourceLost))) {
+                shownSource -= DodNotificationKind.Dispatch
+            }
         } else if (sourceRecovered) {
             notifications.cancel(scope, DodNotificationKind.Dispatch)
         }
@@ -373,6 +428,13 @@ internal data class DodPendingPage(val page: DodQuestionFrame) : DodAlertDestina
                     dodSampleRemaining(observed, sampled, 0L, plannedEnd = it.expiresUnix) > 0L
             }
     }
+}
+
+/** Opens the overview, which shows what is known now. It must also open when the source
+ * cannot be confirmed or has recovered, so it does not depend on the snapshot. */
+internal data object DodSourceAlert : DodAlertDestination {
+    override val section = DodSection.Overview
+    override fun available(snapshot: MobileDodSnapshot, audit: DodDefenseAuditView): Boolean = true
 }
 
 internal fun dodQuestionDestination(
@@ -511,6 +573,7 @@ private class DodNotificationRenderer(private val service: Service, private val 
         timeout: Long = 0L,
         additional: Int = 0,
         grouped: Int = 0,
+        title: Int = kind.title,
     ): Boolean {
         // A category disabled in the app or a stale binding is no refusal by Android.
         val session = delivery ?: return false
@@ -530,7 +593,7 @@ private class DodNotificationRenderer(private val service: Service, private val 
                     val total = if (grouped > 0) dodGroupedTotal(groupedTotal, grouped, visible(scope, slot)) else 0
                     val builder = NotificationCompat.Builder(service, kind.channel)
                         .setSmallIcon(R.drawable.ic_harw_notification)
-                        .setContentTitle(context.getString(kind.title))
+                        .setContentTitle(context.getString(title))
                         .setContentText(context.getString(message))
                         .setContentIntent(openIntent(scope, slot, route))
                         .setAutoCancel(true)

@@ -25,7 +25,8 @@ use harw_knowledge::workbench::{
 };
 use harw_ops::workbench::{
     agenda::{
-        Action, Agenda, Binding, Entry, MAX_ACTIVE, MAX_SCHEDULES, Notification, Status,
+        Action, Agenda, Binding, Entry, MAX_ACTIVE, MAX_SCHEDULES, MAX_WAKE_BYTES, Notification,
+        Status,
     },
     watch::Watch,
 };
@@ -190,6 +191,8 @@ impl State {
                     && matches!(row.plan.action, Action::Reminder)
                 {
                     1024
+                } else if row.plan.thinks() {
+                    MAX_WAKE_BYTES
                 } else {
                     4096
                 };
@@ -264,7 +267,10 @@ fn settled(row: &Entry, now: Timestamp) -> bool {
         Action::PersonaAnniversary { .. } => row.runs.is_empty(),
         // The setup projection still shows a finished current observation.
         Action::SetupHealth { .. } => now >= row.plan.expires_at,
-        Action::Reminder | Action::Research { .. } => true,
+        Action::Reminder
+        | Action::Research { .. }
+        | Action::Briefing { .. }
+        | Action::Reflect { .. } => true,
     };
     let last = row.runs.last().map(|run| run.completed_at);
     let boundary = match row.status {
@@ -785,6 +791,61 @@ mod watch_tests {
         store.save(Timestamp::MAX)?;
         drop(store);
         assert!(watching_devices(&dir)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancelled_wake_is_settled_after_its_replay_window() -> TestResult {
+        use harw_knowledge::workbench::assistant::{Author, NoteChange, NoteContent};
+        use harw_ops::workbench::agenda::{Plan, Question};
+
+        let (_root, dir) = private()?;
+        let mut state = Session::open(&dir, scope())?.state;
+        let now = Timestamp::UNIX_EPOCH;
+        let later = |hours| now.checked_add(SignedDuration::from_hours(hours));
+        let source = state
+            .notes
+            .apply(
+                &WorkId::try_from_str("question")?,
+                0,
+                NoteChange::Create {
+                    author: Author::Owner,
+                    content: NoteContent {
+                        title: None,
+                        text: "Which offer fits?".into(),
+                        tags: Vec::new(),
+                        checklist: Vec::new(),
+                    },
+                },
+                now,
+            )?
+            .note;
+        let id = WorkId::try_from_str("think")?;
+        let plan = Plan {
+            id: id.clone(),
+            source,
+            action: Action::Reflect {
+                about: Question::Note {},
+                memories: Vec::new(),
+                processor: ContentDigest::of(b"route"),
+            },
+            due_at: later(1)?,
+            timezone: "UTC".into(),
+            expires_at: later(3)?,
+            recurrence: None,
+            quiet_hours: None,
+        };
+        let binding = sample("one")?.binding;
+        let approval = ContentDigest::of(b"review");
+        state
+            .agenda
+            .register(plan, &state.notes, binding, approval, now, later(24)?)?;
+        let row = state.agenda.find_mut(&id).ok_or("schedule")?;
+        assert!(!settled(row, later(100)?));
+        row.status = Status::Cancelled;
+        row.next_due = None;
+        assert!(!settled(row, later(2)?));
+        assert!(settled(row, later(100)?));
         Ok(())
     }
 

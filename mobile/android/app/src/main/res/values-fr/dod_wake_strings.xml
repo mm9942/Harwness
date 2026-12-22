@@ -2,9 +2,7 @@
 <resources>
     <string name="dod_wake_channel">DoD · Rappels en arrière-plan</string>
     <string name="dod_wake_public">Déverrouillez Harw pour consulter votre boîte de réception.</string>
-    <string name="dod_wake_label">Rappels en arrière-plan via Google (FCM)</string>
     <string name="dod_wake_disabled">Désactivé. Alertes directes uniquement en ligne.</string>
-    <string name="dod_wake_rotating">Le jeton de l’appareil a changé. En attente de la même connexion autorisée.</string>
     <string name="dod_wake_until">Inscription valable jusqu’au %1$s. Réception non garantie.</string>
     <string name="dod_wake_expired">Inscription expirée. Réactivez les rappels pour la renouveler.</string>
     <string name="dod_wake_changed">Autorisation ou inscription modifiée. Vérifiez-la avant de réactiver les rappels.</string>

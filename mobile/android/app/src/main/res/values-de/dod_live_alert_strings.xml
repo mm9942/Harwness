@@ -20,8 +20,6 @@
     <string name="dod_alert_defense_channel">DoD · Verlauf der Schutzmaßnahmen</string>
     <string name="dod_alert_defense_title">Harw-Schutzmaßnahmen</string>
     <string name="dod_alert_defense_message">Im Sicherheitsprotokoll gibt es ein neues Ergebnis. Prüfe es in DoD.</string>
-    <string name="dod_alert_controls">Benachrichtigungen für diesen Knoten</string>
-    <string name="dod_alert_controls_note">Nur bei bestehender Verbindung. Das Ausschalten von Meldungen lässt Posteingang und Protokoll unverändert.</string>
     <string name="dod_alert_save_failed">Benachrichtigungseinstellungen nicht verfügbar. Prüfe den Gerätespeicher und versuche es erneut.</string>
     <string name="dod_alert_muted_os">In Android stummgeschaltet</string>
     <string name="dod_alert_test">Testen</string>
@@ -45,7 +43,4 @@
     <string name="dod_sensor_findings">Befunde von %1$s anzeigen</string>
     <string name="dod_sensor_filter">Sensor %1$s · %2$d Treffer auf dieser Seite</string>
     <string name="dod_sensor_all">Alle Sensoren anzeigen</string>
-    <string name="dod_timeline_show">Zeitverlauf anzeigen</string>
-    <string name="dod_timeline_hide">Zeitverlauf ausblenden</string>
-    <string name="dod_timeline_partial">Nur geprüfte Zuordnungen der aktuellen Seiten werden angezeigt. Weitere Einträge können außerhalb dieser Ansicht liegen.</string>
 </resources>

@@ -113,6 +113,10 @@
     <string name="fleet_screen_qr_scan_heading">Scan pairing code</string>
     <string name="fleet_screen_qr_scan_hint">Point the camera at your harw server’s QR code.</string>
     <string name="fleet_screen_qr_invalid">Not a valid pairing code: %1$s</string>
+    <string name="fleet_screen_qr_reason_enrollment">This code belongs to a new phone, not to a server.</string>
+    <string name="fleet_screen_qr_reason_unknown">This code is not a Harw server code, or it needs a newer app.</string>
+    <string name="fleet_screen_qr_reason_server">The server details in the code are not valid.</string>
+    <string name="fleet_screen_qr_reason_damaged">The code is damaged or incomplete.</string>
     <string name="fleet_screen_qr_step_scan">1 Scan</string>
     <string name="fleet_screen_qr_step_confirm">2 Confirm</string>
     <string name="fleet_screen_qr_step_import">3 Import</string>

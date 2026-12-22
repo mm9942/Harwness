@@ -391,6 +391,7 @@ impl Binding {
                 Vec::new()
             }
         };
+        held.retain(|(row, _)| self.readable(row.domain));
         // The same test as in the directory, so both name the same target.
         for (row, share) in &mut held {
             row.target = share
@@ -604,6 +605,31 @@ mod tests {
         assert!(registry.grants.is_empty() && registry.shadows.is_empty());
         // Without a share there is nobody to wait for, but the id is known.
         assert!(registry.give_up(&laptop, 7).ok_or("ended")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_viewer_gets_no_standing_ui_row() -> TestResult {
+        let now = Instant::now();
+        let laptop = member("laptop", 1)?;
+        let mut registry = Registry::default();
+        for (id, name, domain) in [
+            (1, "phone", DiagnosticDomain::Stream),
+            (2, "tablet", DiagnosticDomain::Ui),
+        ] {
+            let share = share(&laptop, &member(name, 2)?, id, now)?;
+            let offer = StandingGrant {
+                domain,
+                ..offer(&laptop, id)
+            };
+            registry.record(offer, laptop.clone(), &share, false);
+        }
+        for (extended, expected) in [(false, vec![1]), (true, vec![1, 2])] {
+            let mut held = registry.held(&laptop);
+            held.retain(|(row, _)| readable(row.domain, extended));
+            let ids: Vec<_> = held.iter().map(|(row, _)| row.id).collect();
+            assert_eq!(ids, expected);
+        }
         Ok(())
     }
 

@@ -20,7 +20,7 @@ use std::{
 use harw_protocol::{
     PortError,
     endpoint::{
-        ApprovalClass, CapturePurpose, CaptureState, DiagnosticDestination,
+        ApprovalClass, CapturePurpose, CaptureState, CorrelationId, DiagnosticDestination,
         DiagnosticOperation as Op, DiagnosticResult as Reply, DiagnosticRights,
         DiagnosticSensitivity, DiagnosticStage, DiagnosticViewer, EndpointDelivery,
         EndpointDescriptor, EndpointDescriptorV2, EndpointFeature, EndpointKind, EndpointPresence,
@@ -30,7 +30,8 @@ use harw_protocol::{
     },
 };
 use harw_session_remote::EndpointConnection;
-use harw_types::NodeId;
+use harw_types::{NodeId, SessionId, TurnId};
+use harwness_sdk::{Comparison, Finding, SourceState, SourceView, merge_sources};
 use tokio::{
     runtime::Handle,
     sync::{Notify, OwnedSemaphorePermit, Semaphore},
@@ -43,7 +44,7 @@ use super::{
     ServerProfile, Shared, ValidatedProfile, route::OptionalOnionRoute,
 };
 use crate::{
-    MobileSessionState,
+    MobileSessionState, SessionCursor,
     diagnostics::standing::{Access, AccessKind, Ended, StandingDocument},
 };
 
@@ -311,6 +312,9 @@ pub enum MobileEndpointStage {
     ProviderRequestStarted,
     ProviderFirstByte,
     ProviderStreamFinished,
+    ReducerApplied,
+    FrameRendered,
+    UiStalled,
 }
 
 #[derive(uniffi::Record)]
@@ -421,6 +425,92 @@ pub struct MobileEndpointReply {
     pub inspection: Option<MobileEndpointInspection>,
 }
 
+/// Where the compared sources show that a chat got stuck. It names a place and
+/// never a cause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileEndpointFinding {
+    /// The phone received data and did not show it.
+    Phone,
+    /// The stream on the phone ended, or steps of the server did not arrive.
+    Connection,
+    /// The server has reported no new step for a while.
+    Server,
+    /// The server waits for a person, another agent or new input.
+    Waiting,
+    /// Steps arrive and are shown.
+    Moving,
+    /// The phone shows another chat than the one the server shares.
+    OtherChat,
+    /// The facts do not suffice.
+    Unknown,
+}
+
+/// The latest step of the display, the stream or the server. `stage` and
+/// `age_ms` are None if and only if the certainty is Unknown.
+#[derive(Clone, Copy, uniffi::Record)]
+pub struct MobileEndpointLane {
+    pub stage: Option<MobileEndpointStage>,
+    pub certainty: MobileEndpointCertainty,
+    /// Counts back from the last answer of the source.
+    pub age_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileEndpointSourceState {
+    /// No recording was requested.
+    Waiting,
+    Reading,
+    Stopped,
+    Expired,
+    Exhausted,
+    /// It cannot be read any more. The recording may still run.
+    Lost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileEndpointSource {
+    pub state: MobileEndpointSourceState,
+    /// Events are missing.
+    pub gap: bool,
+}
+
+/// Times are milliseconds since the comparison began, on this phone's clock.
+#[derive(Clone, Copy, uniffi::Record)]
+pub struct MobileEndpointComparedEvent {
+    /// Recorded by the phone, otherwise by the server.
+    pub phone: bool,
+    pub stage: MobileEndpointStage,
+    /// None means unknown.
+    pub earliest_ms: Option<i64>,
+    pub latest_ms: i64,
+    /// Its place among the events of the other source is proven.
+    pub certain: bool,
+    /// The same number stands for the same chat or turn.
+    pub round: Option<u16>,
+}
+
+/// Both sources side by side, each in its own order.
+#[derive(Clone, uniffi::Record)]
+pub struct MobileEndpointCompared {
+    pub finding: MobileEndpointFinding,
+    /// None means that this is not proven either way.
+    pub same_chat: Option<bool>,
+    pub ui: MobileEndpointLane,
+    pub stream: MobileEndpointLane,
+    pub server: MobileEndpointLane,
+    pub phone_source: MobileEndpointSource,
+    pub server_source: MobileEndpointSource,
+    pub events: Vec<MobileEndpointComparedEvent>,
+}
+
+/// Whether each source is known to record no more. False needs another stop
+/// or a status read with the same id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileEndpointCompareStop {
+    pub phone: bool,
+    pub server: bool,
+}
+
 impl MobileEndpointReply {
     fn empty(status: MobileEndpointStatus) -> Self {
         Self {
@@ -518,7 +608,8 @@ impl MobileEndpointReply {
                     max_bytes: terms.max_bytes,
                 });
             }
-            Reply::Unavailable => result.status = Status::Unavailable,
+            // Only a comparison asks for a page, and it reads the page itself.
+            Reply::Unavailable | Reply::Correlated { .. } => result.status = Status::Unavailable,
             Reply::Busy => result.status = Status::Busy,
             Reply::Conflict => result.status = Status::Conflict,
         }
@@ -818,6 +909,8 @@ pub struct MobileEndpointVisit {
     viewer: OnceLock<DiagnosticViewer>,
     pending: Mutex<Option<Pending>>,
     directory: Mutex<Vec<Row>>,
+    /// Whether the server knows comparable phones. Asked once per visit.
+    extended: OnceLock<bool>,
 }
 
 impl Drop for MobileEndpointVisit {
@@ -841,6 +934,31 @@ fn nonce() -> Result<u64, MobileError> {
 
 #[uniffi::export]
 impl MobileCore {
+    /// Which chat this app shows, or None while it is hidden. The three calls
+    /// for the display carry no content and do nothing while nobody asked for
+    /// a diagnosis of the display.
+    pub fn diagnostics_ui_shown(&self, session_id: Option<String>) {
+        let chat = session_id.and_then(|id| SessionId::try_from_str(id).ok());
+        self.shared.diagnostics.ui_shown(chat);
+    }
+
+    /// The state of a chat was published to the display. With a ticket, call
+    /// `diagnostics_ui_rendered` after the frame which shows it.
+    pub fn diagnostics_ui_published(
+        &self,
+        session_id: String,
+        turn_id: Option<String>,
+        head: Option<SessionCursor>,
+    ) -> Option<u64> {
+        let chat = SessionId::try_from_str(session_id).ok()?;
+        let turn = turn_id.and_then(|id| TurnId::try_from_str(id).ok());
+        self.shared.diagnostics.ui_published(&chat, turn, head)
+    }
+
+    pub fn diagnostics_ui_rendered(&self, ticket: u64) {
+        self.shared.diagnostics.ui_rendered(ticket);
+    }
+
     /// Dial on the already selected and verified cloud route, never a local,
     /// private, newly selected or fallback network.
     pub async fn open_endpoint(
@@ -882,6 +1000,7 @@ impl MobileCore {
                 viewer: OnceLock::new(),
                 pending: Mutex::default(),
                 directory: Mutex::default(),
+                extended: OnceLock::new(),
             }))
         });
         AbortOnDropHandle::new(task)
@@ -968,6 +1087,10 @@ impl MobileEndpointVisit {
         if carrier.shared.diagnostics.remote_sharing() {
             return Err(MobileError::Disconnected);
         }
+        // A v1 relay does not know the display and would lose the share.
+        if domain == Domain::Ui && !carrier.connection.supports_v2() {
+            return Err(MobileError::Disconnected);
+        }
         let pending = self
             .pending
             .lock()
@@ -1008,7 +1131,7 @@ impl MobileEndpointVisit {
             return Err(MobileError::Disconnected);
         };
         let target = endpoint.target.clone();
-        // A v1 relay cannot parse the provider milestones.
+        // A v1 relay cannot parse the stages of v2.
         let milestones = carrier.connection.supports_v2();
         // `remote_stop` cancels this token. The carrier has to outlive it.
         let window = carrier.stop.child_token();
@@ -1042,6 +1165,7 @@ impl MobileEndpointVisit {
 
     /// A failed v2 read is an error. It never falls back to a v1 read.
     pub async fn directory(&self) -> Result<MobileEndpointDirectory, MobileError> {
+        self.extend().await?;
         let (viewer, rows, truncated) = if self.carrier.connection.supports_v2() {
             let Response::DirectoryV2 {
                 viewer,
@@ -1155,9 +1279,47 @@ impl MobileEndpointVisit {
         self.send(row, operation).await
     }
 
+    /// Prepare the comparison of a phone with a server under one random id.
+    /// Both rows need the recording right, and the phone has to share its
+    /// display. Nothing is sent before `start`.
+    pub fn compare(
+        &self,
+        phone: MobileEndpoint,
+        server: MobileEndpoint,
+        id: u64,
+        purpose: MobileEndpointPurpose,
+        duration_secs: u16,
+    ) -> Result<Arc<MobileEndpointComparison>, MobileError> {
+        let refused = || MobileError::Disconnected;
+        let phone = self.known(&phone).ok_or_else(refused)?;
+        let server = self.known(&server).ok_or_else(refused)?;
+        let id = CorrelationId::new(id).ok_or_else(refused)?;
+        let purpose = purpose.stated().ok_or_else(refused)?;
+        if self.extended.get() != Some(&true)
+            || phone.base.kind != EndpointKind::Android
+            || phone.base.domain != Domain::Ui.into()
+            || server.base.kind != EndpointKind::Server
+        {
+            return Err(refused());
+        }
+        Ok(Arc::new(MobileEndpointComparison {
+            carrier: Arc::clone(&self.carrier),
+            phone,
+            server,
+            purpose,
+            duration_secs,
+            origin: std::time::Instant::now(),
+            views: tokio::sync::Mutex::new((
+                SourceView::new(EndpointKind::Android, id),
+                SourceView::new(EndpointKind::Server, id),
+            )),
+        }))
+    }
+
     /// The standing grants which this phone holds as a viewer. `Denied` means
     /// that the server does not offer them.
     pub async fn standing_grants(&self) -> Result<MobileStandingShares, MobileError> {
+        self.extend().await?;
         let Response::StandingGrants {
             viewer,
             grants,
@@ -1199,6 +1361,24 @@ impl MobileEndpointVisit {
 }
 
 impl MobileEndpointVisit {
+    /// Tell the server that this visit can read the rows of shared displays.
+    /// An older server does not know the request and stays usable without it.
+    async fn extend(&self) -> Result<bool, MobileError> {
+        if !self.carrier.connection.supports_v2() {
+            return Ok(false);
+        }
+        if let Some(extended) = self.extended.get() {
+            return Ok(*extended);
+        }
+        let extended = match self.carrier.attempt(Request::Extend).await {
+            Ok(Response::Extended) => true,
+            Err(PortError::NotFound) => false,
+            Err(PortError::Revoked) => return Err(MobileError::Revoked),
+            _ => return Err(MobileError::Disconnected),
+        };
+        Ok(*self.extended.get_or_init(|| extended))
+    }
+
     /// The server must name this phone, and always the same membership.
     fn confirm(&self, viewer: &DiagnosticViewer) -> Result<(), MobileError> {
         if viewer.node != self.carrier.local
@@ -1247,6 +1427,222 @@ impl MobileEndpointVisit {
             Ok(Response::Result { result, .. }) => MobileEndpointReply::from_reply(result),
             _ if mutating => MobileEndpointReply::empty(Status::Unconfirmed),
             _ => unavailable(),
+        }
+    }
+}
+
+/// One comparison of a phone with a server on the visit which prepared it. The
+/// visit carries one request at a time, so nothing else may use it meanwhile.
+/// A lost or cancelled request is never repeated.
+#[derive(uniffi::Object)]
+pub struct MobileEndpointComparison {
+    carrier: Arc<Carrier>,
+    phone: Row,
+    server: Row,
+    purpose: CapturePurpose,
+    duration_secs: u16,
+    /// The zero of all times of this comparison.
+    origin: std::time::Instant,
+    /// First the phone, then the server.
+    views: tokio::sync::Mutex<(SourceView, SourceView)>,
+}
+
+#[uniffi::export]
+impl MobileEndpointComparison {
+    /// Start both recordings, one after the other. If one of them fails, the
+    /// other one still starts. Calling this again starts nothing.
+    pub async fn start(&self) {
+        let mut views = self.views.lock().await;
+        let (phone, server) = &mut *views;
+        self.begin(&self.phone, phone).await;
+        self.begin(&self.server, server).await;
+    }
+
+    /// Read each running source once and compare what both have told so far.
+    pub async fn read(&self) -> MobileEndpointCompared {
+        let mut views = self.views.lock().await;
+        let (phone, server) = &mut *views;
+        self.poll(&self.phone, phone).await;
+        self.poll(&self.server, server).await;
+        MobileEndpointCompared::new(phone, server)
+    }
+
+    /// Stop both recordings. Repeating it is harmless and needed as long as an
+    /// end is not confirmed.
+    pub async fn stop(&self) -> MobileEndpointCompareStop {
+        let mut views = self.views.lock().await;
+        let (phone, server) = &mut *views;
+        MobileEndpointCompareStop {
+            phone: self.end(&self.phone, phone).await,
+            server: self.end(&self.server, server).await,
+        }
+    }
+}
+
+impl MobileEndpointComparison {
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    async fn ask(&self, row: &Row, operation: Op) -> Result<Reply, PortError> {
+        if !row.allows(&operation) {
+            return Err(PortError::NotFound);
+        }
+        let request = Request::Query {
+            target: row.base.target.clone(),
+            operation,
+        };
+        match self.carrier.attempt(request).await? {
+            Response::Result { target, result } if target == row.base.target => Ok(result),
+            _ => Err(PortError::Protocol("unexpected answer".into())),
+        }
+    }
+
+    /// The view stays waiting if no recording was requested.
+    async fn begin(&self, row: &Row, view: &mut SourceView) {
+        if view.state() != SourceState::Waiting {
+            return;
+        }
+        let Ok(Reply::Capabilities { terms, .. }) = self.ask(row, Op::Capabilities).await else {
+            return;
+        };
+        let start = Op::StartCorrelated {
+            id: view.id(),
+            purpose: self.purpose,
+            duration_secs: self.duration_secs,
+            max_events: terms.max_events,
+            max_bytes: terms.max_bytes,
+        };
+        if !row.allows(&start) {
+            return;
+        }
+        // From here on the recording may run, also if this call is cancelled.
+        view.lose();
+        let sent = self.elapsed_ms();
+        let reply = match self.ask(row, start).await {
+            Ok(reply) => Ok(reply),
+            // The start may have arrived. Only its state is read.
+            Err(_) => {
+                let id = view.id().get();
+                self.ask(row, Op::CaptureStatus { id }).await
+            }
+        };
+        if let Ok(reply @ Reply::Capture { .. }) = reply {
+            view.apply(sent, self.elapsed_ms(), reply);
+        }
+    }
+
+    async fn poll(&self, row: &Row, view: &mut SourceView) {
+        if view.state() != SourceState::Reading {
+            return;
+        }
+        let operation = Op::ReadCorrelated {
+            id: view.id(),
+            after: view.cursor(),
+        };
+        let sent = self.elapsed_ms();
+        match self.ask(row, operation).await {
+            Ok(reply) => view.apply(sent, self.elapsed_ms(), reply),
+            Err(PortError::Busy(_)) => {}
+            Err(_) => view.lose(),
+        }
+    }
+
+    /// Whether no recording runs there any more.
+    async fn end(&self, row: &Row, view: &mut SourceView) -> bool {
+        if matches!(view.state(), SourceState::Waiting | SourceState::Ended(_)) {
+            return true;
+        }
+        let sent = self.elapsed_ms();
+        let id = view.id().get();
+        match self.ask(row, Op::StopCapture { id }).await {
+            // The answer to a stop is never an active recording.
+            Ok(reply @ Reply::Capture { .. }) => {
+                view.apply(sent, self.elapsed_ms(), reply);
+                matches!(view.state(), SourceState::Ended(_))
+            }
+            Ok(Reply::Unavailable) => true,
+            _ => false,
+        }
+    }
+}
+
+impl MobileEndpointCompared {
+    fn new(phone: &SourceView, server: &SourceView) -> Self {
+        let Comparison {
+            finding,
+            same_chat,
+            ui,
+            stream,
+            server: work,
+            events,
+        } = merge_sources(phone, server);
+        Self {
+            finding: finding.into(),
+            same_chat,
+            ui: ui.into(),
+            stream: stream.into(),
+            server: work.into(),
+            phone_source: phone.into(),
+            server_source: server.into(),
+            events: events
+                .into_iter()
+                .map(|event| MobileEndpointComparedEvent {
+                    phone: event.source == EndpointKind::Android,
+                    stage: event.stage.into(),
+                    earliest_ms: event.earliest_ms,
+                    latest_ms: event.latest_ms,
+                    certain: event.certain,
+                    round: event.round,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<Finding> for MobileEndpointFinding {
+    fn from(finding: Finding) -> Self {
+        match finding {
+            Finding::Phone => Self::Phone,
+            Finding::Connection => Self::Connection,
+            Finding::Server => Self::Server,
+            Finding::Waiting => Self::Waiting,
+            Finding::Moving => Self::Moving,
+            Finding::OtherChat => Self::OtherChat,
+            Finding::Unknown => Self::Unknown,
+        }
+    }
+}
+
+impl From<&SourceView> for MobileEndpointSource {
+    fn from(view: &SourceView) -> Self {
+        Self {
+            state: match view.state() {
+                SourceState::Waiting => MobileEndpointSourceState::Waiting,
+                SourceState::Reading | SourceState::Ended(CaptureState::Active) => {
+                    MobileEndpointSourceState::Reading
+                }
+                SourceState::Ended(CaptureState::Stopped) => MobileEndpointSourceState::Stopped,
+                SourceState::Ended(CaptureState::Expired) => MobileEndpointSourceState::Expired,
+                SourceState::Ended(CaptureState::Exhausted) => MobileEndpointSourceState::Exhausted,
+                SourceState::Lost => MobileEndpointSourceState::Lost,
+            },
+            gap: view.gap(),
+        }
+    }
+}
+
+impl From<Observed<DiagnosticStage>> for MobileEndpointLane {
+    fn from(lane: Observed<DiagnosticStage>) -> Self {
+        Self {
+            stage: lane.value().map(|stage| (*stage).into()),
+            certainty: match lane {
+                Observed::Known { .. } => MobileEndpointCertainty::Known,
+                Observed::Partial { .. } => MobileEndpointCertainty::Partial,
+                Observed::Stale { .. } => MobileEndpointCertainty::Stale,
+                Observed::Unknown => MobileEndpointCertainty::Unknown,
+            },
+            age_ms: lane.age_ms(),
         }
     }
 }
@@ -2216,6 +2612,9 @@ impl From<DiagnosticStage> for MobileEndpointStage {
             DiagnosticStage::ProviderRequestStarted => Self::ProviderRequestStarted,
             DiagnosticStage::ProviderFirstByte => Self::ProviderFirstByte,
             DiagnosticStage::ProviderStreamFinished => Self::ProviderStreamFinished,
+            DiagnosticStage::ReducerApplied => Self::ReducerApplied,
+            DiagnosticStage::FrameRendered => Self::FrameRendered,
+            DiagnosticStage::UiStalled => Self::UiStalled,
         }
     }
 }
@@ -2339,8 +2738,11 @@ impl From<SessionInspect> for MobileEndpointInspection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harw_protocol::{endpoint::DiagnosticDomain, session_wire::HostedState};
-    use harw_types::{ApprovalId, DeviceId, SessionId, TenantId};
+    use harw_protocol::{
+        endpoint::{CorrelatedPage, DiagnosticDomain, DiagnosticEventV2, LastProgress},
+        session_wire::HostedState,
+    };
+    use harw_types::{ApprovalId, DeviceId, TenantId};
 
     fn viewer() -> Result<DiagnosticViewer, Box<dyn std::error::Error>> {
         Ok(DiagnosticViewer {
@@ -2564,6 +2966,100 @@ mod tests {
             Some(MobileEndpointStage::ProviderStreamFinished)
         ));
         assert!(shown.provider_stage_mark == mark(Stale, at - 1_200));
+        Ok(())
+    }
+
+    #[test]
+    fn the_display_stages_keep_their_names_and_no_page_becomes_a_reply()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(matches!(
+            [
+                DiagnosticStage::ReducerApplied,
+                DiagnosticStage::FrameRendered,
+                DiagnosticStage::UiStalled,
+            ]
+            .map(MobileEndpointStage::from),
+            [
+                MobileEndpointStage::ReducerApplied,
+                MobileEndpointStage::FrameRendered,
+                MobileEndpointStage::UiStalled,
+            ]
+        ));
+        let id = CorrelationId::new(5).ok_or("zero")?;
+        let reply = MobileEndpointReply::from_reply(Reply::Correlated {
+            page: Box::new(stalled_page(id)),
+        });
+        assert!(matches!(reply.status, MobileEndpointStatus::Unavailable));
+        assert!(reply.events.is_empty() && reply.cursor.is_none());
+        Ok(())
+    }
+
+    /// A phone which received data, showed nothing and knows no event time.
+    fn stalled_page(id: CorrelationId) -> CorrelatedPage {
+        CorrelatedPage {
+            id,
+            source_epoch: 3,
+            elapsed_ms: 9_000,
+            session: None,
+            last: LastProgress {
+                ui: Observed::Known {
+                    value: DiagnosticStage::UiStalled,
+                    age_ms: 0,
+                },
+                stream: Observed::Unknown,
+                server: Observed::Unknown,
+            },
+            cursor: 4,
+            gap: true,
+            remaining_secs: 20,
+            events: vec![DiagnosticEventV2 {
+                source_epoch: 3,
+                sequence: 4,
+                elapsed_ms: 8_500,
+                wall_time: None,
+                uncertainty_ms: None,
+                alias: None,
+                stage: DiagnosticStage::UiStalled,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_comparison_never_shows_unknown_as_zero() -> Result<(), Box<dyn std::error::Error>> {
+        use MobileEndpointCertainty::{Known, Unknown};
+        let id = CorrelationId::new(5).ok_or("zero")?;
+        let mut phone = SourceView::new(EndpointKind::Android, id);
+        let mut server = SourceView::new(EndpointKind::Server, id);
+        let page = Box::new(stalled_page(id));
+        phone.apply(100, 140, Reply::Correlated { page });
+        server.lose();
+        let shown = MobileEndpointCompared::new(&phone, &server);
+        assert_eq!(shown.finding, MobileEndpointFinding::Phone);
+        assert_eq!(shown.same_chat, None);
+        assert!(shown.ui.certainty == Known);
+        // A known age of zero stays apart from an unknown one.
+        assert_eq!(shown.ui.age_ms, Some(0));
+        for lane in [shown.stream, shown.server] {
+            assert!(lane.stage.is_none() && lane.certainty == Unknown);
+            assert_eq!(lane.age_ms, None);
+        }
+        assert_eq!(
+            (shown.phone_source, shown.server_source),
+            (
+                MobileEndpointSource {
+                    state: MobileEndpointSourceState::Reading,
+                    gap: true,
+                },
+                MobileEndpointSource {
+                    state: MobileEndpointSourceState::Lost,
+                    gap: false,
+                },
+            )
+        );
+        assert_eq!(shown.events.len(), 1);
+        assert!(shown.events[0].phone);
+        assert_eq!(shown.events[0].earliest_ms, None);
+        assert_eq!(shown.events[0].round, None);
         Ok(())
     }
 

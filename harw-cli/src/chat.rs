@@ -89,6 +89,10 @@ use harw_tui::{TuiAssemblyFactory, TuiResume, TuiRunOptions, TuiSessionWiring};
 use harw_types::{IngressSurface, SessionId, ThreadRef};
 use tokio::{runtime::Builder, sync::mpsc::UnboundedSender};
 
+// Requests for device access of the gateway on this machine.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) mod access_source;
+
 use crate::home::resolve_home;
 use crate::resume::{
     metadata_unreadable_label, prompt_for_session, resolve_visible_session,
@@ -417,6 +421,13 @@ pub fn run_chat(
             let sources = sources.with_assistant(Arc::new(
                 crate::attach_cmd::hosted::personal::AssistantSources::new(home.clone()),
             ));
+            // Requests for device access, when this machine hosts the gateway.
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            let sources =
+                match access_source::for_profile(&home, &harw_home::active_profile_name(&home)) {
+                    Some(access) => sources.with_access_requests(access),
+                    None => sources,
+                };
             let sources = if config.harness.tools.plan.enabled
                 && config.harness.tools.plan.persist
                 && assembly

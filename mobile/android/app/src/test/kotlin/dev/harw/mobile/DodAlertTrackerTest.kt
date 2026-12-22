@@ -1,9 +1,14 @@
 package dev.harw.mobile
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.harw_mobile_ffi.MobileDodCursor
+import uniffi.harw_mobile_ffi.MobileDodDefenseAuditState
+import uniffi.harw_mobile_ffi.MobileDodSensor
+import uniffi.harw_mobile_ffi.MobileDodSensorDetail
+import uniffi.harw_mobile_ffi.MobileDodSnapshot
 
 class DodAlertTrackerTest {
     private val first = MobileDodCursor("instance", 1uL)
@@ -80,5 +85,56 @@ class DodAlertTrackerTest {
         val idle = DodReplayObservation(first, false, false, 0, false)
         tracker.update(frame(replay = idle))
         assertEquals(setOf(DodNotice.Coverage), tracker.update(frame(replay = idle, dropped = 1uL)).notices)
+    }
+
+    private val bound = MobileDodSensor("cpu-0", "bound", 11L, 5uL, 0uL, null)
+    private val absent = MobileDodSensor("thermal-0", "not_present", null, 0uL, 0uL, "virtual_machine")
+
+    private fun degraded(configured: Boolean?) = MobileDodSensor(
+        "scanreport-0", "degraded", null, 0uL, 1uL, "permanent",
+        MobileDodSensorDetail(
+            family = "integrity", capability = null, configured = configured, provenance = null,
+            lastPollUnix = null, dropped = null, history = null,
+        ),
+    )
+
+    // A verified empty export needs no replay page, so only the sensors decide about a notice.
+    private fun snapshot(vararg sensors: MobileDodSensor) = MobileDodSnapshot(
+        12L, "system", true, "unknown", "readable", 11L, 1u, false, sensors.toList(), false, null, null,
+        "readable", true, emptyList(), null, MobileDodDefenseAuditState.MISSING, null,
+        null, null, null, true, null, expectedSensors = listOf("cpu-0"),
+    )
+
+    @Test
+    fun neutralSensorsNeverRaiseAnAlert() {
+        val tracker = DodAlertTracker()
+        for (calm in listOf(
+            snapshot(bound), snapshot(bound, absent), snapshot(bound, degraded(false)),
+            snapshot(bound, absent, degraded(false)),
+        )) {
+            val frame = dodAlertFrame(calm, 0L)
+            assertTrue(frame.healthy)
+            assertTrue(tracker.update(frame).notices.isEmpty())
+        }
+        assertEquals(
+            setOf(DodNotice.Coverage), tracker.update(dodAlertFrame(snapshot(bound, degraded(true)), 0L)).notices,
+        )
+    }
+
+    @Test
+    fun everythingThatIsNotProvenNeutralStaysAFault() {
+        val healthy = snapshot(bound)
+        for ((name, faulty) in listOf(
+            "configured sensor failed" to snapshot(bound, degraded(true)),
+            "configuration not reported" to snapshot(bound, degraded(null)),
+            "older server without detail" to snapshot(bound, degraded(true).copy(detail = null)),
+            "unknown state" to snapshot(bound, absent.copy(state = "unknown")),
+            "no readings" to snapshot(bound.copy(readings = null)),
+            "no error count" to snapshot(bound.copy(errors = null)),
+            "expected sensor missing" to healthy.copy(expectedSensors = listOf("cpu-0", "memory-0")),
+            "cut list" to healthy.copy(sensorsTruncated = true),
+            "stale report" to healthy.copy(healthStale = true),
+            "unknown roster" to healthy.copy(expectedSensors = null),
+        )) assertFalse(name, dodAlertFrame(faulty, 0L).healthy)
     }
 }

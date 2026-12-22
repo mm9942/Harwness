@@ -8,8 +8,6 @@
     <string name="dod_assigned_owner">Pendiente de la decisión del propietario.</string>
     <string name="dod_assigned_until">Válido hasta %1$s</string>
     <string name="dod_assigned_open">Revisar la pregunta original</string>
-    <string name="dod_assigned_less">Ocultar detalles</string>
-    <string name="dod_assigned_more">Mostrar detalles de asignación</string>
     <string name="dod_assigned_instance">Asistente %1$s\nRevisión de asignación %2$s · autorización %3$s</string>
     <string name="dod_assigned_source">Origen %1$s\nÉpoca del coordinador %2$s · Sentinel %3$s · secuencia %4$s</string>
     <string name="dod_assigned_rights">Esta asignación es consultiva. Responder requiere un permiso independiente y tu confirmación.</string>
@@ -69,6 +67,8 @@
     <string name="dod_case_src_receipt">Comprobante de protección</string>
     <string name="dod_case_src_verdict">Resultado del triaje</string>
     <string name="dod_case_src_answer">Respuesta del operador</string>
+    <string name="dod_case_src_snapshot">Prueba conservada</string>
+    <string name="dod_case_src_analysis">Análisis aislado</string>
     <string name="dod_case_time_unknown">hora desconocida</string>
     <string name="dod_case_mark_incomplete">incompleto</string>
     <string name="dod_case_mark_stale">desactualizado</string>

@@ -94,6 +94,27 @@ harw uia persona --device DEVICE --instance UIA learning evaluate \
 
 By default the check is local. For a separate, tool-free model check, include `--allow-model` when granting this work field and `--use-model` when evaluating it. The approving Owner previews the processor route and bounded input before confirming. The model receives the displayed structured evidence and proposed choice. It cannot supply free-form Persona text. An uncertain model call remains reserved. Repeating the same evaluation checks an existing result without launching a second call.
 
+## Keep short notes with a reason
+
+The assistant can keep short notes about itself, about you and about your work together. Each note shows its reason, its source and whether it is only a guess.
+
+```sh
+harw --json uia persona --device DEVICE --instance UIA learning note list
+harw --json uia persona --device DEVICE --instance UIA learning note fields
+harw uia persona --device DEVICE --instance UIA learning note add \
+  --field current_focus --text "Planning the garden" --reason "Said so today"
+harw uia persona --device DEVICE --instance UIA learning note accept --note NOTE
+harw uia persona --device DEVICE --instance UIA learning note remove --note NOTE
+harw uia persona --device DEVICE --instance UIA learning note add-field --field own_travel --max-days 90
+harw uia persona --device DEVICE --instance UIA learning note remove-field --field own_travel
+```
+
+Preview each change and repeat it with `--confirm` and the shown value. A note from an Owner device is active at once. Any other device only proposes one, and an Owner device must accept it. Without another source a note counts as typed by the owner. `--source` cites a completed message, `--trigger` with `--work` cites verified work, and `--guess` marks an unconfirmed note. `--replaces` exchanges an existing note.
+
+A note can be limited to one purpose or project. Some fields end a note after a fixed time. Private access data and instructions to the model are refused. An excluded conversation cannot be cited, and excluding it drops its proposed notes. Accepted notes stay until you remove them. Removing works while learning is paused, while the conversation is excluded or when the assistant is inactive. Removing an added field also removes its notes.
+
+Notes grant no permission and do not change the Persona or its history. `--share-with-model` marks a note for later use by a model. No note is sent to a provider yet.
+
 ## Stop, undo or forget
 
 Preview and then repeat each control with its confirmation token.

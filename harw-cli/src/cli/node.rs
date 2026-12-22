@@ -3,6 +3,24 @@
 
 use clap::{Subcommand, ValueEnum, ValueHint};
 
+/// Liest die Dauer eines Gerätezugangs wie `12h` oder `30d` als Sekunden.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn parse_access_duration(value: &str) -> Result<u32, String> {
+    use harw_protocol::device_access::{MAX_TERM_SECS, MIN_TERM_SECS};
+
+    let (count, unit) = match (value.strip_suffix('h'), value.strip_suffix('d')) {
+        (Some(count), _) => (count, 3600),
+        (_, Some(count)) => (count, 86_400),
+        _ => ("", 0),
+    };
+    Some(count)
+        .filter(|count| count.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|count| count.parse::<u32>().ok())
+        .and_then(|count| count.checked_mul(unit))
+        .filter(|seconds| (MIN_TERM_SECS..=MAX_TERM_SECS).contains(seconds))
+        .ok_or_else(|| "Gib eine Dauer von 1h bis 366d an, zum Beispiel 12h oder 30d.".to_owned())
+}
+
 /// Berechtigungsstufe eines enrollten Geräts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum DeviceTier {
@@ -23,7 +41,8 @@ pub enum DeviceTier {
 /// Aktionen des `harw device`-Subcommands.
 #[derive(Debug, Clone, Subcommand)]
 pub enum DeviceAction {
-    /// Listet die enrollten Geräte (Gerät, Node-ID, Mandant, Tier, Status, Label).
+    /// Listet die enrollten Geräte (Gerät, Node-ID, Mandant, Tier, Status, Label)
+    /// mit dem Ende ihrer Rolle und ihrer Assistentenzugänge.
     ///
     /// Zeilen der Registry-Datei, die der Parser verwirft, werden mit
     /// Zeilennummer als Warnung gemeldet; sie gewähren weiterhin nichts.
@@ -52,6 +71,53 @@ pub enum DeviceAction {
         /// Geräte-ID.
         #[arg(value_name = "DEVICE", value_hint = ValueHint::Other)]
         device: String,
+    },
+    /// Zeigt die Anfragen auf Gerätezugang mit ihrem Stand.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Requests,
+    /// Beantwortet Anfragen auf Gerätezugang.
+    ///
+    /// Ohne ID öffnet sich die Liste im Terminal, mit eigener Bestätigung vor
+    /// jeder Entscheidung. Mit ID und Dauer zeigt der Befehl nur die Vorschau;
+    /// erst `--confirm` mit dem dort genannten Wert genehmigt.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Approve {
+        /// Kennung der Anfrage aus `harw device requests`.
+        #[arg(value_name = "ID", value_hint = ValueHint::Other)]
+        id: Option<String>,
+        /// Dauer des Zugangs von 1h bis 366d, zum Beispiel 12h oder 30d.
+        #[arg(
+            long = "for",
+            value_name = "DUR",
+            value_parser = parse_access_duration,
+            requires = "id",
+            conflicts_with = "until_revoked"
+        )]
+        duration: Option<u32>,
+        /// Der Zugang gilt bis zum Widerruf. Für Owner-Geräte die einzige Wahl.
+        #[arg(long, requires = "id")]
+        until_revoked: bool,
+        /// Führt genau die Vorschau mit diesem Wert aus.
+        #[arg(long, value_name = "DIGEST", requires = "id")]
+        confirm: Option<String>,
+    },
+    /// Lehnt eine Anfrage auf Gerätezugang ab. Der bisherige Zugang bleibt.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Refuse {
+        /// Kennung der Anfrage aus `harw device requests`.
+        #[arg(value_name = "ID", value_hint = ValueHint::Other)]
+        id: String,
+    },
+    /// Fügt ein neues Gerät mit dem Code hinzu, den es anzeigt.
+    ///
+    /// Der Code (`HARW:ENROLL:1:…`) wird eingefügt oder über die
+    /// Standardeingabe übergeben. Danach fragt der Befehl im Terminal nach
+    /// Rolle, Dauer und Assistentenzugang. Nur hier entsteht ein Owner-Gerät.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Add {
+        /// Datei mit dem Code oder dem JSON-Export der App.
+        #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
+        file: Option<std::path::PathBuf>,
     },
 }
 

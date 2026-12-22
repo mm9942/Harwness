@@ -271,6 +271,10 @@ fn run_json_with_launcher(
                             let execution = execution::Binding::prepare(
                                 &home, &target, record, epoch, receipt.witness_digest(),
                                 trust_digest.clone(), (directory.dev(), directory.ino()),
+                                crate::personal_uia_chat_settings::worker_route(
+                                    &open_private(&instance_dir)?,
+                                    record,
+                                )?,
                             )?;
                             let (execution, device_approval) = if prepare_for_device {
                                 let grant = target.current_delegate_grant()?;

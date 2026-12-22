@@ -130,7 +130,9 @@ fn state_label(language: UiLanguage, state: &HostedState) -> &'static str {
     }
 }
 
-fn stage_text(language: UiLanguage, stage: DiagnosticStage) -> String {
+/// Name a closed stage for people.
+#[must_use]
+pub fn stage_text(language: UiLanguage, stage: DiagnosticStage) -> String {
     let state = |state: HostedState| state_label(language, &state);
     match stage {
         DiagnosticStage::Idle => state(HostedState::Idle),
@@ -167,7 +169,66 @@ fn stage_text(language: UiLanguage, stage: DiagnosticStage) -> String {
             "personal.inspect_stage_stream_finished",
             "response finished",
         ),
-        other => return format!("{other:?}"),
+        DiagnosticStage::Attached => tr_for(
+            language,
+            "personal.inspect_stage_attached",
+            "session attached",
+        ),
+        DiagnosticStage::Detached => tr_for(
+            language,
+            "personal.inspect_stage_detached",
+            "session detached",
+        ),
+        DiagnosticStage::Reattach => tr_for(
+            language,
+            "personal.inspect_stage_reattach",
+            "reattaching the session",
+        ),
+        DiagnosticStage::Refresh => {
+            tr_for(language, "personal.inspect_stage_refresh", "refreshing")
+        }
+        DiagnosticStage::ConnectionError => tr_for(
+            language,
+            "personal.inspect_stage_connection_error",
+            "connection error",
+        ),
+        DiagnosticStage::ProtocolError => tr_for(
+            language,
+            "personal.inspect_stage_protocol_error",
+            "protocol error",
+        ),
+        DiagnosticStage::Revoked => tr_for(
+            language,
+            "personal.inspect_stage_revoked",
+            "access withdrawn",
+        ),
+        DiagnosticStage::Connecting => {
+            tr_for(language, "personal.inspect_stage_connecting", "connecting")
+        }
+        DiagnosticStage::Connected => {
+            tr_for(language, "personal.inspect_stage_connected", "connected")
+        }
+        DiagnosticStage::Cancelled => {
+            tr_for(language, "personal.inspect_stage_cancelled", "cancelled")
+        }
+        DiagnosticStage::Disconnected => tr_for(
+            language,
+            "personal.inspect_stage_disconnected",
+            "disconnected",
+        ),
+        DiagnosticStage::ReducerApplied => {
+            tr_for(language, "personal.inspect_stage_applied", "data applied")
+        }
+        DiagnosticStage::FrameRendered => tr_for(
+            language,
+            "personal.inspect_stage_rendered",
+            "shown on the display",
+        ),
+        DiagnosticStage::UiStalled => tr_for(
+            language,
+            "personal.inspect_stage_stalled",
+            "display stalled",
+        ),
     }
     .into()
 }
@@ -298,10 +359,8 @@ pub fn inspect_lines(
                 "{} · {}: {}",
                 observed_time(inspect.observed_at),
                 tr_for(language, "personal.inspect_last_event", "Last event"),
-                last_event_age_ms.map_or_else(
-                    || unknown(language).into(),
-                    |age_ms| age(language, age_ms)
-                )
+                last_event_age_ms
+                    .map_or_else(|| unknown(language).into(), |age_ms| age(language, age_ms))
             ),
         ),
     ];
@@ -496,8 +555,7 @@ impl Console {
                 (" Ereignisse ".to_owned(), rows)
             };
             frame.render_widget(
-                Paragraph::new(rows)
-                    .block(Block::default().borders(Borders::ALL).title(title)),
+                Paragraph::new(rows).block(Block::default().borders(Borders::ALL).title(title)),
                 list,
             );
             let sub = if data.subscribed {

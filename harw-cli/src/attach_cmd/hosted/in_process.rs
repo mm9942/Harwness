@@ -54,19 +54,23 @@ pub(in crate::attach_cmd) fn run(args: &AttachArgs, home: Option<PathBuf>) -> Re
         let _entered = runtime.enter();
         crate::build_serve_provider(&config, Some(&pin.home), resolver.as_ref())?
     };
+    let sources = harw_tui::TuiClientSources::default();
+    // The local owner has no device identity, so this host never offers the
+    // requests for device access itself.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let sources = match crate::chat::access_source::for_profile(&pin.home, &pin.profile) {
+        Some(access) => sources.with_access_requests(access),
+        None => sources,
+    };
     let source = Source::open(pin, Arc::from(provider))?;
     #[cfg(target_os = "linux")]
     let source = plan_status::offer(source, args.session.as_deref())?;
     let source = Arc::new(source);
     let result = runtime.block_on(async {
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-            harw_tui::hosted::run_hosted_attach(
-                source.clone(),
-                args.session.clone(),
-                harw_tui::TuiClientSources::default(),
-            )
-            .await
-            .map_err(|error| error.to_string())
+            harw_tui::hosted::run_hosted_attach(source.clone(), args.session.clone(), sources)
+                .await
+                .map_err(|error| error.to_string())
         } else {
             line::run(source.clone(), args.session.as_deref()).await
         }

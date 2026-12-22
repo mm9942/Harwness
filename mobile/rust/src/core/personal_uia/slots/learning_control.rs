@@ -2,9 +2,13 @@
 //! the state, previews one change and confirms exactly that preview. The app
 //! names a row only by its position on one page and never supplies a revision,
 //! a review token, a record reference or a request ID. It can narrow, correct
-//! or forget. A new permission to learn is given only on the host.
+//! or forget. A new permission to learn is given only on the host. A lesson
+//! can be copied to a shared space that the owner prepared before. The app
+//! never names a note, a copy or its revision itself.
 
-use super::super::{MobileLearningScope, MobilePersonalUiaSettingsStatus as Status};
+use super::super::{
+    MobileLearningScope, MobilePersonalUiaSettingsStatus as Status, MobileSharedMemoryState,
+};
 use super::MobilePersonalUiaVisit;
 use super::persona_editor::MobilePersonaLearnedValue;
 use std::sync::Arc;
@@ -15,14 +19,18 @@ use {
     harw_protocol::uia::{
         AssistantCapability, AssistantLearnedField, AssistantLearnedPreference,
         AssistantLearnedValue, AssistantLearningActivityReason, AssistantLearningActivityRow,
-        AssistantLearningActivityState, AssistantLearningControlAction,
-        AssistantLearningControlChange, AssistantLearningControlReply,
-        AssistantLearningControlRequest, AssistantLearningControlResult, AssistantLearningEvidence,
-        AssistantLearningFieldRow, AssistantLearningMode, AssistantLearningPolicy,
-        AssistantLearningRefusal, AssistantLearningSlot, AssistantLearningSlotRow,
-        AssistantLearningSource, AssistantPermissionsRequest, AssistantSensitivity,
+        AssistantLearningActivityState, AssistantLearningConfidence,
+        AssistantLearningControlAction, AssistantLearningControlChange,
+        AssistantLearningControlReply, AssistantLearningControlRequest,
+        AssistantLearningControlResult, AssistantLearningCopyState, AssistantLearningDestination,
+        AssistantLearningEvidence, AssistantLearningFieldRow, AssistantLearningMode,
+        AssistantLearningNote, AssistantLearningNoteAssertion, AssistantLearningNoteSource,
+        AssistantLearningNoteState, AssistantLearningPolicy, AssistantLearningReader,
+        AssistantLearningRefusal, AssistantLearningSharedCopy, AssistantLearningSlot,
+        AssistantLearningSlotRow, AssistantLearningSource, AssistantPermissionsRequest,
+        AssistantSensitivity,
     },
-    harw_types::SessionId,
+    harw_types::{ContentDigest, SessionId},
     jiff::{SignedDuration, Timestamp},
     std::{
         num::NonZeroU64,
@@ -190,6 +198,111 @@ pub enum MobileLearningRefusal {
     Paused,
     OutsideTime,
     NotSupported,
+    /// Only an active, confirmed and plain lesson can be shared.
+    NotShareable,
+    /// The conversation behind the lesson is excluded from learning.
+    SourceExcluded,
+    /// The assistant may not write lessons to that space now.
+    NoDestination,
+    /// The space, its readers or the copy changed after the review.
+    DestinationChanged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileLearningNoteState {
+    /// Waits for the owner and has no effect.
+    Proposed,
+    Active,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileLearningNoteAssertion {
+    Stated,
+    Observed,
+    /// Unconfirmed and always shown as such.
+    Guess,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileLearningNoteSource {
+    OwnerEntry,
+    OwnerMessage,
+    VerifiedWork,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileLearningConfidence {
+    Low,
+    Medium,
+    High,
+}
+
+/// One short note. The commands name it by its position on its page. No
+/// `Debug`, because the text is private.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileLearningNote {
+    /// Name of a built-in field or of one that the owner defined.
+    pub field: String,
+    pub text: String,
+    pub reason: String,
+    pub sources: Vec<MobileLearningNoteSource>,
+    pub assertion: MobileLearningNoteAssertion,
+    pub scope: MobileLearningScope,
+    pub project: Option<String>,
+    /// None means unknown.
+    pub confidence: Option<MobileLearningConfidence>,
+    /// None means unknown.
+    pub observed_at: Option<String>,
+    /// None means no known end.
+    pub valid_until: Option<String>,
+    pub expired: bool,
+    pub sensitivity: MobileSensitivity,
+    /// The note may reach the model once its field is also disclosed.
+    pub for_model: bool,
+    pub state: MobileLearningNoteState,
+    /// `Share` can follow. The host decides again.
+    pub shareable: bool,
+}
+
+/// A shared space that this assistant may write lessons to.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileLearningDestination {
+    pub space: String,
+    /// None lasts until the owner takes the right back.
+    pub until: Option<String>,
+    /// The first assistants that can read the space.
+    pub readers: Vec<String>,
+    /// All of them, also those that `readers` does not name.
+    pub reader_count: u32,
+}
+
+/// One assistant with a read right, whatever that right is worth now.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileLearningReader {
+    pub instance: String,
+    pub state: MobileSharedMemoryState,
+    /// None means unknown.
+    pub provider: Option<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileLearningCopyState {
+    Current,
+    /// The note behind the copy may no longer be shared as it is.
+    SourceChanged,
+}
+
+/// A lesson that this assistant shared before.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileLearningCopy {
+    pub space: String,
+    pub updated: String,
+    /// None means that the text cannot be read now.
+    pub text: Option<String>,
+    pub state: MobileLearningCopyState,
+    /// `Unshare` can follow. The host decides again.
+    pub removable: bool,
 }
 
 /// Exactly the change that `Confirm` sends, in the words of the review.
@@ -280,6 +393,26 @@ pub enum MobileLearningCommand {
     Confirm,
     /// Sends the same request again. The host never applies it twice.
     Retry,
+    /// The first notes.
+    Notes,
+    /// The notes after those of this notes page.
+    MoreNotes,
+    /// Shared copies and possible destinations. Asked with a notes page, the
+    /// answer still refers to the notes of that page.
+    Sharing,
+    /// The copies after those of this sharing page.
+    MoreCopies,
+    /// Previews a share. Both positions are the ones of the passed page.
+    Share {
+        note: u32,
+        destination: u32,
+        /// None keeps the stored wording.
+        text: Option<String>,
+    },
+    /// Previews taking back one copy.
+    Unshare {
+        index: u32,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, uniffi::Enum)]
@@ -325,6 +458,39 @@ pub enum MobileLearningResult {
     Changed,
     /// This device may only read.
     Protected,
+    Notes {
+        rows: Vec<MobileLearningNote>,
+        more: bool,
+    },
+    Sharing {
+        /// Only on the first page.
+        destinations: Vec<MobileLearningDestination>,
+        copies: Vec<MobileLearningCopy>,
+        more: bool,
+    },
+    /// Everything that `Confirm` sends or takes back.
+    ShareReview {
+        /// False if a copy is taken back.
+        shares: bool,
+        space: String,
+        /// The exact text. None means that the copy cannot be read now.
+        text: Option<String>,
+        readers: Vec<MobileLearningReader>,
+        /// End of the right to write. None lasts until the owner ends it.
+        until: Option<String>,
+        sources: Vec<MobileLearningNoteSource>,
+        /// An earlier copy of the same lesson is corrected.
+        replaces: bool,
+        /// The space already holds this text.
+        duplicate: bool,
+    },
+    Shared {
+        receipt: String,
+        /// The same request had already been applied.
+        replayed: bool,
+        /// False if a copy was taken back.
+        shares: bool,
+    },
 }
 
 /// Permission for the next step on one page. A preview and an open change are
@@ -399,6 +565,8 @@ enum Bound {
         expected: u64,
         next: Option<u16>,
     },
+    Notes(Notes),
+    Sharing(Sharing),
     Reviewed(Attempt),
     /// A confirmed change without an answer.
     Open {
@@ -416,6 +584,44 @@ struct View {
     writable: bool,
     /// One entry per displayed row in the same order.
     rows: Vec<Row>,
+}
+
+/// The host side of one page of notes.
+#[cfg(feature = "onion")]
+#[derive(Clone)]
+struct Notes {
+    expected: u64,
+    next: Option<u16>,
+    /// One entry per displayed note, with whether it can be shared.
+    rows: Vec<(ContentDigest, bool)>,
+}
+
+/// One page of copies with the notes page and the destinations before it.
+#[cfg(feature = "onion")]
+#[derive(Clone)]
+struct Sharing {
+    expected: u64,
+    writable: bool,
+    next: Option<u16>,
+    copies: Vec<Copied>,
+    kept: Kept,
+}
+
+/// Space, entry and revision of one copy.
+#[cfg(feature = "onion")]
+#[derive(Clone)]
+struct Copied {
+    space: String,
+    fact: String,
+    revision: u64,
+}
+
+/// What a sharing page takes over from the page before it.
+#[cfg(feature = "onion")]
+#[derive(Clone, Default)]
+struct Kept {
+    notes: Option<Notes>,
+    destinations: Vec<String>,
 }
 
 /// The host side of one displayed row.
@@ -464,11 +670,34 @@ struct Proposal {
     shown: MobileLearningChange,
 }
 
+/// What the answer to a step refers to besides itself.
+#[cfg(feature = "onion")]
+enum Before {
+    Nothing,
+    Proposal(Proposal),
+    /// A change whose review the host words itself, or one that is sent.
+    Change {
+        expected: u64,
+        change: AssistantLearningControlChange,
+    },
+    Page(Kept),
+}
+
 /// The exchange behind a command.
 #[cfg(feature = "onion")]
 enum Step {
     Read(AssistantLearningControlAction),
+    /// The next page still needs a part of this one.
+    Follow {
+        offset: u16,
+        kept: Kept,
+    },
     Preview(Proposal),
+    /// Expected generation and change of a share or its withdrawal.
+    PreviewShare {
+        expected: u64,
+        change: AssistantLearningControlChange,
+    },
     Write { attempt: Attempt, sent: bool },
 }
 
@@ -493,6 +722,41 @@ impl Bound {
                 offset,
                 expected: Some(expected),
             })),
+            (Self::View(_), Command::Notes) => Ok(Step::Read(Action::Notes {
+                offset: 0,
+                expected: None,
+            })),
+            (Self::View(_), Command::Sharing) => Ok(Step::Follow {
+                offset: 0,
+                kept: Kept::default(),
+            }),
+            (
+                Self::Notes(Notes {
+                    expected,
+                    next: Some(offset),
+                    ..
+                }),
+                Command::MoreNotes,
+            ) => Ok(Step::Read(Action::Notes {
+                offset,
+                expected: Some(expected),
+            })),
+            (Self::Notes(notes), Command::Sharing) => Ok(Step::Follow {
+                offset: 0,
+                kept: Kept {
+                    notes: Some(notes),
+                    destinations: Vec::new(),
+                },
+            }),
+            (
+                Self::Sharing(Sharing {
+                    next: Some(offset),
+                    kept,
+                    ..
+                }),
+                Command::MoreCopies,
+            ) => Ok(Step::Follow { offset, kept }),
+            (Self::Sharing(page), command) => page.propose(command),
             (Self::View(view), command) => view.propose(command).map(Step::Preview),
             (Self::Reviewed(attempt), Command::Confirm) => Ok(Step::Write {
                 attempt,
@@ -501,6 +765,58 @@ impl Bound {
             (Self::Open { attempt, sent }, Command::Retry) => Ok(Step::Write { attempt, sent }),
             _ => Err(Status::RefreshRequired),
         }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl Sharing {
+    /// A share or its withdrawal. A note comes only from the kept notes page
+    /// and a destination only from the list of the host.
+    fn propose(self, command: MobileLearningCommand) -> Result<Step, Status> {
+        use AssistantLearningControlChange as Change;
+        use MobileLearningCommand as Command;
+        fn at<T>(mut rows: Vec<T>, index: u32) -> Result<T, Status> {
+            let index = usize::try_from(index).map_err(|_| Status::RefreshRequired)?;
+            if index >= rows.len() {
+                return Err(Status::RefreshRequired);
+            }
+            Ok(rows.swap_remove(index))
+        }
+        let (expected, change) = match command {
+            Command::Share {
+                note,
+                destination,
+                text,
+            } => {
+                let notes = self.kept.notes.ok_or(Status::RefreshRequired)?;
+                let (note, shareable) = at(notes.rows, note)?;
+                if !shareable {
+                    return Err(Status::RefreshRequired);
+                }
+                let space = at(self.kept.destinations, destination)?;
+                (notes.expected, Change::Share { note, space, text })
+            }
+            Command::Unshare { index } => {
+                let Copied {
+                    space,
+                    fact,
+                    revision,
+                } = at(self.copies, index)?;
+                (
+                    self.expected,
+                    Change::Unshare {
+                        space,
+                        fact,
+                        revision,
+                    },
+                )
+            }
+            _ => return Err(Status::RefreshRequired),
+        };
+        if !self.writable {
+            return Err(Status::Denied);
+        }
+        Ok(Step::PreviewShare { expected, change })
     }
 }
 
@@ -605,7 +921,13 @@ impl View {
             | Command::Activity
             | Command::More
             | Command::Confirm
-            | Command::Retry => return Err(Status::RefreshRequired),
+            | Command::Retry
+            | Command::Notes
+            | Command::MoreNotes
+            | Command::Sharing
+            | Command::MoreCopies
+            | Command::Share { .. }
+            | Command::Unshare { .. } => return Err(Status::RefreshRequired),
         };
         Ok(Proposal {
             expected: self.expected,
@@ -858,7 +1180,7 @@ fn displayed(row: &Row, checked_at: Timestamp) -> MobileLearningRow {
 fn project(
     result: AssistantLearningControlResult,
     source: Source,
-    previewed: Option<Proposal>,
+    before: Before,
 ) -> Result<(MobileLearningResult, Option<Bound>), Status> {
     use AssistantLearningControlResult as Host;
     use MobileLearningResult as Shown;
@@ -916,25 +1238,21 @@ fn project(
             discards,
             preferences_removed,
         } => {
-            let Proposal {
+            let Before::Proposal(Proposal {
                 expected,
                 change,
                 shown,
-            } = previewed.ok_or(Status::Unavailable)?;
+            }) = before
+            else {
+                return Err(Status::Unavailable);
+            };
             let shown = Shown::Review {
                 change: shown,
                 narrows: change.narrows(),
                 discards,
                 values_removed: preferences_removed,
             };
-            let next = Bound::Reviewed(Attempt {
-                expected,
-                change,
-                review,
-                review_until,
-                // Made once for this preview and never again.
-                request_id: SessionId::new().as_str().to_owned(),
-            });
+            let next = reviewed(expected, change, review, review_until);
             (shown, Some(next))
         }
         Host::Applied {
@@ -955,7 +1273,156 @@ fn project(
         ),
         Host::Conflict {} => (Shown::Changed, None),
         Host::Protected {} => (Shown::Protected, None),
+        Host::Notes { rows, next_offset } => {
+            let next = Bound::Notes(Notes {
+                expected: source.generation,
+                next: next_offset,
+                rows: rows
+                    .iter()
+                    .map(|note| (note.id, note.shareable && source.writable))
+                    .collect(),
+            });
+            let shown = Shown::Notes {
+                rows: rows
+                    .into_iter()
+                    .map(|note| displayed_note(note, source.writable))
+                    .collect(),
+                more: next_offset.is_some(),
+            };
+            (shown, Some(next))
+        }
+        Host::Sharing {
+            destinations,
+            copies,
+            next_offset,
+        } => {
+            let Before::Page(mut kept) = before else {
+                return Err(Status::Unavailable);
+            };
+            // Only the first page names them, and later ones refer to it.
+            if !destinations.is_empty() {
+                kept.destinations = destinations.iter().map(|row| row.space.clone()).collect();
+            }
+            let next = Bound::Sharing(Sharing {
+                expected: source.generation,
+                writable: source.writable,
+                next: next_offset,
+                copies: copies
+                    .iter()
+                    .map(|copy| Copied {
+                        space: copy.space.clone(),
+                        fact: copy.fact.clone(),
+                        revision: copy.revision,
+                    })
+                    .collect(),
+                kept,
+            });
+            let shown = Shown::Sharing {
+                destinations: destinations.into_iter().map(Into::into).collect(),
+                copies: copies
+                    .into_iter()
+                    .map(|copy| displayed_copy(copy, source.writable))
+                    .collect(),
+                more: next_offset.is_some(),
+            };
+            (shown, Some(next))
+        }
+        Host::ShareReview {
+            review,
+            review_until,
+            space,
+            text,
+            readers,
+            until,
+            sources,
+            replaces,
+            duplicate,
+        } => {
+            let Before::Change { expected, change } = before else {
+                return Err(Status::Unavailable);
+            };
+            let shown = Shown::ShareReview {
+                shares: shares(&change),
+                space,
+                text,
+                readers: readers.into_iter().map(Into::into).collect(),
+                until: until.map(|time| time.to_string()),
+                sources: sources.into_iter().map(Into::into).collect(),
+                replaces,
+                duplicate,
+            };
+            let next = reviewed(expected, change, review, review_until);
+            (shown, Some(next))
+        }
+        Host::Shared {
+            receipt, replayed, ..
+        } => {
+            let Before::Change { change, .. } = before else {
+                return Err(Status::Unavailable);
+            };
+            let shown = Shown::Shared {
+                receipt: receipt.to_string(),
+                replayed,
+                shares: shares(&change),
+            };
+            (shown, None)
+        }
     })
+}
+
+#[cfg(feature = "onion")]
+fn reviewed(
+    expected: u64,
+    change: AssistantLearningControlChange,
+    review: String,
+    review_until: Timestamp,
+) -> Bound {
+    Bound::Reviewed(Attempt {
+        expected,
+        change,
+        review,
+        review_until,
+        // Made once for this preview and never again.
+        request_id: SessionId::new().as_str().to_owned(),
+    })
+}
+
+/// Whether text leaves the assistant. Otherwise a copy is taken back.
+#[cfg(feature = "onion")]
+fn shares(change: &AssistantLearningControlChange) -> bool {
+    matches!(change, AssistantLearningControlChange::Share { .. })
+}
+
+#[cfg(feature = "onion")]
+fn displayed_note(note: AssistantLearningNote, writable: bool) -> MobileLearningNote {
+    MobileLearningNote {
+        field: note.field,
+        text: note.text,
+        reason: note.reason,
+        sources: note.sources.into_iter().map(Into::into).collect(),
+        assertion: note.assertion.into(),
+        scope: note.scope.into(),
+        project: note.project,
+        confidence: note.confidence.map(Into::into),
+        observed_at: note.observed_at.map(|time| time.to_string()),
+        valid_until: note.valid_until.map(|time| time.to_string()),
+        expired: note.expired,
+        sensitivity: note.sensitivity.into(),
+        for_model: note.for_model,
+        state: note.state.into(),
+        shareable: note.shareable && writable,
+    }
+}
+
+#[cfg(feature = "onion")]
+fn displayed_copy(copy: AssistantLearningSharedCopy, writable: bool) -> MobileLearningCopy {
+    MobileLearningCopy {
+        space: copy.space,
+        updated: copy.updated.to_string(),
+        text: copy.text,
+        state: copy.state.into(),
+        removable: writable,
+    }
 }
 
 #[cfg(feature = "onion")]
@@ -1009,7 +1476,7 @@ impl MobilePersonalUiaVisit {
         } else {
             Err(Status::RefreshRequired)
         };
-        let (action, previewed) = match (step, unsettled) {
+        let (action, before) = match (step, unsettled) {
             (Err(_), Some(open)) => {
                 return self.learning_control_open(started, Status::Unconfirmed, open);
             }
@@ -1019,16 +1486,27 @@ impl MobilePersonalUiaVisit {
                     .apply_learning_control(started, grant, until, attempt, sent)
                     .await;
             }
-            (Ok(Step::Read(action)), _) => (action, None),
+            (Ok(Step::Read(action)), _) => (action, Before::Nothing),
+            (Ok(Step::Follow { offset, kept }), _) => (
+                AssistantLearningControlAction::Sharing { offset },
+                Before::Page(kept),
+            ),
             (Ok(Step::Preview(proposal)), _) => (
                 AssistantLearningControlAction::Preview {
                     expected: proposal.expected,
                     change: proposal.change.clone(),
                 },
-                Some(proposal),
+                Before::Proposal(proposal),
+            ),
+            (Ok(Step::PreviewShare { expected, change }), _) => (
+                AssistantLearningControlAction::Preview {
+                    expected,
+                    change: change.clone(),
+                },
+                Before::Change { expected, change },
             ),
         };
-        self.read_learning_control(started, grant, until, action, previewed)
+        self.read_learning_control(started, grant, until, action, before)
             .await
             .unwrap_or_else(MobileLearningPage::missing)
     }
@@ -1080,7 +1558,7 @@ impl MobilePersonalUiaVisit {
             started + Duration::from_millis(budget),
             // The host answers only for the canonical conversation.
             AssistantLearningControlAction::Status { thread: None },
-            None,
+            Before::Nothing,
         )
         .await
     }
@@ -1092,7 +1570,7 @@ impl MobilePersonalUiaVisit {
         grant: NonZeroU64,
         until: Instant,
         action: AssistantLearningControlAction,
-        previewed: Option<Proposal>,
+        before: Before,
     ) -> Result<MobileLearningPage, Status> {
         let first = matches!(action, AssistantLearningControlAction::Status { .. });
         let request = self.learning_control_request(grant, action);
@@ -1103,7 +1581,7 @@ impl MobilePersonalUiaVisit {
             .exchange_learning_control(request, (false, Some(until)))
             .await
             .map_err(|status| refused_read(status, first))?;
-        let page = self.learning_control_page(started, reply, previewed)?;
+        let page = self.learning_control_page(started, reply, before)?;
         if page.valid_for_millis == 0 {
             return Err(Status::RefreshRequired);
         }
@@ -1141,10 +1619,14 @@ impl MobilePersonalUiaVisit {
                 MobileLearningPage::missing(Status::Denied)
             };
         }
+        let before = Before::Change {
+            expected: attempt.expected,
+            change: attempt.change.clone(),
+        };
         let operation = (true, (!sent).then_some(until));
         match self.exchange_learning_control(request, operation).await {
             Ok(reply) if settles(&reply.result, sent) => self
-                .learning_control_page(started, reply, None)
+                .learning_control_page(started, reply, before)
                 .unwrap_or_else(|_| open(Status::Unconfirmed, true)),
             Ok(_) => open(Status::Unconfirmed, true),
             Err(status) => match lost(status, sent) {
@@ -1162,7 +1644,7 @@ impl MobilePersonalUiaVisit {
         &self,
         started: Instant,
         reply: AssistantLearningControlReply,
-        previewed: Option<Proposal>,
+        before: Before,
     ) -> Result<MobileLearningPage, Status> {
         let AssistantLearningControlReply {
             grant_revision,
@@ -1175,7 +1657,8 @@ impl MobilePersonalUiaVisit {
             ..
         } = reply;
         let expires = match &result {
-            AssistantLearningControlResult::Review { review_until, .. } => {
+            AssistantLearningControlResult::Review { review_until, .. }
+            | AssistantLearningControlResult::ShareReview { review_until, .. } => {
                 expires_at.min(*review_until)
             }
             _ => expires_at,
@@ -1186,7 +1669,7 @@ impl MobilePersonalUiaVisit {
             checked_at,
             writable,
         };
-        let (result, next) = project(result, source, previewed)?;
+        let (result, next) = project(result, source, before)?;
         let valid = valid_interval(checked_at, expires).min(LEASE_MILLIS);
         let until = started + Duration::from_millis(valid);
         let live = Instant::now() < until && self.reader.current();
@@ -1338,8 +1821,78 @@ projection!(
     Pinned,
     Paused,
     OutsideTime,
-    NotSupported
+    NotSupported,
+    NotShareable,
+    SourceExcluded,
+    NoDestination,
+    DestinationChanged
 );
+#[cfg(feature = "onion")]
+projection!(
+    AssistantLearningNoteState,
+    MobileLearningNoteState,
+    Proposed,
+    Active
+);
+#[cfg(feature = "onion")]
+projection!(
+    AssistantLearningNoteAssertion,
+    MobileLearningNoteAssertion,
+    Stated,
+    Observed,
+    Guess
+);
+#[cfg(feature = "onion")]
+projection!(
+    AssistantLearningNoteSource,
+    MobileLearningNoteSource,
+    OwnerEntry,
+    OwnerMessage,
+    VerifiedWork
+);
+#[cfg(feature = "onion")]
+projection!(
+    AssistantLearningConfidence,
+    MobileLearningConfidence,
+    Low,
+    Medium,
+    High
+);
+#[cfg(feature = "onion")]
+projection!(
+    AssistantLearningCopyState,
+    MobileLearningCopyState,
+    Current,
+    SourceChanged
+);
+
+#[cfg(feature = "onion")]
+impl From<AssistantLearningDestination> for MobileLearningDestination {
+    fn from(item: AssistantLearningDestination) -> Self {
+        Self {
+            space: item.space,
+            until: item.until.map(|time| time.to_string()),
+            readers: item
+                .readers
+                .iter()
+                .map(|instance| instance.as_str().to_owned())
+                .collect(),
+            reader_count: item.reader_count.into(),
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantLearningReader> for MobileLearningReader {
+    fn from(item: AssistantLearningReader) -> Self {
+        Self {
+            instance: item.instance.as_str().to_owned(),
+            state: item.state.into(),
+            provider: item.provider,
+            model: item.model,
+        }
+    }
+}
 
 #[cfg(feature = "onion")]
 impl From<&AssistantLearningEvidence> for MobileLearningEvidence {
@@ -1441,7 +1994,11 @@ mod tests {
     type Projected = (MobileLearningResult, Option<Bound>);
 
     fn projected(value: Value, writable: bool) -> Result<Projected, Box<dyn std::error::Error>> {
-        project(serde_json::from_value(value)?, source(writable)?, None)
+        project(
+            serde_json::from_value(value)?,
+            source(writable)?,
+            Before::Nothing,
+        )
             .map_err(|status| format!("{status:?}").into())
     }
 
@@ -1843,13 +2400,258 @@ mod tests {
                     values_removed: 1,
                 },
                 Some(Bound::Reviewed(attempt)),
-            )) = project(result, source(true)?, Some(proposal))
+            )) = project(result, source(true)?, Before::Proposal(proposal))
             else {
                 return Err("no review".into());
             };
             assert!(change == echo && attempt.change == sent);
             assert_eq!((shown, attempt.expected), (narrows, 3));
         }
+        Ok(())
+    }
+
+    fn notes(shareable: [bool; 2]) -> Value {
+        let row = |id: &str, shareable: bool| {
+            json!({
+                "id": id.repeat(32), "field": "lessons_learned", "text": format!("Lesson {id}"),
+                "reason": "Seen twice", "sources": ["verified_work"], "assertion": "observed",
+                "scope": "instance", "expired": false, "sensitivity": "normal",
+                "for_model": false, "state": "active", "shareable": shareable,
+            })
+        };
+        json!({"kind": "notes", "next_offset": 2,
+               "rows": [row("a1", shareable[0]), row("a2", shareable[1])]})
+    }
+
+    fn sharing(first: bool) -> Value {
+        json!({
+            "kind": "sharing", "next_offset": 1,
+            "destinations": if first {
+                json!([{"space": "team", "readers": ["second-uia"], "reader_count": 9}])
+            } else {
+                json!([])
+            },
+            "copies": [{"space": "team", "fact": "lesson-1", "revision": 4,
+                        "updated": CHECKED, "state": "source_changed"}],
+        })
+    }
+
+    fn follow(
+        state: Bound,
+        command: Command,
+        answer: Value,
+    ) -> Result<Projected, Box<dyn std::error::Error>> {
+        let Ok(Step::Follow { kept, .. }) = state.step(command) else {
+            return Err("no following page".into());
+        };
+        project(
+            serde_json::from_value(answer)?,
+            source(true)?,
+            Before::Page(kept),
+        )
+        .map_err(|status| format!("{status:?}").into())
+    }
+
+    fn share_review() -> Value {
+        json!({
+            "kind": "share_review", "review": "cd".repeat(32), "review_until": CHECKED,
+            "space": "team", "text": "Lesson a2",
+            "readers": [{"instance": "second-uia", "state": "active",
+                         "provider": "local", "model": "small"},
+                        {"instance": "third-uia", "state": "paused"}],
+            "sources": ["verified_work"], "replaces": true, "duplicate": false,
+        })
+    }
+
+    #[test]
+    fn a_share_names_only_a_shown_note_and_a_reported_destination() -> TestResult {
+        assert!(matches!(
+            view(status())?.step(Command::Notes),
+            Ok(Step::Read(Action::Notes {
+                offset: 0,
+                expected: None
+            }))
+        ));
+        let page = projected(notes([false, true]), true)?
+            .1
+            .ok_or("no notes")?;
+        assert!(matches!(
+            page.clone().step(Command::MoreNotes),
+            Ok(Step::Read(Action::Notes {
+                offset: 2,
+                expected: Some(3)
+            }))
+        ));
+        let share = |note, destination| Command::Share {
+            note,
+            destination,
+            text: None,
+        };
+        // The notes alone name no destination.
+        assert!(refreshes(page.clone(), share(1, 0)));
+        let both = follow(page, Command::Sharing, sharing(true))?
+            .1
+            .ok_or("no sharing")?;
+        for (note, destination) in [(0, 0), (2, 0), (1, 1)] {
+            assert!(refreshes(both.clone(), share(note, destination)));
+        }
+        // Later copies keep the notes and the destinations of the first page.
+        let later = follow(both, Command::MoreCopies, sharing(false))?
+            .1
+            .ok_or("no copies")?;
+        let Ok(Step::PreviewShare {
+            expected: 3,
+            change: Change::Share { note, space, text },
+        }) = later.clone().step(share(1, 0))
+        else {
+            return Err("no share".into());
+        };
+        assert_eq!(note.to_string(), "a2".repeat(32));
+        assert!(space == "team" && text.is_none());
+        assert!(matches!(
+            later.clone().step(Command::Unshare { index: 0 }),
+            Ok(Step::PreviewShare {
+                expected: 3,
+                change: Change::Unshare { revision: 4, .. },
+            })
+        ));
+        for command in [
+            Command::Unshare { index: 1 },
+            Command::Pause,
+            Command::Notes,
+            Command::Confirm,
+        ] {
+            assert!(refreshes(later.clone(), command));
+        }
+
+        // Without a notes page only a copy can be named.
+        let copies = follow(view(status())?, Command::Sharing, sharing(true))?
+            .1
+            .ok_or("no sharing")?;
+        assert!(refreshes(copies.clone(), share(0, 0)));
+        assert!(copies.step(Command::Unshare { index: 0 }).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_that_may_only_read_shares_nothing() -> TestResult {
+        let (shown, next) = projected(notes([true, true]), false)?;
+        let MobileLearningResult::Notes { rows, more: true } = shown else {
+            return Err("no notes".into());
+        };
+        assert!(rows.iter().all(|row| !row.shareable));
+        let Some(Bound::Notes(notes)) = next else {
+            return Err("no page".into());
+        };
+        assert!(notes.rows.iter().all(|(_, shareable)| !shareable));
+        let (shown, next) = project(
+            serde_json::from_value(sharing(true))?,
+            source(false)?,
+            Before::Page(Kept::default()),
+        )
+        .map_err(|status| format!("{status:?}"))?;
+        assert!(matches!(
+            shown,
+            MobileLearningResult::Sharing { copies, .. } if copies.iter().all(|row| !row.removable)
+        ));
+        assert!(stops(
+            next.ok_or("no page")?,
+            Command::Unshare { index: 0 },
+            Status::Denied
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_share_review_shows_the_text_and_every_reader_and_is_sent_as_it_is() -> TestResult {
+        for (change, shares) in [
+            (
+                Change::Share {
+                    note: ContentDigest::of(b"note"),
+                    space: "team".into(),
+                    text: Some("Lesson a2".into()),
+                },
+                true,
+            ),
+            (
+                Change::Unshare {
+                    space: "team".into(),
+                    fact: "lesson-1".into(),
+                    revision: 4,
+                },
+                false,
+            ),
+        ] {
+            let before = || Before::Change {
+                expected: 3,
+                change: change.clone(),
+            };
+            let Ok((
+                MobileLearningResult::ShareReview {
+                    shares: shown,
+                    text: Some(text),
+                    readers,
+                    replaces: true,
+                    duplicate: false,
+                    ..
+                },
+                Some(Bound::Reviewed(attempt)),
+            )) = project(
+                serde_json::from_value(share_review())?,
+                source(true)?,
+                before(),
+            )
+            else {
+                return Err("no review".into());
+            };
+            assert!(shown == shares && text == "Lesson a2");
+            assert_eq!(readers.len(), 2);
+            assert!(readers[1].state == MobileSharedMemoryState::Paused);
+            assert!(readers[1].provider.is_none() && readers[1].model.is_none());
+            assert!(attempt.change == change);
+            let first = attempt.action();
+            let open = Bound::Open {
+                attempt,
+                sent: true,
+            };
+            let Ok(Step::Write { attempt, .. }) = open.step(Command::Retry) else {
+                return Err("no retry".into());
+            };
+            assert!(attempt.action() == first);
+            let shared = json!({"kind": "shared", "revision": 5,
+                                "receipt": "ef".repeat(32), "replayed": true});
+            assert!(matches!(
+                project(serde_json::from_value(shared)?, source(true)?, before()),
+                Ok((
+                    MobileLearningResult::Shared {
+                        replayed: true,
+                        shares: found,
+                        ..
+                    },
+                    None
+                )) if found == shares
+            ));
+        }
+        // An answer that belongs to no share is not shown as one.
+        assert!(projected(share_review(), true).is_err());
+        assert!(projected(sharing(true), true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_reader_state_and_an_unreadable_copy_stay_exact() -> TestResult {
+        let (shown, _) = follow(view(status())?, Command::Sharing, sharing(true))?;
+        let MobileLearningResult::Sharing {
+            destinations,
+            copies,
+            more: true,
+        } = shown
+        else {
+            return Err("no sharing".into());
+        };
+        assert_eq!(destinations[0].reader_count, 9);
+        assert!(destinations[0].until.is_none() && copies[0].text.is_none());
+        assert_eq!(copies[0].state, MobileLearningCopyState::SourceChanged);
         Ok(())
     }
 }

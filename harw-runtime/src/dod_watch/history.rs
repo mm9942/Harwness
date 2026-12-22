@@ -370,8 +370,8 @@ impl Book {
         }
     }
 
-    /// Journal rows behind the mark, or all rows of another journal. None when
-    /// the journal is older than the mark, as after a restored copy.
+    /// Journal rows behind the mark, or all rows of another journal. No rows
+    /// when the journal ends before the mark, as after a restored copy.
     fn unapplied<'a>(&self, journal: Option<&'a Journal>) -> &'a [wire::DispatchEventRow] {
         let Some(journal) = journal else {
             return &[];
@@ -460,6 +460,17 @@ impl Book {
                 .as_ref()
                 .is_none_or(|mark| mark.epoch != journal.epoch)
         })
+    }
+
+    /// Whether a capture holds a position that is not recorded yet.
+    fn lacks(&self, capture: &VerifiedExportTail) -> bool {
+        let mut positions = self.positions.clone();
+        capture
+            .tail
+            .lines
+            .iter()
+            .filter_map(FindingsCursor::of)
+            .any(|position| observe(&mut positions, position))
     }
 
     /// The rows of a capture behind the newest position, and the unreadable
@@ -695,11 +706,14 @@ impl History {
         }
     }
 
-    /// The search that a capture without the newest position calls for.
+    /// The search that a capture without the newest position calls for. While no
+    /// position is recorded, every capture that may not hold the whole export
+    /// calls for one, because `lines_after` then never reports a gap.
     fn missing(&self, capture: &VerifiedExportTail) -> Option<Search> {
         let newest = self.book.positions.back();
         let since = lines_after(capture.tail.clone(), newest);
-        since.gap.then(|| {
+        let cut = newest.is_none() && since.truncated;
+        (since.gap || cut).then(|| {
             let head = capture.tail.lines.iter().rev().find_map(FindingsCursor::of);
             (newest.cloned(), head)
         })
@@ -713,6 +727,19 @@ impl History {
             || self
                 .missing(capture)
                 .is_some_and(|search| self.searched.as_ref() != Some(&search))
+    }
+
+    /// Whether a capture taken after the retained export was read may be
+    /// recorded. If new rows pushed the newest position out of it, recording the
+    /// rest would hide those before it for good. The next round then reads the
+    /// retained export again.
+    fn continues(&mut self, capture: &VerifiedExportTail) -> bool {
+        self.searched = self.missing(capture);
+        if self.searched.is_some() && self.book.lacks(capture) {
+            self.searched = None;
+            return false;
+        }
+        true
     }
 }
 
@@ -826,11 +853,11 @@ fn record(
         .is_some_and(|current| lock(shared).is_some_and(|h| h.needs_export(current, journal)));
     if due {
         fill(shared, source, journal, now)?;
-        // Rows can have arrived since. Without a stable capture they wait.
+        // Rows can have arrived since. Without a usable capture they wait.
         current = capture(source, now);
         let mut history = lock(shared)?;
-        let searched = current.as_ref().and_then(|current| history.missing(current));
-        history.searched = searched;
+        history.searched = None;
+        current = current.filter(|current| history.continues(current));
     }
     if let Some(current) = current {
         advance(shared, current, journal)?;

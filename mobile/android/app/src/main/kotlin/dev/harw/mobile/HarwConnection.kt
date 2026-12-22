@@ -1,15 +1,20 @@
 package dev.harw.mobile
 
+import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
+import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
+import android.view.Choreographer
 import androidx.annotation.StringRes
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -679,6 +684,16 @@ internal class HarwConnection(private val context: Context, private val localBac
     private var networkJob: Job? = null
     private val gate = SessionActionGate()
     private val observers = mutableMapOf<String, Int>()
+    /** Chats on a screen of this app, the latest one last. Queued messages also observe a chat, but show none. */
+    private val screens = LinkedHashMap<String, Int>()
+    private var screensEpoch = 0L
+    /** Started windows. Without one no chat is shown. */
+    private val foreground = mutableSetOf<MainActivity>()
+    /** Weak, because a retired core closes with its last reference. */
+    private var announcedCore: WeakReference<MobileCore>? = null
+    private var announcedChat: String? = null
+    private var frameTicket: Pair<MobileCore, ULong>? = null
+    private var framePending = false
     private val opened = mutableSetOf<String>()
     /** Generation in which the reader of a chat was last opened. */
     private val readers = mutableMapOf<String, Long>()
@@ -692,6 +707,7 @@ internal class HarwConnection(private val context: Context, private val localBac
     val followUps: FollowUps = FollowUps(scope, FollowUpLink())
 
     init {
+        (context.applicationContext as? Application)?.registerActivityLifecycleCallbacks(ForegroundWindows())
         if (localBackend) {
             change { it.copy(local = true, setupPending = false) }
         } else {
@@ -1161,6 +1177,8 @@ internal class HarwConnection(private val context: Context, private val localBac
             jobs.joinAll()
         }
         observers.clear()
+        screens.clear()
+        announceScreen()
         detaching.clear()
         projectCursor = null
         clearArchiveAccess()
@@ -1836,12 +1854,32 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     fun retainSession(sessionId: String, epoch: Long) {
+        observe(sessionId, epoch)
+        if (state.value.sessionResetEpoch != epoch) return
+        if (screensEpoch != epoch) {
+            screens.clear()
+            screensEpoch = epoch
+        }
+        screens[sessionId] = (screens.remove(sessionId) ?: 0) + 1
+        announceScreen()
+    }
+
+    fun releaseSession(sessionId: String, epoch: Long) {
+        if (screensEpoch == epoch) {
+            val count = screens[sessionId] ?: 0
+            if (count > 1) screens[sessionId] = count - 1 else screens.remove(sessionId)
+        }
+        announceScreen()
+        unobserve(sessionId, epoch)
+    }
+
+    private fun observe(sessionId: String, epoch: Long) {
         if (state.value.sessionResetEpoch != epoch) return
         detachJobs.remove(sessionId)?.cancel()
         observers[sessionId] = (observers[sessionId] ?: 0) + 1
     }
 
-    fun releaseSession(sessionId: String, epoch: Long) {
+    private fun unobserve(sessionId: String, epoch: Long) {
         if (state.value.sessionResetEpoch != epoch) return
         val count = observers[sessionId] ?: return
         if (count > 1) {
@@ -1857,6 +1895,68 @@ internal class HarwConnection(private val context: Context, private val localBac
             detachSession(sessionId)
             change { it.copy(windows = it.windows - sessionId) }
         }
+    }
+
+    private fun shownSession(): String? =
+        if (foreground.isEmpty() || screensEpoch != state.value.sessionResetEpoch) null else screens.keys.lastOrNull()
+
+    /** Only names the open chat to the diagnosis of the display. It must never disturb the chat. */
+    private fun announceScreen() {
+        val native = core ?: return
+        val shown = shownSession()
+        if (announcedCore?.get() === native && announcedChat == shown) return
+        try {
+            native.diagnosticsUiShown(shown)
+            announcedCore = WeakReference(native)
+            announcedChat = shown
+        } catch (_: Exception) {
+            announcedCore = null
+        }
+    }
+
+    /** Without a diagnosis of the display there is no ticket, and so no frame to wait for. */
+    private fun publishScreen(native: MobileCore, sessionId: String, snapshot: SessionSnapshot) {
+        try {
+            val ticket = native.diagnosticsUiPublished(sessionId, snapshot.runningTurnId, snapshot.head) ?: return
+            frameTicket = native to ticket
+            if (!framePending) confirmFrame()
+        } catch (_: Exception) {
+        }
+    }
+
+    /** One chain at a time. A ticket that arrives meanwhile gets its own frames afterwards. */
+    private fun confirmFrame() {
+        val (native, ticket) = frameTicket ?: return
+        frameTicket = null
+        val frames = Choreographer.getInstance()
+        // The second frame starts only after the first one was drawn.
+        frames.postFrameCallback {
+            frames.postFrameCallback {
+                framePending = false
+                try {
+                    if (core === native) native.diagnosticsUiRendered(ticket)
+                } catch (_: Exception) {
+                }
+                confirmFrame()
+            }
+        }
+        framePending = true
+    }
+
+    /** A connection can be created after its window started, so a resume counts as well. */
+    private inner class ForegroundWindows : Application.ActivityLifecycleCallbacks {
+        private fun change(activity: Activity, shown: Boolean) {
+            if (activity !is MainActivity) return
+            if (if (shown) foreground.add(activity) else foreground.remove(activity)) announceScreen()
+        }
+
+        override fun onActivityStarted(activity: Activity) = change(activity, true)
+        override fun onActivityResumed(activity: Activity) = change(activity, true)
+        override fun onActivityStopped(activity: Activity) = change(activity, false)
+        override fun onActivityDestroyed(activity: Activity) = change(activity, false)
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+        override fun onActivityPaused(activity: Activity) = Unit
+        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
     }
 
     /** Reattach the reader, not the turn. This never sends or interrupts a prompt. */
@@ -4742,6 +4842,10 @@ internal class HarwConnection(private val context: Context, private val localBac
             }
         }
         change { it.copy(windows = updates) }
+        // A failed read reports nothing. Data that is not shown is what the diagnosis looks for.
+        val shown = shownSession() ?: return
+        if (shown in detaching) return
+        current.firstOrNull { it.first == shown }?.third?.getOrNull()?.let { publishScreen(native, shown, it.first) }
     }
 
     private fun applyStatus(status: ConnectionStatus) {
@@ -4925,6 +5029,8 @@ internal class HarwConnection(private val context: Context, private val localBac
             }
         }.let { (native, nodeId) ->
             core = native
+            // The core can be loaded on another thread.
+            scope.launch { announceScreen() }
             if (!localBackend) endpointAccess.standing.attach(native, context.noBackupFilesDir)
             change { it.copy(deviceNodeId = nodeId, hasSavedSetup = true) }
             native
@@ -4969,11 +5075,11 @@ internal class HarwConnection(private val context: Context, private val localBac
         ): Boolean = this@HarwConnection.recheck(sessionId, generation, attempt, result)
 
         override fun retain(sessionId: String, epoch: Long) {
-            retainSession(sessionId, epoch)
+            observe(sessionId, epoch)
             events.statusChanged()
         }
 
-        override fun release(sessionId: String, epoch: Long) = releaseSession(sessionId, epoch)
+        override fun release(sessionId: String, epoch: Long) = unobserve(sessionId, epoch)
 
         override fun text(id: Int): String = statusText(id)
 

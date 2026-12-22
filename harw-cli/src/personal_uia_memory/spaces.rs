@@ -11,14 +11,17 @@ mod local;
 mod model;
 mod mounts;
 mod mutations;
+mod profile;
 mod recall;
 mod remote;
 #[cfg(feature = "onion-internal-probe")]
 pub(crate) use remote::MemorySource;
+mod retention;
 mod shared;
 #[allow(unused_imports)] // Interface for shared lessons, which has no caller yet.
 pub(crate) use shared::{SharedAuthor, SharedRecord, shared_write};
 mod store;
+mod temporary;
 
 #[cfg(test)]
 mod tests;
@@ -91,6 +94,9 @@ enum Action {
     /// Gemeinsame Speicher für ausgewählte eigene Assistenten und deren Rechte.
     #[command(subcommand)]
     Shared(shared::Command),
+    /// Benanntes Speicherprofil eines Gesprächs anzeigen oder festlegen. Gibt kein Recht dazu.
+    #[command(subcommand)]
+    Profile(profile::Command),
     /// Aktives Profil, Speicherorte und Verfügbarkeit ohne Faktinhalte.
     Status,
     /// Lokale Prüfung einer einzelnen Revision und ihrer Herkunft.
@@ -99,6 +105,8 @@ enum Action {
     Read(Selector),
     /// Lokale Frage aus stdin. Bestätige jeweils die genauen Quellen und das Modell.
     Ask(inference::Ask),
+    /// Temporärer Chat im Terminal. Kein Verlauf, keine Erinnerung, endet mit dem Programm.
+    Temporary(temporary::Temporary),
     /// Lokale, freigegebene Frage und Antwort erneut lesen.
     ShowTurn {
         #[arg(long)]
@@ -251,6 +259,9 @@ impl Action {
         if let Self::Shared(command) = self {
             return command.readonly();
         }
+        if let Self::Profile(command) = self {
+            return command.readonly();
+        }
         matches!(
             self,
             Self::Status
@@ -270,6 +281,9 @@ impl Action {
         }
         if let Self::Shared(command) = self {
             return command.permitted_while_paused();
+        }
+        if let Self::Profile(command) = self {
+            return command.readonly();
         }
         matches!(
             self,
@@ -374,6 +388,10 @@ pub(super) fn run(
     args: &SpaceArgs,
     read_grant: impl FnOnce() -> Result<Zeroizing<String>, String>,
 ) -> Result<Value, String> {
+    // Before every check of a stored change: this chat stores nothing.
+    if let Action::Temporary(query) = &args.action {
+        return temporary::run(global, device, instance, args, query);
+    }
     if args.action.readonly() {
         if args.mutation_id.is_some() || args.confirm.is_some() {
             return Err("Diese Abfrage akzeptiert keine Änderungs-ID oder Bestätigung.".into());
@@ -628,6 +646,7 @@ fn execute(
             }
             Action::Sources => mounts::sources(context, namespace.mode)?,
             Action::Shared(command) => state.view_shared(context, command)?,
+            Action::Profile(command) => state.view_profile(context, command)?,
             _ => state.read_command(context, &args.action)?,
         };
         store.current()?;

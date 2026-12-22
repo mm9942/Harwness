@@ -18,6 +18,7 @@ mod dod_counts;
 mod fleet_hub_custody;
 #[cfg(all(unix, feature = "fleet-hub-publisher"))]
 mod fleet_hub_publisher;
+mod handoff;
 mod home;
 mod hybrid;
 mod identity;
@@ -47,6 +48,8 @@ mod qr;
 mod secrets;
 mod session_title;
 mod setup_status;
+#[cfg(feature = "local-host")]
+mod temporary_chat;
 mod types;
 mod uia;
 #[cfg(all(feature = "vault-pin-native", target_os = "android"))]
@@ -92,6 +95,15 @@ pub use core::cloud_assistant::{
     MobileCloudAssistantSharedSnapshot, MobileCloudAssistantSharedStatus,
     MobileCloudAssistantSnapshot, MobileCloudAssistantStatus, MobileCloudAssistantTurn,
 };
+pub use core::device_access::{
+    MobileDeviceAccessApproval, MobileDeviceAccessAsk, MobileDeviceAccessAssistant,
+    MobileDeviceAccessChoice, MobileDeviceAccessDecidedBy, MobileDeviceAccessDecision,
+    MobileDeviceAccessDefault, MobileDeviceAccessDetail, MobileDeviceAccessEnd,
+    MobileDeviceAccessError, MobileDeviceAccessFailure, MobileDeviceAccessKind,
+    MobileDeviceAccessOwn, MobileDeviceAccessPage, MobileDeviceAccessRequest,
+    MobileDeviceAccessReview, MobileDeviceAccessReviewed, MobileDeviceAccessRight,
+    MobileDeviceAccessState, MobileDeviceAccessTerm,
+};
 #[cfg(all(unix, feature = "onion", feature = "android-vpn"))]
 pub use core::dod_link::wake::MobileDodWakeState;
 #[cfg(all(unix, feature = "onion", feature = "android-vpn"))]
@@ -103,16 +115,14 @@ pub use core::endpoint::{
     MobileEndpointVisit,
 };
 pub use core::personal_uia::{
-    MobileWorkControlCommand, MobileWorkControlJob, MobileWorkControlOperation,
-    MobileWorkControlOutcome, MobileWorkControlPage, MobileWorkControlRequest,
-    MobileWorkControlResult, MobileWorkControlReview, MobileWorkControlRights,
-    MobileWatchChange, MobileWatchEvent, MobileWatchField, MobileWatchFreshness, MobileWatchGap,
-    MobileWatchGapReason, MobileWatchPredicate, MobileWatchRow, MobileWatchSource,
-    MobileWatchStatus, MobileWatchesCommand, MobileWatchesPage, MobileWatchesResult,
-    MobileWatchesReview,
     MobileAutomationChange, MobileAutomationEnd, MobileAutomationKind, MobileAutomationResearch,
     MobileAutomationRow, MobileAutomationRule, MobileAutomationSource, MobileAutomationStatus,
     MobileAutomationStep, MobileAutomationTiming, MobileAutomationView, MobileBlockedReason,
+    MobileChatSettingsBudget, MobileChatSettingsBudgetRow, MobileChatSettingsChange,
+    MobileChatSettingsCommand, MobileChatSettingsDisclosure, MobileChatSettingsDisclosureKind,
+    MobileChatSettingsPage, MobileChatSettingsPurpose, MobileChatSettingsRefusal,
+    MobileChatSettingsResource, MobileChatSettingsRestriction, MobileChatSettingsResult,
+    MobileChatSettingsReview, MobileChatSettingsRoute, MobileChatSettingsWorkingContext,
     MobileCheckOutcome, MobileComparison, MobileComparisonRow, MobileContactChange,
     MobileContactCommand, MobileContactFeedback, MobileContactKind, MobileContactMode,
     MobileContactPage, MobileContactQuiet, MobileContactResult, MobileContactReview,
@@ -124,10 +134,15 @@ pub use core::personal_uia::{
     MobileDefensePage, MobileDefenseProcessor, MobileDefenseQuiet, MobileDefenseResult,
     MobileDefenseReview, MobileDefenseScope, MobileDefenseSeverity, MobileDefenseTerms,
     MobileEvidenceStance, MobileEvidenceState, MobileHypothesis, MobileHypothesisActor,
-    MobileHypothesisProposal, MobileHypothesisStatus, MobileHypothesisStep, MobileLearningProposal,
-    MobileLearningScope, MobileLearningValue, MobileMemoryAccess, MobileMemoryMessage,
-    MobileMemoryPick, MobileMemoryPickStatus, MobileMemoryPicks, MobileMemoryRight,
-    MobileMemoryRow, MobileMemorySource, MobileOpenWork, MobileOpenWorkState, MobileOutreachChange,
+    MobileHypothesisProposal, MobileHypothesisStatus, MobileHypothesisStep, MobileLearnedField,
+    MobileLearnedPreference, MobileLearningActivityReason, MobileLearningActivityRow,
+    MobileLearningActivityState, MobileLearningChange, MobileLearningCommand,
+    MobileLearningEvidence, MobileLearningFieldRow, MobileLearningMode, MobileLearningPage,
+    MobileLearningPolicy, MobileLearningProposal, MobileLearningRefusal, MobileLearningResult,
+    MobileLearningReview, MobileLearningRow, MobileLearningScope, MobileLearningSource,
+    MobileLearningValue, MobileMemoryAccess, MobileMemoryMessage, MobileMemoryPick,
+    MobileMemoryPickStatus, MobileMemoryPicks, MobileMemoryRight, MobileMemoryRow,
+    MobileMemorySource, MobileOpenWork, MobileOpenWorkState, MobileOutreachChange,
     MobileOutreachContact, MobilePersonaAge, MobilePersonaAnniversary, MobilePersonaCommand,
     MobilePersonaDifference, MobilePersonaDocument, MobilePersonaEdit, MobilePersonaField,
     MobilePersonaInitiative, MobilePersonaLeapDay, MobilePersonaLearnedDifference,
@@ -178,7 +193,7 @@ pub use core::personal_uia::{
     MobileResultDecisionOutput, MobileResultDecisionPage, MobileResultDecisionRecord,
     MobileResultDecisionResult, MobileResultDecisionReview, MobileResultDecisionRow,
     MobileRetirementArea, MobileRetirementCount, MobileRetirementInventory, MobileReviewedSchedule,
-    MobileScheduleChange, MobileSharedMemoryGrant, MobileSharedMemoryPurpose,
+    MobileScheduleChange, MobileSensitivity, MobileSharedMemoryGrant, MobileSharedMemoryPurpose,
     MobileSharedMemoryRecipient, MobileSharedMemoryRecord, MobileSharedMemoryRight,
     MobileSharedMemorySpace, MobileSharedMemoryState, MobileTaskAnswer, MobileTaskDraft,
     MobileTaskRecipient, MobileTaskShare, MobileTeam, MobileTeamContent, MobileTeamDraft,
@@ -188,7 +203,17 @@ pub use core::personal_uia::{
     MobileTopicCheck, MobileTopicContent, MobileTopicDetail, MobileTopicEvidence,
     MobileTopicHypothesisDraft, MobileTopicRow, MobileTopicRun, MobileTopicState,
     MobileTopicTarget, MobileTopicsCommand, MobileTopicsPage, MobileTopicsResult,
-    MobileTopicsReview, MobileWeekday,
+    MobileTopicsReview, MobileWatchChange, MobileWatchEvent, MobileWatchField,
+    MobileWatchFreshness, MobileWatchGap, MobileWatchGapReason, MobileWatchPredicate,
+    MobileWatchRow, MobileWatchSource, MobileWatchStatus, MobileWatchesCommand, MobileWatchesPage,
+    MobileWatchesResult, MobileWatchesReview, MobileWeekday, MobileWorkApproval,
+    MobileWorkApprovalDecision, MobileWorkApprovalEffect, MobileWorkApprovalKind,
+    MobileWorkApprovalLocalReason, MobileWorkApprovalRequest, MobileWorkApprovalState,
+    MobileWorkApprovalsCommand, MobileWorkApprovalsPage, MobileWorkApprovalsResult,
+    MobileWorkApprovalsReview, MobileWorkControlCommand, MobileWorkControlJob,
+    MobileWorkControlOperation, MobileWorkControlOutcome, MobileWorkControlPage,
+    MobileWorkControlRequest, MobileWorkControlResult, MobileWorkControlReview,
+    MobileWorkControlRights,
 };
 pub use core::prompt_images::PromptImageProgress;
 #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
@@ -208,13 +233,13 @@ pub use core::workspace::{
 };
 pub use core::{MobileApprovalAuthorization, MobileCore, MobileInterruptOutcome};
 pub use dod::{
-    MobileDodAssignmentDetail, MobileDodCandidate, MobileDodCandidateOperation,
-    MobileDodCandidateProgress, MobileDodCandidateState, MobileDodConsequence, MobileDodEvidence,
-    MobileDodEvidenceSource, MobileDodPreference, MobileDodPrior, MobileDodPriorDecision,
-    MobileDodRequiredApproval, MobileDodReversibility, MobileDodUncertainty,
-    MobileDodAssignedIncident, MobileDodAssignmentAdvice, MobileDodContainment,
-    MobileDodDefenseAction, MobileDodDefenseAudit, MobileDodDefenseAuditRow,
-    MobileDodDefenseAuditState, MobileDodDefenseOutcome,
+    MobileDodAssignedIncident, MobileDodAssignmentAdvice, MobileDodAssignmentDetail,
+    MobileDodCandidate, MobileDodCandidateOperation, MobileDodCandidateProgress,
+    MobileDodCandidateState, MobileDodConsequence, MobileDodContainment, MobileDodDefenseAction,
+    MobileDodDefenseAudit, MobileDodDefenseAuditRow, MobileDodDefenseAuditState,
+    MobileDodDefenseOutcome, MobileDodEvidence, MobileDodEvidenceSource, MobileDodPreference,
+    MobileDodPrior, MobileDodPriorDecision, MobileDodRequiredApproval, MobileDodReversibility,
+    MobileDodUncertainty,
 };
 
 pub use core::archive::{
@@ -286,6 +311,7 @@ pub use fleet_hub_publisher::{
     MobileFleetHubStart, MobileFleetHubStatus, MobileFleetHubWorker, MobileFleetLocalIdentityError,
     MobileFleetWorkerProof, validate_fleet_hub_origin, validate_fleet_worker_session_profile,
 };
+pub use handoff::{HandOffReceipt, HandOffRequest, HandOffStage};
 pub use hybrid::{
     ApiVisionChoice, ApiVisionObservation, ApiVisionStatus, HybridVisionChoice,
     HybridVisionProgress,
@@ -306,16 +332,25 @@ pub use models::{
 };
 pub use overview::{
     OverviewAgent, OverviewAgentDef, OverviewAgents, OverviewJob, OverviewJobDetail,
-    OverviewJobEvent, OverviewJobs,
+    OverviewJobEvent, OverviewJobs, OverviewSelectedAgent,
 };
 pub use provider::{ChatgptLinkAvailability, ChatgptProviderCredential, ChatgptProviderStatus};
 pub use providers::{MobileImageInput, ProviderStore, activate_local_model, active_local_model};
-pub use qr::{ScannedProfile, decode_pairing_text, scan_pairing_frame};
+pub use qr::{
+    MobileQrError, ScannedEnrollment, ScannedProfile, decode_enrollment_code, decode_pairing_text,
+    device_key_code, scan_enrollment_frame, scan_pairing_frame, scan_server_profile_frame,
+    server_profile_code,
+};
 pub use secrets::{KeystoreError, KeystoreSecretResolver, PlatformKeystore};
 pub use session_title::{SessionTitleApiChoice, SessionTitleLocalChoice, SessionTitleTurn};
 pub use setup_status::{
     MobileDeviceSetup, MobileDeviceSetupCard, MobileDeviceSetupCheck, MobileDeviceSetupReason,
     MobileDeviceSetupState, device_setup_status,
+};
+#[cfg(feature = "local-host")]
+pub use temporary_chat::{
+    MobileTemporaryChatDestination, MobileTemporaryChatError, MobileTemporaryChatReply,
+    TemporaryChat, TemporaryChatObserver,
 };
 pub use types::*;
 pub use uia::{

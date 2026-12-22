@@ -1,5 +1,7 @@
 use crate::{
-    boundary::{Account, display_name, revision},
+    boundary::{Account, directory_at, display_name, revision},
+    change::ChangeHost,
+    host_session::HostState,
     policy::{Export, Policy, Recipient},
 };
 use harw_protocol::cloud_files::*;
@@ -56,20 +58,26 @@ pub(crate) fn root_identity(file: &File) -> io::Result<String> {
 
 /// Source-local policy and aggregate transfer limits, shared by all connections.
 pub struct Publisher {
-    policy: Policy,
+    pub(crate) policy: Policy,
     account: Account,
     filesystem: Option<Account>,
     roots: Mutex<HashMap<String, (String, Arc<File>)>>,
     active: Mutex<HashMap<String, Instant>>,
     browsing: AtomicUsize,
-    owner_only: bool,
+    pub(crate) owner_only: bool,
+    /// Work of sealed sessions, shared by all connections.
+    pub(crate) host: HostState,
+    #[allow(dead_code)] // Parts of uploads are stored here.
+    pub(crate) state: Option<File>,
 }
 impl Publisher {
     /// Opens an existing owner-initialized store. No shares or storage are created.
     pub fn open(state_dir: &Path, source: &str) -> io::Result<Self> {
         let account = Account::current(state_dir)?;
         root_identity(&account.open_root(Path::new(""))?)?;
-        Ok(Self::new(Policy::open(state_dir, source)?, account))
+        let mut publisher = Self::new(Policy::open(state_dir, source)?, account);
+        publisher.state = Some(directory_at(state_dir)?);
+        Ok(publisher)
     }
     /// Explicit root publication. The listener must enforce current Owner membership.
     pub fn open_owner_root(state_dir: &Path, source: &str) -> io::Result<Self> {
@@ -77,6 +85,7 @@ impl Publisher {
         root_identity(&account.open_root(Path::new(""))?)?;
         let mut publisher = Self::new(Policy::open(state_dir, source)?, account);
         publisher.owner_only = true;
+        publisher.state = Some(directory_at(state_dir)?);
         if publisher.policy.has_filesystem_export()? {
             publisher.filesystem = Some(publisher.account.owner_filesystem()?);
         }
@@ -86,7 +95,7 @@ impl Publisher {
     pub fn allows_role(&self, is_owner: bool) -> bool {
         !self.owner_only || is_owner
     }
-    fn new(policy: Policy, account: Account) -> Self {
+    pub(crate) fn new(policy: Policy, account: Account) -> Self {
         Self {
             policy,
             account,
@@ -95,6 +104,8 @@ impl Publisher {
             active: Mutex::default(),
             browsing: AtomicUsize::new(0),
             owner_only: false,
+            host: HostState::default(),
+            state: None,
         }
     }
     /// Listener supplies the enrolled device principal and verified key for this connection.
@@ -118,7 +129,7 @@ impl Publisher {
             tickets: HashMap::new(),
         }
     }
-    fn scope<'a>(&'a self, e: &'a Export) -> Result<(&'a Account, &'a Path)> {
+    pub(crate) fn scope<'a>(&'a self, e: &'a Export) -> Result<(&'a Account, &'a Path)> {
         if e.relative == Path::new("/") {
             let account = self.filesystem.as_ref().ok_or(FilesError::NotShared)?;
             Ok((account, Path::new("")))
@@ -144,6 +155,113 @@ impl Publisher {
         let pin = Arc::new(current);
         roots.insert(e.id.clone(), (e.identity.clone(), pin.clone()));
         Ok(pin)
+    }
+    pub(crate) fn object(&self, e: &Export, rel: &Path) -> Result<File> {
+        let (account, relative) = self.scope(e)?;
+        if !account.allowed(&relative.join(rel)) {
+            return Err(FilesError::Changed);
+        }
+        account
+            .open_entry(self.root(e)?.as_ref(), rel)
+            .map_err(changed)
+    }
+    /// Where the export lies on this host. Only for Owner devices. `None` for a
+    /// path that cannot be shown as text.
+    pub(crate) fn absolute_path(&self, e: &Export) -> Option<String> {
+        let (account, relative) = self.scope(e).ok()?;
+        let path = if relative.as_os_str().is_empty() {
+            account.home.clone()
+        } else {
+            account.home.join(relative)
+        };
+        path.to_str()
+            .filter(|value| !value.chars().any(char::is_control))
+            .map(str::to_owned)
+    }
+    /// Every permitted entry of one folder in its fixed order. `expected` is
+    /// the revision of the folder that the client has seen, if any.
+    pub(crate) fn folder(
+        &self,
+        e: &Export,
+        rel: &Path,
+        hidden: bool,
+        expected: Option<&str>,
+    ) -> Result<Folder> {
+        let (account, export_relative) = self.scope(e)?;
+        let dir = self.object(e, rel)?;
+        let metadata = dir.metadata().map_err(changed)?;
+        if !metadata.is_dir() {
+            return Err(FilesError::Changed);
+        }
+        let start_revision = revision(&metadata);
+        if expected.is_some_and(|expected| expected != start_revision) {
+            return Err(FilesError::Changed);
+        }
+        let mut rows = Vec::new();
+        let mut left_out = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for (i, entry) in rustix::fs::Dir::read_from(&dir)
+            .map_err(changed)?
+            .enumerate()
+        {
+            if i >= MAX_VISITS + 2 {
+                return Err(FilesError::TooLarge);
+            }
+            if Instant::now() >= deadline {
+                return Err(FilesError::Busy);
+            }
+            let entry = entry.map_err(changed)?;
+            let bytes = entry.file_name().to_bytes();
+            if bytes == b"." || bytes == b".." || (!hidden && bytes.starts_with(b".")) {
+                continue;
+            }
+            let name = OsString::from_vec(bytes.to_vec());
+            let child = rel.join(&name);
+            if !account.allowed(&export_relative.join(&child)) {
+                left_out = true;
+                continue;
+            }
+            let Ok(f) = account.child(&dir, &name) else {
+                left_out = true;
+                continue;
+            };
+            let m = f.metadata().map_err(changed)?;
+            rows.push(Row {
+                name,
+                kind: if m.is_dir() {
+                    EntryKind::Directory
+                } else {
+                    EntryKind::File
+                },
+                size: m.is_file().then_some(m.len()),
+                revision: revision(&m),
+            });
+        }
+        if revision(&self.object(e, rel)?.metadata().map_err(changed)?) != start_revision {
+            return Err(FilesError::Changed);
+        }
+        rows.sort_unstable_by(|a, b| {
+            (a.kind == EntryKind::File, &a.name).cmp(&(b.kind == EntryKind::File, &b.name))
+        });
+        let mut h = blake3::Hasher::new();
+        h.update(start_revision.as_bytes());
+        for row in &rows {
+            h.update(&(row.name.len() as u64).to_le_bytes());
+            h.update(row.name.as_bytes());
+            h.update(row.revision.as_bytes());
+        }
+        Ok(Folder {
+            rows,
+            fingerprint: h.finalize(),
+            left_out,
+        })
+    }
+    pub(crate) fn change_host(&self) -> ChangeHost<'_> {
+        ChangeHost {
+            policy: &self.policy,
+            account: &self.account,
+            filesystem: self.filesystem.as_ref(),
+        }
     }
 }
 #[derive(Clone)]
@@ -172,11 +290,18 @@ struct Ticket {
     deadline: Instant,
     idle: Instant,
 }
-struct Row {
-    name: OsString,
-    kind: EntryKind,
-    size: Option<u64>,
-    revision: String,
+pub(crate) struct Row {
+    pub name: OsString,
+    pub kind: EntryKind,
+    pub size: Option<u64>,
+    pub revision: String,
+}
+pub(crate) struct Folder {
+    pub rows: Vec<Row>,
+    /// Over the folder and all rows, so a page never continues another order.
+    pub fingerprint: blake3::Hash,
+    /// Names were withheld that the client did not ask to hide.
+    pub left_out: bool,
 }
 /// Connection-private selectors and sequential transfer state. No file descriptor is
 /// held by an idle ticket, even if its peer never sends a cancellation frame.
@@ -230,20 +355,11 @@ impl BrowseSession {
         }
         Ok(r.clone())
     }
-    fn object(&self, e: &Export, rel: &Path) -> Result<File> {
-        let (account, relative) = self.publisher.scope(e)?;
-        if !account.allowed(&relative.join(rel)) {
-            return Err(FilesError::Changed);
-        }
-        account
-            .open_entry(self.publisher.root(e)?.as_ref(), rel)
-            .map_err(changed)
-    }
     fn verified_file(&self, r: &Reference, e: &Export) -> Result<File> {
         if e.generation != r.generation {
             return Err(FilesError::Revoked);
         }
-        let f = self.object(e, &r.relative)?;
+        let f = self.publisher.object(e, &r.relative)?;
         let m = f.metadata().map_err(changed)?;
         if !m.is_file() || revision(&m) != r.revision {
             return Err(FilesError::Changed);
@@ -309,24 +425,14 @@ impl BrowseSession {
             .map_err(unavailable)?;
         let mut exports = Vec::new();
         for e in records {
-            let Ok((account, relative)) = self.publisher.scope(&e) else {
+            if self.publisher.scope(&e).is_err() {
                 continue;
-            };
+            }
             let absolute_path = self
                 .publisher
                 .owner_only
-                .then(|| {
-                    if relative.as_os_str().is_empty() {
-                        account.home.clone()
-                    } else {
-                        account.home.join(relative)
-                    }
-                })
-                .and_then(|path| {
-                    path.to_str()
-                        .filter(|value| !value.chars().any(char::is_control))
-                        .map(str::to_owned)
-                });
+                .then(|| self.publisher.absolute_path(&e))
+                .flatten();
             self.seen.insert(e.id.clone());
             exports.push(FileExport {
                 id: e.id,
@@ -344,7 +450,7 @@ impl BrowseSession {
         cursor: Option<String>,
     ) -> Result<FilesReply> {
         let e = self.grant(id)?;
-        let (account, export_relative) = self.publisher.scope(&e)?;
+        self.publisher.scope(&e)?;
         // Catalog-only and unauthorized connections consume no listing slots.
         // Keep the reservation until drop so idle references count toward the
         // source's aggregate memory budget.
@@ -366,69 +472,10 @@ impl BrowseSession {
             .as_ref()
             .map(|r| r.relative.clone())
             .unwrap_or_default();
-        let dir = self.object(&e, &rel)?;
-        let metadata = dir.metadata().map_err(changed)?;
-        if !metadata.is_dir() {
-            return Err(FilesError::Changed);
-        }
-        let start_revision = revision(&metadata);
-        if reference
-            .as_ref()
-            .is_some_and(|r| r.revision != start_revision)
-        {
-            return Err(FilesError::Changed);
-        }
-        let mut rows = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        for (i, entry) in rustix::fs::Dir::read_from(&dir)
-            .map_err(changed)?
-            .enumerate()
-        {
-            if i >= MAX_VISITS + 2 {
-                return Err(FilesError::TooLarge);
-            }
-            if Instant::now() >= deadline {
-                return Err(FilesError::Busy);
-            }
-            let entry = entry.map_err(changed)?;
-            let bytes = entry.file_name().to_bytes();
-            if bytes == b"." || bytes == b".." || (!hidden && bytes.starts_with(b".")) {
-                continue;
-            }
-            let name = OsString::from_vec(bytes.to_vec());
-            let child = rel.join(&name);
-            if !account.allowed(&export_relative.join(&child)) {
-                continue;
-            }
-            let Ok(f) = account.child(&dir, &name) else {
-                continue;
-            };
-            let m = f.metadata().map_err(changed)?;
-            rows.push(Row {
-                name,
-                kind: if m.is_dir() {
-                    EntryKind::Directory
-                } else {
-                    EntryKind::File
-                },
-                size: m.is_file().then_some(m.len()),
-                revision: revision(&m),
-            });
-        }
-        if revision(&self.object(&e, &rel)?.metadata().map_err(changed)?) != start_revision {
-            return Err(FilesError::Changed);
-        }
-        rows.sort_unstable_by(|a, b| {
-            (a.kind == EntryKind::File, &a.name).cmp(&(b.kind == EntryKind::File, &b.name))
-        });
-        let mut h = blake3::Hasher::new();
-        h.update(start_revision.as_bytes());
-        for row in &rows {
-            h.update(&(row.name.len() as u64).to_le_bytes());
-            h.update(row.name.as_bytes());
-            h.update(row.revision.as_bytes());
-        }
-        let fingerprint = h.finalize();
+        let expected = reference.as_ref().map(|r| r.revision.as_str());
+        let Folder {
+            rows, fingerprint, ..
+        } = self.publisher.folder(&e, &rel, hidden, expected)?;
         let offset = if let Some(token) = cursor {
             let c = self.cursors.get(&token).ok_or(FilesError::Revoked)?;
             if c.export != id

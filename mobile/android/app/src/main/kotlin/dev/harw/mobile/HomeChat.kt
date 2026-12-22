@@ -113,6 +113,7 @@ internal fun HomeShortcutLayout(
     onCloudFiles: () -> Unit = {},
     onOperatorCommands: () -> Unit = {},
     onRemoteTerminal: () -> Unit = {},
+    onTemporaryChat: (() -> Unit)? = null,
     menuExpanded: Boolean,
     onMenuExpandedChange: (Boolean) -> Unit,
     content: @Composable (Modifier) -> Unit,
@@ -122,7 +123,7 @@ internal fun HomeShortcutLayout(
         if (shortcuts.isNotEmpty()) {
             HomeShortcutStack(
                 shortcuts, onSettings, onNewSession, onPersonalUia, onLocalAssistant,
-                onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, onRemoteTerminal,
+                onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, onRemoteTerminal, onTemporaryChat,
                 expanded = menuExpanded,
                 onExpandedChange = onMenuExpandedChange,
                 modifier = Modifier.align(Alignment.BottomEnd)
@@ -145,6 +146,7 @@ private fun HomeShortcutStack(
     onCloudFiles: () -> Unit,
     onOperatorCommands: () -> Unit,
     onRemoteTerminal: () -> Unit,
+    onTemporaryChat: (() -> Unit)?,
     expanded: Boolean,
     onExpandedChange: (Boolean) -> Unit,
     modifier: Modifier,
@@ -199,7 +201,16 @@ private fun HomeShortcutStack(
             HomeAction.NewSession -> null
         }
         button?.copy(enabled = shortcut.enabled)
-    }
+    } + listOfNotNull(
+        onTemporaryChat?.let {
+            HomeShortcutButton(
+                R.drawable.hero_sparkles,
+                stringResource(R.string.temporary_chat_title),
+                stringResource(R.string.temporary_chat_shortcut_detail),
+                onClick = it,
+            )
+        },
+    )
     val allButtons = menuButtons + listOf(menu, newSession)
     val menuOpen = expanded && menuButtons.isNotEmpty()
     val typography = MaterialTheme.typography
@@ -427,6 +438,7 @@ internal fun NewChatScreen(
     onImageError: (String) -> Unit,
     onStartLocal: () -> Unit,
     onSend: () -> Unit,
+    onTemporaryChat: () -> Unit = {},
 ) {
     var menu by rememberSaveable { mutableStateOf(false) }
     var modelsOpen by rememberSaveable { mutableStateOf(false) }
@@ -612,6 +624,15 @@ internal fun NewChatScreen(
                         Text(stringResource(R.string.directory_start_local_host))
                     }
                 }
+            }
+            if (draft.operatorCommandOwner == null && !busy) {
+                OutlinedButton(onClick = onTemporaryChat) { Text(stringResource(R.string.temporary_chat_title)) }
+                Text(
+                    stringResource(R.string.temporary_chat_entry_detail),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
             }
         }
         val fileComposer = chatFileComposer(window, connection, targetState, fileSlot) {

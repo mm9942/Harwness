@@ -44,6 +44,7 @@ pub fn chat_features() -> Vec<String> {
         features::JOB_FRAMES,
         features::MANAGE,
         features::EXACT_TURN_INTERRUPT_V1,
+        harw_protocol::device_access::FEATURE,
     ]
     .into_iter()
     .chain(harw_session_client::attachment_features())

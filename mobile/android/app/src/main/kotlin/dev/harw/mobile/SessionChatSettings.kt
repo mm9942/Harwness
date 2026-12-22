@@ -21,6 +21,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -36,6 +37,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,7 +50,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import uniffi.harw_mobile_ffi.MobileSession
 
-private enum class ChatSettingsPage { Overview, Agents, Models }
+/** [Agents] is the UIA page, [ChatAgent] the agent that does the work. */
+private enum class ChatSettingsPage { Overview, Agents, ChatAgent, Models }
 
 internal data class ChatQuickChoice(
     val name: String? = null,
@@ -76,30 +79,60 @@ internal class ChatQuickPickers {
 
     var openSettings: (() -> Unit)? by mutableStateOf(null)
 
+    /** The agent of the chat, not its UIA. Null while unknown or not supported; the button is then hidden. */
+    var chatAgent by mutableStateOf<ChatQuickChoice?>(null)
+    var openChatAgent: (() -> Unit)? by mutableStateOf(null)
+
     fun openAgent() { if (agent.enabled) showAgent() }
     fun openModel() { if (model.enabled) showModel() }
 }
 
 @Composable
 internal fun ChatQuickPickerRow(pickers: ChatQuickPickers, local: Boolean) {
-    Box(Modifier.fillMaxWidth()) {
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            if (local) ChatQuickPickerButton("UIA", pickers.agent, pickers::openAgent, Modifier.weight(1f))
-            ChatQuickPickerButton(stringResource(R.string.chat_quick_picker_model),
-                pickers.model, pickers::openModel, Modifier.weight(1f))
-            val open = pickers.openSettings
-            ChatQuickPickerButton(
-                stringResource(R.string.chat_quick_picker_settings),
-                ChatQuickChoice(
-                    pickers.contextPercent?.let { stringResource(R.string.chat_budget_percent_short, it.toString()) },
-                    enabled = open != null,
-                ),
-                { open?.invoke() }, Modifier.weight(1f),
-            )
-
+    val chatAgent = pickers.chatAgent
+    val uiaButton: @Composable (Modifier) -> Unit = { modifier ->
+        ChatQuickPickerButton("UIA", pickers.agent, pickers::openAgent, modifier)
+    }
+    val agentButton: @Composable (Modifier) -> Unit = { modifier ->
+        ChatQuickPickerButton(
+            stringResource(R.string.agent_start_button), chatAgent ?: ChatQuickChoice(),
+            { pickers.openChatAgent?.invoke() }, modifier,
+        )
+    }
+    val modelButton: @Composable (Modifier) -> Unit = { modifier ->
+        ChatQuickPickerButton(stringResource(R.string.chat_quick_picker_model),
+            pickers.model, pickers::openModel, modifier)
+    }
+    val settingsButton: @Composable (Modifier) -> Unit = { modifier ->
+        val open = pickers.openSettings
+        ChatQuickPickerButton(
+            stringResource(R.string.chat_quick_picker_settings),
+            ChatQuickChoice(
+                pickers.contextPercent?.let { stringResource(R.string.chat_budget_percent_short, it.toString()) },
+                enabled = open != null,
+            ),
+            { open?.invoke() }, modifier,
+        )
+    }
+    val spacing = Arrangement.spacedBy(6.dp)
+    if (local && chatAgent != null) {
+        // Four buttons in one row would cut off every name.
+        Column(Modifier.fillMaxWidth(), verticalArrangement = spacing) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = spacing) {
+                uiaButton(Modifier.weight(1f))
+                agentButton(Modifier.weight(1f))
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = spacing) {
+                modelButton(Modifier.weight(1f))
+                settingsButton(Modifier.weight(1f))
+            }
+        }
+    } else {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = spacing) {
+            if (local) uiaButton(Modifier.weight(1f))
+            if (chatAgent != null) agentButton(Modifier.weight(1f))
+            modelButton(Modifier.weight(1f))
+            settingsButton(Modifier.weight(1f))
         }
     }
 }
@@ -166,8 +199,21 @@ internal fun SessionChatSettings(
     LaunchedEffect(budget, state.online, state.generation) {
         budget.connectionChanged(state.online, state.generation)
     }
+    val server = (LocalContext.current.applicationContext as? HarwApplication)?.existingConnection
+    val handOff = if (state.local) remember(sessionId) { HandOffDesk.of(sessionId) } else null
+    var handOffOpen by remember(sessionId) { mutableStateOf(false) }
+    if (handOff != null) {
+        DisposableEffect(sessionId) { onDispose { HandOffDesk.release(sessionId) } }
+        // No navigation leads from here to a server chat, so the result only names it.
+        if (handOffOpen && server != null) {
+            HandOffDialog(server, handOff, onOpenChat = null, onDismiss = { handOffOpen = false })
+        }
+    }
     key(connection, sessionId, sessionHomeScope(state), state.generation) {
-        ScopedChatSettings(state, window, sessionId, session, connection, budget, agentVersion, archiveMenu, onAgentChanged)
+        ScopedChatSettings(
+            state, window, sessionId, session, connection, budget, agentVersion, archiveMenu,
+            server, handOff, onHandOff = { handOffOpen = true }, onAgentChanged = onAgentChanged,
+        )
     }
 }
 
@@ -182,6 +228,9 @@ private fun ScopedChatSettings(
     budget: ChatBudgetState,
     agentVersion: Int,
     archiveMenu: ChatArchiveMenuEntry,
+    server: HarwConnection?,
+    handOff: HandOffState?,
+    onHandOff: () -> Unit,
     onAgentChanged: () -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -269,8 +318,36 @@ private fun ScopedChatSettings(
         if (state.local) R.string.chat_quick_picker_uia_unavailable else R.string.chat_quick_picker_uia_local_only,
     )
     val blockedModel = stringResource(R.string.chat_quick_picker_model_unavailable)
+    val visit = state.overviewVisit()
+    val scope = rememberCoroutineScope()
+    val agentChoice = rememberAgentChoice(connection, visit, page != null)
+    val agentStatus = remember(agentChoice.offer, agentChoice.loadError, sessionId) {
+        agentChoiceStatus(agentChoice.offer, agentChoice.loadError, sessionId)
+    }
+    val chosenAgent = selectedAgent(agentChoice.offer, sessionId)
+    val standardAgent = stringResource(R.string.agent_start_standard)
+    // Null also hides the button on hosts without a choice.
+    val quickAgent = when (agentStatus) {
+        is AgentChoiceStatus.Ready -> ChatQuickChoice(agentStatus.selected ?: standardAgent, enabled = true)
+        is AgentChoiceStatus.Failed -> ChatQuickChoice(enabled = true)
+        else -> null
+    }
+    val openChatAgent = remember { { page = ChatSettingsPage.ChatAgent } }
+    val onDevice = rememberRunsOnDevice(state.local, sessionId, localModelKey)
+    val serverState = server?.state?.collectAsState()?.value
+    val handOffEntry: @Composable () -> Unit = {
+        if (handOff != null) {
+            if (onDevice == true) AgentStartNote(stringResource(R.string.agent_start_on_device))
+            HandOffButton(serverState, handOff) {
+                page = null
+                onHandOff()
+            }
+        }
+    }
     SideEffect {
         archiveMenu.quickPickers.openSettings = openOverview
+        archiveMenu.quickPickers.chatAgent = quickAgent
+        archiveMenu.quickPickers.openChatAgent = openChatAgent.takeIf { quickAgent != null }
         archiveMenu.quickPickers.contextPercent =
             contextFillPercent(currentTurnContext(state, sessionId), budget.data?.windowTokens)
         archiveMenu.quickPickers.publish(
@@ -283,6 +360,8 @@ private fun ScopedChatSettings(
     DisposableEffect(archiveMenu.quickPickers) {
         onDispose {
             archiveMenu.quickPickers.openSettings = null
+            archiveMenu.quickPickers.chatAgent = null
+            archiveMenu.quickPickers.openChatAgent = null
             archiveMenu.quickPickers.contextPercent = null
             archiveMenu.quickPickers.publish(ChatQuickChoice(), ChatQuickChoice(), {}, {})
         }
@@ -319,6 +398,41 @@ private fun ScopedChatSettings(
                     }
                     if (localAgent?.canChoose == true) localAgent.choices { page = null }
                 }
+            } else if (page == ChatSettingsPage.ChatAgent) {
+                Column(
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 15.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(stringResource(R.string.agent_start_of_chat), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                        TextButton(onClick = { page = ChatSettingsPage.Overview }) { Text(stringResource(R.string.chat_screen_overview)) }
+                    }
+                    AgentStartNote(stringResource(R.string.agent_start_of_chat_note))
+                    if (onDevice == true) handOffEntry()
+                    if (visit == null) {
+                        StatusMessage(stringResource(
+                            if (state.local) R.string.overview_offline_local else R.string.overview_offline_gateway,
+                        ))
+                    } else {
+                        if (agentChoice.selecting) StatusMessage(stringResource(R.string.agent_start_changing))
+                        agentChoice.notice?.let { AgentChoiceNoticeMessage(it) }
+                        // The list stays visible, but it may be older than the last choice.
+                        if (agentStatus !is AgentChoiceStatus.Failed) agentChoice.loadError?.let {
+                            StatusMessage(it, error = true)
+                            TextButton(onClick = agentChoice::reload) { Text(stringResource(R.string.agent_start_retry)) }
+                        }
+                        val canSelect = !agentChoice.selecting && agentStatus != AgentChoiceStatus.Unsupported
+                        AgentChoiceList(
+                            status = agentStatus,
+                            selected = chosenAgent,
+                            enabled = canSelect && onDevice != true,
+                            // Also with a model of this phone, so that an earlier choice can be taken back.
+                            standardEnabled = canSelect,
+                            onRetry = agentChoice::reload,
+                            onSelect = { if (currentPickerTarget()) agentChoice.select(scope, connection, sessionId, it) },
+                        )
+                    }
+                }
             } else {
                 Column(
                     Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
@@ -354,6 +468,33 @@ private fun ScopedChatSettings(
                             Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
+                    HorizontalDivider()
+                    Text(stringResource(R.string.agent_start_of_chat), style = MaterialTheme.typography.titleSmall)
+                    OutlinedButton(
+                        onClick = openChatAgent,
+                        enabled = visit != null && agentStatus != AgentChoiceStatus.Unsupported,
+                    ) {
+                        Text(
+                            when {
+                                visit == null -> stringResource(R.string.agent_start_button)
+                                agentStatus == AgentChoiceStatus.Loading -> stringResource(R.string.agent_start_loading)
+                                agentStatus is AgentChoiceStatus.Ready || agentStatus == AgentChoiceStatus.Empty ->
+                                    chosenAgent ?: standardAgent
+                                else -> stringResource(R.string.agent_start_button)
+                            },
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    when {
+                        visit == null -> AgentStartNote(stringResource(
+                            if (state.local) R.string.overview_offline_local else R.string.overview_offline_gateway,
+                        ))
+                        agentStatus == AgentChoiceStatus.Unsupported ->
+                            AgentStartNote(stringResource(R.string.agent_start_unsupported))
+                        agentStatus is AgentChoiceStatus.Failed -> AgentStartNote(agentStatus.text)
+                    }
+                    AgentStartNote(stringResource(R.string.agent_start_of_chat_note))
+                    handOffEntry()
                     HorizontalDivider()
                     ChatContextBudgetPanel(connection, state, sessionId, budget, active) {
                         page == ChatSettingsPage.Overview && currentPickerTarget()

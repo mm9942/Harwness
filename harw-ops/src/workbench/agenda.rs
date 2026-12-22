@@ -5,7 +5,10 @@
 //! hands off every occurrence through TriggerAdmissionStore and JobStore.
 //! There is no model, transport, identity lookup or ambient clock here.
 
-use harw_knowledge::workbench::assistant::{Author, NoteRef, Notebook, valid_id, valid_text};
+use harw_knowledge::workbench::{
+    assistant::{Author, NoteRef, Notebook, valid_id, valid_text},
+    topic::TopicState,
+};
 use harw_types::{ContentDigest, DeviceId, WorkId};
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
@@ -23,6 +26,16 @@ pub const MAX_WEB_PER_DAY: usize = 24;
 pub const MAX_WEB_BYTES: usize = 256 * 1024;
 pub const WEB_TIMEOUT_SECS: u64 = 12;
 pub const MAX_REMINDER_BYTES: usize = 4096;
+/// Model calls of all wakes within 24 hours, unless the owner set a limit.
+pub const MAX_WAKES_PER_DAY: usize = 4;
+pub const MAX_WAKE_MEMORIES: usize = 8;
+/// Notebook space kept free for each remaining wake.
+pub const MAX_WAKE_BYTES: usize = 8192;
+/// Planned dates of one recurring wake.
+const MAX_WAKE_RUNS: usize = 64;
+const WAKE_CALENDAR: &str =
+    "Ein wiederkehrender Überblick oder Denkauftrag benötigt 2 bis 64 Termine ohne Streuung.";
+const DAY: SignedDuration = SignedDuration::from_secs(86400);
 /// Bounded replay evidence. An older replay with a choice becomes a conflict.
 const MAX_LINK_RECEIPTS: usize = 64;
 const MAX_HORIZON: SignedDuration = SignedDuration::from_secs(366 * 86400);
@@ -72,6 +85,106 @@ pub enum Action {
         interval_seconds: u32,
         max_runs: u16,
         notify_changes: bool,
+    },
+    /// One bounded model call over authorized results since the last
+    /// briefing. The note names the focus.
+    Briefing { processor: ContentDigest },
+    /// One bounded model call about the reviewed question in the note.
+    Reflect {
+        about: Question,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        memories: Vec<MemoryPick>,
+        processor: ContentDigest,
+    },
+}
+
+/// What a scheduled reflection looks at besides its note.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "on", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Question {
+    // The braces make serde refuse unknown fields here as well.
+    Note {},
+    Topic {
+        id: WorkId,
+    },
+    /// Only while the goal of this exact watch has a blocked step.
+    Goal {
+        watch: WorkId,
+        created: u64,
+    },
+}
+
+/// The name of one stored memory, never its content. Its own release for this
+/// model decides at every wake whether it may be used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryPick {
+    pub space: String,
+    pub fact: String,
+}
+
+/// The stored result of one wake.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wake {
+    /// End of the period this wake covers.
+    pub until: Timestamp,
+    /// Exact inbox text. None means nothing to say, or removed with a source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Only for a reflection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Checkpoint>,
+    /// At most 24. A result is only used while all of them still stand.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<WakeSource>,
+    /// Measured tokens. None is unknown, never zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+}
+
+impl Wake {
+    /// Remove everything that was derived from a source. The covered period
+    /// and the charge stay.
+    pub fn forget(&mut self) {
+        self.message = None;
+        self.checkpoint = None;
+    }
+}
+
+/// Where the next reflection about the same question continues.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Checkpoint {
+    pub revision: u64,
+    pub progress: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WakeSource {
+    Memory {
+        space: String,
+        fact: String,
+        revision: u64,
+        digest: ContentDigest,
+        grant_revision: std::num::NonZeroU64,
+        processor: ContentDigest,
+    },
+    Topic {
+        id: WorkId,
+        revision: u64,
+    },
+    Run {
+        schedule: WorkId,
+        work: WorkId,
+    },
+    Watch {
+        id: WorkId,
     },
 }
 
@@ -198,9 +311,49 @@ impl Plan {
                     );
                 }
             }
+            Action::Briefing { .. } | Action::Reflect { .. } => {
+                self.validate_wake(notes, &source.text)?;
+            }
             Action::Reminder => {}
         }
         self.validate_calendar()
+    }
+
+    fn validate_wake(&self, notes: &Notebook, text: &str) -> Result<(), &'static str> {
+        if text.trim().is_empty() || text.len() > MAX_REMINDER_BYTES {
+            return Err(
+                "Die bestätigte Frage oder der Schwerpunkt darf nicht leer sein und höchstens 4096 Bytes enthalten.",
+            );
+        }
+        let Action::Reflect {
+            about, memories, ..
+        } = &self.action
+        else {
+            return Ok(());
+        };
+        if memories.len() > MAX_WAKE_MEMORIES
+            || memories.iter().enumerate().any(|(index, pick)| {
+                !valid_text(&pick.space, 128, false)
+                    || !valid_text(&pick.fact, 128, false)
+                    || memories.iter().take(index).any(|other| other == pick)
+            })
+        {
+            return Err("Höchstens acht verschiedene, gültige Erinnerungen sind möglich.");
+        }
+        let valid = match about {
+            Question::Note {} => true,
+            Question::Topic { id } => notes
+                .topics()
+                .get(id)
+                .is_some_and(|topic| topic.state != TopicState::Closed),
+            Question::Goal { watch, created } => valid_id(watch) && *created > 0,
+        };
+        if !valid {
+            return Err(
+                "Das Forschungsthema fehlt oder ist geschlossen, oder die Zielbeobachtung ist ungültig.",
+            );
+        }
+        Ok(())
     }
 
     fn validate_calendar(&self) -> Result<(), &'static str> {
@@ -230,13 +383,18 @@ impl Plan {
             return Ok(());
         };
         let budget = match &self.action {
-            Action::Reminder if recurrence.jitter_seconds == 0 => None,
+            Action::Reminder | Action::Briefing { .. } | Action::Reflect { .. }
+                if recurrence.jitter_seconds == 0 =>
+            {
+                None
+            }
             Action::Research {
                 source_turn: None,
                 interval_seconds: 0,
                 max_runs,
                 ..
             } if (2..=64).contains(max_runs) => Some(usize::from(*max_runs)),
+            _ if self.thinks() => return Err(WAKE_CALENDAR),
             _ => {
                 return Err(
                     "Eine Kalenderregel gilt nur für Erinnerungen ohne Streuung und für Recherchen mit 2 bis 64 Prüfungen ohne festen Abstand.",
@@ -244,6 +402,9 @@ impl Plan {
             }
         };
         let planned = recurrence.occurrences(self.due_at)?;
+        if self.thinks() && !(2..=MAX_WAKE_RUNS).contains(&planned.len()) {
+            return Err(WAKE_CALENDAR);
+        }
         if recurrence.timezone != self.timezone
             || planned.first() != Some(&self.due_at)
             || budget.is_some_and(|runs| runs != planned.len())
@@ -270,6 +431,15 @@ impl Plan {
         matches!(self.action, Action::Research { .. })
     }
 
+    /// One bounded model call at each occurrence.
+    #[must_use]
+    pub fn thinks(&self) -> bool {
+        matches!(
+            self.action,
+            Action::Briefing { .. } | Action::Reflect { .. }
+        )
+    }
+
     /// The owner chose the exact time, so quiet hours never hold the notice.
     #[must_use]
     pub fn exact(&self) -> bool {
@@ -286,13 +456,22 @@ impl Plan {
             (Action::Research { max_runs, .. } | Action::SetupHealth { max_runs, .. }, _) => {
                 *max_runs
             }
-            (Action::Reminder, Some(recurrence)) => {
+            (
+                Action::Reminder | Action::Briefing { .. } | Action::Reflect { .. },
+                Some(recurrence),
+            ) => {
                 let planned = recurrence
                     .occurrences(self.due_at)
                     .map_or(MAX_OCCURRENCES, |planned| planned.len());
                 u16::try_from(planned).unwrap_or(u16::MAX)
             }
-            (Action::Reminder | Action::PersonaAnniversary { .. }, _) => 1,
+            (
+                Action::Reminder
+                | Action::PersonaAnniversary { .. }
+                | Action::Briefing { .. }
+                | Action::Reflect { .. },
+                _,
+            ) => 1,
         }
     }
 
@@ -422,8 +601,9 @@ pub enum LinkChoice {
 #[serde(deny_unknown_fields)]
 pub struct Detached {
     pub at: Timestamp,
-    /// Exact reviewed text, only for actions that deliver it. Deleting the
-    /// note removes its whole history, so nothing else could supply it.
+    /// Exact reviewed text, only for actions that deliver or think about it.
+    /// Deleting the note removes its whole history, so nothing else could
+    /// supply it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text: Option<String>,
 }
@@ -493,6 +673,25 @@ impl Entry {
             .is_some_and(|at| at <= now)
     }
 
+    /// The newest wake which reached the inbox or had nothing to say. A failed
+    /// or suppressed one covers no period.
+    #[must_use]
+    pub fn last_wake(&self) -> Option<&Wake> {
+        self.runs
+            .iter()
+            .rev()
+            .find_map(|run| match &run.observation {
+                Observation::Wake(wake) if run.inbox != Notification::Suppressed => Some(wake),
+                _ => None,
+            })
+    }
+
+    /// Start of the period which the next wake covers.
+    #[must_use]
+    pub fn wake_since(&self) -> Timestamp {
+        self.last_wake().map_or(self.approved_at, |wake| wake.until)
+    }
+
     /// Hold a pending notice that would be published inside quiet hours, for
     /// example after downtime. Return true if the entry must be saved. This
     /// is no owner change, so an active reservation keeps its revision.
@@ -542,7 +741,7 @@ impl Entry {
     }
 
     /// The exact reviewed text. None for a detached schedule that never
-    /// delivers it, or once the source is gone.
+    /// uses it, or once the source is gone.
     #[must_use]
     pub fn source_text<'a>(&'a self, notes: &'a Notebook) -> Option<&'a str> {
         match &self.detached {
@@ -590,6 +789,13 @@ impl Entry {
             self.revision = self.revision.saturating_add(1);
         }
         self.release_source();
+        if matches!(status, Status::SourceChanged | Status::Revoked) {
+            for run in &mut self.runs {
+                if let Observation::Wake(wake) = &mut run.observation {
+                    wake.forget();
+                }
+            }
+        }
     }
 
     pub fn control(
@@ -707,15 +913,26 @@ impl Entry {
                     *notify_changes && change.material(),
                 )
             }
+            (Action::Briefing { .. } | Action::Reflect { .. }, Observation::Wake(wake))
+                if wake.until <= completed_at =>
+            {
+                (None, None, wake.message.is_some())
+            }
             (_, Observation::Unavailable(_)) => (None, None, false),
             _ => return Err("Die Beobachtung gehört nicht zum genehmigten Termin."),
         };
-        let pause = matches!(
-            observation,
-            Observation::Unavailable(
-                Gap::Refused | Gap::Redirect | Gap::Untrusted | Gap::Interrupted
+        // The next wake covers the period of a failed one, so only a refusal
+        // needs the owner.
+        let pause = if self.plan.thinks() {
+            matches!(observation, Observation::Unavailable(Gap::Refused))
+        } else {
+            matches!(
+                observation,
+                Observation::Unavailable(
+                    Gap::Refused | Gap::Redirect | Gap::Untrusted | Gap::Interrupted
+                )
             )
-        );
+        };
         // Everything fallible happens before the first change to the entry.
         let following = match (&self.plan.recurrence, self.anchor) {
             (None, None) => None,
@@ -804,6 +1021,9 @@ pub struct Agenda {
     web_reservations: Vec<Timestamp>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     link_receipts: Vec<LinkReceipt>,
+    /// As for `web_reservations`, a cancelled wake keeps its charge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    wake_reservations: Vec<Timestamp>,
 }
 
 impl Agenda {
@@ -868,7 +1088,7 @@ impl Agenda {
                     row.detached = Some(Detached {
                         at: now,
                         text: reviewed
-                            .filter(|_| row.plan.exact())
+                            .filter(|_| row.plan.exact() || row.plan.thinks())
                             .map(|(_, text)| text.to_owned()),
                     });
                 }
@@ -951,6 +1171,17 @@ impl Agenda {
         Ok(true)
     }
 
+    /// Whether the default daily limit still admits a wake. The caller checks
+    /// it before [`Self::reserve`], because an owner limit replaces it.
+    #[must_use]
+    pub fn wake_free(&self, now: Timestamp) -> bool {
+        self.wake_reservations
+            .iter()
+            .filter(|at| now.duration_since(**at) < DAY)
+            .count()
+            < MAX_WAKES_PER_DAY
+    }
+
     /// Reserve before any external work. A lost worker still consumes the
     /// slot. Rolling 24-hour accounting includes in-flight reservations.
     pub fn reserve(
@@ -975,6 +1206,7 @@ impl Agenda {
             reserved_at: now,
             revision: row.revision,
         };
+        let thinks = row.plan.thinks();
         if row.plan.research() {
             if self.entries.iter().any(|other| {
                 other.plan.research()
@@ -990,6 +1222,11 @@ impl Agenda {
                 return Ok(None);
             }
             self.web_reservations.push(now);
+        }
+        if thinks {
+            self.wake_reservations
+                .retain(|at| now.duration_since(*at) < DAY);
+            self.wake_reservations.push(now);
         }
         self.find_mut(id)
             .ok_or("Termin nicht gefunden.")?
@@ -1220,6 +1457,348 @@ mod link_tests {
         assert!(row.agenda.link_receipt(&other, 1).is_none());
         assert!(row.agenda.link_receipt(&other, 2).is_some());
         assert_eq!(row.entry()?.status, Status::Scheduled);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    use crate::test_support::{TestError, TestResult, ctx};
+    use harw_knowledge::workbench::{
+        assistant::{AssistantScope, NoteChange, NoteContent},
+        topic::{TopicChange, TopicContent},
+    };
+
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::UNIX_EPOCH + SignedDuration::from_secs(seconds)
+    }
+
+    fn binding() -> Binding {
+        Binding {
+            device: DeviceId::from_str("owner"),
+            enrollment: 1,
+            grant_revision: std::num::NonZeroU64::MIN,
+            digest: ContentDigest::of(b"grant"),
+        }
+    }
+
+    fn reflect(about: Question, memories: Vec<MemoryPick>) -> Action {
+        Action::Reflect {
+            about,
+            memories,
+            processor: ContentDigest::of(b"route"),
+        }
+    }
+
+    fn briefing() -> Action {
+        Action::Briefing {
+            processor: ContentDigest::of(b"route"),
+        }
+    }
+
+    fn picks(count: usize) -> Vec<MemoryPick> {
+        (0..count)
+            .map(|index| MemoryPick {
+                space: "home".into(),
+                fact: format!("fact-{index}"),
+            })
+            .collect()
+    }
+
+    fn daily(runs: u16, jitter_seconds: u32) -> Recurrence {
+        Recurrence {
+            rule: RecurrenceRule::Daily {},
+            wall_time: jiff::civil::time(1, 0, 0, 0),
+            timezone: "UTC".into(),
+            end: RecurrenceEnd::Count { runs },
+            jitter_seconds,
+        }
+    }
+
+    fn wake(until: i64, message: Option<&str>) -> Observation {
+        Observation::Wake(Wake {
+            until: at(until),
+            message: message.map(str::to_owned),
+            checkpoint: Some(Checkpoint {
+                revision: 1,
+                progress: "Compared two offers".into(),
+                open: Vec::new(),
+                next_step: None,
+            }),
+            sources: Vec::new(),
+            tokens: None,
+        })
+    }
+
+    struct Fixture {
+        notes: Notebook,
+        source: NoteRef,
+    }
+
+    impl Fixture {
+        fn new() -> TestResult<Self> {
+            let scope = AssistantScope::from_catalog_digest(ContentDigest::of(b"instance"));
+            let mut notes = Notebook::new(scope);
+            let source = notes
+                .apply(
+                    &WorkId::from_str("question"),
+                    0,
+                    NoteChange::Create {
+                        author: Author::Owner,
+                        content: NoteContent {
+                            title: None,
+                            text: "Which offer fits?".into(),
+                            tags: Vec::new(),
+                            checklist: Vec::new(),
+                        },
+                    },
+                    at(0),
+                )
+                .map_err(ctx("note"))?
+                .note;
+            Ok(Self { notes, source })
+        }
+
+        fn plan(&self, action: Action, recurrence: Option<Recurrence>) -> Plan {
+            Plan {
+                id: WorkId::from_str("think"),
+                source: self.source.clone(),
+                action,
+                due_at: at(3600),
+                timezone: "UTC".into(),
+                expires_at: at(80 * 86400),
+                recurrence,
+                quiet_hours: None,
+            }
+        }
+
+        fn check(&self, action: Action, recurrence: Option<Recurrence>) -> bool {
+            self.plan(action, recurrence)
+                .validate(&self.notes, at(1), at(100 * 86400))
+                .is_ok()
+        }
+
+        fn topic(&mut self, expected: u64, change: TopicChange) -> TestResult {
+            let id = WorkId::from_str("offers");
+            if self
+                .notes
+                .change_topic(&id, expected, change, at(1))
+                .is_err()
+            {
+                return Err(TestError::Missing("topic change"));
+            }
+            Ok(())
+        }
+
+        fn agenda(&self, action: Action, runs: u16) -> TestResult<Agenda> {
+            let mut agenda = Agenda::default();
+            agenda
+                .register(
+                    self.plan(action, Some(daily(runs, 0))),
+                    &self.notes,
+                    binding(),
+                    ContentDigest::of(b"owner confirm"),
+                    at(1),
+                    at(100 * 86400),
+                )
+                .map_err(ctx("register"))?;
+            Ok(agenda)
+        }
+
+        /// Reserve and record the occurrence of one day.
+        fn run(&self, agenda: &mut Agenda, day: i64, observation: Observation) -> TestResult {
+            let id = WorkId::from_str("think");
+            let now = at(day * 86400 + 3600);
+            let reservation = agenda
+                .reserve(&id, &binding(), &self.notes, now)
+                .map_err(ctx("reserve"))?
+                .ok_or(TestError::Missing("reservation"))?;
+            agenda
+                .find_mut(&id)
+                .ok_or(TestError::Missing("entry"))?
+                .finish(
+                    reservation,
+                    WorkId::from_str(&format!("work-{day}")),
+                    now,
+                    observation,
+                    now,
+                )
+                .map_err(ctx("finish"))?;
+            Ok(())
+        }
+    }
+
+    fn entry(agenda: &mut Agenda) -> TestResult<&mut Entry> {
+        agenda
+            .find_mut(&WorkId::from_str("think"))
+            .ok_or(TestError::Missing("entry"))
+    }
+
+    #[test]
+    fn an_agenda_without_wakes_keeps_its_exact_bytes() -> TestResult {
+        let stored = r#"{"entries":[],"web_reservations":[]}"#;
+        let loaded: Agenda = serde_json::from_str(stored).map_err(ctx("read"))?;
+        assert_eq!(
+            serde_json::to_string(&loaded).map_err(ctx("write"))?,
+            stored
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_wake_plan_and_its_result_survive_storage() -> TestResult {
+        let row = Fixture::new()?;
+        let mut agenda = row.agenda(reflect(Question::Note {}, picks(1)), 3)?;
+        row.run(&mut agenda, 0, wake(3600, Some("Two offers are left")))?;
+        let stored = serde_json::to_string(&agenda).map_err(ctx("write"))?;
+        // An unknown token count is left out and never written as zero.
+        assert!(!stored.contains("tokens"));
+        let mut loaded: Agenda = serde_json::from_str(&stored).map_err(ctx("read"))?;
+        assert_eq!(entry(&mut loaded)?, entry(&mut agenda)?);
+        assert!(serde_json::from_str::<Question>(r#"{"on":"note","tool":"web"}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn plans_stay_within_their_bounds() -> TestResult {
+        let mut row = Fixture::new()?;
+        for action in [briefing(), reflect(Question::Note {}, picks(8))] {
+            assert!(row.check(action.clone(), None));
+            assert!(row.check(action.clone(), Some(daily(64, 0))));
+            assert!(!row.check(action.clone(), Some(daily(65, 0))));
+            assert!(!row.check(action.clone(), Some(daily(1, 0))));
+            assert!(!row.check(action, Some(daily(3, 60))));
+        }
+        assert!(!row.check(reflect(Question::Note {}, picks(9)), None));
+        let twice = [picks(1), picks(1)].concat();
+        assert!(!row.check(reflect(Question::Note {}, twice), None));
+
+        let topic = || Question::Topic {
+            id: WorkId::from_str("offers"),
+        };
+        assert!(!row.check(reflect(topic(), Vec::new()), None));
+        row.topic(
+            0,
+            TopicChange::Save {
+                content: TopicContent {
+                    title: "Offers".into(),
+                    objective: "Find the best one".into(),
+                    questions: Vec::new(),
+                    hypotheses: Vec::new(),
+                    baseline: None,
+                    gaps: Vec::new(),
+                    next_review_at: None,
+                    stopping: Vec::new(),
+                },
+            },
+        )?;
+        assert!(row.check(reflect(topic(), Vec::new()), None));
+        row.topic(
+            1,
+            TopicChange::SetState {
+                state: TopicState::Closed,
+            },
+        )?;
+        assert!(!row.check(reflect(topic(), Vec::new()), None));
+
+        let goal = |created| Question::Goal {
+            watch: WorkId::from_str("goal"),
+            created,
+        };
+        assert!(row.check(reflect(goal(1), Vec::new()), None));
+        assert!(!row.check(reflect(goal(0), Vec::new()), None));
+        Ok(())
+    }
+
+    #[test]
+    fn the_default_limit_covers_a_rolling_day() -> TestResult {
+        let row = Fixture::new()?;
+        let mut agenda = row.agenda(briefing(), 3)?;
+        for hour in 0..4 {
+            assert!(agenda.wake_free(at(hour * 3600)));
+            agenda.wake_reservations.push(at(hour * 3600));
+        }
+        assert!(!agenda.wake_free(at(4 * 3600)));
+        assert!(agenda.wake_free(at(86400)));
+        // A reservation is recorded together with the entry.
+        agenda.wake_reservations.clear();
+        row.run(&mut agenda, 0, wake(3600, None))?;
+        assert_eq!(agenda.wake_reservations, [at(3600)]);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_refusal_pauses_and_a_failure_covers_no_period() -> TestResult {
+        let row = Fixture::new()?;
+        let mut agenda = row.agenda(briefing(), 5)?;
+        assert_eq!(entry(&mut agenda)?.wake_since(), at(1));
+        row.run(&mut agenda, 0, wake(3600, None))?;
+        assert_eq!(entry(&mut agenda)?.runs[0].inbox, Notification::None);
+        assert_eq!(entry(&mut agenda)?.wake_since(), at(3600));
+        for (day, gap) in [(1, Gap::Interrupted), (2, Gap::Untrusted)] {
+            row.run(&mut agenda, day, Observation::Unavailable(gap))?;
+            assert_eq!(entry(&mut agenda)?.status, Status::Scheduled);
+            assert_eq!(entry(&mut agenda)?.wake_since(), at(3600));
+        }
+        row.run(&mut agenda, 3, wake(3 * 86400, Some("One change")))?;
+        assert_eq!(entry(&mut agenda)?.wake_since(), at(3 * 86400));
+        entry(&mut agenda)?.suppress_pending();
+        assert_eq!(entry(&mut agenda)?.wake_since(), at(3600));
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_wake_waits_for_the_owner() -> TestResult {
+        let row = Fixture::new()?;
+        let mut agenda = row.agenda(briefing(), 5)?;
+        row.run(&mut agenda, 0, Observation::Unavailable(Gap::Refused))?;
+        assert_eq!(entry(&mut agenda)?.status, Status::Paused);
+        Ok(())
+    }
+
+    #[test]
+    fn a_wake_cannot_claim_a_period_after_its_end() -> TestResult {
+        let row = Fixture::new()?;
+        let mut agenda = row.agenda(briefing(), 5)?;
+        assert!(row.run(&mut agenda, 0, wake(3601, None)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_detached_wake_keeps_its_question_and_a_revoked_one_forgets_its_text() -> TestResult {
+        let mut row = Fixture::new()?;
+        let mut agenda = row.agenda(reflect(Question::Note {}, Vec::new()), 5)?;
+        row.run(&mut agenda, 0, wake(3600, Some("Two offers are left")))?;
+        let changed = row
+            .notes
+            .apply(
+                &WorkId::from_str("question"),
+                1,
+                NoteChange::Delete,
+                at(3700),
+            )
+            .map_err(ctx("delete"))?
+            .note;
+        agenda
+            .resolve_links(
+                Some((&row.source, "Which offer fits?")),
+                &changed,
+                LinkChoice::Detach,
+                at(3700),
+            )
+            .map_err(ctx("detach"))?;
+        assert_eq!(
+            entry(&mut agenda)?.source_text(&row.notes),
+            Some("Which offer fits?")
+        );
+        for status in [Status::SourceChanged, Status::Revoked] {
+            let mut stopped = entry(&mut agenda)?.clone();
+            stopped.stop(status);
+            let kept = stopped.last_wake().ok_or(TestError::Missing("wake"))?;
+            assert_eq!((&kept.message, &kept.checkpoint), (&None, &None));
+            assert_eq!(kept.until, at(3600));
+        }
         Ok(())
     }
 }

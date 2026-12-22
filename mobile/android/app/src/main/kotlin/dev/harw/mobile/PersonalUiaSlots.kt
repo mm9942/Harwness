@@ -43,13 +43,13 @@ internal class PersonalUiaSlot(
 private fun panel(function: Function): PersonalUiaSlot? = when (function) {
     Function.LIVE -> null
     Function.NOTICES -> personalUiaNoticesSlot
-    Function.APPROVALS -> null
+    Function.APPROVALS -> personalUiaApprovalsSlot
     Function.WORK_LIST -> personalUiaWorkListSlot
     Function.WORK_CONTROL -> personalUiaWorkControlSlot
     Function.POLICY -> null
-    Function.CHAT_SETTINGS -> null
+    Function.CHAT_SETTINGS -> personalUiaChatSettingsSlot
     Function.PERSONA_EDITOR -> personalUiaPersonaEditorSlot
-    Function.LEARNING_CONTROL -> null
+    Function.LEARNING_CONTROL -> personalUiaLearningSlot
     Function.PROPOSALS -> null
     Function.THREADS -> null
     Function.TRANSCRIPT -> null

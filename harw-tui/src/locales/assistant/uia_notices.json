@@ -502,5 +502,29 @@
     "ko": "작업이 멈췄고 결정을 기다리고 있습니다. 작업 목록에서 현재 상태를 볼 수 있습니다.",
     "vi": "Một công việc đã dừng và đang chờ quyết định của bạn. Danh sách công việc cho biết trạng thái hiện tại.",
     "hi": "एक कार्य रुक गया है और आपके निर्णय की प्रतीक्षा कर रहा है। कार्य सूची में उसकी वर्तमान स्थिति दिखती है।"
+  },
+  "uia_notices.security_new": {
+    "en": "A new security incident was recorded in the area I watch for you. Severity: {severity}. This is a suspicion, not a confirmed attack. Open the incident for details.",
+    "de": "In dem Bereich, den ich für dich beobachte, wurde ein neuer Sicherheitsvorfall erfasst. Schwere: {severity}. Das ist ein Verdacht, kein bestätigter Angriff. Öffne den Vorfall für Einzelheiten.",
+    "es": "Se ha registrado un nuevo incidente de seguridad en el área que vigilo para ti. Gravedad: {severity}. Es una sospecha, no un ataque confirmado. Abre el incidente para ver los detalles.",
+    "fr": "Un nouvel incident de sécurité a été enregistré dans le domaine que je surveille pour vous. Gravité : {severity}. C’est un soupçon, pas une attaque confirmée. Ouvrez l’incident pour voir les détails.",
+    "pt": "Foi registado um novo incidente de segurança na área que observo por você. Gravidade: {severity}. É uma suspeita, não um ataque confirmado. Abra o incidente para ver os detalhes.",
+    "ja": "私が見守っている範囲で新しいセキュリティインシデントが記録されました。重大度: {severity}。これは疑いであり、確認された攻撃ではありません。詳細はインシデントを開いてください。",
+    "zh-CN": "在我为你关注的范围内记录了一个新的安全事件。严重程度：{severity}。这只是怀疑，并非已确认的攻击。请打开该事件查看详情。",
+    "ko": "제가 지켜보는 영역에서 새 보안 사고가 기록되었습니다. 심각도: {severity}. 이는 의심이며 확인된 공격이 아닙니다. 자세한 내용은 사고를 열어 확인하세요.",
+    "vi": "Một sự cố bảo mật mới đã được ghi nhận trong phạm vi tôi theo dõi cho bạn. Mức độ: {severity}. Đây là nghi ngờ, không phải cuộc tấn công đã được xác nhận. Hãy mở sự cố để xem chi tiết.",
+    "hi": "जिस क्षेत्र पर मैं आपके लिए नज़र रखता हूँ, उसमें एक नई सुरक्षा घटना दर्ज हुई है। गंभीरता: {severity}। यह एक संदेह है, पुष्ट हमला नहीं। विवरण के लिए घटना खोलें।"
+  },
+  "uia_notices.security_changed": {
+    "en": "There is a new finding for a security incident I already reported. Severity: {severity}. This is a suspicion, not a confirmed attack. Open the incident for details.",
+    "de": "Zu einem bereits gemeldeten Sicherheitsvorfall gibt es einen neuen Befund. Schwere: {severity}. Das ist ein Verdacht, kein bestätigter Angriff. Öffne den Vorfall für Einzelheiten.",
+    "es": "Hay un nuevo hallazgo sobre un incidente de seguridad del que ya te informé. Gravedad: {severity}. Es una sospecha, no un ataque confirmado. Abre el incidente para ver los detalles.",
+    "fr": "Il y a un nouveau constat pour un incident de sécurité déjà signalé. Gravité : {severity}. C’est un soupçon, pas une attaque confirmée. Ouvrez l’incident pour voir les détails.",
+    "pt": "Há uma nova constatação sobre um incidente de segurança que já comuniquei. Gravidade: {severity}. É uma suspeita, não um ataque confirmado. Abra o incidente para ver os detalhes.",
+    "ja": "すでにお知らせしたセキュリティインシデントに新しい検出があります。重大度: {severity}。これは疑いであり、確認された攻撃ではありません。詳細はインシデントを開いてください。",
+    "zh-CN": "我已报告过的一个安全事件有了新的发现。严重程度：{severity}。这只是怀疑，并非已确认的攻击。请打开该事件查看详情。",
+    "ko": "이미 알려 드린 보안 사고에 새로운 탐지 결과가 있습니다. 심각도: {severity}. 이는 의심이며 확인된 공격이 아닙니다. 자세한 내용은 사고를 열어 확인하세요.",
+    "vi": "Có phát hiện mới về một sự cố bảo mật mà tôi đã báo. Mức độ: {severity}. Đây là nghi ngờ, không phải cuộc tấn công đã được xác nhận. Hãy mở sự cố để xem chi tiết.",
+    "hi": "जिस सुरक्षा घटना की सूचना मैं पहले दे चुका हूँ, उसके लिए एक नया निष्कर्ष मिला है। गंभीरता: {severity}। यह एक संदेह है, पुष्ट हमला नहीं। विवरण के लिए घटना खोलें।"
   }
 }

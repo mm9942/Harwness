@@ -1,6 +1,7 @@
 package dev.harw.mobile
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
@@ -132,6 +133,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     private var deferredLink: Intent? = null
     private var personalAlert by mutableStateOf<PersonalUiaAlertVisit?>(null)
     private val startupPinListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        window.endTemporaryChat()
         window.retireRemoteTerminal()
         window.retireOperatorCommands()
         closeExternalSurfaces()
@@ -353,6 +355,8 @@ internal open class MainActivity : HarwLocaleActivity() {
         if (!isChangingConfigurations) {
             window.localUiaOpening.reminder = null
             cancelLocalUiaOpen()
+            // The PIN lock now covers the window; a temporary chat does not wait behind it.
+            if (startupPin != null) window.endTemporaryChat()
         }
         super.onStop()
     }
@@ -401,7 +405,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         if (savedInstanceState == null && this !is SessionWindowActivity && this !is DodWakeActivity) {
             window.assistantStart = if (plainStart) AssistantStartIntent.Plain else AssistantStartIntent.Explicit
         }
-        if (window.remoteTerminal != null || this is DodWakeActivity) preparePrivateWindow()
+        if (window.remoteTerminal != null || window.temporaryChat != null || this is DodWakeActivity) preparePrivateWindow()
         viewLocal = savedInstanceState?.getBoolean(SelectedLocalBackendKey)
             ?: (privateWindow && intent.getBooleanExtra(SelectedLocalBackendKey, false))
         viewChosen = savedInstanceState?.getBoolean("home.backend.chosen") ?: privateWindow
@@ -519,6 +523,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                             Box(Modifier.weight(1f).fillMaxSize()) {
                             val commands = window.operatorCommands
                             val terminal = window.remoteTerminal?.takeIf { it.isPresentedBy(terminalPresentation) }
+                            val temporaryChat = window.temporaryChat?.takeIf { it.shown }
                             // A retained terminal can only be hidden by its rebound presenter.
                             if (openUpdateAfterUnlock && (window.remoteTerminal == null || terminal != null)) {
                                 LaunchedEffect(terminal) { showUpdateRequest() }
@@ -531,6 +536,14 @@ internal open class MainActivity : HarwLocaleActivity() {
                                     onVolumeHandler = { terminalVolumeHandler = it },
                                     onBack = { window.closeRemoteTerminal(terminalPresentation) },
                                 )
+                            } else if (temporaryChat != null) {
+                                CompositionLocalProvider(LocalDeviceMemoryProtection provides ::preparePrivateWindow) {
+                                    TemporaryChatScreen(
+                                        temporaryChat,
+                                        onClose = window::endTemporaryChat,
+                                        onStartLocalHost = ::startLocalChatHost,
+                                    )
+                                }
                             } else if (commands == null) {
                                 CompositionLocalProvider(
                                     LocalDeviceMemoryProtection provides ::preparePrivateWindow,
@@ -553,7 +566,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                             }
                         }
                         if (assistantDev == null && cloudAssistant == null && cloudLibrary.visit == null && window.cloudFiles == null &&
-                            window.operatorCommands == null && window.remoteTerminal == null
+                            window.operatorCommands == null && window.remoteTerminal == null && window.temporaryChat?.shown != true
                         ) UpdateHost(updateRefresh)
                     }
                 }
@@ -602,6 +615,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         cancelLocalUiaOpen()
         window.closeRemoteTerminal(terminalPresentation)
         window.closeOperatorCommands()
+        window.hideTemporaryChat()
         window.closeCloudFiles()
         cloudLibrary = cloudLibrary.close()
         cloudAssistant = null
@@ -685,6 +699,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         viewChosen = true
         viewLocal = source.local
         window.dodRoute = null
+        window.hideTemporaryChat()
         window.openLink(link)
         window.linkOpened = true
     }
@@ -693,6 +708,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         val route = dodAlertLinks.consume(intent.dataString) ?: return
         if (route.scope == null || !route.current(dodAlertScope(cloud.state.value))) return
         preparePrivateWindow()
+        window.hideTemporaryChat()
         window.dodRoute = route
     }
 
@@ -1869,6 +1885,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onDetach = { if (currentDraft()) window.newChatDetach(it) },
                     onImageError = { if (currentDraft()) window.newChatError(it) },
                     onStartLocal = { startLocalChatHost() },
+                    onTemporaryChat = ::openTemporaryChat,
                     onSend = {
                         val message = draft.text.trim()
                         val images = draft.images
@@ -2062,6 +2079,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onCloudFiles = ::openCloudFiles,
                     onOperatorCommands = ::openOperatorCommands,
                     onRemoteTerminal = ::openRemoteTerminal,
+                    onTemporaryChat = ::openTemporaryChat,
                     onSettings = { openSettings(SettingsRoute.Hub) },
                     onNewSession = { window.openNewChat(viewLocal, null) },
                     menuExpanded = homeMenuExpanded,
@@ -2196,6 +2214,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onCloudFiles = ::openCloudFiles,
                     onOperatorCommands = ::openOperatorCommands,
                     onRemoteTerminal = ::openRemoteTerminal,
+                    onTemporaryChat = ::openTemporaryChat,
                     onSettings = { openSettings(SettingsRoute.Hub) },
                     onNewSession = { window.openNewChat(viewLocal, key?.takeIf { it.isNotEmpty() }) },
                     menuExpanded = homeMenuExpanded,
@@ -2357,6 +2376,14 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
     }
 
+    /** Works without any connection. A temporary chat that is only hidden is shown again. */
+    private fun openTemporaryChat() {
+        if (isFinishing || (startupPin != null && !startupAuthenticated)) return
+        preparePrivateWindow()
+        window.assistantStart = null
+        window.openTemporaryChat(applicationContext)
+    }
+
     private fun startLocalChatHost(): Boolean {
         val current = onDevice.state.value
         if (current.online || current.hasConnection) return true
@@ -2428,12 +2455,33 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     var dodRoute by mutableStateOf<DodRoute?>(null)
     var operatorCommands by mutableStateOf<OperatorCommandsVisit?>(null)
         private set
+    /** Only in memory: never in saved state, a draft or a list. */
+    var temporaryChat by mutableStateOf<TemporaryChatVisit?>(null)
+        private set
     private var preparedTerminal by mutableStateOf<RemoteTerminalVisit?>(null)
     val remoteTerminal get() = preparedTerminal?.takeIf { it.isPresented }
     private val terminalWindowKey = savedState.get<String>("terminal.window") ?: UUID.randomUUID().toString().also {
         savedState["terminal.window"] = it
     }
     private var lastRemoteTerminal: RemoteTerminalVisit.ResumeTarget? = null
+
+    fun openTemporaryChat(app: Context) {
+        temporaryChat?.let {
+            it.shown = true
+            return
+        }
+        temporaryChat = TemporaryChatVisit(app, viewModelScope).also { it.prepare() }
+    }
+
+    fun hideTemporaryChat() {
+        temporaryChat?.shown = false
+    }
+
+    fun endTemporaryChat() {
+        val previous = temporaryChat ?: return
+        temporaryChat = null
+        previous.end()
+    }
 
     fun prepareRemoteTerminal(
         service: RemoteTerminalServiceOwner,
@@ -2544,6 +2592,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         val text: String, val images: List<DraftImage>,
     )
     override fun onCleared() {
+        endTemporaryChat()
         personalDocument.ticket?.let(personalDocument::clear)
         retireOperatorCommands()
         closeCloudFiles()

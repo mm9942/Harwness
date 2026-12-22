@@ -131,8 +131,8 @@ pub use personal_uia::persona as personal_persona;
 pub use personal_uia::recall as personal_recall;
 pub use personal_uia::{
     PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnDisclosure,
-    PersonalTurnFuture, PersonalTurnLease, PersonalTurnMessage, PersonalUiaBinding,
-    PersonalUiaComposer,
+    PersonalTurnFuture, PersonalTurnLease, PersonalTurnMessage, PersonalTurnMeter,
+    PersonalUiaBinding, PersonalUiaComposer,
 };
 
 use crate::approval::ApprovalChain;
@@ -3792,6 +3792,7 @@ impl RuntimeAssemblyBuilder {
         // fences the JobStore first, then may address a live execution only
         // through the exact prior LeaseToken returned by that transition.
         let mut agent_job_executions: Option<Arc<JobExecutionRegistry>> = None;
+        let mut agent_job_ledger: Option<Arc<JobStore>> = None;
         #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
         if remote_child_dispatch.is_some() && spawner.is_none() {
             return Err(RuntimeError::Spawner {
@@ -3808,6 +3809,9 @@ impl RuntimeAssemblyBuilder {
                 spawn_context.approval_actor.clone(),
             )
         {
+            if hosted_agent_jobs {
+                agent_job_ledger = Some(Arc::clone(&job_store));
+            }
             let runtime_submitter = crate::agent_job_wiring::RuntimeAgentJobSubmitter::new(
                 Arc::clone(spawner),
                 Arc::clone(&stores.state_store),
@@ -4195,6 +4199,40 @@ impl RuntimeAssemblyBuilder {
                     &admitted,
                     move || Some(Arc::clone(&spawner)),
                 )
+            }
+            None => registry_builder,
+        };
+        // Befristete Rechte: `agent.grant`/`agent.revoke_grant` nur an der
+        // Wurzel der Hauptassistentin (TUI und gehostete Sitzung), nie bei
+        // einem expliziten oder kompilierten Agenten und nie in einem
+        // persönlichen Turn, der nichts delegiert. Eine gehostete Sitzung ohne
+        // Definition trägt die Rolle `RootOrchestrator`; wer wirklich geben
+        // darf, entscheidet der Spawner vor jeder Frage. Wie die Werkzeuge
+        // darüber fallen auch diese unter die späteren Verengungen
+        // (eingebettete Rechte, entfernte Werkzeuge).
+        let agent_grant_root = spawner.as_ref().filter(|_| {
+            profile.operations == OperationSurface::AllWithModelTools
+                && !personal_compose
+                && agent_ir.is_none()
+                && match spec.entry {
+                    EntryKind::Tui => {
+                        spawn_context.organizational_role == AgentRoleId::UserInterface
+                    }
+                    EntryKind::SessionHost => matches!(
+                        spawn_context.organizational_role,
+                        AgentRoleId::UserInterface | AgentRoleId::RootOrchestrator
+                    ),
+                    _ => false,
+                }
+        });
+        let registry_builder = match agent_grant_root {
+            Some(spawner) => {
+                let spawner = Arc::clone(spawner);
+                registry_builder.tool_provider(Arc::new(
+                    crate::agent_grant_wiring::agent_grant_provider(move || {
+                        Some(Arc::clone(&spawner))
+                    }),
+                ))
             }
             None => registry_builder,
         };
@@ -4692,6 +4730,15 @@ impl RuntimeAssemblyBuilder {
             registry_builder.build()
         };
         let tools = registered_tool_names(&registry);
+        // Befristete Rechte: gewährbar ist nur, was die Wurzel selbst führt
+        // oder schon weitergeben darf. Genau einmal je Spawner.
+        if let Some(spawner) = &spawner {
+            spawner
+                .set_root_tools(tools.iter().cloned())
+                .map_err(|error| RuntimeError::Spawner {
+                    detail: format!("could not register the root tools: {}", error.message),
+                })?;
+        }
 
         Ok(RuntimeAssembly {
             spec,
@@ -4726,6 +4773,7 @@ impl RuntimeAssemblyBuilder {
             services,
             model,
             stores,
+            agent_job_ledger,
             spawner,
             spawner_roles,
             agent_roster,
@@ -8641,12 +8689,21 @@ fn build_spawner(
             })?;
         spawner = spawner.with_child_project_root(root);
     }
+    // Welle 6: der Freigabemodus der Wurzel, damit ein Job-Kind
+    // `full_access` nur erbt, wenn die Wurzel gerade Full Access hat. Dieselbe
+    // lebende Zelle liest die Aktivierung eines befristeten Rechts: ohne
+    // Zustimmung der Nutzerin gilt es nur, wenn die Wurzel in diesem Moment im
+    // vollen Modus ist.
+    spawner = spawner
+        .with_approval_mode(chain.mode().clone())
+        .with_grant_policy(
+            harw_registry_defaults::tool_permission,
+            harw_registry_defaults::NEVER_GRANTABLE_TOOLS
+                .iter()
+                .map(|tool| (*tool).to_owned()),
+        );
     if let Some(backend) = child_backend {
-        // Welle 6: der Freigabemodus der Wurzel, damit ein Job-Kind
-        // `full_access` nur erbt, wenn die Wurzel gerade Full Access hat.
-        spawner = spawner
-            .with_child_backend(backend)
-            .with_approval_mode(chain.mode().clone());
+        spawner = spawner.with_child_backend(backend);
     }
     // Plan R9, Teil B: registriert wird der ganze Roster — die eingebauten
     // Rollen (`role_names::ALL`) und daneben jeder benutzerdefinierte Agent.
@@ -8806,6 +8863,8 @@ pub struct RuntimeAssembly {
     services: Arc<RuntimeServices>,
     model: Arc<dyn ModelProvider>,
     stores: RuntimeStores,
+    /// Siehe [`Self::agent_job_ledger`].
+    agent_job_ledger: Option<Arc<JobStore>>,
     spawner: Option<Arc<ManagedAgentSpawner>>,
     spawner_roles: Vec<String>,
     /// Plan R9, Teil B: der Roster aller startbaren Agenten dieses Laufs
@@ -9468,6 +9527,15 @@ impl RuntimeAssembly {
     #[must_use]
     pub fn job_store(&self) -> Option<&Arc<JobStore>> {
         self.stores.job_store.as_ref()
+    }
+
+    /// Das Ledger der Kind-Jobs einer gehosteten Sitzung, bei einem isolierten
+    /// Projekt das seines Teils. Es wird nie als Dienst veröffentlicht
+    /// ([`Self::job_store`] bleibt `None`). `None`, wenn kein gehosteter
+    /// Submitter registriert ist.
+    #[must_use]
+    pub fn agent_job_ledger(&self) -> Option<&Arc<JobStore>> {
+        self.agent_job_ledger.as_ref()
     }
 
     /// Der Speicher durabler Freigaben, falls der Einstieg einen hat.
@@ -12088,6 +12156,7 @@ mod tests {
         let assembly = hosted_builder(&fixture, &jobs).build()?;
         assert!(assembly.spawner().is_none());
         assert!(root_submitter(&assembly)?.is_none());
+        assert!(assembly.agent_job_ledger().is_none());
         assert!(
             assembly
                 .spawn_context()
@@ -12104,6 +12173,10 @@ mod tests {
         let assembly = hosted_builder(&fixture, &jobs).build()?;
         assert!(root_submitter(&assembly)?.is_some());
         assert!(assembly.job_store().is_none());
+        let ledger = assembly
+            .agent_job_ledger()
+            .ok_or(TestError::Missing("ledger of the child jobs"))?;
+        assert!(Arc::ptr_eq(ledger, &jobs));
         for surface in [ServiceSurface::Slash, ServiceSurface::ModelTool] {
             let map = assembly.services().service_map(surface);
             assert!(map.get::<Arc<JobStore>>().is_none());

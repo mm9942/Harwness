@@ -18,10 +18,12 @@ use harw_session_host::HostError;
 use time::OffsetDateTime;
 
 use super::{
-    Artifact, Evidence, Input, Result, Session, State, Status, now, require_delegate_owner,
+    Artifact, Evidence, Input, Result, Session, State, Status, input_for, now,
+    require_delegate_owner,
 };
 use crate::personal_uia_defense::{
-    Action, DodAssistantArgs, Frame, Target, exact_incident, state::Pinned, with_locked,
+    Action, DodAssistantArgs, DodEvidenceAction, Frame, Target, custody, exact_incident,
+    state::Pinned, with_locked,
 };
 
 pub(super) struct Executor {
@@ -81,7 +83,12 @@ impl Release {
         {
             return Err(HostError::Revoked);
         }
-        let Action::Analyze { occurrence, .. } = &self.args.action else {
+        let action = &self.args.action;
+        let (Action::Analyze { occurrence, .. }
+        | Action::Evidence {
+            action: DodEvidenceAction::Examine { occurrence, .. },
+        }) = action
+        else {
             return Err(HostError::Revoked);
         };
         let artifact = self.artifact.upgrade().ok_or(HostError::Revoked)?;
@@ -96,7 +103,7 @@ impl Release {
             // Keep the assignment's own shared lock through Linux start.
             let pin = Pinned::hold(locked.remote, locked.principal.slot()?, locked.current)?;
             let assignment = pin.state.current(&locked.principal)?;
-            let grant = assignment.authorize(&locked.principal, &self.args.action, now())?;
+            let grant = custody::entitled(assignment, &locked.principal, action, now())?;
             let execution = assignment.execution.as_ref().ok_or(HostError::Revoked)?;
             if execution.grant != grant.revision
                 || !matches!(&execution.status, Status::Submitted { job, attempt }
@@ -126,8 +133,8 @@ impl Release {
                 )
                 .map_err(|_| HostError::Revoked)?;
             let evidence = Evidence::project(&self.frame, observation)?;
-            if Input::from_evidence(&evidence)? != self.input || evidence.record != execution.record
-            {
+            let input = input_for(action, locked.remote, &locked.principal, &evidence)?;
+            if input != self.input || evidence.record != execution.record {
                 return Err(HostError::Revoked);
             }
             require_delegate_owner(self.target.remote_dir(), self.target.member())?;
@@ -135,7 +142,7 @@ impl Release {
             platform.verify()?;
             self.frame.revalidate(&assignment.source)?;
             pin.confirm(locked.remote)?;
-            assignment.authorize(&locked.principal, &self.args.action, now())?;
+            custody::entitled(assignment, &locked.principal, action, now())?;
             let started = start();
             drop(pin);
             Ok(started)

@@ -2038,6 +2038,10 @@ async fn start_remote_composed(
         )))
         .map_err(|error| format!("remote overview: {error}"))?;
     }
+    // The private writer runs only what its owner placed there.
+    if !config.private_remote_writer {
+        host.resume_handoffs();
+    }
     #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
     let readiness = config
         .private_writer_readiness

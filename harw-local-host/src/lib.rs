@@ -548,6 +548,7 @@ impl LocalCoreFactory {
             model: Arc::clone(&self.model),
             store: Arc::clone(&self.store),
             spawner: assembly.spawner().cloned(),
+            agent_jobs: assembly.agent_job_ledger().cloned(),
         })
     }
 }
@@ -555,6 +556,10 @@ impl LocalCoreFactory {
 impl CoreSessionFactory for LocalCoreFactory {
     fn archive_state_store(&self) -> Option<&dyn StateStore> {
         Some(self.store.as_ref())
+    }
+
+    fn agent_job_store(&self) -> Option<Arc<JobStore>> {
+        self.agent_jobs.clone()
     }
 
     fn build(
@@ -1007,6 +1012,7 @@ impl LocalHost {
             Some(library),
         )))
         .map_err(|error| LocalHostError::Host(error.to_string()))?;
+        host.resume_handoffs();
         Ok(Self {
             host,
             owner: config.owner,
@@ -1347,15 +1353,169 @@ mod tests {
                 .all(|record| record.status.is_terminal())
         );
         assert_eq!(runtime.root_of_agent(&nested), None);
+        // Their end will be recorded as part of the replacement.
+        let store = &factory.inner.store;
+        assert!(store.core_replaced(&orchestrator) && store.core_replaced(&nested));
 
         runtime.select_agent(&root, Some("coding-orchestrator"))?;
         runtime.open_session(&root, None).await?;
-        factory.last()?.admit("explorer", &root).await?;
+        let stopped = factory.last()?.admit("explorer", &root).await?;
         assert!(runtime.stop_all_agents(&root) >= 1);
         assert!(!runtime.has_running_agents(&root));
+        // The user's stop is no replacement.
+        runtime.forget_session(&root)?;
+        assert!(!store.core_replaced(&stopped));
         Ok(())
     }
 
+    /// Counts the reports of waiting results.
+    #[derive(Default)]
+    struct Ready(std::sync::atomic::AtomicUsize);
+
+    impl Ready {
+        fn count(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl harw_session_host::driver::EventSink for Ready {
+        fn emit(&self, event: harw_session_host::driver::DriverEvent) {
+            if matches!(
+                event,
+                harw_session_host::driver::DriverEvent::BackgroundResultsReady
+            ) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// The process ended between the end of the child and the next turn.
+    #[tokio::test]
+    async fn a_result_from_before_a_restart_is_delivered_exactly_once() -> TestResult {
+        use harw_core::turn_loop::{TurnInput, TurnOutcome};
+        use harw_session_driver::CoreRuntime;
+        use harw_tools::serde_json::{from_value, json};
+        let temp = tempfile::tempdir()?;
+        let config = config_in(temp.path())?;
+        let jobs = Arc::new(JobStore::new(&config.state_dir));
+        // Every call is a new process with the same files.
+        let started = || {
+            let factory = Arc::new(Observed {
+                inner: config
+                    .core_factory(echo_model())
+                    .with_agent_job_store(Arc::clone(&jobs)),
+                built: std::sync::Mutex::default(),
+            });
+            let runtime = HarwCoreRuntime::new(Arc::clone(&factory) as _, &config.sessions_root());
+            (factory, runtime)
+        };
+        let delivered = |root: &SessionId| -> TestResult<usize> {
+            let mut count = 0;
+            for record in TranscriptStore::new(&config.sessions_root()).reader(root)? {
+                let payload = record?.payload;
+                if payload.get("type").and_then(|kind| kind.as_str()) == Some("background_result") {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        };
+        let root = SessionId::new();
+        let (events, _received) = tokio::sync::mpsc::unbounded_channel();
+        let (factory, runtime) = started();
+        runtime
+            .run_turn(&root, TurnInput::user("hello"), events.clone())
+            .await?;
+        let workspace = factory.last()?.sandbox.workspace().clone();
+        drop((factory, runtime));
+
+        let now = jiff::Timestamp::now().to_string();
+        jobs.admit(&from_value(json!({
+            "job": {
+                "id": "work-1",
+                "kind": {"custom": "agent"},
+                "state": "completed",
+                "budget": {"max_tokens": null, "max_wall": null, "max_tool_calls": null},
+                "usage": {"tokens": 0, "wall": "PT0S", "tool_calls": 0},
+                "retry": {
+                    "max_attempts": 3,
+                    "base_delay": "PT1S",
+                    "factor": 2.0,
+                    "max_delay": "PT10S"
+                },
+                "attempts": 0,
+                "created_at": now,
+                "updated_at": now
+            },
+            "scope": {
+                "tenant": workspace.tenant().as_str(),
+                "workspace": workspace.workspace().as_str(),
+                "submitter": {"kind": "operator", "id": "phone:owner"}
+            },
+            "input": {
+                "kind": "agent",
+                "child_id": "child-1",
+                "root_session_id": root.as_str(),
+                "recovery": {"snapshot": {
+                    "child": "child-1",
+                    "parent": root.as_str(),
+                    "role": "explorer",
+                    "handoff_call_id": "call-1"
+                }}
+            },
+            "submitted_at": now,
+            "not_before": now,
+            "lease": null,
+            "lease_epoch": 1,
+            "completion": {
+                "completed_at": now,
+                "outcome": {"kind": "succeeded", "detail": {"result": {"text": "found it"}}}
+            },
+            "cancellation": null,
+            "revision": 1
+        }))?)?;
+
+        // The shared factory answers the search of a starting host.
+        let shared = config
+            .core_factory(echo_model())
+            .with_agent_job_store(Arc::clone(&jobs));
+        let search = HarwCoreRuntime::new(Arc::new(shared), &config.sessions_root());
+        assert_eq!(search.sessions_with_handoffs().await?, [root.clone()]);
+
+        let (_factory, runtime) = started();
+        let sink = Arc::new(Ready::default());
+        runtime.watch_handoffs(&root, Arc::clone(&sink) as _).await?;
+        for _ in 0..500 {
+            if sink.count() > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(sink.count(), 1);
+        assert!(runtime.has_background_results(&root));
+        for _ in 0..2 {
+            let input = TurnInput {
+                background_only: true,
+                ..TurnInput::default()
+            };
+            let outcome = runtime.run_turn(&root, input, events.clone()).await?;
+            assert!(matches!(outcome, TurnOutcome::Completed));
+            assert!(!runtime.has_background_results(&root));
+            assert_eq!(delivered(&root)?, 1);
+        }
+        drop(runtime);
+
+        assert!(search.sessions_with_handoffs().await?.is_empty());
+        let (_factory, runtime) = started();
+        let sink = Arc::new(Ready::default());
+        runtime.watch_handoffs(&root, Arc::clone(&sink) as _).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(sink.count(), 0);
+        assert!(!runtime.has_background_results(&root));
+        assert_eq!(delivered(&root)?, 1);
+        Ok(())
+    }
+
+    /// Also the proof that opening needs no Tokio runtime.
     #[test]
     fn the_root_lookup_knows_only_child_agents() -> TestResult {
         let temp = tempfile::tempdir()?;

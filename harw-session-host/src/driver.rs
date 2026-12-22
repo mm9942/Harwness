@@ -750,6 +750,34 @@ pub trait TurnDriver: Send + Sync + 'static {
         false
     }
 
+    /// The transcript head up to which everything from `seen` on was written
+    /// by this process as mere bookkeeping, so the open core is still current.
+    /// `None` when that is not certain; the host then drops the core. Must not
+    /// wait for a turn.
+    fn own_head_since(
+        &self,
+        _session_id: &SessionId,
+        _seen: u64,
+    ) -> Result<Option<u64>, HostError> {
+        Ok(None)
+    }
+
+    /// Sessions whose earlier child agents may still have a result for them,
+    /// asked once after a restart. A session need not have a hosted record.
+    fn sessions_with_handoffs(&self) -> DriverFuture<'_, Vec<SessionId>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Open the session's core without a turn, so that waiting results of its
+    /// child agents are reported to `sink`.
+    fn watch_handoffs(
+        &self,
+        _session_id: &SessionId,
+        _sink: Arc<dyn EventSink>,
+    ) -> DriverFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Request cancellation of every child agent of the session, also of
     /// nested ones; returns how many were signalled.
     fn stop_all_agents(&self, _session_id: &SessionId) -> usize {

@@ -1,6 +1,7 @@
 //! Browser diagnostics owns a separate, authenticated Client visit. The
 //! browser gets ephemeral handles, bounded typed events and decimal strings.
-//! Grant revisions, routes, membership pins and operation ids stay in Rust.
+//! Routes, membership pins and operation ids stay in Rust. A grant revision
+//! reaches the browser only as a number within a reviewed diagnosis file.
 
 use std::{
     collections::VecDeque,
@@ -9,12 +10,12 @@ use std::{
 };
 
 use harw_protocol::endpoint::{
-    CapturePurpose, CaptureState, CorrelationId, DiagnosticEvent, DiagnosticOperation as Op,
-    DiagnosticResult as Reply, DiagnosticStage, EndpointDescriptor as Endpoint,
-    EndpointDescriptorV2 as Detail, EndpointKind, EndpointPresence, INVITATION_SECS,
-    MAX_EVENT_V2_BYTES, Observed, SessionInspect,
+    CapturePurpose, CaptureState, CorrelationId, DiagnosticBundle, DiagnosticDestination,
+    DiagnosticEvent, DiagnosticOperation as Op, DiagnosticResult as Reply, DiagnosticStage,
+    EndpointDescriptor as Endpoint, EndpointDescriptorV2 as Detail, EndpointKind, EndpointPresence,
+    INVITATION_SECS, MAX_EVENT_V2_BYTES, Observed, SessionInspect,
 };
-use harw_types::SessionId;
+use harw_types::{ContentDigest, SessionId};
 use harw_web::assistant::EndpointCommand as Action;
 use harwness_sdk::{Comparison, EndpointVisit, SourceState, SourceView, merge_sources};
 use tokio::sync::watch;
@@ -27,6 +28,8 @@ use super::{
 use crate::diagnose::{invitation, random_id};
 
 const IDLE: Duration = Duration::from_secs(30);
+/// The listed time has run on when a request arrives over the onion route.
+const BUNDLE_SLACK_SECS: u16 = 5;
 
 pub(super) struct Monitor {
     visit: Arc<EndpointVisit>,
@@ -51,6 +54,14 @@ impl Row {
         self.detail
             .as_ref()
             .is_none_or(|detail| detail.presence == EndpointPresence::Reachable)
+    }
+
+    fn exports(&self) -> bool {
+        self.reachable()
+            && self
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.protocol >= 2 && detail.rights.export)
     }
 }
 
@@ -127,6 +138,45 @@ fn comparable(row: &Row, kind: EndpointKind, duration_secs: u16) -> bool {
     })
 }
 
+/// The file exactly as the browser shows it. Only this text can be saved.
+struct Reviewed {
+    digest: ContentDigest,
+    document: String,
+    deadline: Instant,
+    dropped: u64,
+    omitted: u64,
+    gap: bool,
+    /// The source has confirmed this content once more.
+    exported: bool,
+}
+
+impl Reviewed {
+    /// The deadline counts from before the request, so it is never later than
+    /// that of the source.
+    fn new(digest: ContentDigest, bundle: &DiagnosticBundle, asked: Instant) -> Option<Self> {
+        let manifest = &bundle.manifest;
+        Some(Self {
+            digest,
+            document: bundle.document()?,
+            deadline: asked + Duration::from_secs(u64::from(manifest.retention_secs)),
+            dropped: manifest.dropped,
+            omitted: manifest.omitted,
+            gap: manifest.gap,
+            exported: false,
+        })
+    }
+
+    fn data(&self, now: Instant) -> Value {
+        let left = self.deadline.saturating_duration_since(now).as_millis();
+        json!({
+            "digest":self.digest, "document":self.document, "size":self.document.len(),
+            "seconds":u16::try_from(left.div_ceil(1000)).unwrap_or(u16::MAX),
+            "dropped":self.dropped.to_string(), "omitted":self.omitted.to_string(),
+            "gap":self.gap, "exported":self.exported,
+        })
+    }
+}
+
 #[derive(Default)]
 struct Inspection {
     key: String,
@@ -141,6 +191,7 @@ struct Inspection {
     status: Option<Value>,
     session: Option<Value>,
     receipt: Option<Value>,
+    bundle: Option<Reviewed>,
 }
 
 /// The same grant, also after its endpoint became unreachable.
@@ -291,6 +342,14 @@ impl Monitor {
                 .any(|row| row.key == selected.key && row.reachable())
         }) {
             self.selected = None;
+        }
+        if let Some(selected) = &mut self.selected
+            && (selected.reviewed(Instant::now()).is_none()
+                || !rows
+                    .iter()
+                    .any(|row| row.key == selected.key && row.exports()))
+        {
+            selected.bundle = None;
         }
         // An open review is about exactly these two rows.
         if self.compare.as_ref().is_some_and(|compare| {
@@ -623,7 +682,12 @@ impl Comparing {
 }
 
 impl Inspection {
+    fn reviewed(&self, now: Instant) -> Option<&Reviewed> {
+        self.bundle.as_ref().filter(|bundle| now < bundle.deadline)
+    }
+
     fn data(&self) -> Value {
+        let now = Instant::now();
         let events: Vec<_> = self.events.iter().map(|event| json!({
             "sequence":event.sequence.to_string(), "stage":event.stage, "elapsed":event.elapsed_ms.to_string(),
         })).collect();
@@ -633,7 +697,91 @@ impl Inspection {
             "subscribed":self.subscription.is_some(), "capturing":self.capture.is_some(),
             "proposal":self.proposal.as_ref().map(|p|json!({"review":p.review,"seconds":p.seconds})),
             "state":self.state, "status":self.status, "session":self.session, "receipt":self.receipt,
+            "bundle":self.reviewed(now).map(|bundle| bundle.data(now)),
         })
+    }
+
+    /// Ask for one bundle and keep it for review. Never repeated.
+    async fn preview_bundle(
+        &mut self,
+        visit: &EndpointVisit,
+        row: &Row,
+        seconds: u16,
+    ) -> Result<()> {
+        self.bundle = None;
+        let Some(detail) = row.detail.as_ref().filter(|_| row.exports()) else {
+            return Err(Failure::Invalid);
+        };
+        let left = detail.remaining_secs.saturating_sub(BUNDLE_SLACK_SECS);
+        let operation = Op::BundlePreview {
+            captures: Vec::new(),
+            destination: DiagnosticDestination::File,
+            retention_secs: seconds.min(left),
+        };
+        if !detail.allows(&operation) {
+            return Err(Failure::Invalid);
+        }
+        let asked = Instant::now();
+        match visit.query_v2(detail, operation).await? {
+            Reply::Bundle { digest, bundle } => {
+                self.bundle =
+                    Some(Reviewed::new(digest, &bundle, asked).ok_or(Failure::Unsupported)?);
+            }
+            other => self.refuse(&other)?,
+        }
+        Ok(())
+    }
+
+    /// The digest which the browser names must be the one under review.
+    fn chosen(&self, digest: &str) -> Result<ContentDigest> {
+        let digest: ContentDigest = digest.parse().map_err(|_| Failure::Invalid)?;
+        self.reviewed(Instant::now())
+            .filter(|bundle| bundle.digest == digest)
+            .map(|bundle| bundle.digest)
+            .ok_or(Failure::Invalid)
+    }
+
+    /// Release the shown text for saving, if the source still has exactly it.
+    async fn export_bundle(
+        &mut self,
+        visit: &EndpointVisit,
+        row: &Row,
+        digest: &str,
+    ) -> Result<()> {
+        let digest = self.chosen(digest)?;
+        let Some(detail) = row.detail.as_ref().filter(|_| row.exports()) else {
+            return Err(Failure::Invalid);
+        };
+        match visit.query_v2(detail, Op::BundleExport { digest }).await? {
+            Reply::Bundle { bundle, .. } => {
+                let document = bundle.document();
+                match &mut self.bundle {
+                    Some(kept) if document.as_ref() == Some(&kept.document) => {
+                        kept.exported = true;
+                    }
+                    _ => {
+                        self.bundle = None;
+                        return Err(Failure::Changed);
+                    }
+                }
+            }
+            other => {
+                if matches!(other, Reply::Unavailable) {
+                    self.bundle = None;
+                }
+                self.refuse(&other)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn refuse(&mut self, reply: &Reply) -> Result<()> {
+        self.state = Some(match reply {
+            Reply::Unavailable => "unavailable",
+            Reply::Busy => "busy",
+            _ => return Err(Failure::Invalid),
+        });
+        Ok(())
     }
 
     async fn perform(
@@ -748,6 +896,16 @@ impl Inspection {
                     Op::Inspect { session }
                 }
             }
+            Action::PreviewBundle { seconds } => {
+                return self.preview_bundle(visit, row, seconds).await;
+            }
+            Action::ExportBundle { digest } => {
+                return self.export_bundle(visit, row, &digest).await;
+            }
+            Action::DiscardBundle {} => {
+                self.bundle = None;
+                return Ok(());
+            }
             _ => return Err(Failure::Invalid),
         };
         self.request(visit, row, op).await
@@ -844,8 +1002,10 @@ impl Inspection {
                 }))
             }
             // Rights arrive with the directory and are never requested here.
-            // A comparison reads its sources itself.
-            Reply::Capabilities { .. } | Reply::Correlated { .. } => return Err(Failure::Invalid),
+            // A comparison and a bundle are read elsewhere.
+            Reply::Capabilities { .. } | Reply::Correlated { .. } | Reply::Bundle { .. } => {
+                return Err(Failure::Invalid);
+            }
             Reply::Unavailable => {
                 if matches!(op, Op::Next { .. } | Op::Unsubscribe { .. }) {
                     self.subscription = None;
@@ -881,8 +1041,8 @@ impl Inspection {
 mod tests {
     use super::*;
     use harw_protocol::endpoint::{
-        CorrelatedPage, DiagnosticDomain, DiagnosticEventV2, DiagnosticRights, EndpointRef,
-        LastProgress, PendingApproval, WorkCounts,
+        BUNDLE_FORMAT, BundleManifest, CorrelatedPage, DiagnosticDomain, DiagnosticEventV2,
+        DiagnosticRights, EndpointRef, LastProgress, PendingApproval, WorkCounts,
     };
     use harw_types::NodeId;
 
@@ -1083,6 +1243,114 @@ mod tests {
         assert_eq!(data["events"][0]["to"], json!("101"));
         assert_eq!(data["events"][0]["round"], json!(1));
         assert_eq!(data["sources"][1]["state"], json!("lost"));
+        Ok(())
+    }
+
+    fn bundle() -> Option<DiagnosticBundle> {
+        let manifest = BundleManifest {
+            format: BUNDLE_FORMAT,
+            kind: EndpointKind::Server,
+            domain: DiagnosticDomain::Chat,
+            runtime_epoch: 3,
+            grant_revision: 4,
+            created_at: None,
+            elapsed_ms: 5,
+            destination: DiagnosticDestination::File,
+            retention_secs: 30,
+            captures: Vec::new(),
+            dropped: 2,
+            omitted: 0,
+            gap: false,
+        };
+        DiagnosticBundle::fit(manifest, None, Vec::new())
+    }
+
+    #[test]
+    fn the_browser_gets_exactly_the_reviewed_file_until_its_deadline()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let bundle = bundle().ok_or("bundle")?;
+        let digest = bundle.digest().ok_or("digest")?;
+        let document = bundle.document().ok_or("document")?;
+        let now = Instant::now();
+        let mut inspection = Inspection {
+            key: "row".into(),
+            ..Default::default()
+        };
+        assert_eq!(inspection.data()["bundle"], json!(null));
+        assert!(matches!(
+            inspection.chosen(&digest.to_string()),
+            Err(Failure::Invalid)
+        ));
+        inspection.bundle = Reviewed::new(digest, &bundle, now);
+        let data = inspection.reviewed(now).ok_or("kept")?.data(now);
+        assert_eq!(
+            data,
+            json!({
+                "digest":digest.to_string(), "document":document, "size":document.len(),
+                "seconds":30, "dropped":"2", "omitted":"0", "gap":true, "exported":false,
+            })
+        );
+        for private in ["session", "node", "device", "tenant", "issuer", "approval"] {
+            assert!(!data.to_string().contains(private));
+        }
+        assert!(matches!(
+            inspection.chosen(&digest.to_string()),
+            Ok(chosen) if chosen == digest
+        ));
+        // An earlier digest or free text never selects the current file.
+        for other in [
+            ContentDigest::of(b"earlier").to_string(),
+            "x".into(),
+            String::new(),
+        ] {
+            assert!(matches!(inspection.chosen(&other), Err(Failure::Invalid)));
+        }
+        let late = now + Duration::from_secs(30);
+        assert!(inspection.reviewed(late).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_reachable_row_with_the_right_exports()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let node = NodeId::try_from_str("server")?;
+        let mut detail = Detail {
+            target: EndpointRef {
+                node: node.clone(),
+                runtime_epoch: 1,
+                grant_revision: 2,
+                route_epoch: 3,
+            },
+            kind: EndpointKind::Server,
+            domain: DiagnosticDomain::Chat,
+            tenant: harw_types::TenantId::try_from_str("tenant")?,
+            issuer: node,
+            owner: "owner".into(),
+            device: None,
+            protocol: 2,
+            features: Vec::new(),
+            presence: EndpointPresence::Reachable,
+            observed_at: 1,
+            remaining_secs: 60,
+            rights: DiagnosticRights {
+                read: true,
+                ..DiagnosticRights::default()
+            },
+        };
+        let exports = |detail: Option<&Detail>, endpoint: Endpoint| {
+            Row {
+                key: "row".into(),
+                endpoint,
+                detail: detail.cloned(),
+            }
+            .exports()
+        };
+        assert!(!exports(Some(&detail), detail.to_v1()));
+        detail.rights.export = true;
+        assert!(exports(Some(&detail), detail.to_v1()));
+        assert!(!exports(None, detail.to_v1()));
+        detail.presence = EndpointPresence::Offline;
+        assert!(!exports(Some(&detail), detail.to_v1()));
         Ok(())
     }
 }

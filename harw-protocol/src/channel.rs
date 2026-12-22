@@ -100,11 +100,13 @@ pub const MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MAX_ASSISTANT_REVIEW_MESSAGE_BYTES: usize = MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES;
 pub const ASSISTANT_LEARNING_FEATURE: &str = "assistant.learning.v1";
 pub const ASSISTANT_MEMORY_FEATURE: &str = "assistant.memory.v1";
-/// Memory v1 accepts exactly one feature in hello. The shared spaces are
-/// offered on that carrier by this minor with the original single feature; only
-/// an acknowledgement with this minor and both ordered features admits them.
+/// Memory v1 accepts exactly one feature in hello. The shared spaces and the
+/// profile of a conversation are offered on that carrier by this minor with the
+/// original single feature; only an acknowledgement with this minor and both
+/// ordered features admits them.
 pub const ASSISTANT_MEMORY_SPACES_MINOR: u32 = 6;
-/// Shared memory of several assistants of one owner.
+/// Shared memory of several assistants of one owner, and the memory profile of
+/// the current conversation.
 pub const ASSISTANT_MEMORY_SPACES_FEATURE: &str = "assistant.memory.spaces.v2";
 pub const ASSISTANT_PLANNING_FEATURE: &str = "assistant.planning.v1";
 pub const ASSISTANT_OUTREACH_FEATURE: &str = "assistant.outreach.v1";

@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="dod_incidents_stored">
+        <item quantity="one">%1$s Eintrag ist gespeichert.</item>
+        <item quantity="other">%1$s Einträge sind gespeichert.</item>
+    </plurals>
+    <string name="dod_incidents_oldest">Der älteste ist vom %1$s.</string>
+    <plurals name="dod_incidents_log">
+        <item quantity="one">%1$s Eintrag in diesem Teil des Protokolls des Servers</item>
+        <item quantity="other">%1$s Einträge in diesem Teil des Protokolls des Servers</item>
+    </plurals>
+    <string name="dod_incidents_older_page">Du siehst gerade ältere Einträge.</string>
+    <string name="dod_incidents_newest">Neueste</string>
+    <string name="dod_incidents_older">Ältere anzeigen</string>
+    <string name="dod_incidents_end">Es sind keine älteren Einträge gespeichert.</string>
+
+    <string name="dod_incidents_news">Es gibt neue Einträge.</string>
+    <string name="dod_incidents_news_show">Neueste Einträge anzeigen</string>
+    <string name="dod_incidents_lost">Die Liste hat sich geändert. Du siehst jetzt die neuesten Einträge.</string>
+    <string name="dod_incidents_incomplete">Die Liste ist vielleicht unvollständig. Der Server füllt sie noch oder konnte sie nicht speichern.</string>
+    <plurals name="dod_incidents_unreadable">
+        <item quantity="one">%1$s Zeile konnte nicht gelesen werden. Sie hat vielleicht eine Meldung enthalten.</item>
+        <item quantity="other">%1$s Zeilen konnten nicht gelesen werden. Sie haben vielleicht Meldungen enthalten.</item>
+    </plurals>
+    <string name="dod_incidents_log_only">Der Server hat keinen eigenen Verlauf gesendet. Diese Liste zeigt, was sein Protokoll noch enthält. Die Zeiten sagen, wann eine Meldung verarbeitet wurde, und die Zahlen gelten nur für den gezeigten Teil.</string>
+    <string name="dod_incidents_unavailable">Der Server hat keine Liste der Vorfälle gesendet.</string>
+    <string name="dod_incidents_empty">Keine Einträge</string>
+    <string name="dod_incidents_empty_text">Der Server hat keine Meldungen gespeichert.</string>
+    <string name="dod_incidents_empty_unsure">Hier kann nichts angezeigt werden. Das heißt nicht, dass nichts passiert ist.</string>
+    <string name="dod_incidents_open">Vorfälle, die noch bewertet werden: %1$s</string>
+    <string name="dod_incidents_open_unknown">Es ist nicht bekannt, wie viele Vorfälle noch bewertet werden. Der Server hat keine aktuelle Zahl bestätigt.</string>
+
+    <string name="dod_incidents_kind_group">Vorfall</string>
+    <string name="dod_incidents_kind_repeated">Wiederholte Meldung</string>
+    <string name="dod_incidents_kind_single">Einzelne Meldung</string>
+    <string name="dod_incidents_kind_other">Eintrag</string>
+    <string name="dod_incidents_gone">Details nicht mehr gespeichert</string>
+    <string name="dod_incidents_gone_text">Der Server kennt noch die Zeit und wie mit der Meldung umgegangen wurde, aber nicht mehr ihren Inhalt.</string>
+    <string name="dod_incidents_not_loaded">Details nicht geladen</string>
+    <string name="dod_incidents_not_loaded_text">Das Protokoll des Servers nennt diese Meldung, aber ihr Inhalt gehört nicht zu den geladenen Daten.</string>
+    <plurals name="dod_incidents_reports_last">
+        <item quantity="one">%1$s Meldung, die letzte: %2$s</item>
+        <item quantity="other">%1$s Meldungen, die letzte: %2$s</item>
+    </plurals>
+    <string name="dod_incidents_result_none">Es ist noch kein Ergebnis festgehalten.</string>
+    <string name="dod_incidents_result_unfamiliar">Der Server meldet ein Ergebnis, das diese App nicht kennt.</string>
+
+    <string name="dod_incidents_when_title">Wann ist es passiert?</string>
+    <string name="dod_incidents_reported">Gemeldet</string>
+    <string name="dod_incidents_first">Erste Meldung</string>
+    <string name="dod_incidents_last">Letzte Meldung</string>
+    <string name="dod_incidents_reports">Anzahl der Meldungen</string>
+    <string name="dod_incidents_source_note">Das gilt für die schwerwiegendste Meldung dieses Eintrags.</string>
+
+    <string name="dod_incidents_answer_title">Was wurde geantwortet?</string>
+    <string name="dod_incidents_answer_given">Antwort: %1$s</string>
+    <string name="dod_incidents_answer_waiting">Eine Frage dazu wartet im Posteingang.</string>
+    <string name="dod_incidents_answer_open">Posteingang öffnen</string>
+    <string name="dod_incidents_answer_elsewhere">Eine Antwort wurde gespeichert. Ihr Inhalt gehört nicht zu den geladenen Daten.</string>
+    <string name="dod_incidents_answer_none">In den geladenen Daten ist keine Antwort enthalten.</string>
+
+    <string name="dod_incidents_result_title">Was ist dabei herausgekommen?</string>
+    <string name="dod_incidents_assessment">Automatische Bewertung: %1$s</string>
+    <string name="dod_incidents_protection">Schutzmaßnahme: %1$s. Ergebnis: %2$s</string>
+    <string name="dod_incidents_result_note">Das sagt, wie mit der Meldung umgegangen wurde. Es beweist nicht, dass die Gefahr vorbei ist.</string>
+
+    <string name="dod_incidents_steps_title">Was ist Schritt für Schritt passiert?</string>
+    <string name="dod_incidents_step_seen">Von einem Sensor gemeldet: %1$s</string>
+    <string name="dod_incidents_step_running">Die Bewertung läuft.</string>
+    <string name="dod_incidents_step_after_answer">Nach der Antwort wird die Meldung normal weiterbearbeitet.</string>
+    <string name="dod_incidents_steps_partial">Gezeigt werden nur Schritte, die sicher zu diesem Eintrag gehören und geladen sind. Es kann weitere geben.</string>
+    <string name="dod_incidents_steps_none">In den geladenen Daten sind keine einzelnen Schritte enthalten.</string>
+
+    <string name="dod_incidents_linked_title">Zugehörige Meldungen</string>
+    <string name="dod_incidents_linked_open">Meldung öffnen</string>
+    <plurals name="dod_incidents_linked_missing">
+        <item quantity="one">%1$s weitere Meldung gehört nicht zu den geladenen Daten.</item>
+        <item quantity="other">%1$s weitere Meldungen gehören nicht zu den geladenen Daten.</item>
+    </plurals>
+    <string name="dod_incidents_linked_more">Der Server hat mehr Meldungen gezählt, als er hier nennt.</string>
+    <string name="dod_incidents_id">Eintrags-ID: %1$s</string>
+</resources>

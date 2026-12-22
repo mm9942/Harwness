@@ -330,10 +330,10 @@ pub const AUTO_APPROVED_TOOLS: &[&str] = &[
     // (`harw-core-bridge::agent_messaging`, `model_tool(readonly,
     // approval = "none")`) transportieren nur Text zwischen direkt
     // verbundenen Sitzungen (eigenes, laufendes Kind bzw. direkter
-    // Elternteil; Bindung prüft der Spawner, 4-KiB-Deckel, begrenzte
-    // Postfächer, Rate-Limit). Keine Schreibwirkung auf Workspace, Host oder
-    // Netz, keine Rechte-Erweiterung — Nutzerentscheidung: keine
-    // Freigabepflicht, nie in `ALWAYS_ASK_TOOLS`.
+    // Elternteil, eine Rechte-Bitte an die Wurzel; Bindung prüft der Spawner,
+    // 4-KiB-Deckel, begrenzte Postfächer, Rate-Limit). Keine Schreibwirkung
+    // auf Workspace, Host oder Netz, keine Rechte-Erweiterung —
+    // Nutzerentscheidung: keine Freigabepflicht, nie in `ALWAYS_ASK_TOOLS`.
     "agent.message",
     "parent.message",
     // Plan R9, Teil A: `skills.search`/`skills.load`

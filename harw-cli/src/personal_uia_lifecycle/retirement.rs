@@ -619,8 +619,11 @@ fn exports(target: &Target) -> Result<Vec<Holding>, HostError> {
             "assistant-triggers" => "trigger_receipts",
             "work-origins" => "work_receipts",
             "work-requests" => "work_request_receipts",
+            "approval-answers" => "approval_receipts",
+            "security-notices-v1.sealed" => "security_notice_receipts",
             "assistant-policy-budget-v1.sealed" => "policy_budget",
             "assistant-policy-access-v1.sealed" => "policy_devices",
+            "chat-settings-v1.sealed" => "chat_settings",
             name if name.starts_with("persona-") => "persona",
             name if name.starts_with("memory-spaces-") => "memory_spaces",
             _ => {

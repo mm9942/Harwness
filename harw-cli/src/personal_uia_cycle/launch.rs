@@ -5,6 +5,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 #[cfg(not(test))]
@@ -23,6 +24,7 @@ use crate::{
     job_worker::{
         JobRuntimeRoot, JobWorkerContext, LEASE_TTL_SECONDS, run_admitted_personal_cycle,
     },
+    personal_uia_persona::learning::lessons,
     personal_uia_policy::{self, Budget, Demand, Refusal, Want},
 };
 
@@ -336,7 +338,28 @@ fn run_detached_in_scope(
     if let Some(permit) = budget {
         permit.settle(&jobs);
     }
+    if result.is_ok() {
+        propose_lessons(&home, &target, prepared.trigger(), &work);
+    }
     result
+}
+
+/// A verified cycle can leave lessons for the owner's review. The job is
+/// already stored and settled, so a failure here never changes its result.
+fn propose_lessons(home: &Path, target: &Target, trigger: &WorkId, work: &WorkId) {
+    let propose = || lessons::propose(home, target, trigger, work);
+    let mut proposed = propose();
+    // A repeated proposal of the same work stores nothing twice.
+    for delay_ms in [100, 400] {
+        if !matches!(proposed, Err(HostError::Busy(_))) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        proposed = propose();
+    }
+    if proposed.is_err() {
+        tracing::debug!("No lesson was proposed from this Personal UIA cycle.");
+    }
 }
 
 fn ready_scope(job: &StoredJob) -> Result<(ContentDigest, PathBuf), HostError> {

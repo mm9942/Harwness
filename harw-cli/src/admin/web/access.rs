@@ -309,9 +309,7 @@ fn option(value: &str, text: &str, selected: bool) -> String {
 
 fn checkbox(name: &str, text: &str, checked: bool) -> String {
     let checked = if checked { " checked" } else { "" };
-    format!(
-        "<label><input type=\"checkbox\" name=\"{name}\" value=\"on\"{checked}>{text}</label>"
-    )
+    format!("<label><input type=\"checkbox\" name=\"{name}\" value=\"on\"{checked}>{text}</label>")
 }
 
 /// Rows of the request list, open ones first, then the closed ones from the
@@ -592,10 +590,7 @@ impl Visit {
     }
 
     fn restart_command(&self) -> String {
-        format!(
-            "systemctl --user restart {}",
-            self.app.admin.gateway_unit
-        )
+        format!("systemctl --user restart {}", self.app.admin.gateway_unit)
     }
 
     /// What the admin must know about the gateway, or `None` while it runs.
@@ -679,10 +674,7 @@ impl Visit {
         }
         if let Some(assistant) = &row.assistant {
             add("admin_access.assistant", &esc_name(&assistant.name));
-            add(
-                "admin_access.instance",
-                &esc(assistant.instance.as_str()),
-            );
+            add("admin_access.instance", &esc(assistant.instance.as_str()));
             add(
                 "admin_access.requested_rights",
                 &self.rights(&assistant.permissions),
@@ -713,10 +705,7 @@ impl Visit {
                     add("admin_access.role", &self.text(role_key(role)));
                 }
                 if let Some(assistant) = &approval.assistant {
-                    add(
-                        "admin_access.rights",
-                        &self.rights(&assistant.permissions),
-                    );
+                    add("admin_access.rights", &self.rights(&assistant.permissions));
                 }
                 if row.kind == Kind::Join {
                     add(
@@ -789,8 +778,7 @@ impl Visit {
         add("admin_access.approvals", &current, &approvals);
         add(
             "admin_access.valid",
-            &row.current_end
-                .map_or_else(unstated, |end| self.end(end)),
+            &row.current_end.map_or_else(unstated, |end| self.end(end)),
             &self.term(after.term),
         );
         table.push_str("</table>");
@@ -935,11 +923,9 @@ impl Visit {
                 let refresh = (just_decided(row) && !restart).then_some((REFRESH_SECS, address));
                 self.state_page(row, status, notice, address, refresh)
             }
-            State::Applied
-            | State::Refused
-            | State::Superseded
-            | State::Lapsed
-            | State::Failed => self.state_page(row, status, notice, address, None),
+            State::Applied | State::Refused | State::Superseded | State::Lapsed | State::Failed => {
+                self.state_page(row, status, notice, address, None)
+            }
         }
     }
 
@@ -1015,12 +1001,7 @@ impl Visit {
                 let fields = Self::row_fields(&row)
                     + &hidden("review", &review.to_string())
                     + &hidden("choice", &exact);
-                body.push_str(&self.form(
-                    "/access/decide",
-                    &fields,
-                    "admin_access.approve",
-                    false,
-                ));
+                body.push_str(&self.form("/access/decide", &fields, "admin_access.approve", false));
                 body.push_str(&self.refuse_form(&row));
                 body.push_str(&self.change_form(&row, Some(&after)));
                 return self.page(status, "admin_access.review_title", &body, None);
@@ -1229,8 +1210,7 @@ impl Visit {
         let mut rows = String::new();
         for pending in waiting {
             let latest = listed.and_then(|listed| listed.join_of(&pending.node_id));
-            let settled =
-                latest.is_some_and(|row| is_open(row) || row.state == State::Applied);
+            let settled = latest.is_some_and(|row| is_open(row) || row.state == State::Applied);
             // An unreadable registry is reported with the list of devices.
             if settled || self.known(&pending.node_id).unwrap_or(false) {
                 continue;
@@ -1399,24 +1379,27 @@ impl Visit {
                 body.push_str(&self.error(failure_key(failure)));
             }
         }
-        let (status, refusal) = match self.known(&pending.node_id) {
-            Ok(false) => (StatusCode::OK, None),
-            Ok(true) => (StatusCode::OK, Some("admin_access.already_known")),
+        let id = hidden("req", &pending.id);
+        let refuse = self.form("/reject", &id, "admin_access.refuse", true);
+        match self.known(&pending.node_id) {
+            Ok(false) => {}
+            Ok(true) => {
+                // Refusing removes only the waiting entry, not the device.
+                body.push_str(&self.error("admin_access.already_known"));
+                body.push_str(&refuse);
+                return self.page(StatusCode::OK, "admin_access.title", &body, None);
+            }
             Err(trouble) => {
                 let (status, text) = explain(trouble);
-                (status, Some(text))
+                body.push_str(&self.error(text));
+                return self.page(status, "admin_access.title", &body, None);
             }
-        };
-        if let Some(text) = refusal {
-            body.push_str(&self.error(text));
-            return self.page(status, "admin_access.title", &body, None);
         }
         let role = PermissionTier::Observer;
         let term = defaults
             .iter()
             .find(|(of, _)| *of == role)
             .map_or(FIRST_TERM, |(_, term)| *term);
-        let id = hidden("req", &pending.id);
         body.push_str(&self.gateway_note(false));
         body.push_str(&format!("<p>{}</p>", self.text("admin_access.compare")));
         let fields = format!(
@@ -1426,8 +1409,8 @@ impl Visit {
             self.term_select(term, false)
         );
         body.push_str(&self.form("/approve", &fields, "admin_access.review", false));
-        body.push_str(&self.form("/reject", &id, "admin_access.refuse", true));
-        self.page(status, "admin_access.title", &body, None)
+        body.push_str(&refuse);
+        self.page(StatusCode::OK, "admin_access.title", &body, None)
     }
 
     /// Put a verified device on the request list and show the review. Only the
@@ -1459,8 +1442,7 @@ impl Visit {
         let enrollment = enrollment_of(&pending).ok_or_else(|| self.invalid())?;
         self.prepare_first_device()
             .map_err(|trouble| self.failed(trouble))?;
-        let proposed =
-            self.with_worker(|owner| owner.propose(enrollment).map_err(prepare));
+        let proposed = self.with_worker(|owner| owner.propose(enrollment).map_err(prepare));
         let row = match proposed {
             Ok(Answer::Row { row, .. }) => row,
             Ok(_) => return Err(self.failed(Trouble::Unreadable)),

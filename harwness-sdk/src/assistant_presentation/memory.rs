@@ -21,10 +21,14 @@ impl AssistantPresentationClient {
     /// which must present its proof. Only the exact same request can reconcile
     /// a lost reply. It returns the receipt and never repeats the effect.
     ///
+    /// `Profile` actions need the same extension. `Inspect` shows what the
+    /// current conversation uses. `Select` pins it and takes the revision of
+    /// the pin, not the one of the device's selection. It never adds a right.
+    ///
     /// # Errors
     /// Refuses older peers, stale epochs, changed grants and foreign selections.
-    /// Without the server's acknowledgement of the extension, `Shared` is
-    /// refused locally and never sent.
+    /// Without the server's acknowledgement of the extension, `Shared` and
+    /// `Profile` are refused locally and never sent.
     pub async fn memory(
         &self,
         selection: &PersonalUiaSelection,
@@ -40,11 +44,11 @@ impl AssistantPresentationClient {
     /// Recheck the caller's review deadline, session and selection after
     /// negotiation, immediately before dispatching the hosted memory request.
     /// The coordinator still enforces the current independent sharing grant.
-    /// `Shared` actions follow the rules of [`Self::memory`].
+    /// `Shared` and `Profile` actions follow the rules of [`Self::memory`].
     ///
     /// The returned flag says whether exactly this connection acknowledged
-    /// `assistant.memory.spaces.v2`. It is no right of this device and says
-    /// nothing about a later visit.
+    /// `assistant.memory.spaces.v2`, which covers both of them. It is no right
+    /// of this device and says nothing about a later visit.
     ///
     /// # Errors
     /// A rejected local preflight closes this visit without sending the

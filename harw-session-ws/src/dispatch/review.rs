@@ -133,9 +133,12 @@ pub(super) async fn execute(
             "invalid Assistant review request",
         ))
     };
-    // The same answer as a host that does not know the shared variant.
+    // The same answer as a host that does not know the extended variants.
     if domain == Domain::Memory
-        && params.pointer("/action/kind").and_then(Value::as_str) == Some("shared")
+        && matches!(
+            params.pointer("/action/kind").and_then(Value::as_str),
+            Some("shared" | "profile")
+        )
         && !carrier
             .features
             .get()
@@ -217,8 +220,8 @@ mod tests {
         methods::METHOD_ASSISTANT_MEMORY,
         session_wire::{AttachAck, FrameEnvelope, RespondResult, SessionSummary, SubmitResult},
         uia::{
-            AssistantMemoryAccess, AssistantMemoryResult, AssistantSharedMemoryAction,
-            AssistantSharedMemoryResult,
+            AssistantMemoryAccess, AssistantMemoryProfileAction, AssistantMemoryResult,
+            AssistantSharedMemoryAction, AssistantSharedMemoryResult,
         },
     };
     use serde_json::json;
@@ -438,6 +441,33 @@ mod tests {
                 Dispatched::Response(response)
                     if response.error.as_ref().is_some_and(|error| error.code == error_codes::DENIED)
             ));
+            assert_eq!(reader.0.load(Ordering::Relaxed), usize::from(admitted));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_profile_action_is_gated_like_a_shared_one() -> TestResult {
+        let mut profile = shared();
+        profile["action"] = json!({
+            "kind": "profile", "action": json!(AssistantMemoryProfileAction::Inspect),
+        });
+        for (minor, admitted) in [
+            (SESSION_WIRE_MINOR, false),
+            (ASSISTANT_MEMORY_SPACES_MINOR, true),
+        ] {
+            let (ports, reader) = open();
+            greet(&ports, minor, &[ASSISTANT_MEMORY_FEATURE])
+                .await?
+                .ok_or("refused")?;
+            let caps = ASSISTANT_SUBMIT_CAPS;
+            let answer = call(&ports, caps, METHOD_ASSISTANT_MEMORY, profile.clone()).await;
+            let Dispatched::Response(response) = answer else {
+                return Err("unexpected outcome".into());
+            };
+            // The fixture answers with a shared result, which never fits here.
+            let code = response.error.ok_or("accepted")?.code;
+            assert_eq!(code == error_codes::INVALID_PARAMS, !admitted);
             assert_eq!(reader.0.load(Ordering::Relaxed), usize::from(admitted));
         }
         Ok(())

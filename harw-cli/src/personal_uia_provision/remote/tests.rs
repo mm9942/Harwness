@@ -150,6 +150,114 @@ fn ready(name: &str, evidence: &str) -> Ready {
     }
 }
 
+fn update(share: &Share) -> TestResult<(Change, Ready)> {
+    let from = definition();
+    let to = DefinitionRef {
+        revision: some_or(from.revision.checked_add(1), "revision")?,
+        digest: ContentDigest::of(b"next definition"),
+        ..from.clone()
+    };
+    let change = Change::Migrate {
+        subject: AssistantProvisioningSubject {
+            instance: instance("assistant-1", 1)?,
+            definition: from.clone(),
+            config_revision: NonZeroU64::MIN,
+        },
+        target: AssistantDefinitionChoice {
+            id: to.id.clone(),
+            digest: to.digest,
+        },
+    };
+    let preview = Preview::Migrate {
+        from,
+        to: to.clone(),
+        persona: Vec::new(),
+        policy: Vec::new(),
+        tools_added: Vec::new(),
+        tools_removed: Vec::new(),
+        disclosures_ended: 1,
+        grants_ended: 2,
+    };
+    let ready = Ready {
+        evidence: digest(&(share.binding, &preview)).map_err(ctx("evidence"))?,
+        basis: Basis::Migrate {
+            profile: "default".into(),
+            record: ContentDigest::of(b"record"),
+            definition: to,
+        },
+        preview,
+    };
+    Ok((change, ready))
+}
+
+#[test]
+fn an_earlier_right_covers_everything_except_an_update() -> TestResult {
+    let mut own = share(1, 7, "phone")?;
+    let (change, _) = update(&own)?;
+    assert!(covers(&own, &create("Mira", 1)?));
+    assert!(!covers(&own, &change));
+    own.updates = true;
+    assert!(covers(&own, &change));
+    Ok(())
+}
+
+#[test]
+fn a_review_of_an_update_ends_when_a_shown_number_changes() -> TestResult {
+    let until = Timestamp::from_second(100).map_err(ctx("time"))?;
+    let (own, asked) = (share(1, 7, "phone")?, request(1, 2)?);
+    let (change, mut ready) = update(&own)?;
+    let first = review(&own, &asked, &change, until, &ready).map_err(ctx("review"))?;
+    let Preview::Migrate { grants_ended, .. } = &mut ready.preview else {
+        return Err(TestError::Unexpected("not an update".into()));
+    };
+    *grants_ended += 1;
+    ready.evidence = digest(&(own.binding, &ready.preview)).map_err(ctx("evidence"))?;
+    let second = review(&own, &asked, &change, until, &ready).map_err(ctx("review"))?;
+    assert_ne!(first, second);
+    Ok(())
+}
+
+#[test]
+fn only_approvals_bound_to_the_definition_count_and_unknown_is_not_zero() {
+    let known = |items| Held::Known { items };
+    let mut inventory = stored(known_jobs());
+    inventory.outreach = known(vec![
+        Holding::ends("outreach_policy", "outreach"),
+        Holding::ends("outreach_event", "event"),
+        Holding::ends("notice_sharing", "1"),
+    ]);
+    inventory.defense = known(vec![
+        Holding::ends("defense_assignment", "duty"),
+        Holding::ends("defense_sharing", "phone"),
+    ]);
+    inventory.groups = known(vec![
+        Holding::kept("group", "team"),
+        Holding::ends("group_release", "phone"),
+    ]);
+    // An active assistant always has unknown areas beside the counted ones.
+    inventory.recovery = Held::Unknown;
+    assert_eq!(bound_holdings(&inventory), Some(4));
+    inventory.defense = Held::Unknown;
+    assert_eq!(bound_holdings(&inventory), None);
+}
+
+fn known_jobs() -> Held<WorkItem> {
+    Held::Known { items: Vec::new() }
+}
+
+#[test]
+fn a_used_definition_comes_first_on_every_page() {
+    let ids = ["d", "a", "c", "b"];
+    let used = BTreeSet::from(["c", "missing", "b"]);
+    assert_eq!(ordered(ids.into_iter(), &used), ["b", "c", "a", "d"]);
+    let again = ordered(ids.into_iter().rev(), &used);
+    assert_eq!(again, ordered(ids.into_iter(), &used));
+    assert_eq!(
+        ordered(ids.into_iter(), &BTreeSet::new()),
+        ["a", "b", "c", "d"]
+    );
+}
+
 #[test]
 fn a_review_binds_the_right_the_request_the_change_and_the_basis() -> TestResult {
     let until = Timestamp::from_second(100).map_err(ctx("time"))?;

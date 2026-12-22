@@ -9,12 +9,15 @@ use std::{
 
 use harw_extension_api::approval_mode::ApprovalMode;
 use harw_operations::adapter::CommandAdapter;
-use harw_protocol::uia::{AssistantToolParity, is_safe_display_name};
+use harw_protocol::uia::{
+    AssistantContributionKind, AssistantInstanceId, AssistantRequestMode, AssistantToolParity,
+    is_safe_display_name,
+};
 use harw_registry_defaults::ConfigAgents;
 use harw_runtime::{
     EntryKind, RuntimeAssembly, RuntimeSpec,
     uia_capabilities::{
-        Capability, UnavailableReason, compare_with_baseline, missing_reason,
+        Capability, UnavailableReason, compare_with_baseline, missing_reason, personal_tool,
         resolve_operator_command, tool_inventory,
     },
 };
@@ -37,6 +40,7 @@ use crate::{
     personal_uia_grant::Target,
     personal_uia_memory::installed_persona_base,
     personal_uia_policy,
+    personal_uia_team::requests::{Asker, Offer, purpose_name},
     runtime_entry::{local_principal, runtime_spec},
 };
 
@@ -80,6 +84,46 @@ struct Projection<'a> {
     parity: AssistantToolParity,
     work_driver: bool,
     last_work: Option<origin::WorkOrigin>,
+    /// Assistants that this one can ask by itself at the moment.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    assistant_requests: Vec<AssistantRequests>,
+}
+
+#[derive(Serialize)]
+struct AssistantRequests {
+    target: AssistantInstanceId,
+    purpose: AssistantContributionKind,
+    mode: AssistantRequestMode,
+    remaining: u32,
+    /// None means until the permission is withdrawn.
+    expires_at: Option<jiff::Timestamp>,
+}
+
+impl From<Offer> for AssistantRequests {
+    fn from(offer: Offer) -> Self {
+        Self {
+            target: offer.target,
+            purpose: offer.purpose,
+            mode: offer.mode,
+            remaining: offer.remaining,
+            expires_at: offer.expires_at,
+        }
+    }
+}
+
+impl AssistantRequests {
+    fn summary(&self) -> String {
+        let end = match self.expires_at {
+            Some(end) => format!("until {end}"),
+            None => "until it is withdrawn".to_owned(),
+        };
+        format!(
+            "May ask assistant {} for {}: {} left, {end}.",
+            self.target.as_str(),
+            purpose_name(self.purpose),
+            self.remaining
+        )
+    }
 }
 
 pub(crate) fn list(
@@ -106,10 +150,21 @@ pub(crate) fn list(
     } else {
         None
     };
+    // The same rule as in a turn of the conversation. An unreadable state
+    // offers nothing.
+    let conversation = target.record().is_active() && target.record().model_route.is_some();
+    let offers = if mounted.is_none() && conversation {
+        Asker::local(&target).map_or_else(Vec::new, |asker| asker.offers())
+    } else {
+        Vec::new()
+    };
     let (mut capabilities, missing) = match &mounted {
         Some(mount) => inventory(mount)?,
         None => (
-            Vec::new(),
+            offers
+                .iter()
+                .filter_map(|offer| personal_tool(&crate::personal_uia_chat_tools::spec(offer)))
+                .collect(),
             conversation_reason(target.record().model_route.as_ref()),
         ),
     };
@@ -127,8 +182,7 @@ pub(crate) fn list(
         } else {
             "personal_conversation"
         },
-        configured_conversation: target.record().is_active()
-            && target.record().model_route.is_some(),
+        configured_conversation: conversation,
         definition: &target.record().definition,
         config_revision: target.record().config_revision,
         coordinator: &target.record().coordinator_node,
@@ -143,6 +197,7 @@ pub(crate) fn list(
             .as_ref()
             .is_some_and(|mount| driver_endpoint(&mount.assembly, &home, &target).is_some()),
         last_work,
+        assistant_requests: offers.into_iter().map(AssistantRequests::from).collect(),
     };
     let mut text = vec![format!(
         "Personal UIA · {} · {:?}",
@@ -158,6 +213,12 @@ pub(crate) fn list(
             work.session.as_str()
         ));
     }
+    text.extend(
+        projection
+            .assistant_requests
+            .iter()
+            .map(AssistantRequests::summary),
+    );
     text.extend(projection.local_operator.summary());
     for capability in &projection.capabilities {
         if !matches!(capability, Capability::Unavailable { .. }) {
@@ -276,6 +337,12 @@ pub(crate) fn work(
                     && candidate.current_link(&activity_spec, &activity_target, id)
             })
         }));
+    // Requests for device access, when this machine hosts the gateway.
+    if let Some(access) =
+        crate::chat::access_source::for_profile(&home, target.profile_name())
+    {
+        sources = sources.with_access_requests(access);
+    }
     if let Some(endpoint) = endpoint {
         let launcher = crate::chat::capped_launcher(
             &home,
@@ -886,7 +953,8 @@ fn inventory(mount: &MountedWork) -> Result<(Vec<Capability>, UnavailableReason)
 }
 
 /// The remote view of the same comparison. This server opens no work session,
-/// so it names the missing tools and why, and never reports one as usable.
+/// so it names the missing tools and why. Only a request to another assistant,
+/// which the conversation itself can make, is ever reported as usable.
 mod remote {
     use std::{
         collections::HashMap, fs::File, num::NonZeroU64, path::Path, sync::Arc, time::Instant,
@@ -902,16 +970,22 @@ mod remote {
             AssistantToolRow,
         },
     };
-    use harw_runtime::uia_capabilities::{UnavailableReason, compare_with_baseline, wire_rows};
+    use harw_runtime::uia_capabilities::{
+        UnavailableReason, compare_with_baseline, personal_tool, wire_rows,
+    };
     use harw_session_host::{
         AssistantAdmission, AssistantCapabilitiesProvider, AssistantNotebookWitness, HostError,
         SessionHost, uia_catalog::PersonalUiaRecord,
     };
+    use harw_tools::ToolSpec;
     use harw_types::{ContentDigest, NodeId};
     use jiff::{SignedDuration, Timestamp};
 
-    use super::conversation_reason;
-    use crate::personal_uia_workbench::setup::{Source, identity};
+    use super::{Asker, conversation_reason};
+    use crate::{
+        personal_uia_chat_tools::spec,
+        personal_uia_workbench::setup::{Source, identity},
+    };
 
     /// Install the read-only tool inventory for the mounted instances.
     pub(crate) fn install(
@@ -959,6 +1033,7 @@ mod remote {
             let visit = Visit {
                 source,
                 record,
+                admission,
                 revision: admission.grant_revision(),
                 expires_at: admission.expires_at(),
             };
@@ -969,11 +1044,21 @@ mod remote {
     struct Visit<'a> {
         source: &'a Source,
         record: &'a PersonalUiaRecord,
+        admission: &'a AssistantAdmission,
         revision: NonZeroU64,
         expires_at: Timestamp,
     }
 
     impl Visit<'_> {
+        /// The tools that a turn of the conversation would get now.
+        fn offered(&self) -> Vec<ToolSpec> {
+            if self.record.model_route.is_none() {
+                return Vec::new();
+            }
+            Asker::new(&self.source.home, self.admission, self.record)
+                .map_or_else(Vec::new, |asker| asker.offers().iter().map(spec).collect())
+        }
+
         fn current(&self) -> Result<(), HostError> {
             let source = self.source;
             let instance = &source.instance;
@@ -1012,11 +1097,14 @@ mod remote {
                 .map_err(|_| HostError::Revoked)?
                 .min(self.expires_at);
             let Action::Inspect { surface, .. } = &request.action;
-            let reason = match surface {
-                Surface::Conversation => conversation_reason(self.record.model_route.as_ref()),
-                Surface::Work => UnavailableReason::WorkSessionUnavailable,
+            let (reason, offered) = match surface {
+                Surface::Conversation => (
+                    conversation_reason(self.record.model_route.as_ref()),
+                    self.offered(),
+                ),
+                Surface::Work => (UnavailableReason::WorkSessionUnavailable, Vec::new()),
             };
-            let (rows, parity) = missing_tools(reason, &self.record.coordinator_node);
+            let (rows, parity) = missing_tools(reason, &self.record.coordinator_node, &offered);
             let reply = Reply {
                 instance: request.instance.clone(),
                 definition: request.definition.clone(),
@@ -1043,12 +1131,14 @@ mod remote {
         }
     }
 
-    /// The whole baseline with one reason, because no tool is mounted here.
+    /// The offered tools, and the whole baseline with one reason, because none
+    /// of its tools is mounted here.
     fn missing_tools(
         reason: UnavailableReason,
         node: &NodeId,
+        offered: &[ToolSpec],
     ) -> (Vec<AssistantToolRow>, AssistantToolParity) {
-        let mut capabilities = Vec::new();
+        let mut capabilities = offered.iter().filter_map(personal_tool).collect();
         let parity = compare_with_baseline(&mut capabilities, reason, Some(node));
         (wire_rows(&capabilities), parity)
     }
@@ -1191,7 +1281,8 @@ mod remote {
         #[test]
         fn a_server_without_a_work_session_offers_no_tool() -> TestResult {
             let node = NodeId::try_from_str("coordinator")?;
-            let (rows, parity) = missing_tools(UnavailableReason::WorkSessionUnavailable, &node);
+            let reason = UnavailableReason::WorkSessionUnavailable;
+            let (rows, parity) = missing_tools(reason, &node, &[]);
             assert_eq!(parity.available, 0);
             assert_eq!(rows.len(), usize::from(parity.baseline));
             assert!(rows.iter().all(|row| {
@@ -1205,6 +1296,32 @@ mod remote {
                         } if asked == &node
                     )
             }));
+            Ok(())
+        }
+
+        #[test]
+        fn a_request_tool_appears_once_and_leaves_the_coverage_alone() -> TestResult {
+            let node = NodeId::try_from_str("coordinator")?;
+            let reason = UnavailableReason::TurnDoesNotAllowTools;
+            let offered = [ToolSpec::Function(harw_tools::FunctionToolSpec {
+                name: harw_tools::ToolName::new("peer_review_0123456789ab"),
+                description: "Fixture".to_owned(),
+                parameters: harw_tools::JsonSchema::default(),
+                strict: true,
+            })];
+            let (plain, expected) = missing_tools(reason, &node, &[]);
+            let (rows, parity) = missing_tools(reason, &node, &offered);
+            assert_eq!(
+                (parity.baseline, parity.available),
+                (expected.baseline, expected.available)
+            );
+            assert_eq!(rows.len(), plain.len() + 1);
+            let direct: Vec<_> = rows
+                .iter()
+                .filter(|row| matches!(row.access, AssistantToolAccess::Direct {}))
+                .map(|row| (row.name.as_str(), row.baseline))
+                .collect();
+            assert_eq!(direct, [("peer_review_0123456789ab", Some(false))]);
             Ok(())
         }
     }

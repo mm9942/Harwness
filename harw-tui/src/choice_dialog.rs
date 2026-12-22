@@ -833,6 +833,50 @@ mod tests {
             "Scrollen hat die Auswahl nicht verändert"
         );
     }
+    /// Ohne Detailzeilen bleibt jede Zelle, wie sie war.
+    #[test]
+    fn test_empty_details_change_nothing() {
+        let render = |dialog: &ChoiceDialog| {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 50, 10));
+            dialog.render(buf.area, &mut buf, style::Theme::Dark);
+            buf
+        };
+        let (plain, detailed) = (export_dialog(), export_dialog().with_details(Vec::new()));
+        assert_eq!(render(&plain), render(&detailed));
+        assert_eq!(plain.desired_height(), detailed.desired_height());
+        assert_eq!(
+            plain.desired_height_for(20),
+            detailed.desired_height_for(20)
+        );
+    }
+
+    /// Detailzeilen stehen unter dem Hinweis, sind gesäubert und scrollen;
+    /// die Optionen bleiben sichtbar.
+    #[test]
+    fn test_details_scroll_while_options_stay_visible() {
+        let mut details: Vec<String> = (0..20).map(|line| format!("zeile{line}.")).collect();
+        details[0].push('\u{1b}');
+        let dialog = export_dialog().with_details(details);
+        // 2 (Rahmen) + 1 (Hinweis) + 20 (Details) + 1 (Leerzeile) + 3 + 1.
+        assert_eq!(dialog.desired_height(), 28);
+        let render = || {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 60, 12));
+            dialog.render(buf.area, &mut buf, style::Theme::Dark);
+            crate::overlay_view::buffer_text(&buf)
+        };
+        let before = render();
+        assert!(before.contains("exportiert werden?") && before.contains("zeile0."));
+        assert!(!before.contains("zeile19."));
+        dialog.scroll_body(false, 40);
+        let after = render();
+        assert!(after.contains("zeile19.") && !after.contains("zeile0."));
+        for text in [before, after] {
+            assert!(text.contains("❯ 1. In die Zwischenablage"));
+            assert!(text.contains("3. Abbrechen"));
+            assert!(!text.contains('\u{1b}'));
+        }
+    }
+
     #[test]
     fn non_latin_labels_fit_display_cells_without_splitting_graphemes() {
         for text in [

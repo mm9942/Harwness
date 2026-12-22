@@ -3,6 +3,11 @@
 //! boundary, and only an installed definition can be named. The header names
 //! the assistant whose authorized device speaks, and the change names what it
 //! changes. A page can be short, because the carrier limits its bytes.
+//!
+//! An update is on offer when a listed definition has the ID of an assistant
+//! and another digest than its `subject.definition`. This includes the speaking
+//! assistant, which `assistants` never lists. The client knows its instance,
+//! definition and revision from its own selection.
 
 use std::num::NonZeroU64;
 
@@ -116,7 +121,8 @@ pub enum AssistantProvisioningChange {
         subject: AssistantProvisioningSubject,
         open_work: Vec<AssistantOpenWorkDecision>,
     },
-    /// Move to the installed content of the same definition ID.
+    /// Move to the installed content of the same definition ID. The running
+    /// gateway refuses the assistant afterwards until its next start.
     Migrate {
         subject: AssistantProvisioningSubject,
         target: AssistantDefinitionChoice,
@@ -358,6 +364,12 @@ pub enum AssistantProvisioningStorage {
     Independent,
 }
 
+/// One changed setting of a definition. `name` is a stable machine label. A
+/// client translates the labels that it knows and shows another one as text.
+///
+/// The row `previous_definition` with no previous value and `unknown` as the
+/// current one means that the host no longer has the old content, so it cannot
+/// show the differences. Unknown never means unchanged.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssistantPolicyDifference {
@@ -392,6 +404,8 @@ fn tools_valid(names: &[String]) -> bool {
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistantProvisioningPreview {
+    /// The new assistant appears only after the next start of the gateway.
+    /// That holds for every creation and has no field, so each client says it.
     Create {
         definition: AssistantDefinitionChoice,
         name: String,
@@ -532,7 +546,10 @@ pub enum AssistantProvisioningResult {
         review_until: Timestamp,
         preview: Box<AssistantProvisioningPreview>,
     },
-    /// The finished change and the state of the assistant after it.
+    /// The finished change and the state of the assistant after it. The answer
+    /// to `Status` or `Resume` does not name the kind of the change, and no
+    /// revision tells it. A client remembers the kind that it sent, and
+    /// otherwise it only says that the change is done.
     Applied {
         instance: Box<AssistantInstanceRef>,
         definition: DefinitionRef,
@@ -555,7 +572,10 @@ pub enum AssistantProvisioningResult {
         reason: AssistantProvisioningRefusal,
     },
     Conflict {},
-    /// This device may read but not write here.
+    /// This device may read but not write here. As the answer to a `Migrate`,
+    /// its right can also be older than updates and does not cover them. The
+    /// owner then gives it again on the server with
+    /// `harw uia provisioning --device <ID> --access allow`.
     Protected {},
 }
 

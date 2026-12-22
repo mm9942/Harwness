@@ -291,7 +291,8 @@ impl Bridge {
                     operation: harw_web::assistant::NotebookCommand::Delete { .. }
                 }
                 | Command::Endpoint {
-                    operation: harw_web::assistant::EndpointCommand::StartCapture { .. },
+                    operation: harw_web::assistant::EndpointCommand::StartCapture { .. }
+                        | harw_web::assistant::EndpointCommand::StartCompare { .. },
                     ..
                 }
         ) || matches!(&request.command, Command::Manage { operation } if operation.needs_device());

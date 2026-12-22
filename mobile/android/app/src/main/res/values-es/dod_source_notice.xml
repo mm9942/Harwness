@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_notice_stopped_title">Los avisos nuevos no se están revisando</string>
+    <string name="dod_notice_stopped_meaning">Puede que los sensores sigan registrando, pero los avisos nuevos no se evalúan.</string>
+    <string name="dod_notice_stopped_advice">Ejecuta «harw dod doctor» en el servidor para ver qué falla. Después, reinicia Harw allí.</string>
+    <string name="dod_notice_stopped_storage_advice">Comprueba el espacio libre de almacenamiento en el servidor. Después, reinicia Harw allí.</string>
+
+    <string name="dod_notice_waiting_title">La revisión de los avisos nuevos va con retraso</string>
+    <string name="dod_notice_waiting_meaning">Puede que los avisos nuevos se evalúen tarde.</string>
+
+    <string name="dod_notice_health_title">Los sensores no han informado últimamente</string>
+    <string name="dod_notice_health_meaning">La actividad nueva en el servidor puede pasar desapercibida.</string>
+
+    <string name="dod_notice_unverified_title">No se han podido confirmar los datos de seguridad</string>
+    <string name="dod_notice_health_age_title">No se sabe de cuándo son los datos de los sensores</string>
+    <string name="dod_notice_state_title">No se conoce el estado de la revisión</string>
+    <string name="dod_notice_unverified_meaning">Lo que ves aquí puede estar incompleto o no estar actualizado.</string>
+
+    <string name="dod_notice_legacy_title">Puede que los avisos no se revisen por completo</string>
+    <string name="dod_notice_legacy_unknown">El servidor no indica por qué ni desde cuándo.</string>
+    <string name="dod_notice_legacy_advice">Actualiza Harw en el servidor para ver aquí el motivo.</string>
+
+    <string name="dod_notice_catching_title">Los avisos antiguos no se han revisado por completo</string>
+    <string name="dod_notice_catching_meaning">Faltan algunos avisos o todavía se están procesando. Las cifras pueden estar incompletas.</string>
+    <string name="dod_notice_catching_advice">No tienes que hacer nada ahora. Vuelve a mirar más tarde.</string>
+
+    <string name="dod_notice_starting_title">Esperando la próxima revisión</string>
+    <string name="dod_notice_working_title">Los avisos se están evaluando</string>
+
+    <string name="dod_notice_setup_title">La supervisión de seguridad no está configurada</string>
+    <string name="dod_notice_setup_advice">Para configurarla, ejecuta «harw dod config suggest» en el servidor y después «sudo harw dod enable».</string>
+
+    <string name="dod_notice_assessment_title">Los avisos no se evalúan automáticamente</string>
+    <string name="dod_notice_assessment_meaning">La revisión automática no está configurada o no está en marcha en este servidor. Puede que los sensores sigan registrando.</string>
+
+    <string name="dod_notice_check_advice">Si esto no desaparece, ejecuta «harw dod doctor» en el servidor.</string>
+
+    <string name="dod_notice_since_at_least">Al menos desde: %1$s.</string>
+    <string name="dod_notice_since_check">Última revisión completa: %1$s.</string>
+    <string name="dod_notice_since_report">Último aviso de los sensores: %1$s.</string>
+    <string name="dod_notice_since_gap">Detectado: %1$s.</string>
+    <string name="dod_notice_since_unknown">No se sabe desde cuándo.</string>
+
+    <string name="dod_notice_past_between">Entre %1$s y %2$s, algunos avisos no se pudieron leer o faltan. Los avisos nuevos no están afectados.</string>
+    <string name="dod_notice_past_until">Hasta %1$s, algunos avisos no se pudieron leer o faltan. Los avisos nuevos no están afectados.</string>
+    <plurals name="dod_notice_past_lines">
+        <item quantity="one">No se pudo leer %1$d línea.</item>
+        <item quantity="other">No se pudieron leer %1$d líneas.</item>
+    </plurals>
+    <plurals name="dod_notice_past_missing">
+        <item quantity="one">Falta %1$d aviso.</item>
+        <item quantity="other">Faltan %1$d avisos.</item>
+    </plurals>
+
+    <string name="dod_notice_show">Mostrar detalles</string>
+    <string name="dod_notice_dismiss">Ocultar en este teléfono</string>
+    <string name="dod_notice_close">Cerrar</string>
+    <string name="dod_notice_not_saved">No se ha podido guardar, así que el aviso sigue visible.</string>
+
+    <string name="dod_notice_alert_message">Abre la sección de seguridad para ver qué significa y qué hacer.</string>
+</resources>

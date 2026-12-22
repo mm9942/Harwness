@@ -258,6 +258,10 @@ impl<'a> Local<'a> {
             receipt.witness_digest(),
             trust.clone(),
             directory,
+            crate::personal_uia_chat_settings::worker_route(
+                &open_private(&self.target.instance_dir())?,
+                record,
+            )?,
         )?
         .for_device(&id)?;
         if execution.source()? != review.schedule().source

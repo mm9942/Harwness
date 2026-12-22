@@ -52,7 +52,11 @@ pub(crate) use spaces::{OutreachFact, SpaceSelection, outreach_fact_stands, with
 pub(crate) use spaces::{SetupSpace, setup_space};
 #[cfg(test)]
 pub(crate) use storage::open_fact_store;
-pub(crate) use storage::{MemoryRecord, RecallDirectory, StandingPersona};
+#[cfg(test)]
+pub(crate) use storage::publish_test_standing;
+pub(crate) use storage::{
+    MemoryRecord, RecallDirectory, StandingPersona, standing, withdraw_standing,
+};
 
 // A private selector in its own digest domain. It is not a valid fact name.
 pub(crate) const PERSONA_DISCLOSURE_SLOT: &str = "persona/definition";

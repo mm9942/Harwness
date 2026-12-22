@@ -2,9 +2,7 @@
 <resources>
     <string name="dod_wake_channel">DoD · Hintergrundhinweise</string>
     <string name="dod_wake_public">Entsperre Harw, um den Posteingang zu prüfen.</string>
-    <string name="dod_wake_label">Hintergrundhinweise über Google (FCM)</string>
     <string name="dod_wake_disabled">Aus. Direkte Hinweise nur bei bestehender Verbindung.</string>
-    <string name="dod_wake_rotating">Das Gerätetoken hat sich geändert. Die App wartet auf dieselbe autorisierte Verbindung.</string>
     <string name="dod_wake_until">Registriert bis %1$s. Zustellung ohne Gewähr.</string>
     <string name="dod_wake_expired">Die Registrierung ist abgelaufen. Schalte die Hinweise für eine neue Registrierung wieder ein.</string>
     <string name="dod_wake_changed">Freigabe oder Registrierung geändert. Prüfe sie vor dem erneuten Einschalten.</string>

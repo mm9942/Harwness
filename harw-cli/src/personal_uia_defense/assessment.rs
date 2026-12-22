@@ -4,8 +4,8 @@
 use harw_ops::dod_assignment::DodIncidentObservation;
 use harw_protocol::dod::{
     AnswerReceipt, DefenseAuditState, FeedCursor, FindingBasis, LiveContainment,
-    MAX_CONTAINMENT_AGE_SECS, QuestionTicket, SensorRow, SensorState, TerminalDisposition,
-    TriageAnswer,
+    MAX_CONTAINMENT_AGE_SECS, QuestionTicket, SensorRow, SensorState, Snapshot,
+    TerminalDisposition, TriageAnswer,
     incident::{
         CandidateDraft, CandidateOperation, DiagnosticCheck, EvidenceRef, EvidenceSource,
         FindingOccurrence, HypothesisKind, IncidentHypothesis, IncidentRecord,
@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use crate::cli::DodDecisionUse;
 
 use super::{
-    Action, Frame, Result, commit, denied, digest, processor, show_end,
+    Action, Frame, Result, commit, denied, digest, processor, recovery, show_end,
     state::{Assignment, Locked, MAX_DECISIONS, now},
 };
 
@@ -163,6 +163,12 @@ fn inventory_complete(expected: Option<&[String]>, sensors: &[SensorRow]) -> boo
     })
 }
 
+/// Whether the page cannot prove that every configured sensor reports.
+pub(super) fn sensors_incomplete(snapshot: &Snapshot) -> bool {
+    !inventory_complete(snapshot.expected_sensors.as_deref(), &snapshot.sensors)
+        || snapshot.sensors_truncated
+}
+
 impl Evidence {
     pub fn project(frame: &Frame, observed: DodIncidentObservation) -> Result<Self> {
         let snapshot = &frame.snapshot;
@@ -249,8 +255,6 @@ impl Evidence {
             && snapshot
                 .defense_audit_state(std::time::Duration::from_secs(MAX_CONTAINMENT_AGE_SECS))
                 == DefenseAuditState::Verified;
-        let inventory_incomplete =
-            !inventory_complete(snapshot.expected_sensors.as_deref(), &snapshot.sensors);
         let counters_uncertain = snapshot.probes.as_ref().is_none_or(|probes| {
             probes
                 .reported
@@ -276,8 +280,7 @@ impl Evidence {
             receipt,
             receipt_fresh,
             coverage_incomplete: counters_uncertain
-                || inventory_incomplete
-                || snapshot.sensors_truncated
+                || sensors_incomplete(snapshot)
                 || audit.is_none_or(|history| history.truncated),
             terminal,
             ticket,
@@ -575,6 +578,19 @@ fn observe_incident<'a>(
     .map_err(incident_error)?;
     let as_of = frame.snapshot.as_of_unix;
     facts.evidence = evidence.supporting(as_of)?;
+    // An unreadable evidence store never holds back a verified finding.
+    for row in super::custody::references(locked, evidence).unwrap_or_default() {
+        facts.evidence.push(EvidenceRef {
+            source: if row.analysis {
+                EvidenceSource::IsolatedAnalysis
+            } else {
+                EvidenceSource::PreservedSnapshot
+            },
+            digest: row.digest,
+            observed_unix: Some(row.observed_unix),
+            incomplete: row.incomplete,
+        });
+    }
     facts.counterevidence = evidence.contradicting(frame)?;
     facts.hypotheses = evidence.hypotheses(&evidence.coverage(as_of)?, &facts.counterevidence);
     record_incident(owner, facts).map_err(incident_error)
@@ -585,8 +601,19 @@ pub(super) fn recorded(locked: &Locked<'_>) -> Result<Vec<IncidentRecord>> {
     read_incidents(&incident_owner(locked)?).map_err(incident_error)
 }
 
-/// One stored record with its derived phases. Reads only.
-pub(super) fn show_incident(locked: &Locked<'_>, id: &str) -> Result<Value> {
+/// Enters verified evidence for an optional message, before anything is sent.
+pub(super) fn entered(
+    locked: &Locked<'_>,
+    frame: &Frame,
+    evidence: &Evidence,
+) -> Result<IncidentRecord> {
+    let owner = incident_owner(locked)?;
+    let incident = observe_incident(&owner, locked, frame, evidence, now())?;
+    Ok(incident.record().clone())
+}
+
+/// The stored record with exactly this ID. Reads only.
+pub(super) fn named(locked: &Locked<'_>, id: &str) -> Result<IncidentRecord> {
     let bad = || denied("Vorfall benötigt seine exakte ID.");
     let digest: ContentDigest = id.parse().map_err(|_| bad())?;
     if digest.to_string() != id {
@@ -596,9 +623,15 @@ pub(super) fn show_incident(locked: &Locked<'_>, id: &str) -> Result<Value> {
     let incident = read_incident(&owner, digest)
         .map_err(incident_error)?
         .ok_or(HostError::NotFound)?;
+    Ok(incident.record().clone())
+}
+
+/// One stored record with its derived phases and its plan. Reads only.
+pub(super) fn show_incident(locked: &Locked<'_>, id: &str) -> Result<Value> {
+    let record = named(locked, id)?;
     Ok(json!({
-        "state":"recorded", "incident":incident.record().view(now()),
-        "defense_authority":false,
+        "state":"recorded", "incident":record.view(now()),
+        "recovery":recovery::view(locked, Some(&record)), "defense_authority":false,
     }))
 }
 
@@ -815,25 +848,16 @@ pub(super) fn present(
         result["processing"] =
             processor::settle(outcome, assistant, evidence, observed.as_mut().ok());
     }
+    if matches!(action, Action::Recover(_)) {
+        let record = observed.as_ref().ok().map(OwnedIncident::record);
+        result["recovery"] = recovery::view(locked, record);
+        result["recovery"]["reconcile_original_receipt"] =
+            json!(evidence.unresolved() || !evidence.receipt_fresh);
+    }
     result["incident"] = observed.map_or_else(
         |_| json!({"state":"unknown"}),
         |incident| json!(incident.record().view(now())),
     );
-    if matches!(action, Action::Recover(_)) {
-        result["recovery"] = json!({
-            "state":"independent_verification_required", "recovered":false,
-            "preserve_holds":true, "automatic_resume":false, "automatic_retry":false,
-            "reconcile_original_receipt":evidence.unresolved() || !evidence.receipt_fresh,
-            "steps":[
-                "Originalbelege, Boot und Ziel erneut prüfen. Timer und Marker beim Warden klären.",
-                "Bei unklarer Hostintegrität einen unabhängigen Wiederherstellungszugang verwenden.",
-                "Vertrauenswürdige Pakete und Konfiguration prüfen. Nur freigegebene Daten wiederherstellen.",
-                "Möglicherweise betroffene Zugänge über den zuständigen Betreiber erneuern.",
-                "Neustart in einer neuen, verifizierten Umgebung separat genehmigen lassen.",
-                "Gesundheitszustand, Sensorabdeckung und Schutzmaßnahmen unabhängig am neuen Ziel prüfen."
-            ],
-        });
-    }
     Ok(result)
 }
 

@@ -26,7 +26,7 @@ pub enum GatewayRoute {
     /// Deployed at `genesis`. `current` follows signed address changes.
     Managed {
         genesis: RouteVersion,
-        current: Arc<dyn Fn() -> Option<OnionPublication> + Send + Sync>,
+        current: PublicationSource,
     },
 }
 
@@ -352,7 +352,7 @@ mod tests {
             ..held
         };
         assert!(next.succeeds(held));
-        for refused in [
+        for wrong in [
             held,
             Address {
                 generation: 2,
@@ -362,7 +362,10 @@ mod tests {
                 generation: 1,
                 ..next
             },
-            Address { locator: &a, ..next },
+            Address {
+                locator: &a,
+                ..next
+            },
             Address {
                 plane: OnionPlane::Client,
                 ..next
@@ -372,7 +375,7 @@ mod tests {
                 ..next
             },
         ] {
-            assert!(!refused.succeeds(held));
+            assert!(!wrong.succeeds(held));
         }
         Ok(())
     }

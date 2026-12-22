@@ -520,12 +520,8 @@ fn status(home: &Path, config: &ResolvedConfig) -> Result<(), String> {
         println!("{line}");
     }
     println!(
-        "Gateway-Neustart nach Freigabe: {}",
-        if admin.restart_gateway {
-            format!("ja (systemctl --user restart {})", admin.gateway_unit)
-        } else {
-            "nein (manuell nötig)".to_owned()
-        }
+        "Gateway-Neustart nach Freigabe: nie automatisch; falls nötig: systemctl --user restart {}",
+        admin.gateway_unit
     );
     Ok(())
 }

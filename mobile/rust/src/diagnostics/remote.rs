@@ -1,21 +1,26 @@
 //! Grant-local, in-memory projection of recorder events. The projector starts
 //! empty on each affirmative owner decision. It never reads serialized log
 //! lines, turn aliases, text, byte counts, underlying cursors or earlier events.
+//! A window for the display keeps the chat and turn of its events in memory.
+//! Only a correlated capture gets an alias of them, computed on the answer. The
+//! ids themselves never leave.
 use std::{
     collections::{BTreeSet, VecDeque},
     time::Duration,
 };
 
 use harw_protocol::endpoint::{
-    CaptureBudget, CapturePurpose, CaptureState, DiagnosticDomain, DiagnosticEvent as Event,
-    DiagnosticOperation as Op, DiagnosticResult as Reply, DiagnosticStage as Stage,
-    EndpointDescriptor, EndpointKind, GrantTerms, MAX_LEASE_SECS, MAX_PAGE_EVENTS,
+    CaptureBudget, CapturePurpose, CaptureState, CorrelatedPage, CorrelationId, DiagnosticDomain,
+    DiagnosticEvent as Event, DiagnosticEventV2 as EventV2, DiagnosticOperation as Op,
+    DiagnosticResult as Reply, DiagnosticStage as Stage, EndpointDescriptor, EndpointKind,
+    GrantTerms, LastProgress, MAX_LEASE_SECS, MAX_PAGE_EVENTS, Observed,
 };
+use harw_types::{SessionId, TurnId};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     DiagnosticEvent, DiagnosticLog, Domain, MAX_EVENTS, OnionEvent, StreamEvent, StreamSignal,
-    standing::AccessKind,
+    UiEvent, milliseconds, standing::AccessKind,
 };
 
 const MAX_KEYS: usize = 16;
@@ -23,6 +28,9 @@ const MAX_KEYS: usize = 16;
 const MAX_STANDING_KEYS: usize = 64;
 const LEASE: Duration = Duration::from_secs(MAX_LEASE_SECS as u64);
 const MAX_CONCURRENT: usize = 4;
+/// Unix milliseconds have this many digits until the year 2286. An event is
+/// charged with them, because its wall time is known only with the answer.
+const LONGEST_WALL_TIME: u64 = 9_999_999_999_999;
 
 impl From<Domain> for DiagnosticDomain {
     fn from(value: Domain) -> Self {
@@ -30,6 +38,7 @@ impl From<Domain> for DiagnosticDomain {
             Domain::Chat => Self::Chat,
             Domain::Stream => Self::Stream,
             Domain::Onion => Self::Onion,
+            Domain::Ui => Self::Ui,
         }
     }
 }
@@ -40,6 +49,7 @@ impl From<DiagnosticDomain> for Domain {
             DiagnosticDomain::Chat => Self::Chat,
             DiagnosticDomain::Stream => Self::Stream,
             DiagnosticDomain::Onion => Self::Onion,
+            DiagnosticDomain::Ui => Self::Ui,
         }
     }
 }
@@ -77,6 +87,60 @@ fn stage(event: DiagnosticEvent) -> Option<Stage> {
             OnionEvent::Cancelled { .. } => Stage::Cancelled,
             OnionEvent::Disconnected { .. } => Stage::Disconnected,
         },
+        DiagnosticEvent::Ui(event) => match event {
+            UiEvent::Applied => Stage::ReducerApplied,
+            UiEvent::Rendered => Stage::FrameRendered,
+            UiEvent::Stalled { .. } => Stage::UiStalled,
+        },
+    })
+}
+
+/// Progress is part of the grant only while a capture runs. A stall is kept
+/// without one, because a freeze starts before anyone looks.
+fn needs_capture(stage: Stage) -> bool {
+    stage.is_provider()
+        || matches!(
+            stage,
+            Stage::AnswerProgress
+                | Stage::ReasoningProgress
+                | Stage::ReducerApplied
+                | Stage::FrameRendered
+        )
+}
+
+/// An event with what only a correlated capture may tell about it. The ids are
+/// known in a window for the display only.
+struct Recorded {
+    event: Event,
+    late_ms: Option<u64>,
+    chat: Option<SessionId>,
+    turn: Option<TurnId>,
+}
+
+impl Recorded {
+    fn correlated(&self, epoch: u64, wall_time: Option<u64>, id: CorrelationId) -> EventV2 {
+        EventV2 {
+            source_epoch: epoch,
+            sequence: self.event.sequence,
+            elapsed_ms: self.event.elapsed_ms,
+            wall_time,
+            uncertainty_ms: self.late_ms,
+            alias: self
+                .chat
+                .as_ref()
+                .map(|chat| id.alias(chat, self.turn.as_ref())),
+            stage: self.event.stage,
+        }
+    }
+}
+
+/// The latest step of one lane and when it was seen.
+type Latest = Option<(Stage, Duration)>;
+
+fn latest(lane: Latest, now: Duration) -> Observed<Stage> {
+    lane.map_or(Observed::Unknown, |(value, at)| Observed::Known {
+        value,
+        age_ms: milliseconds(now.saturating_sub(at)),
     })
 }
 
@@ -92,6 +156,8 @@ struct Lease {
     /// As requested and what is left of it. Only captures have a budget.
     limits: CaptureBudget,
     left: CaptureBudget,
+    /// Only for a correlated capture: the last event before it started.
+    correlated: Option<u64>,
 }
 
 impl Lease {
@@ -105,6 +171,7 @@ impl Lease {
             purpose: None,
             limits: CaptureBudget::default(),
             left: CaptureBudget::default(),
+            correlated: None,
         }
     }
 
@@ -113,6 +180,15 @@ impl Lease {
         self.limits = limits;
         self.left = limits;
         self
+    }
+
+    /// Whether the next event of this capture might not fit.
+    fn exceeds(&self, budget: &CaptureBudget) -> bool {
+        if self.correlated.is_some() {
+            budget.spent_v2()
+        } else {
+            budget.spent()
+        }
     }
 
     fn remaining(&self, now: Duration) -> u16 {
@@ -143,10 +219,6 @@ fn remaining(until: Duration, now: Duration) -> u16 {
     u16::try_from(left.as_secs() + u64::from(left.subsec_nanos() != 0)).unwrap_or_default()
 }
 
-fn milliseconds(value: Duration) -> u64 {
-    u64::try_from(value.as_millis()).unwrap_or(u64::MAX)
-}
-
 /// A known id is never restarted or extended, however it ended.
 fn begin(rows: &mut Vec<Lease>, now: Duration, keys: usize, lease: Lease) -> Result<(), Reply> {
     if let Some(known) = rows.iter().find(|row| row.id == lease.id) {
@@ -154,6 +226,7 @@ fn begin(rows: &mut Vec<Lease>, now: Duration, keys: usize, lease: Lease) -> Res
             && known.after == lease.after
             && known.purpose == lease.purpose
             && known.limits == lease.limits
+            && known.correlated.is_some() == lease.correlated.is_some()
         {
             Ok(())
         } else {
@@ -172,12 +245,12 @@ fn begin(rows: &mut Vec<Lease>, now: Duration, keys: usize, lease: Lease) -> Res
 pub(super) struct Window {
     source: EndpointDescriptor,
     terms: GrantTerms,
-    /// Whether the relay can parse provider milestones. A v1 relay cannot.
+    /// Whether the relay can parse the stages of v2. A v1 relay cannot.
     milestones: bool,
     origin: Duration,
     deadline: Duration,
     stop: CancellationToken,
-    events: VecDeque<Event>,
+    events: VecDeque<Recorded>,
     sequence: u64,
     dropped: u64,
     /// What all captures of this grant together may still record.
@@ -189,6 +262,11 @@ pub(super) struct Window {
     /// Belongs to a standing grant. Only such a window can be renewed.
     standing: bool,
     budget_since: Duration,
+    /// The open chat and its latest steps. They are current even if the event
+    /// itself was skipped, and only a window for the display knows them.
+    shown: Option<SessionId>,
+    last_ui: Latest,
+    last_stream: Latest,
 }
 
 impl Window {
@@ -215,6 +293,9 @@ impl Window {
             viewer: None,
             standing: false,
             budget_since: origin,
+            shown: None,
+            last_ui: None,
+            last_stream: None,
         }
     }
 
@@ -255,18 +336,48 @@ impl Window {
             && self.captures.iter().any(|lease| lease.remaining(now) > 0)
     }
 
+    pub(super) fn shows_screen(&self, now: Duration) -> bool {
+        self.live(now) && self.source.domain == DiagnosticDomain::Ui
+    }
+
+    /// Another chat is open. The latest steps belong to the one before.
+    pub(super) fn show(&mut self, chat: Option<SessionId>) {
+        self.shown = chat;
+        self.last_ui = None;
+        self.last_stream = None;
+    }
+
+    /// Random, because the revision is a nonce of the visit, and a visit has
+    /// one window at most. A valid source never has 0.
+    fn epoch(&self) -> u64 {
+        self.source.target.grant_revision
+    }
+
     /// An event counts once for the grant and once for each running capture.
     /// False if no capture was running.
-    fn charge(&mut self, now: Duration, event: &Event) -> bool {
+    fn charge(&mut self, now: Duration, recorded: &Recorded) -> bool {
         if !self.captures.iter().any(|lease| lease.remaining(now) > 0) {
             return false;
         }
-        self.budget.charge(event);
-        let spent = self.budget.spent();
+        let epoch = self.epoch();
+        let longer = |id| recorded.correlated(epoch, Some(LONGEST_WALL_TIME), id);
+        // The longer form counts for the grant as soon as one capture gets it.
+        let id = self
+            .captures
+            .iter()
+            .filter(|lease| lease.remaining(now) > 0 && lease.correlated.is_some())
+            .find_map(|lease| CorrelationId::new(lease.id));
+        match id {
+            Some(id) => self.budget.charge(&longer(id)),
+            None => self.budget.charge(&recorded.event),
+        }
         for lease in &mut self.captures {
             if lease.remaining(now) > 0 {
-                lease.left.charge(event);
-                if spent || lease.left.spent() {
+                match lease.correlated.and(CorrelationId::new(lease.id)) {
+                    Some(id) => lease.left.charge(&longer(id)),
+                    None => lease.left.charge(&recorded.event),
+                }
+                if lease.exceeds(&self.budget) || lease.exceeds(&lease.left) {
                     lease.end(now, CaptureState::Exhausted);
                 }
             }
@@ -274,11 +385,61 @@ impl Window {
         true
     }
 
+    /// A window for the display takes nothing here. It gets the events of the
+    /// open chat with [`Self::reveal`], each of them once.
     pub(super) fn record(&mut self, now: Duration, event: DiagnosticEvent) {
-        if !self.live(now) || self.source.domain != event.domain().into() {
+        if !self.live(now)
+            || self.source.domain == DiagnosticDomain::Ui
+            || self.source.domain != event.domain().into()
+        {
             return;
         }
-        let Some(stage) = stage(event) else { return };
+        if let Some(stage) = stage(event) {
+            self.keep(now, stage, None, None, None);
+        }
+    }
+
+    /// Remember the latest step of the display or of the stream that feeds it.
+    pub(super) fn mark(&mut self, now: Duration, event: DiagnosticEvent) {
+        if !self.shows_screen(now) {
+            return;
+        }
+        if let Some(stage) = stage(event) {
+            let lane = if stage.is_ui() {
+                &mut self.last_ui
+            } else {
+                &mut self.last_stream
+            };
+            *lane = Some((stage, now));
+        }
+    }
+
+    /// An event of the open chat. The caller has compared the chat.
+    pub(super) fn reveal(
+        &mut self,
+        now: Duration,
+        event: DiagnosticEvent,
+        late_ms: Option<u64>,
+        chat: &SessionId,
+        turn: Option<&TurnId>,
+    ) {
+        if !self.shows_screen(now) {
+            return;
+        }
+        self.mark(now, event);
+        if let Some(stage) = stage(event) {
+            self.keep(now, stage, late_ms, Some(chat.clone()), turn.cloned());
+        }
+    }
+
+    fn keep(
+        &mut self,
+        now: Duration,
+        stage: Stage,
+        late_ms: Option<u64>,
+        chat: Option<SessionId>,
+        turn: Option<TurnId>,
+    ) {
         if stage.requires_v2() && !self.milestones {
             return;
         }
@@ -286,18 +447,20 @@ impl Window {
             self.stop.cancel();
             return;
         };
-        let event = Event {
-            sequence,
-            elapsed_ms: milliseconds(now.saturating_sub(self.origin)),
-            stage,
+        let recorded = Recorded {
+            event: Event {
+                sequence,
+                elapsed_ms: milliseconds(now.saturating_sub(self.origin)),
+                stage,
+            },
+            late_ms,
+            chat,
+            turn,
         };
         // A locally enabled trace also delivers progress, which includes the
         // provider milestones. Without a running capture it is not part of the
         // grant.
-        if !self.charge(now, &event)
-            && (matches!(stage, Stage::AnswerProgress | Stage::ReasoningProgress)
-                || stage.requires_v2())
-        {
+        if !self.charge(now, &recorded) && needs_capture(stage) {
             return;
         }
         if self.events.len() == MAX_EVENTS {
@@ -305,26 +468,32 @@ impl Window {
             self.dropped = self.dropped.saturating_add(1);
         }
         self.sequence = sequence;
-        self.events.push_back(event);
+        self.events.push_back(recorded);
     }
 
     pub(super) fn clear(&mut self) {
         self.dropped = self.dropped.saturating_add(self.events.len() as u64);
         self.events.clear();
+        self.last_ui = None;
+        self.last_stream = None;
+    }
+
+    /// The first retained event, or the next one if none is retained.
+    fn oldest(&self) -> u64 {
+        self.events.front().map_or_else(
+            || self.sequence.saturating_add(1),
+            |recorded| recorded.event.sequence,
+        )
     }
 
     fn page(&self, after: u64, remaining_secs: Option<u16>) -> Reply {
-        let first = self
-            .events
-            .front()
-            .map_or_else(|| self.sequence.saturating_add(1), |event| event.sequence);
-        let gap = after > self.sequence || after.saturating_add(1) < first;
+        let gap = after > self.sequence || after.saturating_add(1) < self.oldest();
         let events: Vec<_> = self
             .events
             .iter()
+            .map(|recorded| recorded.event)
             .filter(|event| event.sequence > after)
             .take(MAX_PAGE_EVENTS)
-            .copied()
             .collect();
         let cursor = events.last().map_or(self.sequence, |event| event.sequence);
         Reply::Events {
@@ -333,6 +502,59 @@ impl Window {
             gap,
             remaining_secs,
             events,
+        }
+    }
+
+    /// Only events after `first`, the last one before the capture. The time
+    /// before is described by the latest steps and their age, nothing else.
+    fn correlated(&self, now: Duration, id: CorrelationId, after: u64) -> Reply {
+        let Some((lease, first)) = self
+            .captures
+            .iter()
+            .find(|row| row.id == id.get())
+            .and_then(|row| row.correlated.map(|first| (row, first)))
+        else {
+            return Reply::Unavailable;
+        };
+        let state = lease.state(now);
+        let remaining_secs = lease.remaining(now);
+        if state != CaptureState::Active {
+            return Reply::Capture {
+                id: lease.id,
+                state,
+                remaining_secs,
+            };
+        }
+        let from = after.max(first);
+        // A cursor from another recording is a gap. It names no event here.
+        let (gap, events) = if after > self.sequence {
+            (true, Vec::new())
+        } else {
+            let events: Vec<_> = self
+                .events
+                .iter()
+                .filter(|recorded| recorded.event.sequence > from)
+                .take(MAX_PAGE_EVENTS)
+                .map(|recorded| recorded.correlated(self.epoch(), None, id))
+                .collect();
+            (from.saturating_add(1) < self.oldest(), events)
+        };
+        Reply::Correlated {
+            page: Box::new(CorrelatedPage {
+                id,
+                source_epoch: self.epoch(),
+                elapsed_ms: milliseconds(now.saturating_sub(self.origin)),
+                session: self.shown.as_ref().map(|chat| id.alias(chat, None)),
+                last: LastProgress {
+                    ui: latest(self.last_ui, now),
+                    stream: latest(self.last_stream, now),
+                    server: Observed::Unknown,
+                },
+                cursor: events.last().map_or(self.sequence, |event| event.sequence),
+                gap,
+                remaining_secs,
+                events,
+            }),
         }
     }
 
@@ -368,7 +590,7 @@ impl Window {
         {
             return Reply::Unavailable;
         }
-        if self.budget.spent() || lease.left.spent() {
+        if lease.exceeds(&self.budget) || lease.exceeds(&lease.left) {
             lease.end(now, CaptureState::Exhausted);
         }
         let keys = self.keys();
@@ -403,7 +625,7 @@ impl Window {
                 let last_event_age_ms = self
                     .events
                     .back()
-                    .map(|event| elapsed.saturating_sub(event.elapsed_ms));
+                    .map(|recorded| elapsed.saturating_sub(recorded.event.elapsed_ms));
                 Reply::Status {
                     last_event_age_ms,
                     active_captures,
@@ -461,10 +683,33 @@ impl Window {
                 let lease = Lease::new(now, id, duration_secs, 0).limited(Some(purpose), limits);
                 self.start_capture(now, lease)
             }
+            Op::StartCorrelated {
+                id,
+                purpose,
+                duration_secs,
+                max_events,
+                max_bytes,
+            } => {
+                let limits = CaptureBudget::new(max_events, max_bytes);
+                let mut lease =
+                    Lease::new(now, id.get(), duration_secs, 0).limited(Some(purpose), limits);
+                lease.correlated = Some(self.sequence);
+                self.start_capture(now, lease)
+            }
+            Op::ReadCorrelated { id, after } => self.correlated(now, id, after),
             Op::StopCapture { id } => self.capture(now, id, true),
             Op::CaptureStatus { id } => self.capture(now, id, false),
             Op::Inspect { .. } | Op::InspectV2 { .. } | Op::Capabilities => Reply::Unavailable,
         }
+    }
+}
+
+/// Place the events of a page on the wall clock of this phone. Without one
+/// their time stays unknown.
+fn date(page: &mut CorrelatedPage, at_ms: Option<u64>) {
+    for event in &mut page.events {
+        let age = page.elapsed_ms.saturating_sub(event.elapsed_ms);
+        event.wall_time = at_ms.and_then(|at| at.checked_sub(age));
     }
 }
 
@@ -484,6 +729,8 @@ impl DiagnosticLog {
             || !source.valid()
             || !terms.valid()
             || source.allow_capture != terms.rights.capture
+            // An older relay would lose the share with the first such stage.
+            || (source.domain == DiagnosticDomain::Ui && !milestones)
             || stop.is_cancelled()
             || state
                 .ring
@@ -496,7 +743,8 @@ impl DiagnosticLog {
         let mut window = Window::new(source, terms, milestones, now, stop);
         window.viewer = Some(viewer);
         window.standing = standing;
-        state.ring.remote = Some(window);
+        window.show(state.ring.screen.chat.clone());
+        state.ring.retune(now, |ring| ring.remote = Some(window));
         true
     }
 
@@ -548,9 +796,13 @@ impl DiagnosticLog {
         }
     }
 
-    /// `at_ms` is the wall clock for the access journal, if it is readable.
+    /// `at_ms` is the wall clock for the access journal and for a compared
+    /// page, if it is readable.
     pub(crate) fn remote_query(&self, revision: u64, operation: Op, at_ms: Option<u64>) -> Reply {
         let mut state = self.state();
+        let now = self.origin.elapsed();
+        // The answer includes a freeze which the blocked display cannot report.
+        state.ring.check_screen(now);
         let Some(window) = state
             .ring
             .remote
@@ -560,7 +812,10 @@ impl DiagnosticLog {
             return Reply::Unavailable;
         };
         let access = AccessKind::of(&operation).zip(window.viewer.clone());
-        let reply = window.query(self.origin.elapsed(), operation);
+        let mut reply = window.query(now, operation);
+        if let Reply::Correlated { page } = &mut reply {
+            date(page, at_ms);
+        }
         if let Some((kind, viewer)) = access
             && !matches!(reply, Reply::Unavailable | Reply::Busy | Reply::Conflict)
         {
@@ -593,10 +848,14 @@ impl DiagnosticLog {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        AttachmentEpoch, BaseLevel, DiagnosticRing, Level, ProviderOutcome, Severity, TurnAlias,
+        AttachmentEpoch, BaseLevel, DiagnosticRing, Level, ProviderOutcome, STALL, Severity,
+        TurnAlias,
     };
     use super::*;
-    use harw_protocol::endpoint::{EndpointRef, MAX_CAPTURE_BYTES, MAX_CAPTURE_EVENTS};
+    use crate::SessionCursor;
+    use harw_protocol::endpoint::{
+        EndpointRef, MAX_CAPTURE_BYTES, MAX_CAPTURE_EVENTS, MAX_EVENT_V2_BYTES,
+    };
 
     fn fixture(allow_capture: bool) -> Result<Window, Box<dyn std::error::Error>> {
         let descriptor = EndpointDescriptor {
@@ -1114,6 +1373,321 @@ mod tests {
         assert!(rows.iter().all(|row| row.viewer == "laptop"));
         assert_eq!((dropped, change), (0, 2));
         assert!(!log.snapshot().text.contains("laptop"));
+        Ok(())
+    }
+
+    fn at(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    fn head(live: u32) -> Option<SessionCursor> {
+        Some(SessionCursor {
+            generation: 1,
+            durable: 2,
+            live,
+        })
+    }
+
+    fn stream(signal: StreamSignal) -> StreamEvent {
+        StreamEvent::Signal {
+            attachment: AttachmentEpoch(7),
+            signal,
+        }
+    }
+
+    /// A window for the display of an open chat. The local log level is off.
+    fn screen(chat: &SessionId) -> Result<DiagnosticRing, Box<dyn std::error::Error>> {
+        let mut window = fixture(true)?;
+        window.source.domain = DiagnosticDomain::Ui;
+        window.show(Some(chat.clone()));
+        let mut ring = DiagnosticRing::default();
+        for domain in [Domain::Chat, Domain::Stream, Domain::Ui] {
+            ring.set_level(domain, BaseLevel::Off);
+        }
+        ring.show(Some(chat.clone()));
+        ring.retune(Duration::ZERO, |ring| ring.remote = Some(window));
+        Ok(ring)
+    }
+
+    fn compare(id: CorrelationId, max_events: u16, max_bytes: u32) -> Op {
+        Op::StartCorrelated {
+            id,
+            purpose: CapturePurpose::Stalled,
+            duration_secs: 60,
+            max_events,
+            max_bytes,
+        }
+    }
+
+    fn ask(ring: &mut DiagnosticRing, ms: u64, operation: Op) -> Reply {
+        ring.check_screen(at(ms));
+        let reply = ring.remote.as_mut().map_or(Reply::Unavailable, |window| {
+            window.query(at(ms), operation.clone())
+        });
+        assert!(reply.valid_for(&operation), "{reply:?}");
+        reply
+    }
+
+    fn read(
+        ring: &mut DiagnosticRing,
+        ms: u64,
+        id: CorrelationId,
+        after: u64,
+    ) -> Result<CorrelatedPage, &'static str> {
+        match ask(ring, ms, Op::ReadCorrelated { id, after }) {
+            Reply::Correlated { page } => Ok(*page),
+            _ => Err("no page"),
+        }
+    }
+
+    fn stages(page: &CorrelatedPage) -> Vec<Stage> {
+        page.events.iter().map(|event| event.stage).collect()
+    }
+
+    #[test]
+    fn a_stall_is_kept_without_a_capture_and_progress_only_with_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chat = SessionId::try_from_str("chat")?;
+        let mut ring = screen(&chat)?;
+        let ticket = ring
+            .publish(at(0), &chat, None, head(1))
+            .ok_or("no ticket")?;
+        ring.rendered(at(5), ticket);
+        ring.attribute(at(10), stream(StreamSignal::AnswerDelta), &chat, None);
+        // Only this read notices it, because the display is blocked.
+        let page = ask(&mut ring, 3_010, Op::Snapshot { after: 0 });
+        let Reply::Events { events, .. } = page else {
+            return Err("no events".into());
+        };
+        assert_eq!(
+            events,
+            [Event {
+                sequence: 1,
+                elapsed_ms: 3_010,
+                stage: Stage::UiStalled,
+            }]
+        );
+        // The local log stays as the owner set it.
+        assert!(ring.is_empty());
+
+        let id = CorrelationId::new(9).ok_or("zero")?;
+        ask(&mut ring, 3_100, compare(id, 100, MAX_CAPTURE_BYTES));
+        let before = read(&mut ring, 3_100, id, 0)?;
+        assert!(before.events.is_empty() && !before.gap);
+        assert_eq!(before.cursor, 1);
+        assert_eq!(
+            before.last,
+            LastProgress {
+                ui: Observed::Known {
+                    value: Stage::UiStalled,
+                    age_ms: 90,
+                },
+                stream: Observed::Known {
+                    value: Stage::AnswerProgress,
+                    age_ms: 3_090,
+                },
+                server: Observed::Unknown,
+            }
+        );
+        let ticket = ring
+            .publish(at(3_200), &chat, None, head(2))
+            .ok_or("no ticket")?;
+        ring.rendered(at(3_210), ticket);
+        ring.attribute(at(3_300), stream(StreamSignal::AnswerDelta), &chat, None);
+        let page = read(&mut ring, 3_400, id, before.cursor)?;
+        assert_eq!(
+            stages(&page),
+            [
+                Stage::ReducerApplied,
+                Stage::FrameRendered,
+                Stage::AnswerProgress
+            ]
+        );
+        assert_eq!(page.events[1].uncertainty_ms, Some(10));
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_names_chat_and_turn_only_by_aliases() -> Result<(), Box<dyn std::error::Error>> {
+        let chat = SessionId::try_from_str("secret-chat")?;
+        let turn = TurnId::try_from_str("secret-turn")?;
+        let mut ring = screen(&chat)?;
+        let id = CorrelationId::new(9).ok_or("zero")?;
+        ask(&mut ring, 0, compare(id, 100, MAX_CAPTURE_BYTES));
+        ring.attribute(at(10), stream(StreamSignal::Refresh), &chat, None);
+        ring.attribute(
+            at(20),
+            stream(StreamSignal::TurnStarted),
+            &chat,
+            Some(&turn),
+        );
+        let mut page = read(&mut ring, 50, id, 0)?;
+        date(&mut page, Some(1_700_000_000_000));
+        assert_eq!(page.session, Some(id.alias(&chat, None)));
+        assert_eq!(page.events[0].alias, page.session);
+        assert_eq!(page.events[1].alias, Some(id.alias(&chat, Some(&turn))));
+        assert_eq!(page.events[1].wall_time, Some(1_699_999_999_970));
+        assert!(!serde_json::to_string(&page)?.contains("secret"));
+        date(&mut page, None);
+        assert!(page.events.iter().all(|event| event.wall_time.is_none()));
+
+        ring.show(None);
+        let hidden = read(&mut ring, 60, id, page.cursor)?;
+        assert_eq!(hidden.session, None);
+        assert_eq!(hidden.last.stream, Observed::Unknown);
+        assert_eq!(hidden.last.ui, Observed::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn a_display_window_holds_the_open_chat_only_and_nothing_twice()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (chat, other) = (
+            SessionId::try_from_str("chat")?,
+            SessionId::try_from_str("other")?,
+        );
+        let mut ring = screen(&chat)?;
+        ring.set_level(Domain::Stream, BaseLevel::Debug);
+        ring.attribute(at(1), stream(StreamSignal::Refresh), &other, None);
+        for event in [signal(StreamSignal::Refresh), signal(StreamSignal::Revoked)] {
+            ring.record(at(2), Severity::Warn, event);
+        }
+        assert_eq!(ring.len(), 2);
+        let empty =
+            |reply: Reply| matches!(reply, Reply::Events { events, .. } if events.is_empty());
+        assert!(empty(ask(&mut ring, 3, Op::Snapshot { after: 0 })));
+
+        ring.set_level(Domain::Stream, BaseLevel::Off);
+        ring.attribute(at(4), stream(StreamSignal::Refresh), &chat, None);
+        ring.record(at(4), Severity::Warn, signal(StreamSignal::Refresh));
+        let Reply::Events { events, .. } = ask(&mut ring, 5, Op::Snapshot { after: 0 }) else {
+            return Err("no events".into());
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].stage, Stage::Refresh);
+
+        // Another window keeps out of it, and never knows a comparison.
+        let mut plain = fixture(true)?;
+        plain.reveal(
+            at(4),
+            DiagnosticEvent::Ui(UiEvent::Stalled { waited_ms: 3_000 }),
+            None,
+            &chat,
+            None,
+        );
+        assert!(plain.events.is_empty());
+        let id = CorrelationId::new(9).ok_or("zero")?;
+        assert_eq!(
+            plain.query(at(4), compare(id, 9, MAX_CAPTURE_BYTES)),
+            Reply::Unavailable
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_correlated_capture_ends_like_any_other_and_never_extends()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chat = SessionId::try_from_str("chat")?;
+        let mut ring = screen(&chat)?;
+        let (id, plain) = (
+            CorrelationId::new(1).ok_or("zero")?,
+            CorrelationId::new(2).ok_or("zero")?,
+        );
+        let start = compare(id, 100, MAX_CAPTURE_BYTES);
+        ask(&mut ring, 0, start.clone());
+        ask(&mut ring, 0, limited(2, CapturePurpose::Stalled, 100));
+        for other in [
+            limited(1, CapturePurpose::Stalled, 100),
+            compare(plain, 100, MAX_CAPTURE_BYTES),
+        ] {
+            assert_eq!(ask(&mut ring, 0, other), Reply::Conflict);
+        }
+        let foreign = Op::ReadCorrelated {
+            id: plain,
+            after: 0,
+        };
+        assert_eq!(ask(&mut ring, 0, foreign), Reply::Unavailable);
+
+        ring.attribute(at(5_000), stream(StreamSignal::Refresh), &chat, None);
+        let Reply::Capture { remaining_secs, .. } = ask(&mut ring, 20_000, start) else {
+            return Err("no capture".into());
+        };
+        assert_eq!(remaining_secs, 40);
+        // The repeated start did not move the first event either.
+        assert_eq!(read(&mut ring, 20_000, id, 0)?.events.len(), 1);
+        let late = read(&mut ring, 20_000, id, 77)?;
+        assert!(late.gap && late.events.is_empty());
+
+        ask(&mut ring, 21_000, Op::StopCapture { id: 1 });
+        assert_eq!(
+            state(ask(&mut ring, 22_000, Op::ReadCorrelated { id, after: 0 })),
+            Some(CaptureState::Stopped)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_correlated_capture_stays_within_its_bytes() -> Result<(), Box<dyn std::error::Error>> {
+        let chat = SessionId::try_from_str("chat")?;
+        let mut ring = screen(&chat)?;
+        let id = CorrelationId::new(u64::MAX).ok_or("zero")?;
+        let limit = 3 * MAX_EVENT_V2_BYTES;
+        ask(&mut ring, 0, compare(id, 100, limit));
+        let mut size = 0;
+        let mut cursor = 0;
+        for ms in 1..100 {
+            ring.attribute(at(ms), stream(StreamSignal::AnswerDelta), &chat, None);
+            let Ok(mut page) = read(&mut ring, ms, id, cursor) else {
+                break;
+            };
+            date(&mut page, Some(1_700_000_000_000));
+            for event in &page.events {
+                size += serde_json::to_vec(event)?.len();
+            }
+            cursor = page.cursor;
+        }
+        assert!(size > 0 && size <= limit as usize);
+        assert_eq!(
+            state(ask(&mut ring, 100, Op::CaptureStatus { id: u64::MAX })),
+            Some(CaptureState::Exhausted)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_relay_gets_no_display_window_and_a_query_finds_the_freeze()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chat = SessionId::try_from_str("chat")?;
+        let mut log = DiagnosticLog::default();
+        log.ui_shown(Some(chat.clone()));
+        for milestones in [false, true] {
+            let mut window = fixture(true)?;
+            window.source.domain = DiagnosticDomain::Ui;
+            assert_eq!(
+                log.remote_start(
+                    window.source,
+                    window.terms,
+                    milestones,
+                    CancellationToken::new(),
+                    "laptop".into(),
+                    false,
+                ),
+                milestones
+            );
+        }
+        assert!(log.ui_published(&chat, None, head(1)).is_some());
+        log.origin = log
+            .origin
+            .checked_sub(STALL)
+            .ok_or("the clock just started")?;
+        let Reply::Events { events, .. } = log.remote_query(2, Op::Snapshot { after: 0 }, None)
+        else {
+            return Err("no events".into());
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].stage, Stage::UiStalled);
+        // The local level is still off.
+        assert_eq!(log.snapshot().retained, 0);
         Ok(())
     }
 }

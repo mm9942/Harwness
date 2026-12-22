@@ -127,6 +127,57 @@ fn a_damaged_file_is_an_error_and_never_the_defaults() -> TestResult {
 }
 
 #[test]
+fn settings_of_an_earlier_build_stay_readable() -> TestResult {
+    let fixture = fixture()?;
+    fixture.store(|next| next.restriction = Some(AssistantTurnRestriction::NoTools))?;
+    let settings = current(&fixture.directory, &fixture.record)?;
+    let earlier = |withdrawal: Option<Mark>| -> TestResult<Settings> {
+        let mut file = serde_json::to_value(&settings)?;
+        let fields = file.as_object_mut().ok_or("no object")?;
+        fields.remove("withdrawals").ok_or("no withdrawals")?;
+        fields.insert("withdrawal".into(), serde_json::to_value(withdrawal)?);
+        Ok(serde_json::from_slice(&serde_json::to_vec(&file)?)?)
+    };
+    assert!(earlier(None)? == settings);
+
+    let pending = earlier(Some(mark(2)))?;
+    assert!(pending.interrupted(mark(2).id).is_some());
+    let writer = Writer::begin(&fixture.directory, &fixture.record.instance)?;
+    writer.save(&pending, || true)?;
+    assert!(writer.read()? == pending);
+    assert_eq!(pending.restriction, settings.restriction);
+    Ok(())
+}
+
+#[test]
+fn defaults_are_read_from_the_mounted_directory() -> TestResult {
+    let fixture = fixture()?;
+    let remote = fixture.path.parent().ok_or("no remote directory")?;
+    fixture.store(|next| {
+        next.default_purpose = Some(AssistantTurnPurpose::Draft);
+        next.restriction = Some(AssistantTurnRestriction::DiscussOnly);
+    })?;
+    assert_eq!(
+        turn_defaults_at(remote, &fixture.record)?,
+        TurnDefaults {
+            purpose: Some(AssistantTurnPurpose::Draft),
+            restriction: Some(AssistantTurnRestriction::DiscussOnly),
+        }
+    );
+
+    let mut foreign = fixture.record.clone();
+    foreign.instance.instance_id =
+        AssistantInstanceId::parse("other").map_err(|_| "other instance")?;
+    assert!(turn_defaults_at(remote, &foreign).is_err());
+    let missing = remote.join("missing");
+    assert!(turn_defaults_at(&missing, &fixture.record).is_err());
+    assert!(!missing.exists());
+    std::fs::write(fixture.path.join(FILE), b"{}")?;
+    assert!(turn_defaults_at(remote, &fixture.record).is_err());
+    Ok(())
+}
+
+#[test]
 fn a_write_needs_its_lock_and_its_authority() -> TestResult {
     let fixture = fixture()?;
     let key = &fixture.record.instance;
@@ -171,10 +222,7 @@ fn a_message_can_only_make_a_stored_restriction_stricter() {
         stored(None).restricted(Some(R::ReadOnly)),
         Some(R::ReadOnly)
     );
-    assert_eq!(
-        stored(Some(R::NoTools)).restricted(None),
-        Some(R::NoTools)
-    );
+    assert_eq!(stored(Some(R::NoTools)).restricted(None), Some(R::NoTools));
     assert_eq!(
         stored(Some(R::NoTools)).restricted(Some(R::ReadOnly)),
         Some(R::NoTools)

@@ -32,7 +32,11 @@ use harw_types::{ContentDigest, DeviceId, NodeId, SessionId};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::personal_uia_provision::{open_private, private_child};
+use crate::{
+    personal_uia_context::StandingContext,
+    personal_uia_persona::learning::may_remember,
+    personal_uia_provision::{open_private, private_child},
+};
 
 use super::correction::{CorrectionCode, Feedback, Observation};
 
@@ -41,6 +45,10 @@ use super::{FACT_DESCRIPTION, PERSONA_DISCLOSURE_SLOT, PERSONA_STANDING_SLOT, va
 const DIR: &str = "memory-disclosures";
 const LOCK: &str = ".disclosures.lock";
 const MAX_RECORD_BYTES: usize = 16 * 1024;
+// The approval of working context has its own slot and digest domain. No fact
+// and no Persona approval can be stored or read there.
+const CONTEXT_SLOT: &str = "context/standing";
+const CONTEXT_DOMAIN: &str = "harw.personal-uia.context-standing-slot/v1";
 const VERSION: u8 = 1;
 
 /// One local-owner authorization for a named fact and exact device.
@@ -470,6 +478,10 @@ pub(crate) struct StandingPersona {
 }
 
 impl StandingPersona {
+    pub(crate) fn model(&self) -> &PersonalUiaModelRoute {
+        &self.model
+    }
+
     pub(super) fn grant(
         uia: &PersonalUiaRecord,
         member: &VerifiedUserMembership,
@@ -673,6 +685,25 @@ impl RecallDirectory {
         })
     }
 
+    /// Keep publication or revocation of the working-context approval excluded
+    /// while checking it. A missing row is not an approval, and a conversation
+    /// that the owner excluded from memory, or whose choice cannot be read,
+    /// contributes nothing.
+    pub(crate) fn with_current_context(
+        &self,
+        device: &DeviceId,
+        check: impl FnOnce(&StandingContext) -> Result<(), HostError>,
+    ) -> Result<StandingContext, HostError> {
+        self.with_shared_lock(|directory| {
+            let record = read_context(directory, device)?.ok_or(HostError::NotFound)?;
+            if !may_remember(&self.instance, &record.canonical_session) {
+                return Err(HostError::Revoked);
+            }
+            check(&record)?;
+            Ok(record)
+        })
+    }
+
     /// Check the exact Persona and standing row together. Both stay read-locked
     /// while the caller checks its live binding or appends the reply.
     pub(crate) fn revalidate_standing_persona(
@@ -762,6 +793,14 @@ pub(super) fn load_standing(
         return Ok(None);
     };
     read_standing(&directory, device)
+}
+
+/// The standing Persona approval of one device, also a revoked one.
+pub(crate) fn standing(
+    instance: &File,
+    device: &DeviceId,
+) -> Result<Option<StandingPersona>, HostError> {
+    load_standing(instance, device)
 }
 
 pub(crate) fn open_fact_store(
@@ -931,6 +970,79 @@ pub(super) fn publish_standing(
         Ok(read_standing(&directory, &next.device)?.as_ref() == expected)
     })?;
     write_private_row(&directory, &standing_name(&next.device)?, next)
+}
+
+/// End exactly this approval. A busy lock is reported and nothing waits here.
+pub(crate) fn withdraw_standing(
+    instance: &File,
+    instance_path: &Path,
+    row: &StandingPersona,
+) -> Result<(), HostError> {
+    let revision = row.revision.checked_add(1).ok_or(HostError::Revoked)?;
+    publish_standing(instance, instance_path, Some(row), &row.revoke(revision))
+}
+
+impl StandingContext {
+    /// The approval of one device, also a paused or revoked one.
+    pub(crate) fn load(instance: &File, device: &DeviceId) -> Result<Option<Self>, HostError> {
+        let Some(directory) = open_disclosures(instance)? else {
+            return Ok(None);
+        };
+        read_context(&directory, device)
+    }
+
+    /// Replace the exact reviewed row by its direct successor. A busy lock is
+    /// reported and nothing waits here.
+    pub(crate) fn publish(
+        instance: &File,
+        instance_path: &Path,
+        expected: Option<&Self>,
+        next: &Self,
+    ) -> Result<(), HostError> {
+        let revision = expected.map_or(Some(NonZeroU64::MIN), |row| row.revision.checked_add(1));
+        if Some(next.revision) != revision
+            || !next.is_valid()
+            || expected.is_some_and(|row| row.device != next.device)
+        {
+            return Err(HostError::Revoked);
+        }
+        let directory = private_child(instance, DIR)?;
+        let _lock = lock_current_directory(instance, instance_path, &directory, || {
+            Ok(read_context(&directory, &next.device)?.as_ref() == expected)
+        })?;
+        write_private_row(&directory, &context_name(&next.device)?, next)
+    }
+
+    /// The record and member of the storage tests.
+    #[cfg(test)]
+    pub(crate) fn test_authority()
+    -> Result<(PersonalUiaRecord, VerifiedUserMembership), Box<dyn std::error::Error>> {
+        let (uia, member, _, _) = policy_fixture()?;
+        Ok((uia, member))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn publish_test_standing(
+    instance: &File,
+    instance_path: &Path,
+    uia: &PersonalUiaRecord,
+    member: &VerifiedUserMembership,
+) -> Result<(), HostError> {
+    let current = load_standing(instance, &member.device)?;
+    let revision = current
+        .as_ref()
+        .map_or(Some(NonZeroU64::MIN), |row| row.revision.checked_add(1))
+        .ok_or(HostError::Revoked)?;
+    let next = StandingPersona::grant(
+        uia,
+        member,
+        "fixture-route".to_owned(),
+        BTreeSet::from([PreferenceScope::Converse]),
+        BTreeSet::from(["name".to_owned()]),
+        revision,
+    )?;
+    publish_standing(instance, instance_path, current.as_ref(), &next)
 }
 
 enum FactPublication<'a> {
@@ -1272,6 +1384,17 @@ fn read_standing(
     Ok(Some(record))
 }
 
+fn read_context(directory: &File, device: &DeviceId) -> Result<Option<StandingContext>, HostError> {
+    let Some(bytes) = read_private_row(directory, &context_name(device)?)? else {
+        return Ok(None);
+    };
+    let record: StandingContext = serde_json::from_slice(&bytes).map_err(|_| storage_error())?;
+    if record.device != *device || !record.is_valid() {
+        return Err(storage_error());
+    }
+    Ok(Some(record))
+}
+
 fn read_private_row(directory: &File, name: &str) -> Result<Option<Vec<u8>>, HostError> {
     let file = match open_beneath(directory.as_fd(), Path::new(name), OpenMode::read_only()) {
         Ok(file) => file,
@@ -1342,6 +1465,12 @@ fn standing_name(device: &DeviceId) -> Result<String, HostError> {
     Ok(format!("{}.json", ContentDigest::of(&value)))
 }
 
+fn context_name(device: &DeviceId) -> Result<String, HostError> {
+    let value = serde_json::to_vec(&(CONTEXT_DOMAIN, device, CONTEXT_SLOT))
+        .map_err(|_| storage_error())?;
+    Ok(format!("{}.json", ContentDigest::of(&value)))
+}
+
 fn storage_error() -> HostError {
     HostError::Storage("Personal-UIA-Faktfreigabe nicht verfügbar.".into())
 }
@@ -1352,6 +1481,7 @@ pub(super) use tests::fixture as policy_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::personal_uia_context::ContextField;
     use crate::test_support::{TestResult, ctx, some_or};
     use harw_protocol::uia::{AssistantCapability, AssistantInstanceId, AssistantScope};
     use harw_runtime::personal_recall::fact_text_projection_digest;
@@ -2755,6 +2885,152 @@ mod tests {
             .join(standing_name(&member.device).map_err(ctx("standing slot"))?);
         std::fs::write(&file, b"{}").map_err(ctx("damage approval"))?;
         assert!(load_standing(&instance, &member.device).is_err());
+        Ok(())
+    }
+
+    fn context_row(
+        uia: &PersonalUiaRecord,
+        member: &VerifiedUserMembership,
+    ) -> TestResult<StandingContext> {
+        StandingContext::grant(
+            uia,
+            member,
+            "fixture-route".to_owned(),
+            BTreeSet::from([ContextField::Goals, ContextField::Work]),
+            NonZeroU64::MIN,
+        )
+        .map_err(ctx("context approval"))
+    }
+
+    #[test]
+    fn a_context_approval_is_replaced_only_by_its_reviewed_successor() -> TestResult {
+        let local = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+        let path = local.path().canonicalize().map_err(ctx("fixture path"))?;
+        let instance = Arc::new(open_private(&path).map_err(ctx("private fixture directory"))?);
+        let mounted = RecallDirectory::new(path.clone(), Arc::clone(&instance));
+        let (uia, member, _, _) = fixture().map_err(ctx("fixture authority"))?;
+        let device = &member.device;
+        let load = || StandingContext::load(&instance, device).map_err(ctx("load approval"));
+        let publish = |expected: Option<&StandingContext>, next: &StandingContext| {
+            StandingContext::publish(&instance, &path, expected, next)
+        };
+        let after = |row: &StandingContext| some_or(row.revision.checked_add(1), "next revision");
+
+        let row = context_row(&uia, &member)?;
+        let off = row.switched(after(&row)?, true);
+        assert!(load()?.is_none());
+        assert!(publish(Some(&row), &off).is_err());
+        publish(None, &row).map_err(ctx("publish approval"))?;
+        assert!(load()?.as_ref() == Some(&row));
+        // Neither the first revision again nor a skipped or repeated one.
+        assert!(publish(None, &row).is_err());
+        assert!(publish(Some(&row), &row.switched(row.revision, true)).is_err());
+        assert!(publish(Some(&row), &row.switched(after(&off)?, true)).is_err());
+        let mut elsewhere = off.clone();
+        elsewhere.device = DeviceId::from_str("another-device");
+        assert!(publish(Some(&row), &elsewhere).is_err());
+
+        // A reply holds the approval, so a change is refused until it is stored.
+        let held = mounted
+            .with_current_context(device, |current| {
+                assert!(current == &row);
+                assert!(matches!(publish(Some(&row), &off), Err(HostError::Busy(_))));
+                Ok(())
+            })
+            .map_err(ctx("held approval"))?;
+        assert!(held == row);
+
+        publish(Some(&row), &off).map_err(ctx("pause"))?;
+        assert!(publish(Some(&row), &off).is_err());
+        let on = off.switched(after(&off)?, false);
+        publish(Some(&off), &on).map_err(ctx("resume"))?;
+        let revoked = on.revoke(after(&on)?);
+        publish(Some(&on), &revoked).map_err(ctx("revoke"))?;
+        assert!(load()?.as_ref() == Some(&revoked));
+
+        let file = path
+            .join(DIR)
+            .join(context_name(device).map_err(ctx("context slot"))?);
+        std::fs::write(&file, b"{}").map_err(ctx("damage approval"))?;
+        assert!(StandingContext::load(&instance, device).is_err());
+        let checked = std::cell::Cell::new(false);
+        assert!(
+            mounted
+                .with_current_context(device, |_| {
+                    checked.set(true);
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!checked.get());
+        assert!(publish(None, &row).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn context_and_persona_approvals_never_stand_in_for_each_other() -> TestResult {
+        let (uia, member, _, _) = fixture().map_err(ctx("fixture authority"))?;
+        for persona_first in [true, false] {
+            let local = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+            let path = local.path().canonicalize().map_err(ctx("fixture path"))?;
+            let instance = Arc::new(open_private(&path).map_err(ctx("private directory"))?);
+            let mounted = RecallDirectory::new(path.clone(), Arc::clone(&instance));
+            if persona_first {
+                publish_test_standing(&instance, &path, &uia, &member)
+                    .map_err(ctx("persona approval"))?;
+            } else {
+                StandingContext::publish(&instance, &path, None, &context_row(&uia, &member)?)
+                    .map_err(ctx("context approval"))?;
+            }
+            let context = mounted.with_current_context(&member.device, |_| Ok(()));
+            let persona = mounted.with_current_standing(&member.device, |_| Ok(()));
+            assert_eq!(context.is_ok(), !persona_first);
+            assert_eq!(persona.is_ok(), persona_first);
+            for missing in [context.err(), persona.err()].into_iter().flatten() {
+                assert!(matches!(missing, HostError::NotFound));
+            }
+        }
+        assert!(!valid_fact_name(CONTEXT_SLOT));
+        assert!(slot_name(&member.device, CONTEXT_SLOT).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_excluded_conversation_or_an_unreadable_choice_gives_no_context() -> TestResult {
+        let local = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+        let path = local.path().canonicalize().map_err(ctx("fixture path"))?;
+        let instance = Arc::new(open_private(&path).map_err(ctx("private fixture directory"))?);
+        let mounted = RecallDirectory::new(path.clone(), Arc::clone(&instance));
+        let (uia, member, _, _) = fixture().map_err(ctx("fixture authority"))?;
+        let row = context_row(&uia, &member)?;
+        StandingContext::publish(&instance, &path, None, &row).map_err(ctx("approval"))?;
+        let choose = |bytes: String| {
+            write_atomic_at_with_outcome(
+                instance.as_fd(),
+                OsStr::new(".personal-conversation-memory.json"),
+                bytes.as_bytes(),
+                AtomicWriteOptions::private(),
+            )
+            .map(|_| ())
+            .map_err(ctx("conversation choice"))
+        };
+        let excluded = |session: &SessionId| {
+            serde_json::json!({ "version": 1, "excluded": [session] }).to_string()
+        };
+        for (choice, allowed) in [
+            (excluded(&SessionId::new()), true),
+            (excluded(&uia.canonical_session), false),
+            ("{".to_owned(), false),
+        ] {
+            choose(choice)?;
+            let checked = std::cell::Cell::new(false);
+            let read = mounted.with_current_context(&member.device, |_| {
+                checked.set(true);
+                Ok(())
+            });
+            assert_eq!(read.is_ok(), allowed);
+            assert_eq!(checked.get(), allowed);
+        }
         Ok(())
     }
 

@@ -6,7 +6,10 @@ pub(crate) use client::session_coverage;
 mod console;
 pub(crate) mod server;
 
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::{
+    io::{self, BufRead, IsTerminal, Read, Write},
+    path::PathBuf,
+};
 
 use harw_config::UiLanguage;
 use harw_protocol::endpoint::{
@@ -156,6 +159,24 @@ enum Action {
         #[arg(long, value_enum)]
         purpose: Option<Purpose>,
     },
+    /// Zeigt eine Diagnosedatei vollständig an und speichert nach der
+    /// Bestätigung genau diesen Inhalt. Sie enthält keine Gesprächsinhalte und
+    /// keine Kennungen von Geräten oder Sitzungen. Die Freigabe muss den Export
+    /// erlauben.
+    Bundle {
+        #[command(flatten)]
+        target: Target,
+        /// Neue Datei. Eine vorhandene wird nie überschrieben.
+        #[arg(long)]
+        output: PathBuf,
+        /// Nur Ereignisse dieser Erfassung. Bis zu viermal möglich. Ohne Angabe
+        /// alle derzeit lesbaren Ereignisse.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        capture: Vec<u64>,
+        /// So lange hält die Quelle den geprüften Inhalt bereit.
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u16).range(10..=600))]
+        seconds: u16,
+    },
     /// Beendet eine dauerhafte Freigabe eines Handys für dieses Gerät.
     Withdraw {
         /// Nummer der dauerhaften Freigabe aus „harw diagnose list“.
@@ -183,6 +204,9 @@ enum Action {
         /// Keine Abos zulassen. Einzelne Abfragen bleiben möglich.
         #[arg(long, conflicts_with = "context")]
         no_subscribe: bool,
+        /// Auch das Speichern einer geprüften Diagnosedatei ohne Inhalte zulassen.
+        #[arg(long, conflicts_with = "context")]
+        export: bool,
         /// Höchstzahl aller Ereignisse, die während der Freigabe erfasst werden.
         #[arg(long, requires = "capture", value_parser = clap::value_parser!(u16).range(1..=512))]
         max_events: Option<u16>,
@@ -206,6 +230,7 @@ impl Args {
                 | Action::Logs { follow: true, .. }
                 | Action::Tui { .. }
                 | Action::Compare { .. }
+                | Action::Bundle { .. }
         )
     }
 }
@@ -395,6 +420,26 @@ pub(crate) fn invitation() -> Result<u64, String> {
     }
 }
 
+/// Exactly what the operator of this server has chosen. Nothing here is on by
+/// default except reading and subscribing.
+fn chosen_terms(
+    capture: bool,
+    subscribe: bool,
+    export: bool,
+    max_events: Option<u16>,
+    max_bytes: Option<u32>,
+) -> GrantTerms {
+    let mut terms = GrantTerms::legacy(capture);
+    terms.rights.subscribe = subscribe;
+    if export {
+        terms.rights.export = true;
+        terms.destinations.push(DiagnosticDestination::File);
+    }
+    terms.max_events = max_events.unwrap_or(terms.max_events);
+    terms.max_bytes = max_bytes.unwrap_or(terms.max_bytes);
+    terms
+}
+
 pub(crate) fn run(global: &GlobalArgs, args: Args) -> Result<(), String> {
     if args.is_interactive() {
         terminal()?;
@@ -419,18 +464,14 @@ pub(crate) fn run(global: &GlobalArgs, args: Args) -> Result<(), String> {
                     capture,
                     context,
                     no_subscribe,
+                    export,
                     max_events,
                     max_bytes,
                 },
                 None,
             ) => {
-                let terms = (!context).then(|| {
-                    let mut terms = GrantTerms::legacy(capture);
-                    terms.rights.subscribe = !no_subscribe;
-                    terms.max_events = max_events.unwrap_or(terms.max_events);
-                    terms.max_bytes = max_bytes.unwrap_or(terms.max_bytes);
-                    terms
-                });
+                let terms = (!context)
+                    .then(|| chosen_terms(capture, !no_subscribe, export, max_events, max_bytes));
                 server::allow(&home, &profile, device, session, seconds, terms).await
             }
             (Action::Allow { .. }, Some(_)) => {
@@ -442,4 +483,62 @@ pub(crate) fn run(global: &GlobalArgs, args: Args) -> Result<(), String> {
             (_, None) => Err("Bitte den eingerichteten Onion-Alias mit --host angeben.".into()),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    fn parse(line: &str) -> Option<Action> {
+        let words = std::iter::once("diagnose").chain(line.split_whitespace());
+        Cli::try_parse_from(words).ok().map(|cli| cli.args.action)
+    }
+
+    #[test]
+    fn a_bundle_names_its_file_and_its_captures() {
+        let line = "bundle --device x --output report.json --capture 7 --capture 8";
+        assert!(matches!(
+            parse(line),
+            Some(Action::Bundle { output, capture, seconds: 120, .. })
+                if output == PathBuf::from("report.json") && capture == [7, 8]
+        ));
+        for wrong in [
+            "bundle --device x",
+            "bundle --device x --output report.json --capture 0",
+            "bundle --device x --output report.json --seconds 9",
+        ] {
+            assert!(parse(wrong).is_none(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn export_is_granted_only_with_its_own_flag() {
+        let line = "allow --device x --session y --seconds 60";
+        assert!(matches!(
+            parse(line),
+            Some(Action::Allow { export: false, .. })
+        ));
+        assert!(matches!(
+            parse(&format!("{line} --export")),
+            Some(Action::Allow { export: true, .. })
+        ));
+        assert!(parse(&format!("{line} --export --context")).is_none());
+
+        for capture in [false, true] {
+            let without = chosen_terms(capture, true, false, None, None);
+            assert_eq!(without, GrantTerms::legacy(capture));
+            let with = chosen_terms(capture, true, true, None, None);
+            assert!(with.valid() && with.rights.export);
+            let language = UiLanguage::English;
+            assert!(!terms_text(language, &without, true).contains("a saved file"));
+            assert!(terms_text(language, &with, true).contains("a saved file"));
+        }
+    }
 }

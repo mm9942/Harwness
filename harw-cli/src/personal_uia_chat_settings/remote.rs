@@ -228,9 +228,7 @@ impl Visit {
             .min(self.expires_at);
         let config = harw_home::profile_dir(&source.home, &source.profile)
             .ok()
-            .and_then(|profile| {
-                harw_config::discover_config(&[source.home.clone(), profile]).ok()
-            });
+            .and_then(|profile| harw_config::discover_config(&[source.home.clone(), profile]).ok());
         let writable = self.writable();
         let desk = Desk {
             remote_dir: &source.remote,
@@ -247,10 +245,7 @@ impl Visit {
             until,
         };
         let live = || {
-            attached()
-                && self.current().is_ok()
-                && self.writable()
-                && fresh(started, now, until)
+            attached() && self.current().is_ok() && self.writable() && fresh(started, now, until)
         };
         let (result, settings) = desk.run(&request.action, &live)?;
         let shown = matches!(result, Outcome::View { .. })
@@ -298,17 +293,12 @@ fn configures(
     revision: NonZeroU64,
     expires_at: Timestamp,
 ) -> bool {
-    let Ok(Some(grant)) = served
-        .grants
-        .current_grant(&served.source.instance, member)
-    else {
+    let Ok(Some(grant)) = served.grants.current_grant(&served.source.instance, member) else {
         return false;
     };
     grant.revision == revision
         && grant.expires_at == expires_at
-        && grant
-            .capabilities
-            .contains(&AssistantCapability::Configure)
+        && grant.capabilities.contains(&AssistantCapability::Configure)
         && grant.settings_scope.is_some()
         && review_scopes(record, &grant.capabilities)
             .is_ok_and(|(settings, _)| settings == grant.settings_scope)
@@ -535,9 +525,7 @@ impl Desk<'_> {
             };
             let approved = model_route(&choice)
                 .is_ok_and(|route| approved_choice(config, policy, &route).is_ok());
-            if approved
-                && !choices.contains(&choice)
-                && choices.len() < MAX_ASSISTANT_MODEL_CHOICES
+            if approved && !choices.contains(&choice) && choices.len() < MAX_ASSISTANT_MODEL_CHOICES
             {
                 choices.push(choice);
             }
@@ -585,11 +573,10 @@ impl Desk<'_> {
         if current_policy(self.catalog, self.record).status != AssistantPolicyStatus::Stored {
             return None;
         }
-        let standing =
-            Budget::of(self.remote_dir, self.directory, self.catalog, self.record)
-                .ok()?
-                .standing(self.now)
-                .ok()??;
+        let standing = Budget::of(self.remote_dir, self.directory, self.catalog, self.record)
+            .ok()?
+            .standing(self.now)
+            .ok()??;
         Some(AssistantChatBudget {
             resets_at: Some(standing.resets_at),
             currency: Some("USD".to_owned()),
@@ -737,7 +724,7 @@ impl Desk<'_> {
             }
             return Ok((applied(mark, true), old));
         }
-        if let Some(mark) = old.withdrawal.clone().filter(|mark| mark.id == id) {
+        if let Some(mark) = old.interrupted(id).cloned() {
             if mark.content != content {
                 return Err(HostError::Revoked);
             }
@@ -778,11 +765,7 @@ impl Desk<'_> {
         if let Some(row) = &candidate.withdraw {
             // Two files change. The first write lets the same request finish
             // when the process ends in between.
-            let begun = Settings {
-                withdrawal: Some(mark.clone()),
-                ..old
-            };
-            writer.save(&begun, authorized)?;
+            writer.save(&old.begin_withdrawal(mark.clone()), authorized)?;
             self.withdraw(row)?;
         } else if !authorized() {
             return Err(HostError::Revoked);

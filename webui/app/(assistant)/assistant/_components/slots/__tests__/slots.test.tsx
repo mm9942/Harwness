@@ -71,7 +71,7 @@ describe("Einhängestellen", () => {
 
   it.each([
     ["ohne Angabe", {}],
-    ["mit unlesbarer Angabe", { domains: "notices" }],
+    ["mit unlesbarer Angabe", { domains: "notices" as unknown as string[] }],
     ["mit unbekanntem Namen", { domains: ["rpc"] }],
     ["ohne Rechteabfrage", { domains: names, permissions_supported: false }],
   ])("zeigt %s nichts an", async (_, change) => {

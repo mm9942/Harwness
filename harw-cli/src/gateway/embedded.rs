@@ -23,6 +23,9 @@ const REFUSED: &str = "embedded gateway publication or operator authority unavai
 #[cfg(feature = "eop-dual-plane")]
 #[path = "embedded/children.rs"]
 pub(super) mod children;
+#[cfg(feature = "eop-dual-plane")]
+#[path = "embedded/worker_launch.rs"]
+mod worker_launch;
 
 /// Channels, hosts and stores that no embedded gateway may be given.
 const REFUSED_NAMES: [&str; 16] = [
@@ -141,6 +144,9 @@ pub(crate) fn run(
             () = profiled::withdrawn() => Err(REFUSED.into()),
             result = serve(&ingress, deployment, agent, embedded) => result,
         };
+        // A worker this gateway started ends before its host does.
+        #[cfg(feature = "eop-dual-plane")]
+        worker_launch::drain().await;
         ingress.shutdown_gateway().await;
         result
     })
@@ -182,9 +188,22 @@ async fn serve(
     })
     .await
     .map_err(|_| REFUSED)??;
+    #[cfg(feature = "eop-dual-plane")]
+    let gateway = internal
+        .as_ref()
+        .map(|internal| worker_launch::Gateway::new(ingress.host.clone(), internal));
     let mounted = deployment
         .mount_gateway(agent, route(client), internal.map(route))
         .map_err(|_| REFUSED)?;
+    // Whatever an earlier process left running is settled before this gateway
+    // serves anything.
+    #[cfg(feature = "eop-dual-plane")]
+    if let Some(profile) = children::launch_profile() {
+        worker_launch::recover(profile).await;
+        if !gateway.is_some_and(worker_launch::Gateway::install) {
+            return Err(REFUSED.into());
+        }
+    }
     profiled::activate(embedded, mounted)?;
     while profiled::gateway_mounted() && ingress.embedded_publications().is_some() {
         tokio::time::sleep(Duration::from_millis(250)).await;

@@ -5,10 +5,13 @@ use crate::i18n::tr_for;
 use harw_config::UiLanguage;
 use harw_protocol::uia::{
     AssistantLearnedField, AssistantLearnedPreference, AssistantLearningActivityReason,
-    AssistantLearningActivityState, AssistantLearningControlChange, AssistantLearningFieldRow,
-    AssistantLearningMode, AssistantLearningPolicy, AssistantLearningRefusal,
-    AssistantLearningSlot, AssistantLearningSlotRow, AssistantLearningSource, AssistantSensitivity,
+    AssistantLearningActivityState, AssistantLearningConfidence, AssistantLearningControlChange,
+    AssistantLearningFieldRow, AssistantLearningMode, AssistantLearningNoteAssertion,
+    AssistantLearningNoteSource, AssistantLearningNoteState, AssistantLearningPolicy,
+    AssistantLearningRefusal, AssistantLearningSlot, AssistantLearningSlotRow,
+    AssistantLearningSource, AssistantSensitivity, AssistantSharedMemoryState,
 };
+use harw_types::ContentDigest;
 use jiff::Timestamp;
 use std::num::NonZeroU64;
 
@@ -23,11 +26,27 @@ pub enum Action {
     /// Newest first. A later page names its offset and the generation of the
     /// first page.
     Activity { from: Option<(u16, u64)> },
+    /// The short notes, paged like the activity.
+    Notes { from: Option<(u16, u64)> },
+    /// The own copies in shared spaces.
+    Sharing { from: Option<u16> },
+    /// Choice of the shared space for one lesson. The spaces are read afresh
+    /// and nothing is shared by it.
+    ShareTo {
+        owner: String,
+        expected: u64,
+        note: ContentDigest,
+        /// Stored wording. It is only shown and never sent.
+        text: String,
+    },
     /// Host preview of exactly this change.
     Preview {
         owner: String,
         expected: u64,
         change: AssistantLearningControlChange,
+        /// What applied when the owner chose the change. It is only shown in
+        /// the review and never sent.
+        before: Option<Box<Choice>>,
     },
     /// Sends exactly the previewed change once.
     Apply(Box<Confirmed>),
@@ -190,6 +209,100 @@ pub fn activity_reason(
     tr_for(language, key, english)
 }
 
+/// A field that the owner added keeps its own name.
+#[must_use]
+pub fn note_field(language: UiLanguage, field: &str) -> &str {
+    let (key, english) = match field {
+        "personality_profile" => ("uia_learning_control.field_personality", "Personality"),
+        "identity_narrative" => ("uia_learning_control.field_identity", "Identity"),
+        "user_understanding" => ("uia_learning_control.field_user", "Understanding of you"),
+        "strengths" => ("uia_learning_control.field_strengths", "Strengths"),
+        "limitations" => ("uia_learning_control.field_limitations", "Limitations"),
+        "lessons_learned" => ("uia_learning_control.field_lessons", "Lesson from work"),
+        "development_goals" => ("uia_learning_control.field_goals", "Development goals"),
+        "open_questions" => ("uia_learning_control.field_questions", "Open questions"),
+        "current_focus" => ("uia_learning_control.field_focus", "Current focus"),
+        "shared_history" => ("uia_learning_control.field_history", "Shared history"),
+        "cooperation_preferences" => {
+            ("uia_learning_control.field_cooperation", "Working together")
+        }
+        own => return own,
+    };
+    tr_for(language, key, english)
+}
+
+#[must_use]
+pub fn note_state(language: UiLanguage, state: AssistantLearningNoteState) -> &'static str {
+    use AssistantLearningNoteState as State;
+    let (key, english) = match state {
+        State::Proposed => (
+            "uia_learning_control.note_proposed",
+            "waits for your decision",
+        ),
+        State::Active => ("uia_learning_control.note_active", "accepted"),
+    };
+    tr_for(language, key, english)
+}
+
+#[must_use]
+pub fn note_assertion(
+    language: UiLanguage,
+    assertion: AssistantLearningNoteAssertion,
+) -> &'static str {
+    use AssistantLearningNoteAssertion as Assertion;
+    let (key, english) = match assertion {
+        Assertion::Stated => ("uia_learning_control.note_stated", "Stated directly"),
+        Assertion::Observed => ("uia_learning_control.note_observed_fact", "Observed"),
+        Assertion::Guess => ("uia_learning_control.note_guess", "A guess, not confirmed"),
+    };
+    tr_for(language, key, english)
+}
+
+#[must_use]
+pub fn note_source(language: UiLanguage, source: AssistantLearningNoteSource) -> &'static str {
+    use AssistantLearningNoteSource as Source;
+    let (key, english) = match source {
+        Source::OwnerEntry => ("uia_learning_control.note_source_entry", "your own entry"),
+        Source::OwnerMessage => ("uia_learning_control.note_source_message", "your message"),
+        Source::VerifiedWork => ("uia_learning_control.note_source_work", "verified work"),
+    };
+    tr_for(language, key, english)
+}
+
+/// None stays unknown and is never shown as low.
+#[must_use]
+pub fn confidence(
+    language: UiLanguage,
+    level: Option<AssistantLearningConfidence>,
+) -> &'static str {
+    use AssistantLearningConfidence as Level;
+    let (key, english) = match level {
+        Some(Level::Low) => ("uia_learning_control.confidence_low", "low"),
+        Some(Level::Medium) => ("uia_learning_control.confidence_medium", "medium"),
+        Some(Level::High) => ("uia_learning_control.confidence_high", "high"),
+        None => ("uia_learning_control.confidence_unknown", "unknown"),
+    };
+    tr_for(language, key, english)
+}
+
+/// What the read right of an assistant is worth now, in the words of the
+/// shared memory view.
+#[must_use]
+pub fn reader_state(language: UiLanguage, state: AssistantSharedMemoryState) -> &'static str {
+    use AssistantSharedMemoryState as State;
+    let (key, english) = match state {
+        State::Active => ("personal.shared_active", "Active"),
+        State::Expired => ("personal.shared_expired", "Expired"),
+        State::Paused => ("personal.shared_paused", "Assistant paused"),
+        State::Unavailable => ("personal.shared_unavailable", "Assistant not available"),
+        State::ModelChanged => (
+            "personal.shared_model_changed",
+            "Model changed. Grant again to continue.",
+        ),
+    };
+    tr_for(language, key, english)
+}
+
 #[must_use]
 pub fn refusal(language: UiLanguage, reason: AssistantLearningRefusal) -> &'static str {
     use AssistantLearningRefusal as Refusal;
@@ -217,6 +330,22 @@ pub fn refusal(language: UiLanguage, reason: AssistantLearningRefusal) -> &'stat
         Refusal::NotSupported => (
             "uia_learning_control.refused_unsupported",
             "The server does not support this change.",
+        ),
+        Refusal::NotShareable => (
+            "uia_learning_control.refused_not_shareable",
+            "The server refused this: only a confirmed, current lesson without a project or sensitive content can be shared, and its text must not contain access data or an instruction.",
+        ),
+        Refusal::SourceExcluded => (
+            "uia_learning_control.refused_source_excluded",
+            "The server refused this: the conversation behind this lesson is excluded, or its state is unknown.",
+        ),
+        Refusal::NoDestination => (
+            "uia_learning_control.refused_no_destination",
+            "The server refused this: this UIA may not write lessons to that shared space now.",
+        ),
+        Refusal::DestinationChanged => (
+            "uia_learning_control.refused_destination_changed",
+            "The server refused this: the shared space, its readers or the copy may have changed. Check the current state and review it again.",
         ),
     };
     tr_for(language, key, english)
@@ -333,6 +462,24 @@ mod tests {
         other.preference = None;
         assert!(other.correctable().is_none());
         Ok(())
+    }
+
+    #[test]
+    fn a_field_of_the_owner_keeps_its_name() {
+        for language in UiLanguage::ALL {
+            assert_eq!(note_field(language, "own_travel"), "own_travel");
+            assert_ne!(note_field(language, "lessons_learned"), "lessons_learned");
+        }
+    }
+
+    #[test]
+    fn an_unknown_confidence_is_never_called_low() {
+        for language in UiLanguage::ALL {
+            assert_ne!(
+                confidence(language, None),
+                confidence(language, Some(AssistantLearningConfidence::Low))
+            );
+        }
     }
 
     #[test]

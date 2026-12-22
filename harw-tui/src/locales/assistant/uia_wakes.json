@@ -1,0 +1,74 @@
+{
+  "uia_wakes.goal_unchecked": {
+    "en": "The goal could not be checked. The watch {watch} has no recent reading.",
+    "de": "Das Ziel konnte nicht geprüft werden. Die Beobachtung {watch} hat keinen aktuellen Stand.",
+    "es": "No se pudo comprobar el objetivo. El seguimiento {watch} no tiene una lectura reciente.",
+    "fr": "L’objectif n’a pas pu être vérifié. La surveillance {watch} n’a pas de relevé récent.",
+    "pt": "Não foi possível verificar o objetivo. O monitoramento {watch} não tem uma leitura recente.",
+    "ja": "目標を確認できませんでした。ウォッチ {watch} に最近の記録がありません。",
+    "zh-CN": "无法检查该目标。关注项 {watch} 没有最近的读数。",
+    "ko": "목표를 확인할 수 없습니다. 관찰 항목 {watch}에 최근 기록이 없습니다.",
+    "vi": "Không thể kiểm tra mục tiêu. Mục theo dõi {watch} không có dữ liệu gần đây.",
+    "hi": "लक्ष्य की जाँच नहीं हो सकी। निगरानी {watch} की कोई हाल की जानकारी नहीं है।"
+  },
+  "uia_wakes.unchecked": {
+    "en": "Not fully checked: {names}",
+    "de": "Nicht vollständig geprüft: {names}",
+    "es": "No comprobado por completo: {names}",
+    "fr": "Pas entièrement vérifié : {names}",
+    "pt": "Não verificado por completo: {names}",
+    "ja": "確認が不完全なもの: {names}",
+    "zh-CN": "未完全检查：{names}",
+    "ko": "완전히 확인되지 않음: {names}",
+    "vi": "Chưa kiểm tra đầy đủ: {names}",
+    "hi": "पूरी तरह जाँचा नहीं गया: {names}"
+  },
+  "uia_wakes.omitted": {
+    "en": "Further entries left out: {count}",
+    "de": "Weitere ausgelassene Einträge: {count}",
+    "es": "Otras entradas omitidas: {count}",
+    "fr": "Autres entrées omises : {count}",
+    "pt": "Outras entradas omitidas: {count}",
+    "ja": "省略したその他の項目: {count}",
+    "zh-CN": "其他省略的条目：{count}",
+    "ko": "생략된 추가 항목: {count}",
+    "vi": "Các mục khác đã bỏ qua: {count}",
+    "hi": "छोड़ी गई अन्य प्रविष्टियाँ: {count}"
+  },
+  "uia_wakes.open": {
+    "en": "Open points: {points}",
+    "de": "Offene Punkte: {points}",
+    "es": "Puntos abiertos: {points}",
+    "fr": "Points ouverts : {points}",
+    "pt": "Pontos em aberto: {points}",
+    "ja": "未解決の点: {points}",
+    "zh-CN": "未解决的问题：{points}",
+    "ko": "미해결 사항: {points}",
+    "vi": "Các điểm còn mở: {points}",
+    "hi": "खुले बिंदु: {points}"
+  },
+  "uia_wakes.next_step": {
+    "en": "Possible next step: {step}",
+    "de": "Möglicher nächster Schritt: {step}",
+    "es": "Posible paso siguiente: {step}",
+    "fr": "Prochaine étape possible : {step}",
+    "pt": "Possível próximo passo: {step}",
+    "ja": "考えられる次の一歩: {step}",
+    "zh-CN": "可能的下一步：{step}",
+    "ko": "가능한 다음 단계: {step}",
+    "vi": "Bước tiếp theo có thể: {step}",
+    "hi": "संभावित अगला कदम: {step}"
+  },
+  "uia_wakes.memory": {
+    "en": "a saved memory",
+    "de": "eine gespeicherte Erinnerung",
+    "es": "un recuerdo guardado",
+    "fr": "un souvenir enregistré",
+    "pt": "uma memória salva",
+    "ja": "保存された記憶",
+    "zh-CN": "一条已保存的记忆",
+    "ko": "저장된 기억",
+    "vi": "một ký ức đã lưu",
+    "hi": "एक सहेजी गई याद"
+  }
+}

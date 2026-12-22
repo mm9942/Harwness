@@ -820,6 +820,19 @@ async fn an_ended_device_is_shown_as_ended_and_can_be_revoked() -> Test {
             .contains(&Lang::En.text("admin_access.already_known"))
     );
     assert!(f.rows()?.is_empty());
+    // Its waiting entry can be removed, the device itself stays as it is.
+    let page = f.get(&format!("/enroll?req={req}")).await?;
+    assert!(
+        page.body
+            .contains(&Lang::En.text("admin_access.already_known"))
+    );
+    assert!(page.body.contains("action=\"/reject\""));
+    assert!(!page.body.contains("action=\"/approve\""));
+    let policy = f.policy();
+    let reply = f.post("/reject", &[("req", &req)]).await?;
+    assert_eq!(location(&reply), Some("/"));
+    assert!(lock(&f.app.enroll).get(&req).is_none());
+    assert!(policy == f.policy());
 
     f.post("/revoke", &[("device", &phone.node)]).await?;
     let page = f.get("/").await?;

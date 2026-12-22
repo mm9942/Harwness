@@ -2,6 +2,7 @@ package dev.harw.mobile
 
 import android.app.NotificationManager
 import android.content.Context
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -34,6 +35,18 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/** Name inside the app. Android itself keeps showing the channel name. */
+@get:StringRes
+private val DodNotificationKind.plainLabel: Int
+    get() = when (this) {
+        DodNotificationKind.High -> R.string.dod_overview_alerts_high
+        DodNotificationKind.Medium -> R.string.dod_overview_alerts_medium
+        DodNotificationKind.Coverage -> R.string.dod_overview_alerts_sensors
+        DodNotificationKind.Question -> R.string.dod_overview_alerts_questions
+        DodNotificationKind.Dispatch -> R.string.dod_overview_alerts_evaluation
+        DodNotificationKind.Enforcement -> R.string.dod_overview_alerts_protection
+    }
 
 /** No request to the server, hint payload or actionable intent in a test. */
 private fun postDodTest(
@@ -71,7 +84,7 @@ internal fun DodAlertControls(connection: HarwConnection, scope: DodAlertScope, 
     fun bound() = connection.state.value.matchesDodAlertControls(scope, key)
     fun live() = bound() && lifecycle.currentState == Lifecycle.State.RESUMED
 
-    TextButton(onClick = { expanded = !expanded }) { Text(stringResource(R.string.dod_alert_controls)) }
+    TextButton(onClick = { expanded = !expanded }) { Text(stringResource(R.string.dod_overview_alerts_open)) }
     if (!expanded) return
     val active by connection.state.collectAsState()
     if (!active.matchesDodAlertControls(scope, key) || !bound()) return
@@ -104,7 +117,7 @@ internal fun DodAlertControls(connection: HarwConnection, scope: DodAlertScope, 
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(stringResource(R.string.dod_alert_controls_note), style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.dod_overview_alerts_note), style = MaterialTheme.typography.bodySmall)
         if (before != null) {
             DodNotificationKind.entries.forEach { kind ->
                 val enabled = before.allows(kind)
@@ -117,13 +130,14 @@ internal fun DodAlertControls(connection: HarwConnection, scope: DodAlertScope, 
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text(stringResource(kind.channelName))
+                            Text(stringResource(kind.plainLabel))
                             if (kind == DodNotificationKind.Medium) Text(
                                 stringResource(R.string.dod_medium_note), style = MaterialTheme.typography.bodySmall,
                             )
                             if (kind in disabled) Text(
-                                stringResource(R.string.dod_alert_muted_os),
-                                color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
+                                stringResource(R.string.dod_overview_alerts_muted, stringResource(kind.channelName)),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodySmall,
                             )
                         }
                         Switch(checked = enabled, onCheckedChange = null, enabled = !busy)
@@ -180,53 +194,60 @@ private fun DodDeliveryHistory(scope: DodAlertScope, key: DodCheckpointScope) {
         return
     }
     val totals = dodDeliverySummary(entries)
-    Text(stringResource(R.string.dod_delivery_scope), style = MaterialTheme.typography.bodySmall)
-    Text(
-        stringResource(R.string.dod_delivery_totals, totals.submitted, totals.opened),
-        style = MaterialTheme.typography.bodyMedium,
-    )
+    // Past events are no alarm, so nothing here is red.
     if (totals.blocked > 0 || totals.failed > 0) Text(
         stringResource(R.string.dod_delivery_issues, totals.blocked, totals.failed),
-        color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium,
+        style = MaterialTheme.typography.bodyMedium,
     )
-    if (totals.grouped > 0) Text(
-        stringResource(R.string.dod_delivery_grouped, totals.grouped),
-        color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium,
-    )
-    val preview = 3
-    val visible = if (showAll) entries else entries.take(preview)
-    visible.forEach { entry ->
-        Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}) {
-            Text(
-                stringResource(R.string.dod_delivery_event, stringResource(entry.kind.channelName), dodTime(entry.atUnix)),
-                style = MaterialTheme.typography.labelMedium,
-            )
-            val label = when (entry.status) {
-                DodDeliveryStatus.Submitted -> if (entry.repetitions > 0) {
-                    pluralStringResource(R.plurals.dod_delivery_batch, entry.repetitions, entry.repetitions)
-                } else stringResource(R.string.dod_delivery_submitted)
-                DodDeliveryStatus.Blocked -> stringResource(R.string.dod_delivery_blocked)
-                DodDeliveryStatus.Failed -> stringResource(R.string.dod_delivery_failed)
-                DodDeliveryStatus.Coalesced -> pluralStringResource(
-                    R.plurals.dod_delivery_burst, entry.repetitions, entry.repetitions,
+    DodTechnicalDetails("dod-delivery") {
+        Text(stringResource(R.string.dod_delivery_scope), style = MaterialTheme.typography.bodySmall)
+        Text(
+            stringResource(R.string.dod_delivery_totals, totals.submitted, totals.opened),
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        if (totals.grouped > 0) Text(
+            stringResource(R.string.dod_delivery_grouped, totals.grouped),
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        val preview = 3
+        val visible = if (showAll) entries else entries.take(preview)
+        visible.forEach { DodDeliveryRow(it) }
+        if (entries.size > preview) {
+            TextButton(onClick = { showAll = !showAll }) {
+                Text(
+                    if (showAll) stringResource(R.string.dod_delivery_less)
+                    else stringResource(R.string.dod_delivery_all, entries.size),
                 )
-            }
-            val color = when (entry.status) {
-                DodDeliveryStatus.Blocked, DodDeliveryStatus.Failed -> MaterialTheme.colorScheme.error
-                DodDeliveryStatus.Coalesced -> MaterialTheme.colorScheme.primary
-                DodDeliveryStatus.Submitted -> MaterialTheme.colorScheme.onSurface
-            }
-            Text(label, color = color, style = MaterialTheme.typography.bodyMedium)
-            entry.confirmedOpening?.let {
-                Text(stringResource(R.string.dod_delivery_opened, dodTime(it)), style = MaterialTheme.typography.bodySmall)
             }
         }
     }
-    if (entries.size > preview) {
-        TextButton(onClick = { showAll = !showAll }) {
+}
+
+@Composable
+private fun DodDeliveryRow(entry: DodDeliveryEntry) {
+    val now = dodWakeNow()
+    Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}) {
+        Text(
+            stringResource(
+                R.string.dod_delivery_event, stringResource(entry.kind.plainLabel), dodWhenText(entry.atUnix, now),
+            ),
+            style = MaterialTheme.typography.labelMedium,
+        )
+        val label = when (entry.status) {
+            DodDeliveryStatus.Submitted -> if (entry.repetitions > 0) {
+                pluralStringResource(R.plurals.dod_delivery_batch, entry.repetitions, entry.repetitions)
+            } else stringResource(R.string.dod_delivery_submitted)
+            DodDeliveryStatus.Blocked -> stringResource(R.string.dod_delivery_blocked)
+            DodDeliveryStatus.Failed -> stringResource(R.string.dod_delivery_failed)
+            DodDeliveryStatus.Coalesced -> pluralStringResource(
+                R.plurals.dod_delivery_burst, entry.repetitions, entry.repetitions,
+            )
+        }
+        Text(label, style = MaterialTheme.typography.bodyMedium)
+        entry.confirmedOpening?.let {
             Text(
-                if (showAll) stringResource(R.string.dod_delivery_less)
-                else stringResource(R.string.dod_delivery_all, entries.size),
+                stringResource(R.string.dod_delivery_opened, dodWhenText(it, now)),
+                style = MaterialTheme.typography.bodySmall,
             )
         }
     }

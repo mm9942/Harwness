@@ -45,6 +45,7 @@ import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as Status
 import uniffi.harw_mobile_ffi.MobileProvisioningAssistant
 import uniffi.harw_mobile_ffi.MobileProvisioningCommand as Command
 import uniffi.harw_mobile_ffi.MobileProvisioningPage
+import uniffi.harw_mobile_ffi.MobileProvisioningPolicyDifference
 import uniffi.harw_mobile_ffi.MobileProvisioningRefusal
 import uniffi.harw_mobile_ffi.MobileProvisioningResult as Outcome
 import uniffi.harw_mobile_ffi.MobileRetirementArea
@@ -104,9 +105,10 @@ private class ProvisioningWindow {
     }
 }
 
-/** Adds or retires another UIA. Every change is previewed and sent once. A
- * lost answer stays unknown: the request ID remains in memory only, and the
- * owner checks it. After a restart the host names the last request itself. */
+/** Adds, updates or retires a UIA. An update can also be about the open one.
+ * Every change is previewed and sent once. A lost answer stays unknown: the
+ * request ID remains in memory only, and the owner checks it. After a restart
+ * the host names the last request itself. */
 @Composable
 private fun PersonalUiaProvisioning(props: PersonalUiaSlotProps) {
     val access = props.access
@@ -119,6 +121,8 @@ private fun PersonalUiaProvisioning(props: PersonalUiaSlotProps) {
     var unsupported by remember(access, entry.slot, entry.reference) { mutableStateOf(false) }
     /** Changes without a final answer, the newest last. Never saved and never logged. */
     var requests by remember(access, entry.slot, entry.reference) { mutableStateOf(emptyList<String>()) }
+    /** What a change sent from here becomes, by its request ID. A status names no kind. */
+    val sent = remember(access, entry.slot, entry.reference) { mutableMapOf<String, Outcome>() }
     fun pending() = requests.lastOrNull()
     // An older change without an answer stays and is checked after this one.
     fun track(request: String) {
@@ -145,7 +149,8 @@ private fun PersonalUiaProvisioning(props: PersonalUiaSlotProps) {
     fun step(window: ProvisioningWindow, command: Command, polled: Boolean = false) {
         if (active !== window || window.running != null || !latest.current() || !latest.idle()) return
         val writing = command == Command.Apply || command is Command.Resume
-        val changing = writing || command is Command.Create || command is Command.Retire
+        val changing = writing || command is Command.Create || command is Command.Retire ||
+            command is Command.Update
         if (changing && !latest.canChange()) return
         val loading = command == Command.Load
         val unbound = loading || command is Command.Status || command is Command.Resume
@@ -164,6 +169,9 @@ private fun PersonalUiaProvisioning(props: PersonalUiaSlotProps) {
         window.writing = writing
         if (!polled) window.polls = 0
         if (request != null) track(request)
+        if (command == Command.Apply && request != null) {
+            shown?.content?.provisioningFinished()?.let { sent[request] = it }
+        }
         val unread = if (writing) R.string.uia_provisioning_uncertain else R.string.uia_management_unavailable
         val started = SystemClock.elapsedRealtime()
         val job = jobs.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -184,7 +192,9 @@ private fun PersonalUiaProvisioning(props: PersonalUiaSlotProps) {
                 if (command == Command.Apply && request != null && unsent) requests = requests - request
                 when (status) {
                     Status.READY -> {
-                        val result = reply.result
+                        val answer = reply.result
+                        val known = reply.requestId?.let { sent[it] }
+                        val result = if (answer == Outcome.Done && known != null) known else answer
                         // Only a final answer about the open change ends its check. A
                         // refused continuation leaves the stored change open.
                         val settled = result != null && result.provisioningSettled() &&
@@ -282,7 +292,8 @@ private fun PersonalUiaProvisioning(props: PersonalUiaSlotProps) {
     }
     val page = window.page?.takeIf { it.live() }
     val content = page?.content
-    val reviewed = content is Outcome.ReviewCreate || content is Outcome.ReviewRetire
+    val reviewed = content is Outcome.ReviewCreate || content is Outcome.ReviewRetire ||
+        content is Outcome.ReviewUpdate
     fun dismiss() {
         if (!window.writing) close()
     }
@@ -338,6 +349,7 @@ private fun PersonalUiaProvisioning(props: PersonalUiaSlotProps) {
                         AssistantName(content.assistant)
                         LossRows(content.inventory, content.end.map { it.toInt() }.toSet())
                     }
+                    is Outcome.ReviewUpdate -> UpdateRows(content)
                     else -> window.outcome?.let { OutcomeText(it) }
                 }
                 val shown = window.outcome
@@ -369,8 +381,11 @@ private fun PersonalUiaProvisioning(props: PersonalUiaSlotProps) {
                 onClick = { if (window.page === page) step(window, Command.Apply) },
             ) {
                 Text(stringResource(
-                    if (content is Outcome.ReviewCreate) R.string.uia_provisioning_confirm_create
-                    else R.string.uia_provisioning_confirm_retire,
+                    when (content) {
+                        is Outcome.ReviewCreate -> R.string.uia_provisioning_confirm_create
+                        is Outcome.ReviewUpdate -> R.string.uia_provisioning_confirm_update
+                        else -> R.string.uia_provisioning_confirm_retire
+                    },
                 ))
             }
         },
@@ -387,6 +402,18 @@ private fun Outcome.provisioningSettled(): Boolean = when (this) {
     is Outcome.InProgress, Outcome.Unknown, is Outcome.RightMissing -> false
     else -> true
 }
+
+/** The result of a reviewed change once the host has carried it out. */
+private fun Outcome.provisioningFinished(): Outcome? = when (this) {
+    is Outcome.ReviewCreate -> Outcome.Created
+    is Outcome.ReviewRetire -> Outcome.Retired
+    is Outcome.ReviewUpdate -> Outcome.Updated
+    else -> null
+}
+
+/** The host no longer has the old content, so it knows no differences. */
+private fun MobileProvisioningPolicyDifference.unknownContent(): Boolean =
+    name == "previous_definition" && previous == null && current == "unknown"
 
 @Composable
 private fun ViewRows(
@@ -423,9 +450,29 @@ private fun ViewRows(
     if (view.more) OutlinedButton(enabled = enabled, onClick = { onStep(Command.More) }) {
         Text(stringResource(R.string.uia_provisioning_more))
     }
-    // A later page lists only definitions.
+    // A later page can also have the installed definition of a UIA from the first.
+    if (view.updates.isNotEmpty()) {
+        Text(stringResource(R.string.uia_provisioning_updates), style = MaterialTheme.typography.titleSmall)
+        Text(stringResource(R.string.uia_provisioning_update_hint))
+        view.updates.forEachIndexed { index, row ->
+            AssistantName(row.assistant)
+            if (view.writable) {
+                TextButton(enabled = changes, onClick = { onStep(Command.Update(index.toUInt())) }) {
+                    Text(stringResource(
+                        R.string.uia_provisioning_update, row.assistant.name ?: row.assistant.instanceId,
+                    ))
+                }
+            }
+        }
+        HorizontalDivider()
+    }
+    // A later page does not list the other UIAs.
     val assistants = view.assistants ?: return
     Text(stringResource(R.string.uia_provisioning_others), style = MaterialTheme.typography.titleSmall)
+    Text(stringResource(
+        R.string.uia_provisioning_change_hint,
+        stringResource(R.string.uia_management_title), stringResource(R.string.uia_persona_editor_title),
+    ))
     if (assistants.isEmpty()) Text(stringResource(R.string.uia_provisioning_no_others))
     assistants.forEachIndexed { index, row ->
         AssistantName(row)
@@ -451,12 +498,62 @@ private fun AssistantName(row: MobileProvisioningAssistant) {
     )
 }
 
-/** Everything that a retirement affects. Unknown is never shown as zero. */
+/** The exact effect of a move to the installed definition. */
+@Composable
+private fun UpdateRows(review: Outcome.ReviewUpdate) {
+    AssistantName(review.assistant)
+    Text(stringResource(
+        R.string.uia_provisioning_revision,
+        review.definition, review.fromRevision.toString(), review.toRevision.toString(),
+    ))
+    Text(stringResource(R.string.uia_provisioning_update_keeps))
+    Text(stringResource(R.string.uia_provisioning_update_restart))
+    val (unknown, policy) = review.policy.partition { it.unknownContent() }
+    if (unknown.isNotEmpty()) Text(stringResource(R.string.uia_provisioning_update_unknown))
+    if (review.persona.isNotEmpty()) {
+        Text(stringResource(R.string.uia_provisioning_update_persona), style = MaterialTheme.typography.titleSmall)
+        PersonaChanges(review.persona, emptyList(), R.string.owner_unset)
+    }
+    if (policy.isNotEmpty()) {
+        Text(stringResource(R.string.uia_provisioning_update_policy), style = MaterialTheme.typography.titleSmall)
+        val unset = stringResource(R.string.owner_unset)
+        policy.forEach { row ->
+            Text(row.name, style = MaterialTheme.typography.titleSmall)
+            Text(stringResource(R.string.uia_persona_editor_before, row.previous ?: unset))
+            Text(stringResource(R.string.uia_persona_editor_after, row.current ?: unset))
+        }
+    }
+    if (review.toolsAdded.isNotEmpty()) {
+        Text(stringResource(R.string.uia_provisioning_tools_added, review.toolsAdded.joinToString(", ")))
+    }
+    if (review.toolsRemoved.isNotEmpty()) {
+        Text(stringResource(R.string.uia_provisioning_tools_removed, review.toolsRemoved.joinToString(", ")))
+    }
+    // Unknown never means unchanged.
+    if (unknown.isEmpty() && review.persona.isEmpty() && policy.isEmpty() &&
+        review.toolsAdded.isEmpty() && review.toolsRemoved.isEmpty()
+    ) {
+        Text(stringResource(R.string.uia_provisioning_update_none))
+    }
+    val disclosures = review.disclosuresEnded.toUInt()
+    val grants = review.grantsEnded.toUInt()
+    CountRow(R.string.uia_provisioning_disclosures, disclosures)
+    CountRow(R.string.uia_provisioning_grants, grants)
+    if (disclosures > 0u || grants > 0u) Text(stringResource(R.string.uia_provisioning_approve_again))
+    if (review.own) Text(stringResource(R.string.uia_provisioning_update_own))
+}
+
+/** Everything that a retirement affects, then what stays. Some affected records
+ * stay too, so the counts are not called ended. Unknown is never shown as zero. */
 @Composable
 private fun LossRows(
     inventory: MobileRetirementInventory, end: Set<Int>, enabled: Boolean = false, onChoose: ((Int) -> Unit)? = null,
 ) {
-    inventory.counts.forEach { CountRow(it.area.provisioningLabel(), it.count) }
+    val (stored, affected) = inventory.counts.partition {
+        it.area == MobileRetirementArea.EXPORTS || it.area == MobileRetirementArea.RECOVERY
+    }
+    Text(stringResource(R.string.uia_provisioning_affected), style = MaterialTheme.typography.titleSmall)
+    affected.forEach { CountRow(it.area.provisioningLabel(), it.count) }
     CountRow(R.string.uia_provisioning_open_work, inventory.openWorkTotal)
     inventory.openWork.forEachIndexed { index, row ->
         WorkRow(index, row, index in end)
@@ -474,6 +571,9 @@ private fun LossRows(
         Text(stringResource(R.string.uia_provisioning_partial))
     }
     if (inventory.openWork.isNotEmpty()) Text(stringResource(R.string.uia_provisioning_keep_effect))
+    Text(stringResource(R.string.uia_provisioning_ends))
+    Text(stringResource(R.string.uia_provisioning_stays), style = MaterialTheme.typography.titleSmall)
+    stored.forEach { CountRow(it.area.provisioningLabel(), it.count) }
     Text(stringResource(R.string.uia_provisioning_final), style = MaterialTheme.typography.titleSmall)
     if (!inventory.complete) Text(stringResource(R.string.uia_provisioning_incomplete))
 }
@@ -507,6 +607,8 @@ private fun OutcomeText(outcome: Outcome) {
         }
         Outcome.Created -> Text(stringResource(R.string.uia_provisioning_created))
         Outcome.Retired -> Text(stringResource(R.string.uia_provisioning_retired))
+        Outcome.Updated -> Text(stringResource(R.string.uia_provisioning_updated))
+        Outcome.Done -> Text(stringResource(R.string.uia_provisioning_done))
         is Outcome.InProgress -> Text(stringResource(
             if (outcome.interrupted) R.string.uia_provisioning_interrupted else R.string.uia_provisioning_progress,
         ))
@@ -514,6 +616,12 @@ private fun OutcomeText(outcome: Outcome) {
         is Outcome.Refused -> Text(stringResource(outcome.reason.provisioningLabel()))
         Outcome.Changed -> Text(stringResource(R.string.uia_provisioning_changed))
         Outcome.Protected -> Text(stringResource(R.string.uia_provisioning_protected))
+        is Outcome.UpdateProtected -> {
+            Text(stringResource(R.string.uia_provisioning_protected))
+            Text(stringResource(R.string.uia_provisioning_update_right))
+            // Runs on the server only. It is shown and never executed here.
+            SelectionContainer { Text(outcome.command, fontFamily = FontFamily.Monospace) }
+        }
         is Outcome.RightMissing -> {
             Text(stringResource(R.string.uia_provisioning_no_right))
             // Runs on the server only. It is shown and never executed here.
@@ -521,7 +629,7 @@ private fun OutcomeText(outcome: Outcome) {
             Text(stringResource(R.string.uia_provisioning_right_until))
         }
         // These always come with a review and are shown as a page.
-        is Outcome.View, is Outcome.ReviewCreate, is Outcome.ReviewRetire ->
+        is Outcome.View, is Outcome.ReviewCreate, is Outcome.ReviewRetire, is Outcome.ReviewUpdate ->
             Text(stringResource(R.string.uia_management_unavailable))
     }
 }

@@ -18,19 +18,43 @@ internal fun MobileDodSnapshot.currentHealth(elapsedMillis: Long): Boolean =
     source == "system" && installed && health == "readable" && healthStale == false &&
         dodHealthRemaining(asOfUnix, healthWrittenUnix, elapsedMillis) > 0L
 
+/** Where a sensor belongs on the page. The order is the order of the page. */
+internal enum class DodSensorGroup { NeedsAttention, Working, NotConfigured, NotAvailable }
+
+/** Only an explicit statement of the host makes a sensor neutral. An unknown state or a missing detail never does. */
+internal fun dodSensorGroup(sensor: MobileDodSensor): DodSensorGroup = when {
+    sensor.state == "not_present" -> DodSensorGroup.NotAvailable
+    sensor.state == "bound" -> DodSensorGroup.Working
+    sensor.detail?.configured == false -> DodSensorGroup.NotConfigured
+    else -> DodSensorGroup.NeedsAttention
+}
+
+/** Whether a row is a coverage fault for alerts. A working sensor without its counters is not proven to be complete. */
+internal fun MobileDodSensor.coverageFault(): Boolean = when (dodSensorGroup(this)) {
+    DodSensorGroup.NotAvailable, DodSensorGroup.NotConfigured -> false
+    DodSensorGroup.Working -> readings == null || errors == null
+    DodSensorGroup.NeedsAttention -> true
+}
+
 internal data class DodReportedSensors(
-    val bound: Int, val reported: Int, val truncated: Boolean, val notPresent: Int = 0,
+    val bound: Int, val reported: Int, val truncated: Boolean, val notPresent: Int = 0, val notConfigured: Int = 0,
 ) {
-    /** Hardware that does not exist on the host is not a fault. An unknown state still is. */
-    val attention: Int get() = reported - bound - notPresent
+    /** Sensors that can work on this host. */
+    val applicable: Int get() = reported - notPresent - notConfigured
+
+    /** A sensor that does not exist or is not set up on the host is not a fault. An unknown state still is. */
+    val attention: Int get() = applicable - bound
 }
 
 internal fun dodReportedSensors(
     health: String, sensors: List<MobileDodSensor>, truncated: Boolean,
 ): DodReportedSensors? {
     if (health != "readable" || sensors.isEmpty()) return null
+    val groups = sensors.groupingBy(::dodSensorGroup).eachCount()
     return DodReportedSensors(
-        sensors.count { it.state == "bound" }, sensors.size, truncated, sensors.count { it.state == "not_present" },
+        groups[DodSensorGroup.Working] ?: 0, sensors.size, truncated,
+        notPresent = groups[DodSensorGroup.NotAvailable] ?: 0,
+        notConfigured = groups[DodSensorGroup.NotConfigured] ?: 0,
     )
 }
 

@@ -332,6 +332,18 @@ and cannot answer an approval.
 `harw diagnose --host "$ALIAS" tui --device "$TARGET" --session "$SESSION"`
 shows the same view with the I key.
 
+## Compare the phone with the server
+
+When a chat seems frozen, compare what the phone received and showed with what the server did:
+
+```sh
+harw diagnose --host "$ALIAS" compare --phone "$PHONE" --server "$TARGET" --seconds 20
+```
+
+On the phone, grant the display category with recording. It covers display and transmission steps of the open chat, without text. On the server, run `harw diagnose allow` with `--capture` for the same chat; it lasts at most ten minutes. A standing phone grant covers one category, so end the current one first.
+
+A value that could not be measured stays unknown. `≈` marks an order that is not proven.
+
 ## Use your own phone as a test device
 
 A standing grant lets one of your computers read the phone's diagnosis until

@@ -222,6 +222,209 @@ fn parse_minute(value: &str) -> Result<u16, String> {
         .ok_or_else(|| format!("`{value}`: erwartet HH:MM von 00:00 bis 23:59"))
 }
 
+// Genau eine Auswahl ergibt einen Beleg. Kein Doc-Kommentar, siehe oben.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+#[group(required = true, multiple = false)]
+pub struct DodEvidenceSelector {
+    /// Exportierter Befunddatensatz.
+    #[arg(long)]
+    pub finding_record: bool,
+    /// Schutzbelege zu diesem Befund.
+    #[arg(long)]
+    pub defense_audit: bool,
+    /// Protokollauszug genau dieser systemd-Unit. Benötigt --since und --until.
+    #[arg(long, value_name = "UNIT", requires_all = ["since", "until"], value_hint = ValueHint::Other)]
+    pub unit: Option<String>,
+    /// Nur Metadaten und Prüfsumme dieser Datei, nie ihr Inhalt.
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    pub file: Option<PathBuf>,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum DodEvidenceAction {
+    /// Übersicht aller gesicherten Belege mit Verlauf, Lücken und Speicherbedarf, ohne Inhalt.
+    /// Entfernt abgelaufene Belege.
+    List,
+    /// Sichert genau einen Beleg verschlüsselt auf diesem Gerät. Ohne --confirm nur Vorschau.
+    Collect {
+        #[command(flatten)]
+        occurrence: DodOccurrence,
+        #[command(flatten)]
+        selector: DodEvidenceSelector,
+        /// Beginn des Protokollauszugs nach RFC 3339. Nur mit --unit.
+        #[arg(long, requires = "unit")]
+        since: Option<String>,
+        /// Ende des Protokollauszugs nach RFC 3339, höchstens 24 Stunden nach dem Beginn.
+        /// Nur mit --unit.
+        #[arg(long, requires = "unit")]
+        until: Option<String>,
+        /// Aufbewahrung in Tagen (1 bis 365). Danach bleibt nur ein Löschnachweis.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u16).range(1..=365))]
+        retain_days: u16,
+        #[command(flatten)]
+        review: DodReview,
+    },
+    /// Wertet gesicherte Belege dieses Befunds in einem isolierten Job aus. Führt sie nie aus.
+    /// Erfordert die Freigaben custody und analyze. Pro Freigabe ist nur eine Analyse möglich.
+    Examine {
+        #[command(flatten)]
+        occurrence: DodOccurrence,
+        /// ID eines gesicherten Belegs. Bis zu viermal möglich.
+        #[arg(long = "id", value_name = "ID", required = true)]
+        ids: Vec<String>,
+        #[command(flatten)]
+        review: DodReview,
+    },
+    /// Schreibt einen Beleg unverschlüsselt in eine neue Datei. Ohne --confirm nur Vorschau.
+    Export {
+        /// ID des gesicherten Belegs.
+        #[arg(long)]
+        id: String,
+        /// Vollständiger Pfad der neuen Datei in einem eigenen Verzeichnis.
+        #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+        to: PathBuf,
+        #[command(flatten)]
+        review: DodReview,
+    },
+    /// Löscht einen Beleg vorzeitig. Ein Löschnachweis ohne Inhalt bleibt erhalten.
+    Delete {
+        /// ID des gesicherten Belegs.
+        #[arg(long)]
+        id: String,
+        #[command(flatten)]
+        review: DodReview,
+    },
+}
+
+// Womit die Wiederherstellung auf einen bekannten Stand kommt. Kein
+// Doc-Kommentar, siehe oben.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub struct DodRecoveryReferences {
+    /// Vertrauenswürdiges Paket mit Name, exakter Version und Digest (sha256:… oder sha512:…).
+    /// Mehrfach möglich.
+    #[arg(long, num_args = 3, value_names = ["NAME", "VERSION", "DIGEST"])]
+    pub package: Vec<String>,
+    /// Vertrauenswürdiges Image mit Name, exakter Version und Digest. Mehrfach möglich.
+    #[arg(long, num_args = 3, value_names = ["NAME", "VERSION", "DIGEST"])]
+    pub image: Vec<String>,
+    /// Geprüfte Konfiguration mit Name oder Pfad, Version und Digest. Mehrfach möglich.
+    #[arg(long, num_args = 3, value_names = ["NAME", "VERSION", "DIGEST"])]
+    pub configuration: Vec<String>,
+    /// Sicherung mit Name, Umfang der Wiederherstellung, Zeitpunkt nach RFC 3339 und Digest.
+    /// Mehrfach möglich.
+    #[arg(long, num_args = 4, value_names = ["NAME", "UMFANG", "ZEITPUNKT", "DIGEST"])]
+    pub backup: Vec<String>,
+    /// Nur der Name eines Zugangs, der erneuert werden soll, nie sein Wert. Mehrfach möglich.
+    #[arg(long, value_name = "NAME")]
+    pub credential: Vec<String>,
+    /// Vollständiger Pfad des frisch gestarteten Dienstes unter /sys/fs/cgroup. Den Teil danach
+    /// nennt `systemctl show -p ControlGroup`.
+    #[arg(long, value_name = "CGROUP")]
+    pub target: Option<String>,
+    /// Dieser Teil ist für den Vorfall nicht nötig. Mehrfach möglich.
+    #[arg(long, value_enum)]
+    pub not_needed: Vec<DodRecoveryOmission>,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DodRecoveryOmission {
+    /// Konfiguration unverändert übernehmen.
+    Configuration,
+    /// Keine Daten wiederherstellen.
+    Data,
+    /// Keine Zugänge erneuern.
+    Credentials,
+}
+
+/// Ausgang eines Schritts nach Angabe des Eigentümers.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DodRecoveryOutcome {
+    /// Begonnen, Ausgang noch offen.
+    Running,
+    /// Abgeschlossen.
+    Done,
+    /// Fehlgeschlagen. Ein neuer Versuch benötigt eine neue Genehmigung.
+    Failed,
+    /// Ausgang unklar. Zuerst klären, nicht wiederholen.
+    Uncertain,
+}
+
+/// Wer den Schritt außerhalb von Harw ausgeführt hat.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DodRecoveryExecutor {
+    /// Der Eigentümer selbst.
+    Owner,
+    /// Der zuständige Operator.
+    Operator,
+    /// Eine gesondert bestätigte Einrichtung.
+    Setup,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum DodRecoveryAction {
+    /// Legt den Wiederherstellungsplan eines Vorfalls an oder ersetzt ihn durch eine neue
+    /// Fassung. Fehlende Angaben bleiben als Hindernis sichtbar. Ohne --confirm nur Vorschau.
+    Plan {
+        /// Exakte Vorfall-ID.
+        #[arg(long)]
+        incident: String,
+        #[command(flatten)]
+        references: DodRecoveryReferences,
+        #[command(flatten)]
+        review: DodReview,
+    },
+    /// Genehmigt genau einen Schritt. Harw führt ihn nicht aus. Ohne --confirm nur Vorschau.
+    ApproveStep {
+        /// Exakte Vorfall-ID.
+        #[arg(long)]
+        incident: String,
+        /// Exakte ID des Schritts aus dem Plan.
+        #[arg(long)]
+        step: String,
+        #[command(flatten)]
+        review: DodReview,
+    },
+    /// Hält den Ausgang eines genehmigten Schritts fest. Ohne --confirm nur Vorschau.
+    RecordStep {
+        /// Exakte Vorfall-ID.
+        #[arg(long)]
+        incident: String,
+        /// Exakte ID des Schritts aus dem Plan.
+        #[arg(long)]
+        step: String,
+        /// Tatsächlicher Ausgang. Ein unklarer Ausgang wird nie automatisch wiederholt.
+        #[arg(long, value_enum)]
+        outcome: DodRecoveryOutcome,
+        /// Wer den Schritt ausgeführt hat.
+        #[arg(long, value_enum)]
+        executor: DodRecoveryExecutor,
+        /// ID eines gesicherten Belegs dieses Vorfalls.
+        #[arg(long, value_name = "ID")]
+        evidence: Option<String>,
+        #[command(flatten)]
+        review: DodReview,
+    },
+    /// Prüft das neu gestartete Ziel unabhängig von den gemeldeten Schritten. Nur eine bestandene
+    /// und bestätigte Prüfung gilt als wiederhergestellt.
+    Verify {
+        /// Exakte Vorfall-ID.
+        #[arg(long)]
+        incident: String,
+        #[command(flatten)]
+        review: DodReview,
+    },
+}
+
 /// Zugriff des angegebenen Geräts auf die Zuweisungen dieser Assistenz.
 #[cfg(all(target_os = "linux", feature = "onion"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
@@ -337,8 +540,16 @@ pub enum DodAssistantAction {
     Orient(DodOccurrence),
     /// Bereitet einen befristeten Vorschlag zur unabhängigen manuellen Prüfung vor.
     Recommend(DodOccurrence),
-    /// Ermittelt offene Wiederherstellungsschritte ohne Freigabe und Neustart.
+    /// Zeigt den Wiederherstellungsplan des Vorfalls mit Hindernissen und möglichen nächsten
+    /// Schritten. Ändert nichts am Plan.
     Recover(DodOccurrence),
+    /// Führt den Wiederherstellungsplan eines Vorfalls Schritt für Schritt. Jede Änderung
+    /// benötigt eine eigene Bestätigung, Harw führt keinen Schritt aus.
+    Recovery {
+        /// Auszuführende Plan-Aktion.
+        #[command(subcommand)]
+        action: DodRecoveryAction,
+    },
     /// Zeigt einen gespeicherten Vorfall mit seinen Vorschlägen. Ändert nichts.
     Incident {
         /// Exakte Vorfall-ID aus einer früheren Ausgabe.
@@ -351,6 +562,12 @@ pub enum DodAssistantAction {
         occurrence: DodOccurrence,
         #[command(flatten)]
         review: DodReview,
+    },
+    /// Sichert Belege zu einem Befund, wertet sie isoliert aus oder gibt sie als Datei heraus.
+    Evidence {
+        /// Auszuführende Beleg-Aktion.
+        #[command(subcommand)]
+        action: DodEvidenceAction,
     },
     /// Übernimmt genau einen bestätigten menschlichen Entscheid als lokalen Hinweis.
     Learn {
@@ -546,5 +763,144 @@ mod tests {
             }
             .requested()
         );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    fn collect(arguments: &[&str]) -> Result<DodEvidenceAction, clap::Error> {
+        #[derive(clap::Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            assistant: DodAssistantArgs,
+        }
+        let scope = "assistant --owner-device d --instance a --rule exec evidence collect \
+                     --finding-id F --sentinel S --sequence 7 --record-digest R";
+        let parsed = <Wrapper as clap::Parser>::try_parse_from(
+            scope.split_whitespace().chain(arguments.iter().copied()),
+        )?;
+        match parsed.assistant.action {
+            DodAssistantAction::Evidence { action } => Ok(action),
+            _ => Err(clap::Error::new(clap::error::ErrorKind::InvalidSubcommand)),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    fn recovery(arguments: &[&str]) -> Result<DodRecoveryAction, clap::Error> {
+        #[derive(clap::Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            assistant: DodAssistantArgs,
+        }
+        let scope = "assistant --owner-device d --instance a --rule exec recovery";
+        let parsed = <Wrapper as clap::Parser>::try_parse_from(
+            scope.split_whitespace().chain(arguments.iter().copied()),
+        )?;
+        match parsed.assistant.action {
+            DodAssistantAction::Recovery { action } => Ok(action),
+            _ => Err(clap::Error::new(clap::error::ErrorKind::InvalidSubcommand)),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn a_recovery_reference_is_complete_or_refused() -> Result<(), clap::Error> {
+        let plan = ["plan", "--incident", "X"];
+        let with = |arguments: &[&str]| recovery(&[&plan[..], arguments].concat());
+        let first = ["--package", "app", "1.2", "sha256:a"];
+        let second = ["--package", "lib", "3", "sha256:b"];
+        let action = with(&[&first[..], &second, &["--not-needed", "data"]].concat())?;
+        let DodRecoveryAction::Plan { references, .. } = action else {
+            return Err(clap::Error::new(clap::error::ErrorKind::InvalidSubcommand));
+        };
+        assert_eq!(
+            references.package,
+            ["app", "1.2", "sha256:a", "lib", "3", "sha256:b"]
+        );
+        assert_eq!(references.not_needed, [DodRecoveryOmission::Data]);
+        let backup = "--backup nightly /srv 2026-10-10T10:00:00Z sha256:c";
+        let backup: Vec<_> = backup.split(' ').collect();
+        assert!(with(&backup).is_ok());
+        for refused in [
+            &first[..3],
+            &backup[..4],
+            &["--not-needed", "package"],
+        ] {
+            assert!(with(refused).is_err(), "{refused:?}");
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn a_recorded_step_names_its_outcome_and_executor() {
+        let step = ["record-step", "--incident", "X", "--step", "Y"];
+        let outcome = ["--outcome", "uncertain"];
+        let executor = ["--executor", "operator"];
+        let with = |arguments: &[&str]| recovery(&[&step[..], arguments].concat());
+        assert!(with(&[outcome, executor].concat()).is_ok());
+        for refused in [&outcome[..], &executor, &["--outcome", "verified"]] {
+            assert!(with(refused).is_err(), "{refused:?}");
+        }
+        assert!(recovery(&["verify", "--incident", "X"]).is_ok());
+        assert!(recovery(&["verify"]).is_err());
+        assert!(recovery(&["execute", "--incident", "X"]).is_err());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn evidence_needs_exactly_one_selector() -> Result<(), clap::Error> {
+        let window = [
+            "--since",
+            "2026-10-10T10:00:00Z",
+            "--until",
+            "2026-10-10T11:00:00Z",
+        ];
+        let unit = ["--unit", "ssh.service"];
+        let mut accepted = vec![
+            vec!["--finding-record"],
+            vec!["--defense-audit"],
+            vec!["--file", "/etc/hostname"],
+        ];
+        accepted.push(unit.into_iter().chain(window).collect());
+        for arguments in &accepted {
+            let action = collect(arguments)?;
+            let DodEvidenceAction::Collect {
+                selector,
+                retain_days,
+                ..
+            } = action
+            else {
+                return Err(clap::Error::new(clap::error::ErrorKind::InvalidSubcommand));
+            };
+            assert_eq!(retain_days, 30);
+            assert_eq!(
+                (
+                    selector.finding_record,
+                    selector.defense_audit,
+                    selector.unit.is_some(),
+                    selector.file.is_some(),
+                ),
+                (
+                    arguments[0] == "--finding-record",
+                    arguments[0] == "--defense-audit",
+                    arguments[0] == "--unit",
+                    arguments[0] == "--file",
+                )
+            );
+        }
+        for refused in [
+            &["--finding-record", "--defense-audit"][..],
+            &[],
+            &["--finding-record", "--file", "/etc/hostname"],
+            &unit,
+            &["--unit", "ssh.service", "--since", window[1]],
+            &["--unit", "ssh.service", "--until", window[3]],
+            &["--finding-record", "--since", window[1]],
+            &["--finding-record", "--retain-days", "0"],
+            &["--finding-record", "--retain-days", "366"],
+        ] {
+            assert!(collect(refused).is_err(), "{refused:?}");
+        }
+        assert!(collect(&["--finding-record", "--retain-days", "365"]).is_ok());
+        Ok(())
     }
 }

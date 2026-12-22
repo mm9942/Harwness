@@ -61,7 +61,9 @@ Each of these can be repeated, up to 16 entries each. The rule in `--rule` count
 
 Runs and tokens count for the whole assignment. They do not renew with time, a new assignment starts new counters. A run that asks the chosen model reserves up to 4096 tokens in full before the call and keeps them after a failure. It also counts against `--max-runs` and `--cadence-secs`. With `--retain-secs`, a grant with `--learn` needs its own `--expires-at` within that time. Mandatory High and Critical alerts ignore all of these limits.
 
-Five further grant options need an assignment with stored limits: `--notify`, `--correlate`, `--diagnose`, `--chat-evidence` and `--custody`. Of these, `--notify`, `--correlate`, `--diagnose` and `--custody` only record your permission today.
+Five further grant options need an assignment with stored limits: `--notify`, `--correlate`, `--diagnose`, `--chat-evidence` and `--custody`. Of these, `--correlate` and `--diagnose` only record your permission today.
+
+`--notify` lets the assistant put one message into its inbox when a new incident appears in the assigned area, or when an incident it already reported gets a later finding. Only findings after you gave the permission count. The severity floor, quiet hours and minimum interval above apply, and so do a contact pause and the assistant policy. A message that was reserved is never sent again by itself. Mandatory High and Critical alerts are sent independently of it.
 
 `--chat-evidence` lets the assistant explain assigned findings in its chat, but only if the assignment names exactly the chat model and its current endpoint as `--processor`. Otherwise the chat only says that its model is not released. The `grant` preview and `show` list the additional fields as `chat_fields`. In the chat, the assistant only reads and explains.
 
@@ -137,6 +139,23 @@ The fixed parser sees a read-only normalized document up to 2 KiB. It receives n
 One analysis consumes its approval before submission. Each grant allows one analysis, also if the grant lasts until revoked. Another analysis needs a new `grant`, which also clears the decision hints. The owner record must identify the exact job and attempt before the runtime can start the parser. At launch it rechecks the grant, original export and occurrence, input bytes, private directory identities, tools and delegated cgroup. A changed grant, expired authorization or uncertain submission prevents automatic replay. The successful result includes the plan, grant revision and input digest from the reviewed preview.
 
 Use `show` to inspect the original job identity and completion metadata. It compares the stored attempt with the scoped job, runner, lease epoch, terminal state and recorded outcome. Missing or conflicting evidence leaves the result unknown. A completed job alone cannot recover lost parser output. Independent reconciliation is required before deciding what to do next. The original source and DoD controls stay in place.
+
+## Keep evidence
+
+`harw dod assistant "${scope[@]}" evidence` has five commands: `list`, `collect`, `examine`, `export` and `delete`. Each change shows a preview first and needs your confirmation. `collect` and `export` need `--custody`; `examine` needs `--custody` and `--analyze`.
+
+`collect` takes exactly one source:
+
+- `--finding-record`: the stored record of the finding
+- `--defense-audit`: the defense records of the finding
+- `--unit` with `--since` and `--until`: a log extract of at most 24 hours
+- `--file`: metadata and checksum of one file, not its content
+
+Harw keeps at most 32 snapshots of 128 KiB each, 24 MiB in total, for 1 to 365 days (30 by default). An expired snapshot is removed at the next evidence command, not by a timer. Its entry stays without the content.
+
+`examine` runs in an isolated job without network and returns only counts. A grant allows one analysis, of either kind. `export` writes one new, unencrypted file that Harw sends nowhere. After a deletion, backups and the file system can still hold old encrypted blocks.
+
+The snapshots and their key are in the same private directory. Protect this directory in your backups. An older Harw cannot read incident records that name such evidence.
 
 ## Manage decision hints and stop assistance
 

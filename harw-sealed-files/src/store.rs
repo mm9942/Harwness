@@ -442,10 +442,7 @@ fn read_private(path: &Path, limit: usize) -> Result<Vec<u8>, StoreError> {
 
 /// Returns the header and the wrapped part of
 /// `magic | header_len: u32 BE | header | wrapped`.
-fn read_record<H: DeserializeOwned>(
-    path: &Path,
-    limit: usize,
-) -> Result<(H, Vec<u8>), StoreError> {
+fn read_record<H: DeserializeOwned>(path: &Path, limit: usize) -> Result<(H, Vec<u8>), StoreError> {
     let bytes = read_private(path, limit + RECORD_EXTRA)?;
     let (header_len, rest) = bytes
         .strip_prefix(RECORD_MAGIC)
@@ -455,8 +452,7 @@ fn read_record<H: DeserializeOwned>(
         .split_at_checked(index(u32::from_be_bytes(*header_len)))
         .ok_or(StoreError::Damaged)?;
     // A newer version may have other fields, so the version is read alone.
-    let Version { version } =
-        serde_json::from_slice(header).map_err(|_| StoreError::Damaged)?;
+    let Version { version } = serde_json::from_slice(header).map_err(|_| StoreError::Damaged)?;
     if version > VERSION {
         return Err(StoreError::Newer);
     }
@@ -476,6 +472,9 @@ pub(crate) mod state {
     pub(crate) const OPEN: u8 = 0;
     pub(crate) const DONE: u8 = 1;
     pub(crate) const SKIPPED: u8 = 2;
+    /// Only for a folder: the host may have been asked to create it, and its
+    /// answer is not known yet.
+    pub(crate) const SENT: u8 = 3;
     /// The code of the reason is added.
     pub(crate) const FAILED: u8 = 16;
 }
@@ -483,7 +482,7 @@ pub(crate) mod state {
 fn known_state(position: usize, value: u8) -> bool {
     match (position, value) {
         (0, state::ACTIVE | state::PAUSED | state::CANCELLED)
-        | (1.., state::OPEN | state::DONE | state::SKIPPED) => true,
+        | (1.., state::OPEN | state::DONE | state::SKIPPED | state::SENT) => true,
         (0, _) => false,
         (1.., _) => value
             .checked_sub(state::FAILED)
@@ -495,7 +494,7 @@ fn known_state(position: usize, value: u8) -> bool {
 /// Whether nothing of a file is needed any more.
 pub(crate) fn is_over(value: u8) -> bool {
     match value {
-        state::OPEN => false,
+        state::OPEN | state::SENT => false,
         state::DONE | state::SKIPPED => true,
         _ => value
             .checked_sub(state::FAILED)
@@ -843,8 +842,7 @@ impl TransferStore {
         secret: &impl Serialize,
     ) -> Result<(), StoreError> {
         self.writer()?;
-        let clear =
-            Zeroizing::new(serde_json::to_vec(secret).map_err(|_| StoreError::Damaged)?);
+        let clear = Zeroizing::new(serde_json::to_vec(secret).map_err(|_| StoreError::Damaged)?);
         if clear.len() > limit {
             return Err(StoreError::TooMany);
         }
@@ -982,12 +980,21 @@ impl TransferStore {
             return Err(StoreError::Damaged);
         }
         let count = 1 + folders + files;
-        Marks::open(
+        let marks = Marks::open(
             &self.job_dir(job).join(STATES),
             count,
             self.is_writer(),
             known_state,
-        )
+        )?;
+        if marks
+            .values()
+            .iter()
+            .skip(1 + folders)
+            .any(|value| *value == state::SENT)
+        {
+            return Err(StoreError::Damaged);
+        }
+        Ok(marks)
     }
 
     pub(crate) fn load_job(&self, job: &str) -> StoredJob {
@@ -1037,8 +1044,7 @@ impl TransferStore {
     pub(crate) fn touch(&self, job: &str) -> Result<(), StoreError> {
         self.writer()?;
         let states = self.job_dir(job).join(STATES);
-        required(open_nofollow(&states, OpenMode::read_write()))?
-            .set_modified(SystemTime::now())?;
+        required(open_nofollow(&states, OpenMode::read_write()))?.set_modified(SystemTime::now())?;
         Ok(())
     }
 
@@ -1103,11 +1109,7 @@ impl TransferStore {
     }
 
     /// Readable also while the keys are locked.
-    pub(crate) fn file_progress(
-        &self,
-        job: &str,
-        file: usize,
-    ) -> Result<FileProgress, StoreError> {
+    pub(crate) fn file_progress(&self, job: &str, file: usize) -> Result<FileProgress, StoreError> {
         let dir = self.file_dir(job, file);
         let (header, _) = read_record::<FileHeader>(&dir.join(FILE), MAX_SMALL_BYTES)?;
         let done = header.size.and_then(|size| {
@@ -1195,7 +1197,8 @@ impl TransferStore {
     }
 
     /// Remove jobs and receipts that nothing touched for seven days, also those
-    /// that cannot be read. Returns the removed jobs.
+    /// that cannot be read. Returns the removed jobs. What cannot be removed now
+    /// does not keep the others.
     pub(crate) fn expire(
         &self,
         now: SystemTime,
@@ -1204,15 +1207,21 @@ impl TransferStore {
         self.writer()?;
         let mut removed = Vec::new();
         for job in self.ids("j-")? {
-            if !busy_jobs.contains(&job) && expired(&self.job_dir(&job), now) {
-                self.remove_job(&job)?;
+            let dir = self.job_dir(&job);
+            if busy_jobs.contains(&job) || !expired(&dir, now) {
+                continue;
+            }
+            // Without its record a job is gone. The next start removes the rest.
+            if self.remove_job(&job).is_ok() || dir.join(JOB).try_exists().is_ok_and(|there| !there)
+            {
                 removed.push(job);
             }
         }
-        for request_id in self.ids("r-")? {
+        // The removed jobs are reported in any case.
+        for request_id in self.ids("r-").unwrap_or_default() {
             let path = self.command_path(&request_id);
             if expired(&path, now) {
-                remove_file(&path)?;
+                let _ = remove_file(&path);
             }
         }
         Ok(removed)
@@ -1392,13 +1401,19 @@ pub(crate) mod tests {
         assert_eq!(parts.missing(), [0, 1]);
         parts.write([(0, first.as_slice()), (1, last.as_slice())])?;
         parts.mark(&[1])?;
-        assert_eq!(parts.write([(0, last.as_slice())]), Err(StoreError::Damaged));
+        assert_eq!(
+            parts.write([(0, last.as_slice())]),
+            Err(StoreError::Damaged)
+        );
         assert_eq!(parts.mark(&[2]), Err(StoreError::Damaged));
         drop((parts, store));
 
         let store = fixture.open()?;
         let parts = store.open_parts(&job, 0, 70_000, PART, true)?;
-        assert_eq!((parts.missing(), parts.done_bytes()), (vec![0], 70_000 - 65_536));
+        assert_eq!(
+            (parts.missing(), parts.done_bytes()),
+            (vec![0], 70_000 - 65_536)
+        );
         assert_eq!(parts.read(1)?, last);
         parts.unmark(&[1])?;
         assert_eq!(parts.missing(), [0, 1]);
@@ -1423,7 +1438,10 @@ pub(crate) mod tests {
         assert_eq!(loaded.marks?.values(), [state::ACTIVE, state::OPEN]);
         let file = store.load_file(&job, 0)?.ok_or("file expected")?;
         assert_eq!(file.secret.key, *b"secret-key-secret-key-secret-key");
-        assert_eq!(format!("{file:?} {store:?}"), "FileRecord(..) TransferStore(..)");
+        assert_eq!(
+            format!("{file:?} {store:?}"),
+            "FileRecord(..) TransferStore(..)"
+        );
         Ok(())
     }
 
@@ -1439,7 +1457,12 @@ pub(crate) mod tests {
         fs::copy(store.job_dir(&other).join(JOB), dir.join(JOB))?;
         assert_eq!(store.load_job(&job).plan.err(), Some(StoreError::Damaged));
 
-        let newer = [&RECORD_MAGIC[..], &[0, 0, 0, 23], br#"{"version":2,"more":[]}"#].concat();
+        let newer = [
+            &RECORD_MAGIC[..],
+            &[0, 0, 0, 23],
+            br#"{"version":2,"more":[]}"#,
+        ]
+        .concat();
         fs::write(dir.join(JOB), newer)?;
         assert_eq!(store.load_job(&job).header.err(), Some(StoreError::Newer));
         for bytes in [&b""[..], b"HFSR", b"HFSR\0\0\0\x09{\"a\":1}"] {
@@ -1453,13 +1476,21 @@ pub(crate) mod tests {
             b"HFSM\0\0\0\x02\0\0\0",
             b"HFSM\0\0\0\x02\x03\0",
             b"HFSM\0\0\0\x02\0\x05",
+            // Only folders have this value.
+            b"HFSM\0\0\0\x02\0\x03",
             b"HFSM\0\0\0\x02\0\xff",
         ] {
             fs::write(&states, bytes)?;
-            assert_eq!(store.load_job(&other).marks.err(), Some(StoreError::Damaged));
+            assert_eq!(
+                store.load_job(&other).marks.err(),
+                Some(StoreError::Damaged)
+            );
         }
         fs::remove_file(&states)?;
-        assert_eq!(store.load_job(&other).marks.err(), Some(StoreError::Damaged));
+        assert_eq!(
+            store.load_job(&other).marks.err(),
+            Some(StoreError::Damaged)
+        );
         // Still listed after the next start.
         drop(store);
         assert_eq!(fixture.open()?.job_ids()?.len(), 2);
@@ -1541,6 +1572,29 @@ pub(crate) mod tests {
         assert_eq!(removed, [old]);
         assert!(store.commands()?.is_empty());
         assert_eq!(store.job_ids()?, [busy]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_that_stays_does_not_keep_the_others() -> TestResult {
+        let fixture = Fixture::new()?;
+        let store = fixture.open()?;
+        let mut jobs = Vec::new();
+        for _ in 0..3 {
+            jobs.push(with_file(&store)?.0);
+        }
+        jobs.sort_unstable();
+        store.put_command(&command("a"))?;
+        // A directory cannot be removed like a record.
+        let stuck = jobs.remove(1);
+        let record = store.job_dir(&stuck).join(JOB);
+        fs::remove_file(&record)?;
+        fs::create_dir(&record)?;
+        fs::write(record.join("inside"), b"")?;
+        let later = SystemTime::now() + KEEP + Duration::from_secs(60);
+        assert_eq!(store.expire(later, &HashSet::new())?, jobs);
+        assert_eq!(store.job_ids()?, [stuck]);
+        assert!(store.commands()?.is_empty());
         Ok(())
     }
 

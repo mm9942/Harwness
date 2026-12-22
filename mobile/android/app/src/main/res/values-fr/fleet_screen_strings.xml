@@ -113,6 +113,10 @@
     <string name="fleet_screen_qr_scan_heading">Scanner le code d’association</string>
     <string name="fleet_screen_qr_scan_hint">Dirigez la caméra vers le code QR de votre serveur harw.</string>
     <string name="fleet_screen_qr_invalid">Code d’association non valide : %1$s</string>
+    <string name="fleet_screen_qr_reason_enrollment">Ce code appartient à un nouveau téléphone, pas à un serveur.</string>
+    <string name="fleet_screen_qr_reason_unknown">Ce code n’est pas un code de serveur Harw ou nécessite une version plus récente de l’application.</string>
+    <string name="fleet_screen_qr_reason_server">Les données du serveur dans le code ne sont pas valides.</string>
+    <string name="fleet_screen_qr_reason_damaged">Le code est endommagé ou incomplet.</string>
     <string name="fleet_screen_qr_step_scan">1 Scanner</string>
     <string name="fleet_screen_qr_step_confirm">2 Confirmer</string>
     <string name="fleet_screen_qr_step_import">3 Importer</string>

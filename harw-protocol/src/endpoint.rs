@@ -1,9 +1,12 @@
 //! Closed, redacted observations over a separately negotiated Client Onion
 //! visit. A verified viewer and a scoped grant are both necessary. There is
 //! no text, provider argument, proxy, session mutation or log export method.
+//! The only export is a bounded bundle of these closed values, which a person
+//! reviews first. It names no device, session or approval and needs its own
+//! right.
 pub mod context;
 
-use harw_types::{ApprovalId, DeviceId, NodeId, SessionId, TenantId, TurnId};
+use harw_types::{ApprovalId, ContentDigest, DeviceId, NodeId, SessionId, TenantId, TurnId};
 use serde::{Deserialize, Serialize};
 
 use crate::HostedState;
@@ -25,6 +28,13 @@ pub const MAX_CAPTURE_BYTES: u32 = 64 * 1024;
 pub const INVITATION_SECS: u64 = 120;
 /// Rows of one standing answer. Keeps it below the 8 KiB message limit.
 pub const MAX_STANDING_ROWS: usize = 6;
+/// Version of the exported file.
+pub const BUNDLE_FORMAT: u16 = 1;
+/// Compact size of a [`DiagnosticBundle`]. Keeps every answer with it, also
+/// one inside a poll, below the 8 KiB message limit.
+pub const MAX_BUNDLE_BYTES: usize = 6 * 1024;
+/// Captures which one bundle describes.
+pub const MAX_BUNDLE_CAPTURES: usize = 4;
 
 /// The verified directory with presence. Released hosts refuse a second
 /// feature name in hello, so this name appears only in an acknowledgement.
@@ -149,7 +159,9 @@ impl EndpointDescriptor {
                 | DiagnosticOperation::StartCaptureV2 { .. }
                 | DiagnosticOperation::InspectV2 { .. }
                 | DiagnosticOperation::StartCorrelated { .. }
-                | DiagnosticOperation::ReadCorrelated { .. } => false,
+                | DiagnosticOperation::ReadCorrelated { .. }
+                | DiagnosticOperation::BundlePreview { .. }
+                | DiagnosticOperation::BundleExport { .. } => false,
                 _ => true,
             }
     }
@@ -169,6 +181,10 @@ impl EndpointDescriptor {
                     correlates(self.kind, self.domain) && *duration_secs <= self.remaining_secs
                 }
                 DiagnosticOperation::ReadCorrelated { .. } => correlates(self.kind, self.domain),
+                DiagnosticOperation::BundlePreview { retention_secs, .. } => {
+                    *retention_secs <= self.remaining_secs
+                }
+                DiagnosticOperation::BundleExport { .. } => true,
                 _ => self.allows(operation),
             }
     }
@@ -332,6 +348,9 @@ impl GrantTerms {
                 | DiagnosticOperation::Inspect { .. }
                 | DiagnosticOperation::InspectV2 { .. }
                 | DiagnosticOperation::Capabilities => self.rights.read,
+                // Valid terms with this right also name a file as destination.
+                DiagnosticOperation::BundlePreview { .. }
+                | DiagnosticOperation::BundleExport { .. } => self.rights.export,
             }
     }
 }
@@ -559,6 +578,15 @@ impl EndpointDescriptorV2 {
                         && self.kind == EndpointKind::Server
                         && operation.valid()
                 }
+                DiagnosticOperation::BundlePreview { retention_secs, .. } => {
+                    self.protocol >= 2
+                        && self.rights.export
+                        && operation.valid()
+                        && *retention_secs <= self.remaining_secs
+                }
+                DiagnosticOperation::BundleExport { .. } => {
+                    self.protocol >= 2 && self.rights.export && operation.valid()
+                }
                 _ => self.rights.read && self.to_v1().allows(operation),
             }
     }
@@ -627,6 +655,20 @@ pub enum DiagnosticOperation {
         id: CorrelationId,
         after: u64,
     },
+    /// Freeze one bundle at the source and deliver all of it for review. It
+    /// replaces an earlier one and is kept for `retention_secs`. Without
+    /// captures it holds every event which can be read now and describes the
+    /// latest captures. Requires v2 and the export right.
+    BundlePreview {
+        captures: Vec<u64>,
+        destination: DiagnosticDestination,
+        retention_secs: u16,
+    },
+    /// Read exactly the frozen bundle with this digest. It is never built
+    /// again from newer data.
+    BundleExport {
+        digest: ContentDigest,
+    },
 }
 
 fn valid_duration(seconds: u16) -> bool {
@@ -678,6 +720,20 @@ impl DiagnosticOperation {
                     && *max_bytes >= MAX_EVENT_V2_BYTES
             }
             Self::ReadCorrelated { id, .. } => id.get() != 0,
+            Self::BundlePreview {
+                captures,
+                destination,
+                retention_secs,
+            } => {
+                *destination == DiagnosticDestination::File
+                    && valid_duration(*retention_secs)
+                    && captures.len() <= MAX_BUNDLE_CAPTURES
+                    && captures
+                        .iter()
+                        .enumerate()
+                        .all(|(index, id)| *id != 0 && !captures[..index].contains(id))
+            }
+            Self::BundleExport { .. } => true,
         }
     }
 }
@@ -866,6 +922,25 @@ impl<T> Observed<T> {
             Self::Unknown => None,
         }
     }
+
+    /// Another form of the value with the same certainty and age.
+    fn convert<U>(&self, form: impl FnOnce(&T) -> U) -> Observed<U> {
+        match self {
+            Self::Known { value, age_ms } => Observed::Known {
+                value: form(value),
+                age_ms: *age_ms,
+            },
+            Self::Unknown => Observed::Unknown,
+            Self::Partial { value, age_ms } => Observed::Partial {
+                value: form(value),
+                age_ms: *age_ms,
+            },
+            Self::Stale { value, age_ms } => Observed::Stale {
+                value: form(value),
+                age_ms: *age_ms,
+            },
+        }
+    }
 }
 
 /// Where an inspected session runs.
@@ -948,6 +1023,197 @@ impl SessionInspect {
                 .provider_stage
                 .value()
                 .is_none_or(|stage| stage.is_provider())
+    }
+}
+
+/// A [`SessionInspect`] for a file. It names neither the session nor the
+/// approval.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleInspection {
+    pub owner: SessionOwner,
+    /// Unix milliseconds on the source's clock. All ages count back from here.
+    pub observed_at: u64,
+    pub attached: Observed<bool>,
+    pub state: Observed<HostedState>,
+    pub stage: Observed<DiagnosticStage>,
+    /// `value: None` states that nothing is pending.
+    pub approval: Observed<Option<ApprovalClass>>,
+    pub workers: Observed<WorkCounts>,
+    pub jobs: Observed<WorkCounts>,
+    pub provider_class: Observed<ProviderClass>,
+    pub provider_stage: Observed<DiagnosticStage>,
+}
+
+impl From<&SessionInspect> for BundleInspection {
+    fn from(inspect: &SessionInspect) -> Self {
+        Self {
+            owner: inspect.owner,
+            observed_at: inspect.observed_at,
+            attached: inspect.attached,
+            state: inspect.state.clone(),
+            stage: inspect.stage,
+            approval: inspect
+                .approval
+                .convert(|pending| pending.as_ref().map(|pending| pending.kind)),
+            workers: inspect.workers,
+            jobs: inspect.jobs,
+            provider_class: inspect.provider_class,
+            provider_stage: inspect.provider_stage,
+        }
+    }
+}
+
+/// What a bundle holds of one capture. Its events are those with
+/// `after < sequence <= until`. The capture itself is not named.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleCapture {
+    /// `None` if the viewer did not state it.
+    pub purpose: Option<CapturePurpose>,
+    pub state: CaptureState,
+    pub after: u64,
+    pub until: u64,
+    /// Every one of its events is in the bundle.
+    pub complete: bool,
+}
+
+impl BundleCapture {
+    fn covered(&self, events: &[DiagnosticEvent]) -> bool {
+        let held = events
+            .iter()
+            .filter(|event| event.sequence > self.after && event.sequence <= self.until)
+            .count();
+        u64::try_from(held).is_ok_and(|held| self.until.checked_sub(self.after) == Some(held))
+    }
+}
+
+/// Where a bundle comes from and what is missing in it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleManifest {
+    /// [`BUNDLE_FORMAT`]
+    pub format: u16,
+    pub kind: EndpointKind,
+    pub domain: DiagnosticDomain,
+    pub runtime_epoch: u64,
+    pub grant_revision: u64,
+    /// Unix milliseconds on the source's clock. `None` means unknown.
+    pub created_at: Option<u64>,
+    /// The clock of the events when the bundle was frozen.
+    pub elapsed_ms: u64,
+    pub destination: DiagnosticDestination,
+    /// How long the source keeps the frozen bundle.
+    pub retention_secs: u16,
+    pub captures: Vec<BundleCapture>,
+    /// Events which the source itself no longer had.
+    pub dropped: u64,
+    /// The oldest events, left out for [`MAX_BUNDLE_BYTES`].
+    pub omitted: u64,
+    pub gap: bool,
+}
+
+/// The whole content of one exported file. Its types are closed. It holds no
+/// text and no id of a device, owner, issuer, session, approval or capture.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagnosticBundle {
+    pub manifest: BundleManifest,
+    /// `None` if the source has observed no session.
+    pub inspection: Option<BundleInspection>,
+    pub events: Vec<DiagnosticEvent>,
+}
+
+/// The exact order of the file.
+#[derive(Serialize)]
+struct Document<'a> {
+    digest: ContentDigest,
+    bundle: &'a DiagnosticBundle,
+}
+
+impl DiagnosticBundle {
+    /// Leave out the oldest events until the size limit is met, and state what
+    /// is missing. `complete` and a needed `gap` are set here. `None` if even
+    /// a bundle without events is too large, or if it is not valid.
+    #[must_use]
+    pub fn fit(
+        manifest: BundleManifest,
+        inspection: Option<BundleInspection>,
+        events: Vec<DiagnosticEvent>,
+    ) -> Option<Self> {
+        let mut bundle = Self {
+            manifest,
+            inspection,
+            events,
+        };
+        loop {
+            for capture in &mut bundle.manifest.captures {
+                capture.complete = capture.covered(&bundle.events);
+            }
+            bundle.manifest.gap |= bundle.incomplete();
+            let excess = bundle.size()?.saturating_sub(MAX_BUNDLE_BYTES);
+            if excess == 0 {
+                break;
+            }
+            if bundle.events.is_empty() {
+                return None;
+            }
+            // No event is longer, so this never leaves out one too many.
+            let oldest = (excess / MAX_EVENT_BYTES as usize).clamp(1, bundle.events.len());
+            bundle.events.drain(..oldest);
+            bundle.manifest.omitted = bundle
+                .manifest
+                .omitted
+                .saturating_add(u64::try_from(oldest).ok()?);
+        }
+        bundle.valid().then_some(bundle)
+    }
+
+    fn size(&self) -> Option<usize> {
+        serde_json::to_vec(self).ok().map(|encoded| encoded.len())
+    }
+
+    fn incomplete(&self) -> bool {
+        self.manifest.dropped > 0
+            || self.manifest.omitted > 0
+            || self.manifest.captures.iter().any(|row| !row.complete)
+    }
+
+    /// Names exactly this content. Both sides compute it from the compact form.
+    #[must_use]
+    pub fn digest(&self) -> Option<ContentDigest> {
+        Some(ContentDigest::of(&serde_json::to_vec(self).ok()?))
+    }
+
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        let manifest = &self.manifest;
+        manifest.format == BUNDLE_FORMAT
+            && manifest.destination == DiagnosticDestination::File
+            && valid_duration(manifest.retention_secs)
+            && manifest.created_at != Some(0)
+            && manifest.captures.len() <= MAX_BUNDLE_CAPTURES
+            && manifest.captures.iter().all(|capture| {
+                capture.after <= capture.until && capture.complete == capture.covered(&self.events)
+            })
+            && self
+                .events
+                .windows(2)
+                .all(|pair| pair[0].sequence < pair[1].sequence)
+            && (manifest.gap || !self.incomplete())
+            && self.size().is_some_and(|size| size <= MAX_BUNDLE_BYTES)
+    }
+
+    /// The exact text of the file. Every client shows and saves this one.
+    #[must_use]
+    pub fn document(&self) -> Option<String> {
+        let mut text = serde_json::to_string_pretty(&Document {
+            digest: self.digest()?,
+            bundle: self,
+        })
+        .ok()?;
+        text.push('\n');
+        Some(text)
     }
 }
 
@@ -1105,6 +1371,11 @@ pub enum DiagnosticResult {
     Correlated {
         page: Box<CorrelatedPage>,
     },
+    /// Answers both the preview and the export with the same frozen content.
+    Bundle {
+        digest: ContentDigest,
+        bundle: Box<DiagnosticBundle>,
+    },
 }
 
 impl DiagnosticResult {
@@ -1203,6 +1474,27 @@ impl DiagnosticResult {
             }
             (Self::Correlated { page }, Op::ReadCorrelated { id, after }) => {
                 page.valid_for(*id, *after)
+            }
+            (
+                Self::Bundle { digest, bundle },
+                Op::BundlePreview { .. } | Op::BundleExport { .. },
+            ) => {
+                bundle.valid()
+                    && bundle.digest() == Some(*digest)
+                    && match operation {
+                        Op::BundlePreview {
+                            captures,
+                            destination,
+                            retention_secs,
+                        } => {
+                            bundle.manifest.destination == *destination
+                                && bundle.manifest.retention_secs == *retention_secs
+                                && (captures.is_empty()
+                                    || bundle.manifest.captures.len() == captures.len())
+                        }
+                        Op::BundleExport { digest: reviewed } => digest == reviewed,
+                        _ => false,
+                    }
             }
             _ => false,
         }
@@ -1404,7 +1696,9 @@ impl EndpointRequest {
                         | DiagnosticOperation::StartCaptureV2 { .. }
                         | DiagnosticOperation::InspectV2 { .. }
                         | DiagnosticOperation::StartCorrelated { .. }
-                        | DiagnosticOperation::ReadCorrelated { .. },
+                        | DiagnosticOperation::ReadCorrelated { .. }
+                        | DiagnosticOperation::BundlePreview { .. }
+                        | DiagnosticOperation::BundleExport { .. },
                     ..
                 }
         )
@@ -3097,6 +3391,313 @@ mod tests {
         assert!(recorded > 0 && recorded <= 600);
         assert!(CaptureBudget::new(1, MAX_EVENT_V2_BYTES - 1).spent_v2());
         assert!(!CaptureBudget::new(1, MAX_EVENT_V2_BYTES - 1).spent());
+        Ok(())
+    }
+
+    fn exporting(allow_capture: bool) -> GrantTerms {
+        let mut terms = GrantTerms::legacy(allow_capture);
+        terms.rights.export = true;
+        terms.destinations.push(DiagnosticDestination::File);
+        terms
+    }
+
+    fn preview(captures: Vec<u64>, retention_secs: u16) -> DiagnosticOperation {
+        DiagnosticOperation::BundlePreview {
+            captures,
+            destination: DiagnosticDestination::File,
+            retention_secs,
+        }
+    }
+
+    fn manifest(captures: Vec<BundleCapture>) -> BundleManifest {
+        BundleManifest {
+            format: BUNDLE_FORMAT,
+            kind: EndpointKind::Server,
+            domain: DiagnosticDomain::Chat,
+            runtime_epoch: 3,
+            grant_revision: 4,
+            created_at: Some(1_700_000_000_000),
+            elapsed_ms: 9_000,
+            destination: DiagnosticDestination::File,
+            retention_secs: 30,
+            captures,
+            dropped: 0,
+            omitted: 0,
+            gap: false,
+        }
+    }
+
+    fn covering(after: u64, until: u64) -> BundleCapture {
+        BundleCapture {
+            purpose: Some(CapturePurpose::Slow),
+            state: CaptureState::Stopped,
+            after,
+            until,
+            complete: false,
+        }
+    }
+
+    fn recorded(sequences: std::ops::RangeInclusive<u64>) -> Vec<DiagnosticEvent> {
+        sequences
+            .map(|sequence| DiagnosticEvent {
+                sequence,
+                elapsed_ms: sequence,
+                stage: DiagnosticStage::WaitingForApproval,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_bundle_needs_v2_and_its_own_right() -> Result<(), Box<dyn std::error::Error>> {
+        let digest = ContentDigest::of(b"bundle");
+        let export = DiagnosticOperation::BundleExport { digest };
+        assert_eq!(
+            serde_json::to_string(&preview(vec![7], 30))?,
+            r#"{"op":"bundle_preview","captures":[7],"destination":"file","retention_secs":30}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&export)?,
+            format!(r#"{{"op":"bundle_export","digest":"{digest}"}}"#)
+        );
+        let terms = exporting(false);
+        assert!(terms.valid() && !valid_standing_terms(&terms));
+        let mut row = phone("phone")?;
+        for operation in [preview(Vec::new(), 30), export] {
+            let encoded = serde_json::to_string(&operation)?;
+            assert_eq!(
+                serde_json::from_str::<DiagnosticOperation>(&encoded)?,
+                operation
+            );
+            let request = EndpointRequest::Query {
+                target: row.target.clone(),
+                operation: operation.clone(),
+            };
+            assert!(request.valid() && request.requires_v2());
+            row.rights = terms.rights;
+            assert!(row.valid() && row.allows(&operation));
+            assert!(row.to_v1().allows_under(&terms, &operation));
+            // Neither a v1 row, older terms nor an older endpoint export.
+            assert!(!row.to_v1().allows(&operation));
+            assert!(
+                !row.to_v1()
+                    .allows_under(&GrantTerms::legacy(false), &operation)
+            );
+            row.protocol = 1;
+            assert!(!row.allows(&operation));
+            row.protocol = 2;
+            row.rights.export = false;
+            assert!(row.valid() && !row.allows(&operation));
+        }
+        row.rights = terms.rights;
+        for (retention, allowed) in [(60, true), (61, false)] {
+            let operation = preview(Vec::new(), retention);
+            assert!(operation.valid());
+            assert_eq!(row.allows(&operation), allowed);
+            assert_eq!(row.to_v1().allows_under(&terms, &operation), allowed);
+        }
+        for wrong in [
+            preview(vec![7, 7], 30),
+            preview(vec![0], 30),
+            preview(vec![1, 2, 3, 4, 5], 30),
+            preview(Vec::new(), 0),
+            preview(Vec::new(), MAX_LEASE_SECS + 1),
+            DiagnosticOperation::BundlePreview {
+                captures: Vec::new(),
+                destination: DiagnosticDestination::Viewer,
+                retention_secs: 30,
+            },
+        ] {
+            assert!(!wrong.valid() && !terms.allows(&wrong));
+        }
+        assert!(preview(vec![1, 2, 3, 4], 30).valid());
+        Ok(())
+    }
+
+    #[test]
+    fn an_answer_is_exactly_the_reviewed_bundle() -> Result<(), Box<dyn std::error::Error>> {
+        let bundle = DiagnosticBundle::fit(manifest(vec![covering(1, 3)]), None, recorded(1..=3))
+            .ok_or("bundle")?;
+        assert!(bundle.manifest.captures[0].complete && !bundle.manifest.gap);
+        let digest = bundle.digest().ok_or("digest")?;
+        let answer = |digest, bundle: &DiagnosticBundle| DiagnosticResult::Bundle {
+            digest,
+            bundle: Box::new(bundle.clone()),
+        };
+        let reply = answer(digest, &bundle);
+        let encoded = serde_json::to_string(&reply)?;
+        assert_eq!(serde_json::from_str::<DiagnosticResult>(&encoded)?, reply);
+        assert!(reply.valid_for(&preview(vec![7], 30)));
+        assert!(reply.valid_for(&preview(Vec::new(), 30)));
+        assert!(reply.valid_for(&DiagnosticOperation::BundleExport { digest }));
+        for other in [
+            preview(vec![7], 31),
+            preview(vec![7, 8], 30),
+            DiagnosticOperation::BundleExport {
+                digest: ContentDigest::of(b"other"),
+            },
+            DiagnosticOperation::Status,
+        ] {
+            assert!(!reply.valid_for(&other));
+        }
+        let operation = preview(Vec::new(), 30);
+        assert!(!answer(ContentDigest::of(b"other"), &bundle).valid_for(&operation));
+        let changes: [fn(&mut DiagnosticBundle); 8] = [
+            |bundle| bundle.manifest.format = 2,
+            |bundle| bundle.manifest.destination = DiagnosticDestination::Viewer,
+            |bundle| bundle.manifest.created_at = Some(0),
+            |bundle| bundle.manifest.dropped = 1,
+            |bundle| bundle.manifest.omitted = 1,
+            |bundle| bundle.manifest.captures[0].until = 0,
+            |bundle| bundle.manifest.captures[0].complete = false,
+            |bundle| bundle.events.swap(0, 1),
+        ];
+        for change in changes {
+            let mut wrong = bundle.clone();
+            change(&mut wrong);
+            assert!(!wrong.valid());
+            // Also with the digest of the changed content.
+            let own = wrong.digest().ok_or("digest")?;
+            assert!(!answer(own, &wrong).valid_for(&operation));
+        }
+        let mut later = bundle;
+        later.manifest.elapsed_ms += 1;
+        assert!(later.valid() && !answer(digest, &later).valid_for(&operation));
+        Ok(())
+    }
+
+    #[test]
+    fn a_bundle_keeps_the_newest_events_and_counts_the_others()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let all = recorded(1..=128);
+        let bundle = DiagnosticBundle::fit(
+            manifest(vec![covering(0, 5), covering(120, 128)]),
+            None,
+            all.clone(),
+        )
+        .ok_or("bundle")?;
+        let kept = bundle.events.len();
+        assert!(kept > 0 && kept < all.len());
+        assert_eq!(bundle.events, all[all.len() - kept..]);
+        assert_eq!(bundle.manifest.omitted, u64::try_from(all.len() - kept)?);
+        assert!(bundle.manifest.gap && bundle.valid());
+        assert!(!bundle.manifest.captures[0].complete);
+        assert!(bundle.manifest.captures[1].complete);
+        let size = serde_json::to_vec(&bundle)?.len();
+        assert!(size <= MAX_BUNDLE_BYTES && size + 2 * MAX_EVENT_BYTES as usize > MAX_BUNDLE_BYTES);
+
+        let mut lost = manifest(Vec::new());
+        lost.dropped = 1;
+        let lost = DiagnosticBundle::fit(lost, None, Vec::new()).ok_or("empty")?;
+        assert!(lost.manifest.gap && lost.manifest.omitted == 0);
+        let many = manifest(vec![covering(u64::MAX, u64::MAX); 60]);
+        assert!(DiagnosticBundle::fit(many, None, Vec::new()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_names_neither_session_nor_approval_and_keeps_unknown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut source = inspection("private-session")?;
+        source.approval = Observed::Stale {
+            value: Some(PendingApproval {
+                id: ApprovalId::try_from_str("private-approval")?,
+                kind: ApprovalClass::Command,
+            }),
+            age_ms: 70,
+        };
+        let mut unknown = manifest(Vec::new());
+        unknown.created_at = None;
+        let bundle = DiagnosticBundle::fit(unknown, Some((&source).into()), recorded(1..=2))
+            .ok_or("bundle")?;
+        let text = bundle.document().ok_or("document")?;
+        assert!(!text.contains("private"));
+        assert!(text.ends_with("}\n"));
+        let file: serde_json::Value = serde_json::from_str(&text)?;
+        assert_eq!(
+            file["digest"],
+            serde_json::json!(bundle.digest().ok_or("digest")?)
+        );
+        let content = &file["bundle"];
+        assert_eq!(
+            content["manifest"].get("created_at"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(
+            content["inspection"]["approval"],
+            serde_json::json!({"certainty":"stale", "value":"command", "age_ms":70})
+        );
+        assert_eq!(
+            content["inspection"]["workers"],
+            serde_json::json!({"certainty":"unknown"})
+        );
+        assert_eq!(
+            content["inspection"]["provider_stage"]["age_ms"],
+            serde_json::json!(1200)
+        );
+        let read: DiagnosticBundle = serde_json::from_value(content.clone())?;
+        assert_eq!(read, bundle);
+        // Nothing observed is stated as such.
+        let empty = DiagnosticBundle::fit(manifest(Vec::new()), None, Vec::new());
+        let text = empty.and_then(|bundle| bundle.document()).ok_or("empty")?;
+        assert!(text.contains(r#""inspection": null"#));
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_bundle_fits_one_message_in_both_directions() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let limit = crate::channel::MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES;
+        let events: Vec<_> = (0..128)
+            .rev()
+            .map(|back| DiagnosticEvent {
+                sequence: u64::MAX - back,
+                elapsed_ms: u64::MAX,
+                stage: DiagnosticStage::ProviderStreamFinished,
+            })
+            .collect();
+        let mut wide = manifest(vec![covering(u64::MAX - 128, u64::MAX); MAX_BUNDLE_CAPTURES]);
+        wide.runtime_epoch = u64::MAX;
+        wide.grant_revision = u64::MAX;
+        wide.created_at = Some(u64::MAX);
+        wide.elapsed_ms = u64::MAX;
+        wide.dropped = u64::MAX;
+        wide.retention_secs = MAX_LEASE_SECS;
+        let bundle = DiagnosticBundle::fit(wide, Some((&inspection("session")?).into()), events)
+            .ok_or("bundle")?;
+        let digest = bundle.digest().ok_or("digest")?;
+        let result = DiagnosticResult::Bundle {
+            digest,
+            bundle: Box::new(bundle),
+        };
+        let exact = EndpointRef {
+            node: NodeId::try_from_str("n".repeat(128))?,
+            runtime_epoch: u64::MAX,
+            grant_revision: u64::MAX,
+            route_epoch: u64::MAX,
+        };
+        let poll = EndpointRequest::Poll {
+            target: exact.clone(),
+            completed: Some(EndpointDelivery {
+                sequence: u64::MAX,
+                result: result.clone(),
+            }),
+        };
+        let answer = EndpointResponse::Result {
+            target: exact.clone(),
+            result,
+        };
+        assert!(poll.valid());
+        assert!(answer.valid_for(&EndpointRequest::Query {
+            target: exact,
+            operation: DiagnosticOperation::BundleExport { digest },
+        }));
+        // Leaves room for the outer envelope of the channel.
+        for size in [
+            serde_json::to_vec(&poll)?.len(),
+            serde_json::to_vec(&answer)?.len(),
+        ] {
+            assert!(size + 512 < limit);
+        }
         Ok(())
     }
 }

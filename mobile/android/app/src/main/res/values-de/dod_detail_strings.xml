@@ -29,8 +29,6 @@
     <string name="dod_detail_source_cgroupfs">Cgroup-Dateisystem</string>
     <string name="dod_detail_source_local_files">Lokale Dateien</string>
     <string name="dod_detail_source_probe_ipc">IPC der Sonde</string>
-    <string name="dod_attribution_show">Zuordnung anzeigen</string>
-    <string name="dod_attribution_hide">Zuordnung ausblenden</string>
     <string name="dod_attribution_missing">Der Host hat die Zuordnung nicht geprüft. Benutzer, Prozess und Cgroup sind unbekannt.</string>
     <string name="dod_attribution_uid">UID · %1$s</string>
     <string name="dod_attribution_pid">Prozess-ID · %1$s</string>

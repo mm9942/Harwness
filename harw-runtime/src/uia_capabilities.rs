@@ -4,12 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use harw_core::turn_loop::capabilities::{ToolCapability, has_tool_budget, tool_capabilities};
-use harw_core::{AgentSession, CoreResult};
+use harw_core::{AgentSession, CoreResult, InteractionMode};
 use harw_operations::adapter::CommandAdapter;
 pub use harw_protocol::uia::AssistantToolUnavailable as UnavailableReason;
 use harw_protocol::uia::{AssistantToolAccess, AssistantToolParity, AssistantToolRow};
-use harw_tools::ToolName;
-use harw_types::{IngressSurface, NodeId, PermissionTier, Principal, PrincipalKind};
+use harw_tools::{ToolName, ToolSpec};
+use harw_types::{ContentDigest, IngressSurface, NodeId, PermissionTier, Principal, PrincipalKind};
 use serde::Serialize;
 
 use crate::spec::EntryKind;
@@ -215,6 +215,24 @@ pub fn tool_inventory(session: &AgentSession) -> CoreResult<Vec<Capability>> {
         .collect())
 }
 
+/// Describe a tool that the personal conversation itself offers in a turn. It
+/// belongs to no work session, so it has no role and no delegation target, and
+/// it never counts as coverage of the baseline. None if the schema is invalid.
+#[must_use]
+pub fn personal_tool(spec: &ToolSpec) -> Option<Capability> {
+    let bytes = serde_json::to_vec(spec).ok()?;
+    Some(Capability::Direct {
+        tool: ToolCapability {
+            name: ToolName::new(spec.name()),
+            canonical_name: spec.name().to_owned(),
+            descriptor_digest: ContentDigest::of(&bytes),
+            role: None,
+            mode: InteractionMode::Explore,
+            delegation_targets: Vec::new(),
+        },
+    })
+}
+
 /// Resolve an exact tool name in this work session. Inactive, unauthorized,
 /// unmounted and unknown tools deliberately share the same outward reason.
 /// # Errors
@@ -273,13 +291,12 @@ pub fn resolve_operator_command(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harw_core::InteractionMode;
     use harw_core::turn_loop::{TurnLimits, capabilities::DelegationCapabilityTarget};
     use harw_extension_api::registry::ExtensionRegistry;
     use harw_operations::{
         CommandVisibility, OpContext, OpFuture, OpInput, Operation, OperationMeta, Surface,
     };
-    use harw_types::{AgentRole, ContentDigest};
+    use harw_types::AgentRole;
     use std::sync::Arc;
 
     struct OperatorFixture(OperationMeta);
@@ -442,6 +459,35 @@ mod tests {
             assert!(tool.as_str() != "fs.read" && baseline.contains(tool.as_str()));
             assert_eq!(asked, &node);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_personal_tool_is_listed_once_and_covers_no_baseline_tool()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let spec = ToolSpec::Function(harw_tools::FunctionToolSpec {
+            name: ToolName::new("peer_review_0123456789ab"),
+            description: "Fixture".to_owned(),
+            parameters: harw_tools::JsonSchema::default(),
+            strict: true,
+        });
+        let reason = UnavailableReason::TurnDoesNotAllowTools;
+        let mut without = Vec::new();
+        let expected = compare_with_baseline(&mut without, reason, None);
+        let mut capabilities = vec![personal_tool(&spec).ok_or("schema")?];
+        assert!(compare_with_baseline(&mut capabilities, reason, None) == expected);
+        assert_eq!(capabilities[1..], without);
+        let rows = wire_rows(&capabilities);
+        let found: Vec<_> = rows
+            .iter()
+            .filter(|row| row.name == spec.name())
+            .map(|row| (&row.access, row.baseline))
+            .collect();
+        assert!(matches!(
+            found[..],
+            [(AssistantToolAccess::Direct {}, Some(false))]
+        ));
+        assert_eq!(rows.len(), without.len() + 1);
         Ok(())
     }
 

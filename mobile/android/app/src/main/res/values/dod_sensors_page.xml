@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_sensors_group_attention">Needs attention</string>
+    <string name="dod_sensors_group_not_configured">Not configured</string>
+    <string name="dod_sensors_group_not_available">Not available on this device</string>
+    <string name="dod_sensors_last_known">%1$s (last known)</string>
+    <string name="dod_sensors_stale_note">This report is old, or its age is not known. The states below are the last known ones.</string>
+    <string name="dod_sensors_cut">The list is cut. Not every sensor is shown here.</string>
+    <string name="dod_sensors_roster_unknown">It is not known which sensors should be here. A missing one would not be noticed.</string>
+    <string name="dod_sensors_state_retrying">Trying again</string>
+    <string name="dod_sensors_state_degraded">Not working properly</string>
+    <string name="dod_sensors_state_unknown">State not known</string>
+    <string name="dod_sensors_retrying">The last reading failed. The server tries again by itself.</string>
+    <string name="dod_sensors_reason_missing">The server does not say why.</string>
+    <string name="dod_sensors_reason_unknown">The server gives a reason this app does not know. See the technical details.</string>
+    <string name="dod_sensors_not_configured">This sensor is not set up on this server, so it does not check anything.</string>
+    <string name="dod_sensors_absent">This device does not have the hardware for this sensor.</string>
+    <string name="dod_sensors_counts_missing">The server does not say how often this sensor delivered data.</string>
+    <string name="dod_sensors_missing">This sensor should report, but it is missing from the report.</string>
+    <string name="dod_sensors_last_reading">Last reading: %1$s</string>
+    <string name="dod_sensors_no_reading">No successful reading yet.</string>
+    <string name="dod_sensors_lost_title">Some observations were lost</string>
+    <string name="dod_sensors_lost_text">Lost since the security service started: %1$s</string>
+    <string name="dod_sensors_empty_title">No sensor data</string>
+    <string name="dod_sensors_empty_text">The server did not send any sensor data.</string>
+    <string name="dod_sensors_coverage_title">How the data is collected</string>
+    <string name="dod_sensors_id">Name on the server · %1$s</string>
+    <string name="dod_sensors_raw_state">Reported state · %1$s</string>
+    <string name="dod_sensors_raw_reason">Reported reason · %1$s</string>
+    <string name="dod_sensors_name_with_id">%1$s (%2$s)</string>
+
+    <string name="dod_sensors_name_drives">Drives</string>
+    <string name="dod_sensors_name_programs">Programs and services</string>
+    <string name="dod_sensors_name_ports">Open ports</string>
+    <string name="dod_sensors_name_traffic">Network traffic</string>
+    <string name="dod_sensors_name_project">Project components</string>
+    <string name="dod_sensors_name_scans">Scan results</string>
+    <string name="dod_sensors_name_changes">Unexpected changes</string>
+    <string name="dod_sensors_name_logins">Logins</string>
+    <string name="dod_sensors_name_probe">Additional sensor</string>
+    <string name="dod_sensors_name_sandbox">Protection of the security service</string>
+
+    <string name="dod_sensors_watches_cpu">How busy the processor is.</string>
+    <string name="dod_sensors_watches_memory">How much memory is in use.</string>
+    <string name="dod_sensors_watches_thermal">How warm the device is.</string>
+    <string name="dod_sensors_watches_gpu">How busy and how warm the graphics card is.</string>
+    <string name="dod_sensors_watches_drives">How much is read from and written to the drives.</string>
+    <string name="dod_sensors_watches_programs">How much groups of programs and services use.</string>
+    <string name="dod_sensors_watches_ports">Which ports accept connections.</string>
+    <string name="dod_sensors_watches_traffic">How much data goes through the network, and errors.</string>
+    <string name="dod_sensors_watches_network">Network connections and traffic.</string>
+    <string name="dod_sensors_watches_project">Whether software components of a project change.</string>
+    <string name="dod_sensors_watches_scans">Reports that other scan tools left on the server.</string>
+    <string name="dod_sensors_watches_changes">Whether files or components change.</string>
+    <string name="dod_sensors_watches_containers">Containers and how they are protected.</string>
+    <string name="dod_sensors_watches_advisory">Whether software components have known weaknesses.</string>
+    <string name="dod_sensors_watches_logins">Logins on the server.</string>
+    <string name="dod_sensors_watches_probe">Data from a separate helper program.</string>
+    <string name="dod_sensors_watches_sandbox">Whether the security service itself is confined.</string>
+    <string name="dod_sensors_watches_unknown">This app does not know what this sensor watches.</string>
+</resources>

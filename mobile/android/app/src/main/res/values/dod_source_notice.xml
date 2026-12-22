@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_notice_stopped_title">New reports are not being checked</string>
+    <string name="dod_notice_stopped_meaning">The sensors may still record, but new reports are not evaluated.</string>
+    <string name="dod_notice_stopped_advice">Run “harw dod doctor” on the server to see what is wrong. Then restart Harw there.</string>
+    <string name="dod_notice_stopped_storage_advice">Check the free storage space on the server. Then restart Harw there.</string>
+
+    <string name="dod_notice_waiting_title">The check of new reports is delayed</string>
+    <string name="dod_notice_waiting_meaning">New reports may be evaluated late.</string>
+
+    <string name="dod_notice_health_title">The sensors have not reported recently</string>
+    <string name="dod_notice_health_meaning">New activity on the server may go unnoticed.</string>
+
+    <string name="dod_notice_unverified_title">The security data could not be confirmed</string>
+    <string name="dod_notice_health_age_title">The age of the sensor data is not known</string>
+    <string name="dod_notice_state_title">The state of the check is not known</string>
+    <string name="dod_notice_unverified_meaning">What you see here may be incomplete or out of date.</string>
+
+    <string name="dod_notice_legacy_title">Reports may not be checked completely</string>
+    <string name="dod_notice_legacy_unknown">The server does not say why or since when.</string>
+    <string name="dod_notice_legacy_advice">Update Harw on the server to see the reason here.</string>
+
+    <string name="dod_notice_catching_title">Older reports are not fully checked</string>
+    <string name="dod_notice_catching_meaning">Some reports are missing or still being worked through. Numbers may be incomplete.</string>
+    <string name="dod_notice_catching_advice">You do not need to do anything now. Look again later.</string>
+
+    <string name="dod_notice_starting_title">Waiting for the next check</string>
+    <string name="dod_notice_working_title">Reports are being evaluated</string>
+
+    <string name="dod_notice_setup_title">Security monitoring is not set up</string>
+    <string name="dod_notice_setup_advice">To set it up, run “harw dod config suggest” on the server, then “sudo harw dod enable”.</string>
+
+    <string name="dod_notice_assessment_title">Reports are not evaluated automatically</string>
+    <string name="dod_notice_assessment_meaning">The automatic check is not set up or not running on this server. The sensors may still record.</string>
+
+    <string name="dod_notice_check_advice">If this does not go away, run “harw dod doctor” on the server.</string>
+
+    <string name="dod_notice_since_at_least">At least since %1$s.</string>
+    <string name="dod_notice_since_check">Last complete check: %1$s.</string>
+    <string name="dod_notice_since_report">Last report from the sensors: %1$s.</string>
+    <string name="dod_notice_since_gap">Noticed: %1$s.</string>
+    <string name="dod_notice_since_unknown">It is not known since when.</string>
+
+    <string name="dod_notice_past_between">Between %1$s and %2$s, some reports could not be read or are missing. New reports are not affected.</string>
+    <string name="dod_notice_past_until">Until %1$s, some reports could not be read or are missing. New reports are not affected.</string>
+    <plurals name="dod_notice_past_lines">
+        <item quantity="one">%1$d line could not be read.</item>
+        <item quantity="other">%1$d lines could not be read.</item>
+    </plurals>
+    <plurals name="dod_notice_past_missing">
+        <item quantity="one">%1$d report is missing.</item>
+        <item quantity="other">%1$d reports are missing.</item>
+    </plurals>
+
+    <string name="dod_notice_show">Show details</string>
+    <string name="dod_notice_dismiss">Hide on this phone</string>
+    <string name="dod_notice_close">Close</string>
+    <string name="dod_notice_not_saved">This could not be saved, so the notice stays visible.</string>
+
+    <string name="dod_notice_alert_message">Open the security area to see what this means and what to do.</string>
+</resources>

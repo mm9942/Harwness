@@ -323,8 +323,9 @@ entries and owner mismatches still stop the entire check.
 `device_grant` reports `selection`, `history` or `messages` for the stored access.
 For `missing`, `expired`, `revoked` or `stale`, review the membership and decide
 whether to grant access again. `owner_required` means that a grant until revocation is
-stored, but the device is not an active Owner device. Restore the Owner tier,
-or review a timed grant. Sending also needs `model_configured` and
+stored but not in force, because the device is neither an active Owner device
+nor has a permanent approval for its present role. Restore that role, or
+review a new grant. Sending also needs `model_configured` and
 gateway steering permission. `runtime_verified` is always false. After mounting
 the configuration, verify the picker on the enrolled phone. No file is needed.
 
@@ -344,7 +345,7 @@ the same absolute expiry when confirming.
 | `configure-personal-model --device A --instance I --from-profile` | Review a one-time copy of the gateway profile's UIA model. Confirm with the same flag, then start or restart the gateway. |
 | `configure-personal-model --device A --instance I --follow-profile [--allow-profile-provider P]` | Let this instance follow the saved UIA role within the approved provider destinations. Review and confirm on the gateway with the same arguments. |
 | `grant-personal --device A --instance I [--until-revoked]` | Grant the selected permissions to the registered Owner device `A` on this exact instance until you revoke them. This is the default without `--expires-at`. Every permission flag is allowed. The grant replaces the previous one. |
-| `grant-personal --device A [--instance I] --expires-at TIME` | Grant access to a device that is not an Owner device until an absolute RFC 3339 timestamp. Such devices require this form. Choose any end up to 366 days ahead. For an Owner device `--expires-at` is refused. Without further flags it covers discovery only. Include every intended permission on each grant. Add `--read-conversation` for history, both `--read-conversation --send-messages` for writing, and `--observe-activity` for job status as needed. Sending also requires gateway steering permission. |
+| `grant-personal --device A [--instance I] --expires-at TIME` | Grant access to a device that is not an Owner device until an absolute RFC 3339 timestamp. Choose any end up to 366 days ahead. With `--for 12h` or `--for 30d` instead, the preview works out the end and prints the exact command to confirm. Without any end the default duration of the device's role applies, 30 days at first. This needs `--instance`. An access without an end must be stated with `--until-revoked`. It also needs `--instance` and rests as soon as the role of the device changes. For an Owner device `--expires-at` and `--for` are refused. Without further flags it covers discovery only. Include every intended permission on each grant. Add `--read-conversation` for history, both `--read-conversation --send-messages` for writing, and `--observe-activity` for job status as needed. Sending also requires gateway steering permission. |
 | `revoke-personal --device A --instance I` | Revoke this device's grant on the selected instance. |
 | `capabilities --device A --instance I --purpose converse` | Read the configured conversation surface. `configured_conversation` reports stored model metadata only. |
 | `export-personal-reference --device A --instance I` | Optionally obtain an exact selector for diagnostics or an SDK client with a current grant. The selector conveys no authority. |
@@ -373,9 +374,10 @@ withdraw its own. It needs `--instance`, `--read-conversation` and
 `--expires-at`.
 
 To end access, preview and confirm `revoke-personal` for the same device and
-instance. A grant until revocation gives no access while the device is not an
-Owner device. `uia list` then reports `owner_required` and no permissions.
-The grant stays stored, so restoring the Owner tier makes an unrevoked
+instance. A grant until revocation gives no access while the device is neither
+an active Owner device nor has a permanent approval for its present role.
+`uia list` then reports `owner_required` and no permissions.
+The grant stays stored, so restoring the previous role makes an unrevoked
 grant usable again. Revoke it before you hand over a device or change its role.
 A new membership or key cannot inherit it.
 
@@ -537,6 +539,72 @@ team plan. A proposal is stored data and starts nothing.
 - `link` attaches a finished contribution to its step as evidence and raises
   the plan revision. It never completes a step. Afterwards the team goal and
   the grants must name the new revision.
+
+## Devices (`harw device`)
+
+These commands manage the devices that may use the gateway of the active
+profile. Run them on the gateway with the account that owns its state.
+`requests`, `approve`, `refuse` and `add` need a Linux build with `onion`.
+
+| Command after `harw device` | Effect |
+|---|---|
+| `list` | List all devices with their role, status and the end of the role and of every assistant access. A device whose role has ended is shown as `beendet`. What cannot be read is shown as `unbekannt`, never as no access. |
+| `set-tier DEVICE TIER` | Change the role to `observer`, `operator`, `maintainer` or `owner`. `owner` needs `--yes-owner`. A stored end of the role stays in force for every role except `owner`. |
+| `revoke DEVICE` | End the device itself. New connections are refused at once. |
+| `requests` | List the requests for device access with ID, key code, state and end. |
+| `approve` | Answer the requests with questions in the terminal. The list also ends the access of a device to an assistant and sets the suggested duration per role. |
+| `approve ID --for 30d` | Preview one approval for a script. `--until-revoked` replaces `--for`. |
+| `refuse ID` | Refuse one request. The present access stays as it is. |
+| `add [--file FILE]` | Add a new device with the code it shows. |
+
+With `--json`, `list` keeps `status` as `active` or `revoked`. The separate
+fields `ended`, `role_end` and `assistant_access` describe the ends.
+`assistant_access` is `null` while it is unknown.
+
+### Approve a request in a script
+
+The first call changes nothing. It shows the device, its key code, the access
+now and afterwards, and a digest. Compare the key code with the device. The
+second call decides, and only while everything the preview showed is unchanged.
+
+```sh
+harw device requests
+harw device approve ID --for 30d
+harw device approve ID --for 30d --confirm DIGEST
+```
+
+A duration is a number with `h` or `d`, from `1h` to `366d`. Rights that only
+an Owner device with `approve` may have are left out and named. An Owner device
+keeps its access until revoked, so it needs `--until-revoked`. No option of
+`approve` gives the Owner role. Without `--confirm` and in every question, the
+harmless choice is the default.
+
+After a decision the command waits up to 90 seconds until the gateway has put
+it into effect. If the outcome is uncertain, it never sends the decision again
+and only reads the state.
+
+### Add a new device
+
+1. Run `harw device add` and paste the code of the device. It starts with
+   `HARW:ENROLL:1:`. A file or standard input also works, but the questions
+   always need a terminal.
+2. Compare the key code with the one on the device.
+3. Choose the role, the duration and, if you want, one personal assistant.
+   The assistant access is a second request with its own confirmation.
+4. Import the server profile that the command prints as text and QR code.
+
+For an Owner device, choose `Owner` and type `yes-owner`. The command first adds
+the device as `maintainer` until revoked and with `approve`, waits until this is
+in effect, and then raises it to `owner`. Owner devices are permanent until you
+revoke them. If a step stays open, the command names the one that finishes it.
+You can also run `harw device add` again. It continues an open request and never
+decides twice.
+
+### Without a running gateway
+
+Roles and new devices are then put into effect at once. Assistant access is
+recorded and takes effect when the gateway starts. If the gateway's own key
+cannot be read, a new device also waits for that start.
 
 ## Provider (`harw provider`)
 

@@ -6,11 +6,13 @@
 
 mod analysis;
 mod assessment;
+mod custody;
 pub(crate) mod ending;
 mod preferences;
 mod processor;
 mod projection;
 pub(crate) use projection::{AssignedSource, Reader as AssignedReader};
+mod recovery;
 pub(crate) mod remote;
 mod state;
 
@@ -39,8 +41,8 @@ use tokio::runtime::Runtime;
 use crate::{
     cli::{
         DodAssignmentTerms, DodAssistantAction as Action, DodAssistantArgs, DodDecisionUse,
-        DodOccurrence, DodPreferenceAction as Preference, DodReview, DodSeverity, DodSharingAccess,
-        GlobalArgs,
+        DodEvidenceAction, DodOccurrence, DodPreferenceAction as Preference, DodReview,
+        DodSeverity, DodSharingAccess, GlobalArgs,
     },
     dod_cmd::{EXIT_OK, EXIT_REFUSED, Outcome},
     personal_uia_grant::Target,
@@ -121,6 +123,9 @@ fn withdrawal(action: &Action) -> bool {
                 access: DodSharingAccess::Off,
                 ..
             }
+            | Action::Evidence {
+                action: DodEvidenceAction::Delete { .. }
+            }
     )
 }
 
@@ -188,7 +193,10 @@ impl<'a> Session<'a> {
     fn locked<T>(&self, check: impl FnOnce(Locked<'_>) -> Result<T>) -> Result<T> {
         let reach = match &self.args.action {
             action if withdrawal(action) => Reach::Withdrawal,
-            Action::Show => Reach::Stale,
+            Action::Show
+            | Action::Evidence {
+                action: DodEvidenceAction::List,
+            } => Reach::Stale,
             _ => Reach::Current,
         };
         self.hosted(reach == Reach::Withdrawal)?;
@@ -269,6 +277,8 @@ impl<'a> Session<'a> {
             }
             Action::Share { access, review } => remote::manage(self, *access, review),
             Action::Analyze { occurrence, review } => analysis::run(self, occurrence, review),
+            Action::Evidence { action } => custody::run(self, action),
+            Action::Recovery { action } => recovery::run(self, action),
             Action::Incident { id } => {
                 self.locked(|locked| assessment::show_incident(&locked, id))
             }
@@ -344,7 +354,7 @@ impl<'a> Session<'a> {
             return Err(HostError::Revoked);
         }
         let assignment = locked.current.current(&locked.principal)?;
-        assignment.authorize(&locked.principal, &self.args.action, now())?;
+        custody::entitled(assignment, &locked.principal, &self.args.action, now())?;
         if !assignment.covers_rule(&self.args.rule) {
             return Err(HostError::Revoked);
         }
@@ -362,7 +372,12 @@ impl<'a> Session<'a> {
             if !leading
                 && matches!(
                     self.args.action,
-                    Action::Analyze { .. } | Action::Learn { .. } | Action::Preferences { .. }
+                    Action::Analyze { .. }
+                        | Action::Learn { .. }
+                        | Action::Preferences { .. }
+                        | Action::Evidence {
+                            action: DodEvidenceAction::Examine { .. }
+                        }
                 )
             {
                 return Err(denied(&format!(
@@ -578,6 +593,7 @@ fn status(session: &Session<'_>, locked: &Locked<'_>, frame: Option<&Frame>) -> 
         "analysis":a.execution,
         "analysis_job":a.execution.as_ref().map(|execution|
             execution.reconcile(session).unwrap_or_else(|_| json!({"state":"unknown", "automatic_retry":false}))),
+        "evidence":custody::summary(locked),
     });
     if let Some(terms) = &a.terms {
         let unknown = || json!({"state":"unknown"});
@@ -662,11 +678,6 @@ fn change(
 ) -> Result<Value> {
     let at = now();
     let current = &locked.current;
-    let edited = || -> Result<State> {
-        let mut next = current.clone();
-        next.revision = current.next_revision()?.get();
-        Ok(next)
-    };
     let (next, purpose, review) = match action {
         Action::Assign {
             expires_at,
@@ -729,7 +740,7 @@ fn change(
         }
         Action::Revoke(review) => (current.revoked(&locked.principal)?, "revoke", review),
         Action::Forget(review) => {
-            let mut next = edited()?;
+            let mut next = current.advanced()?;
             let decisions = std::mem::take(&mut next.edit(&locked.principal)?.decisions);
             for decision in &decisions {
                 next.preferences.withdraw(decision, true)?;
@@ -742,7 +753,7 @@ fn change(
             usage,
             review,
         } => {
-            let mut next = edited()?;
+            let mut next = current.advanced()?;
             let prior = next
                 .edit(&locked.principal)?
                 .decisions
@@ -823,9 +834,9 @@ fn commit(
         "details":details, "destination":processor::destination(chosen),
         "defense_authority":false,
     });
-    // The only command which starts work of its own. The counters stay out
+    // Only the two analyses start work of their own. The counters stay out
     // of the token, a full budget refuses the unchanged preview as well.
-    let run = (purpose == "analyze_metadata").then(|| Charge::Run {
+    let run = matches!(purpose, "analyze_metadata" | "analyze_evidence").then(|| Charge::Run {
         tokens: 0,
         until: now().saturating_add(ANALYSIS_SECS),
     });

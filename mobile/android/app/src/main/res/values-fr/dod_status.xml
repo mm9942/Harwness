@@ -55,7 +55,6 @@
     <string name="dod_status_history_next">Page conservée suivante</string>
     <string name="dod_status_history_browse">Parcourir l’historique conservé</string>
     <string name="dod_status_history_empty">Aucun constat sur cette page (%1$s).</string>
-    <string name="dod_status_producer_severity">Gravité selon la source · %1$s</string>
     <string name="dod_status_basis">Fondement du constat · %1$s</string>
     <string name="dod_status_sensor">Capteur Sentinel · %1$s</string>
     <string name="dod_status_producer_digest">Empreinte de l’enregistrement source · %1$s</string>
@@ -67,11 +66,7 @@
     <string name="dod_status_next">Suivants</string>
     <string name="dod_status_incident">Incident · %1$s</string>
     <string name="dod_status_finding">Constat · %1$s</string>
-    <string name="dod_status_membership">Dernier rattachement · %1$s</string>
     <string name="dod_status_annotation">Les verdicts du modèle sont des annotations. Des preuves indépendantes sont nécessaires pour confirmer le confinement.</string>
-    <string name="dod_status_recent_answers">Réponses récentes de l’opérateur</string>
-    <string name="dod_status_dispatch_history">Historique du répartiteur</string>
-    <string name="dod_status_triage_outcomes">Résultats de triage conservés</string>
     <string name="dod_status_committed">Enregistré jusqu’à la séquence source %1$s</string>
     <string name="dod_status_record">Enregistrement · %1$s</string>
     <string name="dod_status_representative_finding">Constat représentatif · %1$s</string>
@@ -95,10 +90,8 @@
     <string name="dod_status_job">Tâche · %1$s</string>
     <string name="dod_status_merged_into">Fusion dans la tâche · %1$s</string>
 
-    <string name="dod_status_operator_inbox">Boîte de réception de l’opérateur</string>
     <string name="dod_status_inbox_missing">Boîte de réception indisponible.</string>
     <string name="dod_status_inbox_counts">En attente · %1$s · En file · %2$s · En cours · %3$s</string>
-    <string name="dod_status_source_stale">Source obsolète. Réponses désactivées.</string>
     <string name="dod_status_skipped">Constats sans attribution ignorés · %1$s</string>
     <string name="dod_status_questions_gap">L’historique des questions a changé. Sélectionnez la première page.</string>
     <string name="dod_status_first_page">Première page</string>
@@ -110,7 +103,6 @@
     <string name="dod_status_request">Demande · %1$s</string>
     <string name="dod_status_receipt_missing">Aucun reçu correspondant dans cette vue. La réponse précédente a peut-être été enregistrée.</string>
     <string name="dod_status_check_receipt">Vérifier le reçu</string>
-    <string name="dod_status_recent_receipts">Reçus récents enregistrés</string>
     <string name="dod_status_receipt_skipped">Réponse enregistrée · Triage actuel ignoré</string>
     <string name="dod_status_receipt_queued">Réponse enregistrée · Triage en file, pas encore terminé</string>
     <string name="dod_status_receipt_not_queued">Réponse enregistrée · Triage non mis en file</string>
@@ -120,7 +112,6 @@
     <string name="dod_status_answer_unknown">Résultat inconnu. Vérifiez le reçu enregistré sur cette source.</string>
     <string name="dod_status_answer_unavailable">Réponse indisponible avant l’envoi.</string>
     <string name="dod_status_answer_clear_failed">Impossible d’effacer l’état chiffré de la réponse. Vérifiez le reçu enregistré.</string>
-    <string name="dod_status_question">Question sur le trafic sortant en boucle locale · %1$s</string>
     <string name="dod_status_sensor_uid">Capteur · %1$s · UID · %2$s</string>
     <string name="dod_status_cgroup">Cgroup · %1$s</string>
     <string name="dod_status_asked">Question posée · %1$s · Expiration · %2$s</string>

@@ -185,6 +185,14 @@ fn remember_lease(
             },
         ) => (Op::StopCapture { id: *id }, *remaining_secs),
         (
+            Op::StartCorrelated { id, .. },
+            Reply::Capture {
+                state: CaptureState::Active,
+                remaining_secs,
+                ..
+            },
+        ) => (Op::StopCapture { id: id.get() }, *remaining_secs),
+        (
             Op::Subscribe { id, .. },
             Reply::Events {
                 remaining_secs: Some(remaining),
@@ -270,6 +278,8 @@ pub(super) struct Binding {
     carrier: Arc<Carrier>,
     /// This visit negotiated presence and has used it.
     tracked: AtomicBool,
+    /// This visit can read Ui rows and correlated captures.
+    extended: AtomicBool,
     published: tokio::sync::Mutex<Option<Published>>,
 }
 
@@ -841,7 +851,16 @@ impl DeliveryProof {
     }
 }
 
+/// An older viewer cannot parse a Ui row and would lose its whole list.
+fn readable(domain: DiagnosticDomain, extended: bool) -> bool {
+    domain != DiagnosticDomain::Ui || extended
+}
+
 impl Binding {
+    fn readable(&self, domain: DiagnosticDomain) -> bool {
+        readable(domain, self.extended.load(Ordering::Acquire))
+    }
+
     pub(super) fn new(
         relay: Arc<Relay>,
         connection: Arc<HostConnection>,
@@ -870,6 +889,7 @@ impl Binding {
             }),
             relay,
             tracked: AtomicBool::new(false),
+            extended: AtomicBool::new(false),
             published: tokio::sync::Mutex::new(None),
         })
     }
@@ -944,6 +964,7 @@ impl Binding {
         for grant in grants {
             let Some(row) = grant
                 .visible(member, &self.carrier)
+                .filter(|endpoint| self.readable(endpoint.domain))
                 .and_then(|endpoint| grant.described(issuer, &endpoint))
             else {
                 continue;
@@ -962,6 +983,7 @@ impl Binding {
         for shadow in shadows {
             if let Some(row) = shadow
                 .visible(member, &self.carrier, now)
+                .filter(|endpoint| self.readable(endpoint.domain))
                 .and_then(|endpoint| shadow.described(issuer, &endpoint))
             {
                 rows.push(row);
@@ -1126,7 +1148,10 @@ impl Binding {
                     if endpoints.len() >= MAX_ENDPOINTS {
                         break;
                     }
-                    if let Some(endpoint) = grant.visible(&member, &self.carrier) {
+                    if let Some(endpoint) = grant
+                        .visible(&member, &self.carrier)
+                        .filter(|endpoint| self.readable(endpoint.domain))
+                    {
                         proof.include(&grant, &grant.target);
                         endpoints.push(endpoint);
                     }
@@ -1224,6 +1249,10 @@ impl Binding {
             EndpointRequest::Query { target, operation } => {
                 let result = self.query(&member, &target, operation, &mut proof).await?;
                 EndpointResponse::Result { target, result }
+            }
+            EndpointRequest::Extend => {
+                self.extended.store(true, Ordering::Release);
+                EndpointResponse::Extended
             }
             EndpointRequest::StandingPeers => self.standing_peers(&member, &mut proof)?,
             EndpointRequest::OfferStanding {
@@ -1427,6 +1456,7 @@ impl Binding {
             .ok_or(PortError::NotFound)?;
         let endpoint = grant
             .visible(member, &self.carrier)
+            .filter(|endpoint| self.readable(endpoint.domain))
             .ok_or(PortError::NotFound)?;
         proof.include(&grant, &grant.target);
         if !grant.admit_query(now) || !grant.started() {
@@ -1467,7 +1497,10 @@ impl Binding {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harw_protocol::endpoint::{CapturePurpose, CaptureState};
+    use harw_protocol::endpoint::{
+        BUNDLE_FORMAT, BundleManifest, CapturePurpose, CaptureState, CorrelationId,
+        DiagnosticBundle, DiagnosticDestination, MAX_EVENT_V2_BYTES,
+    };
     use harw_types::{DeviceId, TenantId};
 
     pub(super) fn member(name: &str, key: u8) -> Result<Member, Box<dyn std::error::Error>> {
@@ -1799,6 +1832,107 @@ mod tests {
             },
             now,
         )?;
+        assert!(leases.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_ui_domain_needs_an_extended_viewer() {
+        use DiagnosticDomain::{Chat, Onion, Stream, Ui};
+        for (domain, older) in [(Stream, true), (Chat, true), (Onion, true), (Ui, false)] {
+            assert_eq!(readable(domain, false), older);
+            assert!(readable(domain, true));
+        }
+    }
+
+    #[test]
+    fn a_lost_viewer_ends_its_correlated_capture() -> Result<(), PortError> {
+        use DiagnosticOperation as Op;
+        use DiagnosticResult as Reply;
+        let pending = |operation| Pending {
+            requester: Weak::new(),
+            operation,
+            reply: oneshot::channel().0,
+        };
+        let id = CorrelationId::new(8).ok_or(PortError::NotFound)?;
+        let now = Instant::now();
+        let start = pending(Op::StartCorrelated {
+            id,
+            purpose: CapturePurpose::Stalled,
+            duration_secs: 31,
+            max_events: 10,
+            max_bytes: MAX_EVENT_V2_BYTES,
+        });
+        let receipt = |state, remaining_secs| Reply::Capture {
+            id: 8,
+            state,
+            remaining_secs,
+        };
+        let mut leases = Vec::new();
+        remember_lease(&mut leases, &start, &receipt(CaptureState::Exhausted, 0), now)?;
+        assert!(leases.is_empty());
+        let active = receipt(CaptureState::Active, 31);
+        for _ in 0..2 {
+            remember_lease(&mut leases, &start, &active, now)?;
+        }
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].withdrawal, Op::StopCapture { id: 8 });
+        assert_eq!(leases[0].expires, now + Duration::from_secs(31));
+        // Its viewer is gone, so the next poll sends this withdrawal.
+        assert!(leases[0].origin.upgrade().is_none());
+        for (other, remaining) in [(9, 1), (8, 0)] {
+            let ended = Reply::Capture {
+                id: other,
+                state: CaptureState::Stopped,
+                remaining_secs: 0,
+            };
+            let stop = pending(Op::StopCapture { id: other });
+            remember_lease(&mut leases, &stop, &ended, now)?;
+            assert_eq!(leases.len(), remaining);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_bundle_needs_no_lease() -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = BundleManifest {
+            format: BUNDLE_FORMAT,
+            kind: EndpointKind::Android,
+            domain: DiagnosticDomain::Stream,
+            runtime_epoch: 1,
+            grant_revision: 2,
+            created_at: None,
+            elapsed_ms: 5,
+            destination: DiagnosticDestination::File,
+            retention_secs: 30,
+            captures: Vec::new(),
+            dropped: 0,
+            omitted: 0,
+            gap: false,
+        };
+        let bundle = DiagnosticBundle::fit(manifest, None, Vec::new()).ok_or("bundle")?;
+        let digest = bundle.digest().ok_or("digest")?;
+        let result = DiagnosticResult::Bundle {
+            digest,
+            bundle: Box::new(bundle),
+        };
+        let mut leases = Vec::new();
+        for operation in [
+            DiagnosticOperation::BundlePreview {
+                captures: Vec::new(),
+                destination: DiagnosticDestination::File,
+                retention_secs: 30,
+            },
+            DiagnosticOperation::BundleExport { digest },
+        ] {
+            assert!(result.valid_for(&operation));
+            let pending = Pending {
+                requester: Weak::new(),
+                operation,
+                reply: oneshot::channel().0,
+            };
+            remember_lease(&mut leases, &pending, &result, Instant::now())?;
+        }
         assert!(leases.is_empty());
         Ok(())
     }

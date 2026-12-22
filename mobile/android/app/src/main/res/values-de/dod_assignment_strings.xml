@@ -8,8 +8,6 @@
     <string name="dod_assigned_owner">Entscheidung des Eigentümers ausstehend.</string>
     <string name="dod_assigned_until">Gültig bis %1$s</string>
     <string name="dod_assigned_open">Ursprüngliche Rückfrage prüfen</string>
-    <string name="dod_assigned_less">Details ausblenden</string>
-    <string name="dod_assigned_more">Zuweisung anzeigen</string>
     <string name="dod_assigned_instance">Assistenz %1$s\nZuweisung %2$s · Freigabe %3$s</string>
     <string name="dod_assigned_source">Quelle %1$s\nKoordinator-Epoche %2$s · Sentinel %3$s · Folge %4$s</string>
     <string name="dod_assigned_rights">Die Zuweisung dient der Beratung. Antworten erfordern eine eigene Berechtigung und deine Bestätigung.</string>
@@ -69,6 +67,8 @@
     <string name="dod_case_src_receipt">Schutzbeleg</string>
     <string name="dod_case_src_verdict">Prüfergebnis</string>
     <string name="dod_case_src_answer">Operatorantwort</string>
+    <string name="dod_case_src_snapshot">Gesicherter Beleg</string>
+    <string name="dod_case_src_analysis">Isolierte Auswertung</string>
     <string name="dod_case_time_unknown">Zeit unbekannt</string>
     <string name="dod_case_mark_incomplete">unvollständig</string>
     <string name="dod_case_mark_stale">veraltet</string>

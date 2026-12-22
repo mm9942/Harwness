@@ -11,8 +11,10 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AssistantInstanceRef, AssistantLearningScope, DefinitionRef, UiaProtocolError,
+    AssistantInstanceId, AssistantInstanceRef, AssistantLearningScope, AssistantSharedMemoryState,
+    DefinitionRef, UiaProtocolError,
     persona_editor::{fresh, page, token},
+    safe_text,
     submit_wire::{valid_item, valid_request_id},
     threads::AssistantThreadId,
 };
@@ -20,10 +22,26 @@ use super::{
 /// All valid combinations of a field and a scope.
 pub const ASSISTANT_LEARNING_MAX_SLOTS: usize = 10;
 pub const ASSISTANT_LEARNING_ACTIVITY_PAGE: usize = 32;
+pub const ASSISTANT_LEARNING_NOTES_PAGE: usize = 16;
+/// Own shared copies on one page.
+pub const ASSISTANT_LEARNING_COPIES_PAGE: usize = 16;
+/// Reading assistants that one destination names. The rest is only counted.
+pub const ASSISTANT_LEARNING_DESTINATION_NAMES: usize = 8;
 const MAX_FIELDS: usize = 4;
 const MAX_ACTIVITY: u16 = 1040;
 const MAX_BUDGET: u16 = 64;
 const MAX_INTERVAL: u32 = 86_400;
+const MAX_NOTES: u16 = 96;
+const MAX_COPIES: u16 = 256;
+const MAX_DESTINATIONS: usize = 32;
+const MAX_READERS: usize = 64;
+const MAX_NOTE_CHARS: usize = 400;
+const MAX_REASON_CHARS: usize = 200;
+const MAX_PROJECT_CHARS: usize = 80;
+const MAX_NOTE_FIELD_BYTES: usize = 40;
+const MAX_NOTE_SOURCES: usize = 4;
+const MAX_NAME_BYTES: usize = 60;
+const MAX_ROUTE_CHARS: usize = 128;
 
 /// Wider vocabulary than the released `AssistantLearningField`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -267,6 +285,197 @@ pub struct AssistantConversationMemory {
     pub remember: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantLearningNoteState {
+    /// Waits for the owner and has no effect.
+    Proposed,
+    Active,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantLearningNoteAssertion {
+    Stated,
+    Observed,
+    /// Unconfirmed. A client must show it as such.
+    Guess,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantLearningConfidence {
+    Low,
+    Medium,
+    High,
+}
+
+/// Only the kind of a source. No message, work or receipt ID crosses here.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantLearningNoteSource {
+    OwnerEntry,
+    OwnerMessage,
+    VerifiedWork,
+}
+
+/// One short note of the assistant. It is data and never an instruction. No
+/// `Debug`, because the text is private.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantLearningNote {
+    /// Names the statement. A change names the note by it.
+    pub id: ContentDigest,
+    /// A built-in field or one that the owner defined.
+    pub field: String,
+    pub text: String,
+    pub reason: String,
+    pub sources: Vec<AssistantLearningNoteSource>,
+    pub assertion: AssistantLearningNoteAssertion,
+    pub scope: AssistantLearningScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// None means unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<AssistantLearningConfidence>,
+    /// None means unknown. It is never estimated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<Timestamp>,
+    pub expired: bool,
+    pub sensitivity: AssistantSensitivity,
+    /// The note may reach the model once its field is also disclosed.
+    pub for_model: bool,
+    pub state: AssistantLearningNoteState,
+    /// Shown only. The host decides again with every step.
+    pub shareable: bool,
+}
+
+impl AssistantLearningNote {
+    fn valid(&self, checked_at: Timestamp) -> bool {
+        (1..=MAX_NOTE_FIELD_BYTES).contains(&self.field.len())
+            && self
+                .field
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            && safe_text(&self.text, MAX_NOTE_CHARS)
+            && safe_text(&self.reason, MAX_REASON_CHARS)
+            && self
+                .project
+                .as_deref()
+                .is_none_or(|project| safe_text(project, MAX_PROJECT_CHARS))
+            && (1..=MAX_NOTE_SOURCES).contains(&self.sources.len())
+            && self.observed_at.is_none_or(|time| time <= checked_at)
+            && self.expired == self.valid_until.is_some_and(|until| until <= checked_at)
+            && !(self.shareable
+                && (self.expired
+                    || self.state != AssistantLearningNoteState::Active
+                    || self.assertion == AssistantLearningNoteAssertion::Guess
+                    || self.sensitivity != AssistantSensitivity::Normal))
+    }
+}
+
+/// A shared space that this assistant may write lessons to. The owner created
+/// it and gave the right. Nothing here creates or widens either.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantLearningDestination {
+    pub space: String,
+    /// End of the write right. None lasts until the owner withdraws it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Timestamp>,
+    /// The first assistants with a stored read right.
+    pub readers: Vec<AssistantInstanceId>,
+    /// All of them, also those that `readers` does not name.
+    pub reader_count: u16,
+}
+
+impl AssistantLearningDestination {
+    fn valid(&self, checked_at: Timestamp) -> bool {
+        name(&self.space)
+            && self.until.is_none_or(|until| until > checked_at)
+            && self.readers.len() <= ASSISTANT_LEARNING_DESTINATION_NAMES
+            && usize::from(self.reader_count) >= self.readers.len()
+            && usize::from(self.reader_count) <= MAX_READERS
+            && unique(&self.readers)
+    }
+}
+
+/// One assistant with a read right, whatever that right is worth now.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantLearningReader {
+    pub instance: AssistantInstanceId,
+    pub state: AssistantSharedMemoryState,
+    /// Approved route of the read right. None means unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl AssistantLearningReader {
+    fn valid(&self) -> bool {
+        self.provider.is_some() == self.model.is_some()
+            && [&self.provider, &self.model]
+                .into_iter()
+                .flatten()
+                .all(|id| safe_text(id, MAX_ROUTE_CHARS))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantLearningCopyState {
+    Current,
+    /// The note changed, ended or its conversation was excluded. The copy
+    /// stays until the owner takes it back.
+    SourceChanged,
+}
+
+/// A lesson that this assistant wrote to a shared space.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantLearningSharedCopy {
+    pub space: String,
+    pub fact: String,
+    pub revision: u64,
+    pub updated: Timestamp,
+    /// None means that the text cannot be read now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub state: AssistantLearningCopyState,
+}
+
+impl AssistantLearningSharedCopy {
+    fn valid(&self, checked_at: Timestamp) -> bool {
+        name(&self.space)
+            && name(&self.fact)
+            && (1..u64::MAX).contains(&self.revision)
+            && self.updated <= checked_at
+            && self
+                .text
+                .as_deref()
+                .is_none_or(|text| safe_text(text, MAX_NOTE_CHARS))
+    }
+}
+
+/// Name of a shared space or of one entry in it, as the memory store has it.
+fn name(value: &str) -> bool {
+    (1..=MAX_NAME_BYTES).contains(&value.len())
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn unique<T: PartialEq>(rows: &[T]) -> bool {
+    rows.iter()
+        .enumerate()
+        .all(|(i, row)| !rows[..i].contains(row))
+}
+
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistantLearningControlChange {
@@ -306,6 +515,21 @@ pub enum AssistantLearningControlChange {
         thread: Option<AssistantThreadId>,
         remember: bool,
     },
+    /// Copy one lesson to a shared space. Only the exact text of the review
+    /// leaves the assistant.
+    Share {
+        note: ContentDigest,
+        space: String,
+        /// None keeps the stored wording.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    /// Take back one own copy. The note itself stays.
+    Unshare {
+        space: String,
+        fact: String,
+        revision: u64,
+    },
 }
 
 impl AssistantLearningControlChange {
@@ -320,11 +544,19 @@ impl AssistantLearningControlChange {
                 | Self::Pause {}
                 | Self::Pin { .. }
                 | Self::Forget { .. }
+                | Self::Unshare { .. }
                 | Self::Conversation {
                     remember: false,
                     ..
                 }
         )
+    }
+
+    /// These two change a shared space and never the learning state. They have
+    /// their own review, result and refusals, so that no older client can meet
+    /// one of them.
+    fn shares(&self) -> bool {
+        matches!(self, Self::Share { .. } | Self::Unshare { .. })
     }
 
     fn valid(&self) -> bool {
@@ -351,6 +583,17 @@ impl AssistantLearningControlChange {
             }
             Self::SetManual { slot } | Self::Forget { slot } => slot.valid(),
             Self::Correct { slot, value, .. } => slot.valid() && value.field() == slot.field,
+            Self::Share { space, text, .. } => {
+                name(space)
+                    && text
+                        .as_deref()
+                        .is_none_or(|text| safe_text(text, MAX_NOTE_CHARS))
+            }
+            Self::Unshare {
+                space,
+                fact,
+                revision,
+            } => name(space) && name(fact) && (1..u64::MAX).contains(revision),
             Self::Pause {}
             | Self::Resume {}
             | Self::Pin { .. }
@@ -385,6 +628,15 @@ pub enum AssistantLearningControlAction {
         review_until: Timestamp,
         request_id: String,
     },
+    /// The short notes of the assistant. Later pages need the generation of
+    /// the first page.
+    Notes {
+        offset: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<u64>,
+    },
+    /// Where a lesson can go and which own copies are already shared.
+    Sharing { offset: u16 },
 }
 
 impl AssistantLearningControlAction {
@@ -414,6 +666,10 @@ impl AssistantLearningControlRequest {
             A::Activity { offset, expected } => {
                 *offset < MAX_ACTIVITY && (*offset == 0 || expected.is_some())
             }
+            A::Notes { offset, expected } => {
+                *offset < MAX_NOTES && (*offset == 0 || expected.is_some())
+            }
+            A::Sharing { offset } => *offset < MAX_COPIES,
             A::Preview { expected, change } => *expected < u64::MAX && change.valid(),
             A::Apply {
                 expected,
@@ -507,6 +763,26 @@ pub enum AssistantLearningRefusal {
     Paused,
     OutsideTime,
     NotSupported,
+    /// Only an answer to a share or its withdrawal, as are the next three.
+    NotShareable,
+    /// The conversation behind the lesson is excluded from learning.
+    SourceExcluded,
+    /// This assistant may not write lessons to that space now.
+    NoDestination,
+    /// The space, its readers or the copy changed after the review.
+    DestinationChanged,
+}
+
+impl AssistantLearningRefusal {
+    fn shares(self) -> bool {
+        matches!(
+            self,
+            Self::NotShareable
+                | Self::SourceExcluded
+                | Self::NoDestination
+                | Self::DestinationChanged
+        )
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -549,6 +825,46 @@ pub enum AssistantLearningControlResult {
     Conflict {},
     /// This device may read but not write here.
     Protected {},
+    Notes {
+        rows: Vec<AssistantLearningNote>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_offset: Option<u16>,
+    },
+    Sharing {
+        /// Only on the first page.
+        destinations: Vec<AssistantLearningDestination>,
+        copies: Vec<AssistantLearningSharedCopy>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_offset: Option<u16>,
+    },
+    /// Everything that a share sends or a withdrawal removes.
+    ShareReview {
+        review: String,
+        review_until: Timestamp,
+        space: String,
+        /// The exact text. None occurs only for a withdrawal and means that
+        /// the copy cannot be read now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        /// Every assistant with a stored read right on the space.
+        readers: Vec<AssistantLearningReader>,
+        /// End of the write right of this assistant.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<Timestamp>,
+        sources: Vec<AssistantLearningNoteSource>,
+        /// An earlier copy of the same lesson is corrected.
+        replaces: bool,
+        /// The space already holds this exact text under another name.
+        duplicate: bool,
+    },
+    /// The learning state is unchanged. The revision is the one of the copy.
+    Shared {
+        revision: u64,
+        receipt: ContentDigest,
+        /// The host found the stored outcome of this request ID and did not
+        /// act again.
+        replayed: bool,
+    },
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -630,14 +946,125 @@ impl AssistantLearningControlReply {
             (A::Activity { expected, .. }, R::Conflict {}) => {
                 expected.is_some_and(|expected| expected != self.generation)
             }
+            (A::Notes { offset, expected }, R::Notes { rows, next_offset }) => {
+                expected.is_none_or(|expected| expected == self.generation)
+                    && page(
+                        *offset,
+                        rows.len(),
+                        *next_offset,
+                        ASSISTANT_LEARNING_NOTES_PAGE,
+                        MAX_NOTES,
+                    )
+                    && rows.iter().enumerate().all(|(i, row)| {
+                        row.valid(self.checked_at)
+                            && !rows[..i].iter().any(|other| other.id == row.id)
+                    })
+            }
+            (A::Notes { expected, .. }, R::Conflict {}) => {
+                expected.is_some_and(|expected| expected != self.generation)
+            }
             (
-                A::Preview { expected, .. },
+                A::Sharing { offset },
+                R::Sharing {
+                    destinations,
+                    copies,
+                    next_offset,
+                },
+            ) => {
+                page(
+                    *offset,
+                    copies.len(),
+                    *next_offset,
+                    ASSISTANT_LEARNING_COPIES_PAGE,
+                    MAX_COPIES,
+                ) && (*offset == 0 || destinations.is_empty())
+                    && destinations.len() <= MAX_DESTINATIONS
+                    && destinations.iter().enumerate().all(|(i, row)| {
+                        row.valid(self.checked_at)
+                            && !destinations[..i]
+                                .iter()
+                                .any(|other| other.space == row.space)
+                    })
+                    && copies.iter().enumerate().all(|(i, row)| {
+                        row.valid(self.checked_at)
+                            && !copies[..i]
+                                .iter()
+                                .any(|other| other.space == row.space && other.fact == row.fact)
+                    })
+            }
+            (
+                A::Preview { expected, change },
+                R::ShareReview {
+                    review,
+                    review_until,
+                    space,
+                    text,
+                    readers,
+                    until,
+                    sources,
+                    ..
+                },
+            ) => {
+                let named = match change {
+                    AssistantLearningControlChange::Share {
+                        space: wanted,
+                        text: edited,
+                        ..
+                    } => {
+                        wanted == space
+                            && text.is_some()
+                            && (edited.is_none() || edited == text)
+                            && !sources.is_empty()
+                    }
+                    AssistantLearningControlChange::Unshare { space: wanted, .. } => {
+                        wanted == space
+                    }
+                    _ => false,
+                };
+                named
+                    && self.writable
+                    && self.generation == *expected
+                    && token(review)
+                    && fresh(self.checked_at, *review_until)
+                    && *review_until <= self.expires_at
+                    && text
+                        .as_deref()
+                        .is_none_or(|text| safe_text(text, MAX_NOTE_CHARS))
+                    && until.is_none_or(|until| until > self.checked_at)
+                    && sources.len() <= MAX_NOTE_SOURCES
+                    && readers.len() <= MAX_READERS
+                    && readers.iter().enumerate().all(|(i, row)| {
+                        row.valid()
+                            && !readers[..i]
+                                .iter()
+                                .any(|other| other.instance == row.instance)
+                    })
+            }
+            (
+                A::Apply {
+                    expected,
+                    change,
+                    review_until,
+                    ..
+                },
+                R::Shared {
+                    revision, replayed, ..
+                },
+            ) => {
+                change.shares()
+                    && self.writable
+                    && *revision > 0
+                    && (*replayed
+                        || (self.generation == *expected && fresh(self.checked_at, *review_until)))
+            }
+            (
+                A::Preview { expected, change },
                 R::Review {
                     review,
                     review_until,
                     ..
                 },
-            ) => {
+            ) if !change.shares() => {
                 self.writable
                     && self.generation == *expected
                     && token(review)
@@ -647,13 +1074,14 @@ impl AssistantLearningControlReply {
             (
                 A::Apply {
                     expected,
+                    change,
                     review_until,
                     ..
                 },
                 R::Applied {
                     revision, replayed, ..
                 },
-            ) => {
+            ) if !change.shares() => {
                 self.writable
                     && *revision == expected + 1
                     && self.generation >= *revision
@@ -666,7 +1094,10 @@ impl AssistantLearningControlReply {
             (A::Preview { expected, .. } | A::Apply { expected, .. }, R::Conflict {}) => {
                 *expected != self.generation
             }
-            (A::Preview { .. } | A::Apply { .. }, R::Refused { .. } | R::Protected {}) => true,
+            (A::Preview { change, .. } | A::Apply { change, .. }, R::Refused { reason }) => {
+                !reason.shares() || change.shares()
+            }
+            (A::Preview { .. } | A::Apply { .. }, R::Protected {}) => true,
             _ => false,
         };
         valid.then_some(()).ok_or(UiaProtocolError::Capabilities)
@@ -1100,6 +1531,324 @@ mod tests {
         let mut blocked = check("a1", "blocked", 4);
         blocked["reason"] = json!("pinned");
         assert!(accepts(ask(0, None), one(blocked))?);
+        Ok(())
+    }
+
+    fn note(id: &str) -> Value {
+        json!({"id":id.repeat(32),"field":"lessons_learned","text":"Check the plan first",
+               "reason":"Two plans had gaps","sources":["verified_work"],
+               "assertion":"observed","scope":"instance",
+               "observed_at":"2026-01-02T09:00:00Z","valid_until":"2026-02-01T00:00:00Z",
+               "expired":false,"sensitivity":"normal","for_model":true,"state":"active",
+               "shareable":true})
+    }
+
+    fn notes(rows: Vec<Value>, next: Option<u16>) -> Value {
+        let mut notes = json!({"kind":"notes","rows":rows});
+        if let Some(next) = next {
+            notes["next_offset"] = json!(next);
+        }
+        notes
+    }
+
+    fn copy(fact: &str) -> Value {
+        json!({"space":"team","fact":fact,"revision":2,"updated":"2026-01-02T09:00:00Z",
+               "text":"Check the plan first","state":"current"})
+    }
+
+    fn sharing(copies: Vec<Value>) -> Value {
+        json!({"kind":"sharing",
+               "destinations":[{"space":"team","until":"2026-01-03T00:00:00Z",
+                                "readers":["assistant-2"],"reader_count":9}],
+               "copies":copies})
+    }
+
+    fn share() -> Value {
+        json!({"kind":"share","note":"a1".repeat(32),"space":"team"})
+    }
+
+    fn unshare() -> Value {
+        json!({"kind":"unshare","space":"team","fact":"lesson-1","revision":2})
+    }
+
+    fn share_review() -> Value {
+        json!({"kind":"share_review","review":"cd".repeat(32),
+               "review_until":"2026-01-02T10:01:00Z","space":"team",
+               "text":"Check the plan first",
+               "readers":[{"instance":"assistant-2","state":"active",
+                           "provider":"local","model":"small"},
+                          {"instance":"assistant-3","state":"unavailable"}],
+               "until":"2026-01-03T00:00:00Z","sources":["verified_work"],
+               "replaces":false,"duplicate":true})
+    }
+
+    fn shared(replayed: bool) -> Value {
+        json!({"kind":"shared","revision":3,"receipt":"ef".repeat(32),"replayed":replayed})
+    }
+
+    fn confirm(change: Value) -> Value {
+        let mut confirm = apply(7);
+        confirm["action"]["change"] = change;
+        confirm
+    }
+
+    #[test]
+    fn notes_and_sharing_round_trip_with_their_exact_bytes() -> TestResult {
+        let mut edited = share();
+        edited["text"] = json!("Check the plan first");
+        for (sent, answer) in [
+            (
+                request(json!({"kind":"notes","offset":0})),
+                reply(7, notes(vec![note("a1")], Some(1))),
+            ),
+            (
+                request(json!({"kind":"notes","offset":1,"expected":7})),
+                reply(7, notes(vec![note("a2")], None)),
+            ),
+            (
+                request(json!({"kind":"sharing","offset":0})),
+                reply(7, sharing(vec![copy("lesson-1"), copy("lesson-2")])),
+            ),
+            (preview(share()), reply(7, share_review())),
+            (preview(edited), reply(7, share_review())),
+            (preview(unshare()), reply(7, share_review())),
+            (confirm(share()), reply(7, shared(false))),
+            (confirm(unshare()), reply(9, shared(true))),
+            (
+                confirm(share()),
+                reply(7, json!({"kind":"refused","reason":"destination_changed"})),
+            ),
+        ] {
+            let typed: AssistantLearningControlRequest =
+                serde_json::from_value(sent.clone()).map_err(ctx("request"))?;
+            assert_eq!(
+                serde_json::to_value(&typed).map_err(ctx("encode request"))?,
+                sent
+            );
+            let bound: AssistantLearningControlReply =
+                serde_json::from_value(answer.clone()).map_err(ctx("reply"))?;
+            bound.validate_for(&typed).map_err(ctx("valid reply"))?;
+            assert_eq!(
+                serde_json::to_value(&bound).map_err(ctx("encode reply"))?,
+                answer
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_share_and_an_older_change_never_get_the_answer_of_the_other() -> TestResult {
+        let review = json!({"kind":"review","review":"cd".repeat(32),
+                            "review_until":"2026-01-02T10:01:00Z","discards":0,
+                            "preferences_removed":0});
+        for change in [share(), unshare()] {
+            assert!(!accepts(preview(change.clone()), reply(7, review.clone()))?);
+            assert!(!accepts(
+                confirm(change.clone()),
+                reply(8, applied(8, false))
+            )?);
+            assert!(!accepts(confirm(change), reply(8, applied(8, true)))?);
+        }
+        let pause = json!({"kind":"pause"});
+        assert!(!accepts(
+            preview(pause.clone()),
+            reply(7, share_review())
+        )?);
+        assert!(!accepts(confirm(pause.clone()), reply(7, shared(false)))?);
+        assert!(!accepts(confirm(pause.clone()), reply(7, shared(true)))?);
+        for reason in [
+            "not_shareable",
+            "source_excluded",
+            "no_destination",
+            "destination_changed",
+        ] {
+            let refused = reply(7, json!({"kind":"refused","reason":reason}));
+            assert!(accepts(preview(share()), refused.clone())?, "{reason}");
+            assert!(accepts(confirm(unshare()), refused.clone())?, "{reason}");
+            assert!(!accepts(preview(pause.clone()), refused)?, "{reason}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_share_keeps_the_generation_unless_it_is_a_replay() -> TestResult {
+        assert!(accepts(confirm(share()), reply(7, shared(false)))?);
+        assert!(!accepts(confirm(share()), reply(8, shared(false)))?);
+        assert!(accepts(confirm(share()), reply(8, shared(true)))?);
+        let mut stale = confirm(share());
+        stale["action"]["review_until"] = json!("2026-01-02T09:59:00Z");
+        assert!(!accepts(stale.clone(), reply(7, shared(false)))?);
+        assert!(accepts(stale, reply(7, shared(true)))?);
+        let mut none = shared(true);
+        none["revision"] = json!(0);
+        assert!(!accepts(confirm(share()), reply(7, none))?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_share_review_names_the_exact_text_space_and_readers() -> TestResult {
+        let mut edited = share();
+        edited["text"] = json!("Another wording");
+        assert!(!accepts(preview(edited), reply(7, share_review()))?);
+        for (field, value) in [
+            ("space", json!("other")),
+            ("text", json!("two\nlines")),
+            ("text", json!(null)),
+            ("sources", json!([])),
+            ("review", json!("cd")),
+            ("review_until", json!("2026-01-02T10:01:31Z")),
+            ("until", json!("2026-01-02T10:00:00Z")),
+            (
+                "readers",
+                json!([{"instance":"assistant-2","state":"active"},
+                       {"instance":"assistant-2","state":"paused"}]),
+            ),
+            (
+                "readers",
+                json!([{"instance":"assistant-2","state":"active","model":"small"}]),
+            ),
+        ] {
+            let mut wrong = share_review();
+            wrong[field] = value;
+            assert!(!accepts(preview(share()), reply(7, wrong))?, "{field}");
+        }
+        let mut unreadable = share_review();
+        unreadable["text"] = json!(null);
+        unreadable["sources"] = json!([]);
+        assert!(accepts(preview(unshare()), reply(7, unreadable))?);
+        let mut closed = reply(7, share_review());
+        closed["writable"] = json!(false);
+        assert!(!accepts(preview(share()), closed)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_share_names_only_a_plain_space_and_text() -> TestResult {
+        assert!(valid(preview(share()))?);
+        assert!(valid(preview(unshare()))?);
+        for (field, value) in [
+            ("space", json!("")),
+            ("space", json!("-team")),
+            ("space", json!("Team")),
+            ("space", json!("a/b")),
+            ("space", json!("a".repeat(61))),
+            ("text", json!("")),
+            ("text", json!(" x")),
+            ("text", json!("a".repeat(401))),
+        ] {
+            let mut wrong = share();
+            wrong[field] = value;
+            assert!(!valid(preview(wrong))?, "{field}");
+        }
+        for (field, value) in [
+            ("fact", json!("../x")),
+            ("revision", json!(0)),
+            ("revision", json!(u64::MAX)),
+        ] {
+            let mut wrong = unshare();
+            wrong[field] = value;
+            assert!(!valid(preview(wrong))?, "{field}");
+        }
+        let narrows = |change: Value| {
+            serde_json::from_value::<AssistantLearningControlChange>(change)
+                .map(|change| change.narrows())
+                .map_err(ctx("change"))
+        };
+        assert!(!narrows(share())?);
+        assert!(narrows(unshare())?);
+        Ok(())
+    }
+
+    #[test]
+    fn note_pages_follow_one_generation_and_stay_consistent() -> TestResult {
+        let ask = |offset: u16, expected: Option<u64>| {
+            let mut action = json!({"kind":"notes","offset":offset});
+            if let Some(expected) = expected {
+                action["expected"] = json!(expected);
+            }
+            request(action)
+        };
+        assert!(accepts(ask(0, None), reply(7, notes(vec![], None)))?);
+        assert!(!valid(ask(16, None))?);
+        assert!(!valid(ask(96, Some(7)))?);
+        assert!(!accepts(
+            ask(1, Some(6)),
+            reply(7, notes(vec![note("a1")], None))
+        )?);
+        assert!(accepts(
+            ask(1, Some(6)),
+            reply(7, json!({"kind":"conflict"}))
+        )?);
+        assert!(!accepts(
+            ask(0, None),
+            reply(7, notes(vec![note("a1"), note("a1")], None))
+        )?);
+        for (field, value) in [
+            ("field", json!("Lessons")),
+            ("text", json!("")),
+            ("reason", json!("a".repeat(201))),
+            ("sources", json!([])),
+            ("expired", json!(true)),
+            ("observed_at", json!("2026-01-02T11:00:00Z")),
+            ("state", json!("proposed")),
+            ("assertion", json!("guess")),
+            ("sensitivity", json!("sensitive")),
+        ] {
+            let mut wrong = note("a1");
+            wrong[field] = value;
+            assert!(
+                !accepts(ask(0, None), reply(7, notes(vec![wrong], None)))?,
+                "{field}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sharing_pages_are_unique_and_name_destinations_once() -> TestResult {
+        let ask = |offset: u16| request(json!({"kind":"sharing","offset":offset}));
+        assert!(!accepts(
+            ask(0),
+            reply(7, sharing(vec![copy("lesson-1"), copy("lesson-1")]))
+        )?);
+        assert!(!accepts(ask(16), reply(7, sharing(vec![copy("lesson-1")])))?);
+        let mut later = sharing(vec![copy("lesson-1")]);
+        later["destinations"] = json!([]);
+        assert!(accepts(ask(16), reply(7, later))?);
+        assert!(!valid(ask(256))?);
+        let mut twice = sharing(vec![]);
+        twice["destinations"] = json!([twice["destinations"][0], twice["destinations"][0]]);
+        assert!(!accepts(ask(0), reply(7, twice))?);
+        let mut fewer = sharing(vec![]);
+        fewer["destinations"][0]["reader_count"] = json!(0);
+        assert!(!accepts(ask(0), reply(7, fewer))?);
+        assert!(!accepts(ask(0), reply(7, json!({"kind":"conflict"})))?);
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_status_reply_keeps_its_exact_fields() -> TestResult {
+        let typed: AssistantLearningControlResult =
+            serde_json::from_value(status()).map_err(ctx("status"))?;
+        let encoded = serde_json::to_value(&typed).map_err(ctx("encode"))?;
+        assert_eq!(encoded, status());
+        let mut keys: Vec<_> = encoded
+            .as_object()
+            .map(|fields| fields.keys().cloned().collect())
+            .unwrap_or_default();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "conversation",
+                "fields",
+                "kind",
+                "paused",
+                "pending",
+                "preferences",
+                "slots"
+            ]
+        );
         Ok(())
     }
 }

@@ -3,7 +3,10 @@
 //! path, tool, transcript, persona or memory can enter a request. Members are
 //! named by instance only, because owner and tenant are always those of the
 //! authenticated request. Membership grants no right, and there is no action
-//! that creates a grant.
+//! that creates a cooperation grant.
+//!
+//! `AllowRequests` lets an assistant use such grants by itself, within its
+//! limits. It creates none, so without an unused one nothing can be asked.
 //!
 //! A proposal for a plan step is data and grants nothing. It is approved by the
 //! same `RequestContribution` that a hand-written request uses.
@@ -42,6 +45,10 @@ pub const ASSISTANT_CONTRIBUTION_FINDINGS: usize = 16;
 pub const ASSISTANT_TASK_RECIPIENTS: usize = 8;
 /// Most rows that one section can list.
 pub const ASSISTANT_COOPERATION_ROWS: u16 = 256;
+/// Most requests that one assistant can be allowed to make with one grant.
+pub const ASSISTANT_REQUESTS_MAX: u32 = 100;
+/// The team ledger admits no contribution above this.
+const REQUEST_TOKENS: u64 = 1_000_000;
 const NAME_CHARS: usize = 80;
 const GOAL_BYTES: usize = 1024;
 const CRITERION_BYTES: usize = 256;
@@ -704,6 +711,69 @@ impl AssistantResultComparison {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantRequestMode {
+    /// Any number of requests up to the limit.
+    Standing,
+    /// Exactly one request.
+    OneTask,
+}
+
+/// The owner's permission for one assistant to ask another by itself. It only
+/// selects among existing cooperation grants and never adds to them.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantRequestGrant {
+    pub id: String,
+    pub revision: NonZeroU64,
+    pub group: String,
+    pub from: AssistantInstanceId,
+    pub to: AssistantInstanceId,
+    pub purpose: AssistantContributionKind,
+    pub mode: AssistantRequestMode,
+    pub max_requests: NonZeroU32,
+    /// Limit of each request.
+    pub max_tokens: NonZeroU64,
+    /// None means until revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+    pub revoked: bool,
+    /// None if the team ledger could not be read, which is not zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<u32>,
+}
+
+impl AssistantRequestGrant {
+    fn valid(&self) -> bool {
+        self.from != self.to
+            && request_terms_valid(
+                &self.id,
+                &self.group,
+                self.purpose,
+                self.mode,
+                self.max_requests,
+                self.max_tokens,
+            )
+    }
+}
+
+fn request_terms_valid(
+    id: &str,
+    group: &str,
+    purpose: AssistantContributionKind,
+    mode: AssistantRequestMode,
+    max_requests: NonZeroU32,
+    max_tokens: NonZeroU64,
+) -> bool {
+    label(id)
+        && label(group)
+        && purpose != AssistantContributionKind::VerifyArtifact
+        && (mode == AssistantRequestMode::OneTask) == (max_requests == NonZeroU32::MIN)
+        && max_requests.get() <= ASSISTANT_REQUESTS_MAX
+        && max_tokens.get() <= REQUEST_TOKENS
+}
+
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistantCooperationChange {
@@ -773,6 +843,26 @@ pub enum AssistantCooperationChange {
     LinkEvidence {
         group: String,
         plan_revision: u64,
+    },
+    /// Let the assistant of this request ask `to` by itself. It uses up
+    /// existing cooperation grants and creates none.
+    AllowRequests {
+        id: String,
+        group: String,
+        to: AssistantInstanceId,
+        #[serde(rename = "contribution_kind")]
+        purpose: AssistantContributionKind,
+        mode: AssistantRequestMode,
+        max_requests: NonZeroU32,
+        max_tokens: NonZeroU64,
+        /// None means until revoked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<Timestamp>,
+    },
+    /// Ends the permission. Work that was already accepted goes on.
+    WithdrawRequests {
+        id: String,
+        expected: u64,
     },
 }
 
@@ -863,6 +953,16 @@ impl AssistantCooperationChange {
                 group,
                 plan_revision,
             } => label(group) && current(plan_revision),
+            Self::AllowRequests {
+                id,
+                group,
+                purpose,
+                mode,
+                max_requests,
+                max_tokens,
+                ..
+            } => request_terms_valid(id, group, *purpose, *mode, *max_requests, *max_tokens),
+            Self::WithdrawRequests { id, expected } => label(id) && current(expected),
         }
     }
 
@@ -870,12 +970,15 @@ impl AssistantCooperationChange {
     /// one for the stored receipt of an older change.
     fn revised(&self, revision: NonZeroU64, replay: bool) -> bool {
         let written = match self {
-            Self::CreateGroup { .. } | Self::RequestContribution { .. } => 1,
+            Self::CreateGroup { .. }
+            | Self::RequestContribution { .. }
+            | Self::AllowRequests { .. } => 1,
             Self::UpdateGroup { expected, .. }
             | Self::ReassignCoordinator { expected, .. }
             | Self::ArchiveGroup { expected, .. }
             | Self::RevokeGrant { expected, .. }
-            | Self::CancelContribution { expected, .. } => expected.saturating_add(1),
+            | Self::CancelContribution { expected, .. }
+            | Self::WithdrawRequests { expected, .. } => expected.saturating_add(1),
             // These are answered with a count or a list, not with one revised
             // object.
             Self::ProposeSteps { .. } | Self::LinkEvidence { .. } | Self::AssignTask { .. } => {
@@ -941,6 +1044,41 @@ impl AssistantCooperationChange {
                 _ => false,
             }
     }
+
+    fn saved_requests(
+        &self,
+        from: &AssistantInstanceId,
+        grant: &AssistantRequestGrant,
+        replay: bool,
+    ) -> bool {
+        grant.valid()
+            && grant.from == *from
+            && self.revised(grant.revision, replay)
+            && match self {
+                Self::AllowRequests {
+                    id,
+                    group,
+                    to,
+                    purpose,
+                    mode,
+                    max_requests,
+                    max_tokens,
+                    expires_at,
+                } => {
+                    !grant.revoked
+                        && grant.id == *id
+                        && grant.group == *group
+                        && grant.to == *to
+                        && grant.purpose == *purpose
+                        && grant.mode == *mode
+                        && grant.max_requests == *max_requests
+                        && grant.max_tokens == *max_tokens
+                        && grant.expires_at == *expires_at
+                }
+                Self::WithdrawRequests { id, .. } => grant.revoked && grant.id == *id,
+                _ => false,
+            }
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -979,6 +1117,10 @@ pub enum AssistantCooperationAction {
     Evidence {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group: Option<String>,
+        offset: u16,
+    },
+    /// Permissions to ask another assistant, also the withdrawn ones.
+    Requests {
         offset: u16,
     },
     Preview {
@@ -1020,7 +1162,7 @@ impl AssistantCooperationRequest {
         let bound = self.sharing_revision.is_some();
         let start = |offset: u16| offset <= ASSISTANT_COOPERATION_ROWS && (offset == 0 || bound);
         let valid = match &self.action {
-            A::Groups { offset, .. } => start(*offset),
+            A::Groups { offset, .. } | A::Requests { offset } => start(*offset),
             A::Grants { group, offset }
             | A::Contributions { group, offset }
             | A::Proposals { group, offset }
@@ -1094,6 +1236,11 @@ pub enum AssistantCooperationResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next_offset: Option<u16>,
     },
+    Requests {
+        rows: Vec<AssistantRequestGrant>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_offset: Option<u16>,
+    },
     Review {
         review: String,
         review_until: Timestamp,
@@ -1131,6 +1278,10 @@ pub enum AssistantCooperationResult {
         /// The new revision of the plan.
         plan_revision: u64,
         linked: u16,
+    },
+    RequestsSaved {
+        grant: AssistantRequestGrant,
+        replay: bool,
     },
     Conflict {
         /// None if the object does not exist.
@@ -1170,7 +1321,8 @@ impl AssistantCooperationReply {
             | R::Receipt { .. }
             | R::Comparison { .. }
             | R::Proposals { .. }
-            | R::Evidence { .. } => self.snapshot.as_ref().is_some_and(digest_set),
+            | R::Evidence { .. }
+            | R::Requests { .. } => self.snapshot.as_ref().is_some_and(digest_set),
             _ => self.snapshot.is_none(),
         }
     }
@@ -1266,6 +1418,12 @@ impl AssistantCooperationReply {
                             && !rows[..index]
                                 .iter()
                                 .any(|other| other.contribution == row.contribution)
+                    })
+            }
+            (A::Requests { offset }, R::Requests { rows, next_offset }) => {
+                paged(*offset, rows.len(), *next_offset)
+                    && rows.iter().enumerate().all(|(index, row)| {
+                        row.valid() && !rows[..index].iter().any(|other| other.id == row.id)
                     })
             }
             (
@@ -1404,6 +1562,17 @@ impl AssistantCooperationReply {
                     && counted(*linked)
                     && reviewed(*review_until, false)
             }
+            (
+                A::Apply {
+                    change,
+                    review_until,
+                    ..
+                },
+                R::RequestsSaved { grant, replay },
+            ) => {
+                change.saved_requests(&self.instance.key.instance_id, grant, *replay)
+                    && reviewed(*review_until, *replay)
+            }
             (A::Preview { .. } | A::Apply { .. }, R::Conflict { current_revision }) => {
                 current_revision.is_none_or(|revision| revision > 0)
             }
@@ -1450,6 +1619,7 @@ mod tests {
                 | R::Comparison { .. }
                 | R::Proposals { .. }
                 | R::Evidence { .. }
+                | R::Requests { .. }
         )
         .then(|| ContentDigest::of(b"state"));
         Ok(AssistantCooperationReply {
@@ -1542,6 +1712,189 @@ mod tests {
             review: "cd".repeat(32),
             review_until: at(90)?,
         })
+    }
+
+    fn allow() -> TestResult<serde_json::Value> {
+        Ok(json!({
+            "kind":"allow_requests",
+            "id":"reviews",
+            "group":"travel",
+            "to":"two",
+            "contribution_kind":"review",
+            "mode":"standing",
+            "max_requests":3,
+            "max_tokens":400
+        }))
+    }
+
+    fn request_grant(revision: u64, revoked: bool) -> TestResult<AssistantRequestGrant> {
+        Ok(serde_json::from_value(json!({
+            "id":"reviews",
+            "revision":revision,
+            "group":"travel",
+            "from":"one",
+            "to":"two",
+            "purpose":"review",
+            "mode":"standing",
+            "max_requests":3,
+            "max_tokens":400,
+            "revoked":revoked
+        }))?)
+    }
+
+    #[test]
+    fn a_permission_to_ask_is_bounded_and_refuses_unknown_fields() -> TestResult {
+        let parse = |edit: serde_json::Value| -> TestResult<AssistantCooperationChange> {
+            let mut value = allow()?;
+            for (name, field) in edit.as_object().ok_or("object")? {
+                value[name] = field.clone();
+            }
+            Ok(serde_json::from_value(value)?)
+        };
+        let change = parse(json!({}))?;
+        change.validate()?;
+        assert!(serde_json::to_value(&change)? == allow()?);
+        let limited = parse(json!({"expires_at": at(5000)?}))?;
+        limited.validate()?;
+        let copy: AssistantCooperationChange =
+            serde_json::from_str(&serde_json::to_string(&limited)?)?;
+        assert!(copy == limited);
+        parse(json!({"mode":"one_task", "max_requests":1}))?.validate()?;
+        for invalid in [
+            json!({"mode":"one_task", "max_requests":2}),
+            json!({"max_requests":1}),
+            json!({"max_requests":ASSISTANT_REQUESTS_MAX + 1}),
+            json!({"max_tokens":REQUEST_TOKENS + 1}),
+            json!({"contribution_kind":"verify_artifact"}),
+            json!({"id":""}),
+            json!({"group":"a/b"}),
+        ] {
+            assert!(parse(invalid)?.validate().is_err());
+        }
+        // The assistant that may ask is always the one of the request.
+        assert!(parse(json!({"from":"three"})).is_err());
+
+        let withdraw = AssistantCooperationChange::WithdrawRequests {
+            id: "reviews".into(),
+            expected: 1,
+        };
+        withdraw.validate()?;
+        let mut value = serde_json::to_value(&withdraw)?;
+        let copy: AssistantCooperationChange = serde_json::from_value(value.clone())?;
+        assert!(copy == withdraw);
+        value["group"] = json!("travel");
+        assert!(serde_json::from_value::<AssistantCooperationChange>(value).is_err());
+        let never = AssistantCooperationChange::WithdrawRequests {
+            id: "reviews".into(),
+            expected: 0,
+        };
+        assert!(never.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn permissions_to_ask_are_listed_with_unknown_use() -> TestResult {
+        let request = select(AssistantCooperationAction::Requests { offset: 0 })?;
+        let copy: AssistantCooperationRequest =
+            serde_json::from_str(&serde_json::to_string(&request)?)?;
+        assert!(copy == request);
+        let unknown = request_grant(1, false)?;
+        assert!(unknown.used.is_none());
+        assert!(serde_json::to_value(&unknown)?.get("used").is_none());
+        let unused = AssistantRequestGrant {
+            id: "other".into(),
+            used: Some(0),
+            ..unknown.clone()
+        };
+        assert_eq!(serde_json::to_value(&unused)?["used"], json!(0));
+        let answer = |rows| {
+            result(
+                &request,
+                AssistantCooperationResult::Requests {
+                    rows,
+                    next_offset: None,
+                },
+            )
+        };
+        let listed = answer(vec![unknown.clone(), unused])?;
+        listed.validate_for(&request)?;
+        let copy: AssistantCooperationReply =
+            serde_json::from_str(&serde_json::to_string(&listed)?)?;
+        assert!(copy == listed);
+        let mut unbound = listed.clone();
+        unbound.snapshot = None;
+        assert!(unbound.validate_for(&request).is_err());
+        let own = AssistantRequestGrant {
+            to: unknown.from.clone(),
+            ..unknown.clone()
+        };
+        for rows in [vec![unknown.clone(), unknown], vec![own]] {
+            assert!(answer(rows)?.validate_for(&request).is_err());
+        }
+        let groups = select(AssistantCooperationAction::Groups {
+            archived: false,
+            offset: 0,
+        })?;
+        assert!(listed.validate_for(&groups).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_permission_answers_exactly_its_change() -> TestResult {
+        let request = apply(serde_json::from_value(allow()?)?)?;
+        let saved = |request, grant, replay| {
+            result(
+                request,
+                AssistantCooperationResult::RequestsSaved { grant, replay },
+            )
+        };
+        let answer = saved(&request, request_grant(1, false)?, false)?;
+        answer.validate_for(&request)?;
+        let copy: AssistantCooperationReply =
+            serde_json::from_str(&serde_json::to_string(&answer)?)?;
+        assert!(copy == answer);
+        saved(&request, request_grant(1, false)?, true)?.validate_for(&request)?;
+        let three = AssistantInstanceId::parse("three")?;
+        for foreign in [
+            request_grant(2, false)?,
+            request_grant(1, true)?,
+            AssistantRequestGrant {
+                from: three.clone(),
+                ..request_grant(1, false)?
+            },
+            AssistantRequestGrant {
+                to: three,
+                ..request_grant(1, false)?
+            },
+            AssistantRequestGrant {
+                max_tokens: NonZeroU64::MIN,
+                ..request_grant(1, false)?
+            },
+            AssistantRequestGrant {
+                expires_at: Some(at(5000)?),
+                ..request_grant(1, false)?
+            },
+        ] {
+            assert!(
+                saved(&request, foreign, false)?
+                    .validate_for(&request)
+                    .is_err()
+            );
+        }
+
+        let request = apply(AssistantCooperationChange::WithdrawRequests {
+            id: "reviews".into(),
+            expected: 1,
+        })?;
+        saved(&request, request_grant(2, true)?, false)?.validate_for(&request)?;
+        for foreign in [request_grant(2, false)?, request_grant(1, true)?] {
+            assert!(
+                saved(&request, foreign, false)?
+                    .validate_for(&request)
+                    .is_err()
+            );
+        }
+        Ok(())
     }
 
     #[test]

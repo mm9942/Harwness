@@ -17,8 +17,7 @@
     <string name="dod_findings_filter_reset">Restablecer búsqueda y gravedad</string>
     <string name="dod_answer_allow">Permitir este caso</string>
     <string name="dod_answer_low">Tratar como leve</string>
-    <string name="dod_answer_normal">Aplicar el triaje normal</string>
-    <string name="dod_answer_confirm_skip">¿Omitir el triaje de DoD en este caso?</string>
-    <string name="dod_answer_confirm_normal">¿Solicitar el triaje normal de DoD?</string>
-    <string name="dod_answer_skip_effect">«%1$s» y «%2$s» omiten el triaje en este caso. Mientras DoD recuerde el mismo hallazgo sin cambios, puede omitir las preguntas repetidas. El hallazgo y su gravedad se conservan. Ninguna opción concede acceso a la red ni crea una excepción permanente.</string>
+    <string name="dod_answer_normal">Revisar normalmente</string>
+    <string name="dod_answer_confirm_skip">¿No revisar más este caso?</string>
+    <string name="dod_answer_confirm_normal">¿Enviar este caso a la revisión automática normal?</string>
 </resources>

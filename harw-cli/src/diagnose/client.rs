@@ -3,9 +3,10 @@
 
 pub(crate) mod review;
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{io::Write, os::unix::fs::MetadataExt, path::Path, sync::Arc, time::Duration};
 
 use harw_config::UiLanguage;
+use harw_fsutil::{OpenMode, open_nofollow};
 use harw_protocol::endpoint::{
     CapturePurpose, CaptureState, CorrelationId, DiagnosticDomain, DiagnosticOperation as Op,
     DiagnosticResult as Reply, DiagnosticStage, DiagnosticViewer, EndpointDescriptor as Endpoint,
@@ -42,6 +43,8 @@ const INVALID: &str = "Diese Aktion ist für die Freigabe oder Restdauer ungült
 /// A phone renews the lease of a standing grant with every poll. An action
 /// for the whole lease would be refused if the last poll is seconds ago.
 const LEASE_SLACK_SECS: u16 = 20;
+/// The listed time has run on when a request arrives over the onion route.
+const BUNDLE_SLACK_SECS: u16 = 5;
 
 fn message(error: SdkError) -> String {
     match error {
@@ -989,6 +992,128 @@ impl Client {
         )
     }
 
+    /// Show one frozen bundle completely and save exactly that after a
+    /// confirmation. Neither request is ever repeated.
+    async fn bundle(
+        &self,
+        row: &Row,
+        output: &Path,
+        captures: Vec<u64>,
+        wanted: u16,
+        printer: Printer,
+    ) -> Result<(), String> {
+        let language = self.language;
+        let detail = row
+            .detail
+            .as_ref()
+            .filter(|detail| detail.protocol >= 2)
+            .ok_or(UNSUPPORTED)?;
+        if !detail.rights.export {
+            return Err(tr_for(
+                language,
+                "personal.bundle_not_allowed",
+                "This grant does not allow saving a diagnosis file. The other side must allow the export.",
+            )
+            .into());
+        }
+        if output.symlink_metadata().is_ok() {
+            return Err(bundle_exists(language));
+        }
+        let seconds = wanted.min(detail.remaining_secs.saturating_sub(BUNDLE_SLACK_SECS));
+        if seconds == 0 {
+            return Err(INVALID.into());
+        }
+        discovery::verify(&self.source).await?;
+        let (digest, reviewed) = self
+            .visit
+            .preview_bundle(detail, captures, seconds)
+            .await
+            .map_err(message)?;
+        discovery::verify(&self.source).await?;
+        let document = reviewed.document().ok_or(UNSUPPORTED)?;
+        println!(
+            "{}",
+            tr_args_for(
+                language,
+                "personal.bundle_source",
+                "Source (not in the file): {node} · Issuer {issuer}",
+                &[
+                    (
+                        "node",
+                        &detail.target.node.as_str().escape_default().to_string(),
+                    ),
+                    (
+                        "issuer",
+                        &detail.issuer.as_str().escape_default().to_string(),
+                    ),
+                ],
+            )
+        );
+        let manifest = &reviewed.manifest;
+        if manifest.dropped > 0 || manifest.omitted > 0 {
+            println!(
+                "{}",
+                tr_args_for(
+                    language,
+                    "personal.bundle_missing",
+                    "Events are missing: {dropped} were no longer available at the source, {omitted} were left out because of the size limit.",
+                    &[
+                        ("dropped", &manifest.dropped.to_string()),
+                        ("omitted", &manifest.omitted.to_string()),
+                    ],
+                )
+            );
+        }
+        print!("{document}");
+        let bytes = document.len().to_string();
+        confirm(&tr_args_for(
+            language,
+            "personal.bundle_confirm",
+            "This is the complete content of the file ({bytes} bytes). It can be saved for {seconds} seconds after it was read. Save exactly this content?",
+            &[("bytes", &bytes), ("seconds", &seconds.to_string())],
+        ))?;
+        let expired = || {
+            tr_for(
+                language,
+                "personal.bundle_expired",
+                "The shown content is no longer available. Nothing was saved. Run the command again.",
+            )
+            .to_owned()
+        };
+        discovery::verify(&self.source).await?;
+        let exported = match self.visit.export_bundle(detail, digest).await {
+            Ok(bundle) => bundle,
+            Err(SdkError::RemoteCall(Call::NotFound)) => return Err(expired()),
+            Err(error) => return Err(message(error)),
+        };
+        discovery::verify(&self.source).await?;
+        if exported.document().as_ref() != Some(&document) {
+            return Err(expired());
+        }
+        save_new(output, &document).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                bundle_exists(language)
+            } else {
+                tr_for(
+                    language,
+                    "personal.bundle_failed",
+                    "The file could not be saved.",
+                )
+                .into()
+            }
+        })?;
+        let name = digest.to_string();
+        printer.value(
+            &tr_args_for(
+                language,
+                "personal.bundle_saved",
+                "Diagnosis file saved ({bytes} bytes). Checksum {digest}",
+                &[("bytes", &bytes), ("digest", &name)],
+            ),
+            json!({"saved":true, "bytes":document.len(), "digest":name}),
+        )
+    }
+
     async fn start_compared(
         &self,
         source: &mut Compared<'_>,
@@ -1031,6 +1156,31 @@ impl Client {
         let name = source_text(self.language, source.view.kind());
         format!("{name}: {reason}")
     }
+}
+
+fn bundle_exists(language: UiLanguage) -> String {
+    tr_for(
+        language,
+        "personal.bundle_exists",
+        "The output path already exists. Nothing was overwritten. Choose another path.",
+    )
+    .into()
+}
+
+/// Only a new, private file. After a failed write nothing but this file is
+/// removed.
+fn save_new(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut file = open_nofollow(path, OpenMode::write_create_new(0o600))?;
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    if written.is_err()
+        && let (Ok(own), Ok(found)) = (file.metadata(), path.symlink_metadata())
+        && (own.dev(), own.ino()) == (found.dev(), found.ino())
+    {
+        let _ = std::fs::remove_file(path);
+    }
+    written
 }
 
 fn source_text(language: UiLanguage, kind: EndpointKind) -> &'static str {
@@ -1112,17 +1262,10 @@ fn comparison_text(language: UiLanguage, merged: &Comparison, views: [&SourceVie
             &merged.ui,
         ),
         (
-            tr_for(
-                language,
-                "personal.compare_stream",
-                "Received on the phone",
-            ),
+            tr_for(language, "personal.compare_stream", "Received on the phone"),
             &merged.stream,
         ),
-        (
-            source_text(language, EndpointKind::Server),
-            &merged.server,
-        ),
+        (source_text(language, EndpointKind::Server), &merged.server),
     ] {
         lines.push(format!("{label}: {}", lane_text(language, lane)));
     }
@@ -1165,9 +1308,7 @@ fn comparison_text(language: UiLanguage, merged: &Comparison, views: [&SourceVie
     let seconds = |ms: i64| format!("{:.1}", ms as f64 / 1000.0);
     for event in &merged.events {
         let mark = if event.certain { ' ' } else { '≈' };
-        let from = event
-            .earliest_ms
-            .map_or_else(|| "?".into(), seconds);
+        let from = event.earliest_ms.map_or_else(|| "?".into(), seconds);
         let round = event
             .round
             .map_or_else(String::new, |round| format!("[{round}] "));
@@ -1416,6 +1557,7 @@ pub(super) fn text(reply: &Reply, language: UiLanguage) -> String {
             last_event_age_ms,
             inspect,
         } => inspect_lines(language, inspect, *last_event_age_ms).join("\n"),
+        Reply::Bundle { bundle, .. } => bundle.document().unwrap_or_else(|| UNSUPPORTED.into()),
         Reply::Capabilities {
             protocol,
             features,
@@ -1490,7 +1632,8 @@ pub(super) async fn run(
         | Action::CaptureStatus { target, .. }
         | Action::Stop { target, .. }
         | Action::Session { target, .. }
-        | Action::Tui { target, .. } => target.device.clone(),
+        | Action::Tui { target, .. }
+        | Action::Bundle { target, .. } => target.device.clone(),
     };
     let selected = listing
         .rows
@@ -1545,6 +1688,16 @@ async fn operate(
                 .trace(key, row, row.fitting(seconds), options, printer)
                 .await;
         }
+        Action::Bundle {
+            output,
+            capture,
+            seconds,
+            ..
+        } => {
+            return client
+                .bundle(row, &output, capture, seconds, printer)
+                .await;
+        }
         Action::CaptureStatus { capture, .. } => Op::CaptureStatus { id: capture },
         Action::Stop { capture, .. } => Op::StopCapture { id: capture },
         Action::Session { session, .. } => inspect(
@@ -1592,8 +1745,9 @@ mod tests {
     use harw_protocol::{
         HostedState,
         endpoint::{
-            CorrelatedPage, DiagnosticEventV2, DiagnosticRights, EndpointRef, LastProgress,
-            SessionInspect, SessionOwner, StandingGrant,
+            BUNDLE_FORMAT, BundleManifest, CorrelatedPage, DiagnosticBundle, DiagnosticDestination,
+            DiagnosticEventV2, DiagnosticRights, EndpointRef, LastProgress, SessionInspect,
+            SessionOwner, StandingGrant,
         },
     };
     use harw_types::{DeviceId, NodeId};
@@ -2116,7 +2270,7 @@ mod tests {
                     session: Some(alias),
                     last: LastProgress {
                         ui: Observed::Stale {
-                            value: DiagnosticStage::AnswerProgress,
+                            value: DiagnosticStage::FrameRendered,
                             age_ms: 4_000,
                         },
                         stream: Observed::Unknown,
@@ -2169,5 +2323,53 @@ mod tests {
         let text = finding_text(ENGLISH, Finding::Server);
         assert!(text.contains("no new step for at least 10 seconds"));
         assert_eq!(harwness_sdk::STILL_MS, 10_000);
+    }
+
+    #[test]
+    fn a_new_private_file_holds_exactly_the_shown_text() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let manifest = BundleManifest {
+            format: BUNDLE_FORMAT,
+            kind: EndpointKind::Server,
+            domain: DiagnosticDomain::Chat,
+            runtime_epoch: 3,
+            grant_revision: 4,
+            created_at: None,
+            elapsed_ms: 5,
+            destination: DiagnosticDestination::File,
+            retention_secs: 30,
+            captures: Vec::new(),
+            dropped: 0,
+            omitted: 0,
+            gap: false,
+        };
+        let bundle = DiagnosticBundle::fit(manifest, None, Vec::new()).ok_or("bundle")?;
+        let document = bundle.document().ok_or("document")?;
+        let reply = Reply::Bundle {
+            digest: bundle.digest().ok_or("digest")?,
+            bundle: Box::new(bundle),
+        };
+        assert_eq!(text(&reply, ENGLISH), document);
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("report.json");
+        save_new(&path, &document)?;
+        assert_eq!(std::fs::read_to_string(&path)?, document);
+        assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+        let kind = |path: &Path| save_new(path, "other").map_err(|error| error.kind());
+        assert_eq!(kind(&path), Err(std::io::ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read_to_string(&path)?, document);
+
+        let missing = root.path().join("missing");
+        for target in [&path, &missing] {
+            let link = root.path().join("link");
+            std::os::unix::fs::symlink(target, &link)?;
+            assert!(kind(&link).is_err());
+            assert!(link.symlink_metadata()?.file_type().is_symlink());
+            std::fs::remove_file(&link)?;
+        }
+        assert!(!missing.exists());
+        assert_eq!(std::fs::read_to_string(&path)?, document);
+        Ok(())
     }
 }

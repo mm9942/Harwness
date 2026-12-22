@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="dod_incidents_stored">
+        <item quantity="one">%1$s entrée est enregistrée.</item>
+        <item quantity="other">%1$s entrées sont enregistrées.</item>
+    </plurals>
+    <string name="dod_incidents_oldest">La plus ancienne date du %1$s.</string>
+    <plurals name="dod_incidents_log">
+        <item quantity="one">%1$s entrée dans cette partie du journal du serveur</item>
+        <item quantity="other">%1$s entrées dans cette partie du journal du serveur</item>
+    </plurals>
+    <string name="dod_incidents_older_page">Vous consultez des entrées plus anciennes.</string>
+    <string name="dod_incidents_newest">Les plus récentes</string>
+    <string name="dod_incidents_older">Afficher les plus anciennes</string>
+    <string name="dod_incidents_end">Aucune entrée plus ancienne n’est enregistrée.</string>
+
+    <string name="dod_incidents_news">Il y a de nouvelles entrées.</string>
+    <string name="dod_incidents_news_show">Afficher les entrées les plus récentes</string>
+    <string name="dod_incidents_lost">La liste a changé. Vous voyez maintenant les entrées les plus récentes.</string>
+    <string name="dod_incidents_incomplete">La liste est peut-être incomplète. Le serveur la remplit encore ou n’a pas pu l’enregistrer.</string>
+    <plurals name="dod_incidents_unreadable">
+        <item quantity="one">%1$s ligne n’a pas pu être lue. Elle contenait peut-être un signalement.</item>
+        <item quantity="other">%1$s lignes n’ont pas pu être lues. Elles contenaient peut-être des signalements.</item>
+    </plurals>
+    <string name="dod_incidents_log_only">Le serveur n’a pas envoyé d’historique. Cette liste montre ce que son journal contient encore. Les heures indiquent quand un signalement a été traité, et les nombres ne concernent que la partie affichée.</string>
+    <string name="dod_incidents_unavailable">Le serveur n’a pas envoyé de liste d’incidents.</string>
+    <string name="dod_incidents_empty">Aucune entrée</string>
+    <string name="dod_incidents_empty_text">Le serveur n’a enregistré aucun signalement.</string>
+    <string name="dod_incidents_empty_unsure">Rien ne peut être affiché ici. Cela ne veut pas dire qu’il ne s’est rien passé.</string>
+    <string name="dod_incidents_open">Incidents encore en cours d’évaluation : %1$s</string>
+    <string name="dod_incidents_open_unknown">On ne sait pas combien d’incidents sont encore en cours d’évaluation. Le serveur n’a pas confirmé de nombre actuel.</string>
+
+    <string name="dod_incidents_kind_group">Incident</string>
+    <string name="dod_incidents_kind_repeated">Signalement répété</string>
+    <string name="dod_incidents_kind_single">Signalement isolé</string>
+    <string name="dod_incidents_kind_other">Entrée</string>
+    <string name="dod_incidents_gone">Détails qui ne sont plus enregistrés</string>
+    <string name="dod_incidents_gone_text">Le serveur connaît encore l’heure et la façon dont le signalement a été traité, mais il ne connaît plus son contenu.</string>
+    <string name="dod_incidents_not_loaded">Détails non chargés</string>
+    <string name="dod_incidents_not_loaded_text">Le journal du serveur mentionne ce signalement, mais son contenu ne fait pas partie des données chargées.</string>
+    <plurals name="dod_incidents_reports_last">
+        <item quantity="one">%1$s signalement, le dernier : %2$s</item>
+        <item quantity="other">%1$s signalements, le dernier : %2$s</item>
+    </plurals>
+    <string name="dod_incidents_result_none">Aucun résultat n’a encore été consigné.</string>
+    <string name="dod_incidents_result_unfamiliar">Le serveur communique un résultat que cette application ne connaît pas.</string>
+
+    <string name="dod_incidents_when_title">Quand cela s’est-il produit ?</string>
+    <string name="dod_incidents_reported">Signalé</string>
+    <string name="dod_incidents_first">Premier signalement</string>
+    <string name="dod_incidents_last">Dernier signalement</string>
+    <string name="dod_incidents_reports">Nombre de signalements</string>
+    <string name="dod_incidents_source_note">Ceci concerne le signalement le plus grave de cette entrée.</string>
+
+    <string name="dod_incidents_answer_title">Qu’a-t-on répondu ?</string>
+    <string name="dod_incidents_answer_given">Réponse : %1$s</string>
+    <string name="dod_incidents_answer_waiting">Une question à ce sujet attend dans la boîte de réception.</string>
+    <string name="dod_incidents_answer_open">Ouvrir la boîte de réception</string>
+    <string name="dod_incidents_answer_elsewhere">Une réponse a été enregistrée. Son contenu ne fait pas partie des données chargées.</string>
+    <string name="dod_incidents_answer_none">Aucune réponse ne figure dans les données chargées.</string>
+
+    <string name="dod_incidents_result_title">Quel a été le résultat ?</string>
+    <string name="dod_incidents_assessment">Évaluation automatique : %1$s</string>
+    <string name="dod_incidents_protection">Mesure de protection : %1$s. Résultat : %2$s</string>
+    <string name="dod_incidents_result_note">Ceci indique comment le signalement a été traité. Cela ne prouve pas que le danger est écarté.</string>
+
+    <string name="dod_incidents_steps_title">Que s’est-il passé, étape par étape ?</string>
+    <string name="dod_incidents_step_seen">Signalé par un capteur : %1$s</string>
+    <string name="dod_incidents_step_running">L’évaluation est en cours.</string>
+    <string name="dod_incidents_step_after_answer">Après la réponse, le signalement est traité normalement.</string>
+    <string name="dod_incidents_steps_partial">Seules les étapes qui appartiennent clairement à cette entrée et font partie des données chargées sont affichées. Il peut y en avoir d’autres.</string>
+    <string name="dod_incidents_steps_none">Aucune étape ne figure dans les données chargées.</string>
+
+    <string name="dod_incidents_linked_title">Signalements liés</string>
+    <string name="dod_incidents_linked_open">Ouvrir le signalement</string>
+    <plurals name="dod_incidents_linked_missing">
+        <item quantity="one">%1$s autre signalement ne fait pas partie des données chargées.</item>
+        <item quantity="other">%1$s autres signalements ne font pas partie des données chargées.</item>
+    </plurals>
+    <string name="dod_incidents_linked_more">Le serveur a compté plus de signalements qu’il n’en nomme ici.</string>
+    <string name="dod_incidents_id">Identifiant de l’entrée : %1$s</string>
+</resources>

@@ -309,6 +309,7 @@ impl State {
                 let count = self.forget_turn(turn)?;
                 Ok(Outcome::new(json!({"retired_turns": count})))
             }
+            Action::Profile(command) => self.change_profile(context, command),
             Action::Read(_)
             | Action::Clients(_)
             | Action::Shared(_)
@@ -318,7 +319,8 @@ impl State {
             | Action::Sources
             | Action::ShowTurn { .. }
             | Action::History { .. }
-            | Action::Ask(_) => Err(unavailable()),
+            | Action::Ask(_)
+            | Action::Temporary(_) => Err(unavailable()),
         }
     }
 
@@ -515,7 +517,7 @@ impl State {
         });
     }
 
-    fn tombstone(
+    pub(super) fn tombstone(
         &mut self,
         selector: &RecordSelector,
         now: Timestamp,

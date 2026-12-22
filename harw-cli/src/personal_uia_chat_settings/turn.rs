@@ -75,7 +75,9 @@ impl TurnBudget {
     /// The file work goes on even if the caller is gone.
     async fn close(self, end: impl FnOnce(Held) + Send + 'static) {
         if let Some(held) = self.0
-            && tokio::task::spawn_blocking(move || end(held)).await.is_err()
+            && tokio::task::spawn_blocking(move || end(held))
+                .await
+                .is_err()
         {
             tracing::warn!("could not settle the budget of a personal reply");
         }
@@ -105,6 +107,8 @@ pub(crate) struct TurnRefusal {
     reason: Reason,
     /// Limits of the owner without any rest, as far as this is known.
     limits: Vec<Resource>,
+    /// Whether the policy sets any daily limit which a reply can reach.
+    capped: bool,
     /// The start of the next day of the budget and its time zone.
     resets: Option<(Timestamp, String)>,
 }
@@ -214,8 +218,7 @@ pub(crate) async fn reserve_turn(
     let id = format!("chat-{}", ContentDigest::of(message_id.as_bytes()));
     for attempt in 1.. {
         let (remote, key, id) = (remote_dir.to_owned(), key.clone(), id.clone());
-        let asked =
-            tokio::task::spawn_blocking(move || ask(&remote, &key, &id, token_bound)).await;
+        let asked = tokio::task::spawn_blocking(move || ask(&remote, &key, &id, token_bound)).await;
         let Ok(Ok(answer)) = asked else {
             // The policy, its ledger or the pool cannot be read or written.
             tracing::warn!("assistant budget unavailable, a personal reply is not metered");
@@ -224,6 +227,11 @@ pub(crate) async fn reserve_turn(
         match answer {
             Err(refusal) if refusal.reason == Reason::InUse && attempt < BUSY_TRIES => {
                 tokio::time::sleep(BUSY_POLL).await;
+            }
+            // Without any limit only the ledger itself was busy.
+            Err(refusal) if refusal.reason == Reason::InUse && !refusal.capped => {
+                tracing::warn!("assistant budget busy, a personal reply is not metered");
+                break;
             }
             answer => return answer,
         }
@@ -283,12 +291,33 @@ fn ask(
     Ok(Err(explain(&budget, reason)))
 }
 
+/// Whether the policy limits anything which a reply uses. The quota of the
+/// shared pool does not count, because it never holds a reply back.
+fn capped(budget: &Budget<'_>) -> bool {
+    let whole = Bound::Known(u64::MAX);
+    let demand = Demand {
+        model_calls: whole,
+        tokens: whole,
+        cost_micro_usd: whole,
+        wall_seconds: whole,
+        ..Demand::default()
+    };
+    // Every limit refuses this much. An unknown state counts as limited.
+    !matches!(
+        budget.check(&demand, Want::Converse),
+        Ok(()) | Err(Refusal::Busy)
+    )
+}
+
 /// Name the limits without a rest. A view which fails only names fewer.
 fn explain(budget: &Budget<'_>, reason: Reason) -> TurnRefusal {
-    let standing = budget.standing(Timestamp::now()).ok().flatten();
-    let (rows, resets) = standing.map_or((Vec::new(), None), |standing| {
-        (standing.rows, Some((standing.resets_at, standing.zone)))
-    });
+    let (rows, resets) = budget
+        .standing(Timestamp::now())
+        .ok()
+        .flatten()
+        .map_or((Vec::new(), None), |standing| {
+            (standing.rows, Some((standing.resets_at, standing.zone)))
+        });
     let limits = rows
         .iter()
         .filter(|row| {
@@ -317,6 +346,7 @@ fn explain(budget: &Budget<'_>, reason: Reason) -> TurnRefusal {
     TurnRefusal {
         reason,
         limits,
+        capped: capped(budget),
         resets,
     }
 }
@@ -325,12 +355,13 @@ fn explain(budget: &Budget<'_>, reason: Reason) -> TurnRefusal {
 mod tests {
     use std::path::PathBuf;
 
+    use harw_job_store::owner_budget::{BudgetLimits, FsOwnerBudgetStore, OwnerBudgetPolicy};
     use harw_session_host::uia_catalog::PersonalUiaRecord;
 
     use super::*;
     use crate::{
         personal_uia_policy::tests::{TestResult, instance, store_policy},
-        personal_uia_provision::STORE,
+        personal_uia_provision::{STORE, open_private, private_child},
     };
 
     const LEDGER: &str = "assistant-policy-budget-v1.sealed";
@@ -465,6 +496,76 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_busy_ledger_refuses_only_with_a_limit() -> TestResult {
+        let (_open_root, remote, record) = instance()?;
+        store_policy(&remote, &record, |_| {})?;
+        let running = admitted(reserve(&remote, &record, "one", 10).await)?;
+        assert!(running.0.is_some());
+        let second = admitted(reserve(&remote, &record, "one", 10).await)?;
+        assert!(second.0.is_none());
+
+        let (_limited_root, remote, record) = instance()?;
+        store_policy(&remote, &record, |policy| {
+            policy.settings.budget.tokens = Some(100);
+        })?;
+        let running = admitted(reserve(&remote, &record, "one", 10).await)?;
+        assert!(running.0.is_some());
+        let refusal = refused(reserve(&remote, &record, "one", 10).await)?;
+        assert_eq!(refusal.reason, Reason::InUse);
+        Ok(())
+    }
+
+    /// A shared pool which gives this assistant 50 tokens a day.
+    fn store_quota(remote: &Path, record: &PersonalUiaRecord) -> TestResult {
+        let key = &record.instance;
+        private_child(&open_private(remote)?, "owner-budget")?;
+        let owner = serde_json::to_vec(&("harw.personal-uia.owner-budget/v1", &key.scope))?;
+        let quota = BudgetLimits {
+            tokens: Some(50),
+            ..BudgetLimits::default()
+        };
+        FsOwnerBudgetStore::create_ambient(&remote.join("owner-budget"))?.configure(
+            &ContentDigest::of(&owner).to_string(),
+            None,
+            OwnerBudgetPolicy {
+                revision: 1,
+                zone: "UTC".into(),
+                limits: BudgetLimits::default(),
+                max_cost_per_mtok_micro_usd: None,
+                foreground_reserve: BudgetLimits::default(),
+                quotas: [(key.instance_id.as_str().to_owned(), quota)].into(),
+            },
+            Timestamp::now(),
+        )?;
+        let terms = pool_terms(remote, key)?.ok_or("no pool")?;
+        assert_eq!(terms.quota, Some(quota));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_pool_quota_neither_refuses_a_reply_nor_hides_its_limit() -> TestResult {
+        let (_root, remote, record) = instance()?;
+        store_quota(&remote, &record)?;
+        // A reply uses neither the web nor a place for parallel work.
+        store_policy(&remote, &record, |policy| {
+            policy.settings.budget.web_requests = Some(1);
+            policy.settings.budget.concurrent = Some(1);
+        })?;
+        let running = admitted(reserve(&remote, &record, "one", 10).await)?;
+        assert!(running.0.is_some());
+        let second = admitted(reserve(&remote, &record, "one", 10).await)?;
+        assert!(second.0.is_none());
+
+        // The lower quota is the visible limit, but the policy still counts.
+        store_policy(&remote, &record, |policy| {
+            policy.settings.budget.tokens = Some(100);
+        })?;
+        let refusal = refused(reserve(&remote, &record, "one", 10).await)?;
+        assert_eq!(refusal.reason, Reason::InUse);
+        Ok(())
+    }
+
     #[test]
     fn every_refusal_fits_and_time_is_rounded_up() {
         assert_eq!(rounded_up(Duration::ZERO), 0);
@@ -480,6 +581,7 @@ mod tests {
                 let refusal = TurnRefusal {
                     reason,
                     limits: vec![Resource::Tokens, Resource::CostMicroUsd],
+                    capped: true,
                     resets: Some((Timestamp::UNIX_EPOCH, "Europe/Berlin".into())),
                 };
                 let text = refusal.text(language);

@@ -9,10 +9,6 @@
     <string name="dod_health_bound_partial">Sensores vinculados de la lista parcial · %1$d de %2$d</string>
     <string name="dod_health_no_rows">El informe no contiene datos de sensores.</string>
     <string name="dod_health_expected_unknown">Lista de sensores esperados no disponible.</string>
-    <string name="dod_health_stale">El estado de los sensores está desactualizado.</string>
-    <string name="dod_health_age_unknown">Antigüedad de los datos de sensores desconocida.</string>
-    <string name="dod_health_dispatch_stale">La fuente del distribuidor está desactualizada o no disponible.</string>
-    <string name="dod_health_dispatch_gap">Faltan datos en el historial de la fuente del distribuidor.</string>
     <string name="dod_health_findings_unavailable">Hallazgos recientes no disponibles.</string>
     <string name="dod_health_findings_empty">Se ha verificado que la exportación de hallazgos está vacía.</string>
     <string name="dod_health_findings_page">Hallazgos recientes en esta página · %1$d</string>

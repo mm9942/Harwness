@@ -132,7 +132,9 @@ fn row_replacement_invalidation_and_new_reads_drop_the_previous_selection() {
     assert!(Tab::Findings.next() == Tab::Inbox);
 }
 
-fn detail(change: impl FnOnce(&mut serde_json::Value)) -> serde_json::Result<AssignedIncidentDetail> {
+fn detail(
+    change: impl FnOnce(&mut serde_json::Value),
+) -> serde_json::Result<AssignedIncidentDetail> {
     let digest = "ef".repeat(32);
     let mut value = serde_json::json!({
         "incident": {"instance": "00000000-0000-4000-8000-000000000002", "sequence": 10},

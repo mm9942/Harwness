@@ -10,7 +10,7 @@ use harw_types::ContentDigest;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use super::MAX_WEB_BYTES;
+use super::{MAX_WEB_BYTES, Wake};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,6 +39,8 @@ pub enum Observation {
     Measured(Measurement),
     Setup(SetupHealth),
     Unavailable(Gap),
+    /// Result of one bounded wake.
+    Wake(Wake),
 }
 
 /// Read-only status of the exact approved local bootstrap. No host paths,

@@ -6,11 +6,12 @@ use std::{
     sync::Arc,
 };
 
+use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65_SIGNING, PqdsaKeyPair};
 use harw_config::InfrastructureSection;
 use harw_infra_client::{AuthHubClient, InfrastructureAvailability, KeyRef};
 use harw_node_transport::{
-    AuthHubNodeSigner, AuthHubSign, LocalNode, NodeIdentity, SignFuture, SignerError,
-    node_key_fingerprint,
+    AuthHubNodeSigner, AuthHubSign, LocalNode, ML_DSA_65_SIGNATURE_LEN, NodeIdentity, NodeSigner,
+    SignFuture, SignerError, TranscriptWrappedSigner, node_key_fingerprint,
 };
 use harw_onion::{
     OnionLocator, OnionServiceId,
@@ -39,6 +40,8 @@ use zeroize::Zeroizing;
 
 use super::super::{Deployment, Entry, Pin, directory, now_ms};
 use super::pins;
+
+pub(super) mod provision;
 
 /// Raw ML-DSA-87 public key of the locator authority.
 const LOCATOR_AUTHORITY_BYTES: usize = 2592;
@@ -69,6 +72,10 @@ pub(super) struct Settings {
     /// worker knows only the deployed address.
     #[serde(default)]
     pub rollover: Option<Rollover>,
+    /// The node key is a seed this process received from its launcher. Such
+    /// a worker reaches no AuthHub and publishes no inlet of its own.
+    #[serde(default)]
+    pub local_transport: bool,
 }
 
 /// Independently enrolled recipient role of this worker. Nothing here is
@@ -205,6 +212,14 @@ impl Settings {
                 || outbound.locator() == genesis.locator())
     }
 
+    /// A local node key excludes every role that needs the AuthHub.
+    fn transport_matches(&self) -> bool {
+        !self.local_transport
+            || (self.infrastructure.auth_socket.is_none()
+                && self.infrastructure.token_file.is_none()
+                && self.peer.is_none())
+    }
+
     pub(super) fn load(deployment: &mut Deployment) -> Option<(Self, ContentDigest)> {
         let Entry::Worker { settings } = deployment.entry() else {
             return None;
@@ -231,6 +246,8 @@ impl Settings {
             || config.runtime_instance.is_empty()
             || config.runtime_instance.len() > 256
             || !config.rollover_matches()
+            || !config.transport_matches()
+            || (config.local_transport && !provision::received())
         {
             return None;
         }
@@ -279,6 +296,64 @@ impl Hub {
     }
 }
 
+/// Node key of a provisioned worker. It lives only in this process and signs
+/// the same service transcript as an AuthHub key.
+struct SeedSigner(PqdsaKeyPair);
+
+impl NodeSigner for SeedSigner {
+    fn sign<'a>(&'a self, payload: &'a [u8]) -> SignFuture<'a> {
+        let mut signature = vec![0; ML_DSA_65_SIGNATURE_LEN];
+        let result = self.0.sign(payload, &mut signature).map(|size| {
+            signature.truncate(size);
+            signature
+        });
+        Box::pin(std::future::ready(
+            result.map_err(|_| SignerError::new("worker signature failed")),
+        ))
+    }
+}
+
+enum Transport {
+    Hub(Arc<Hub>),
+    Local(NodeIdentity, Arc<dyn NodeSigner>),
+}
+
+impl Transport {
+    /// The seed has to be the enrolled node key and must not double as the
+    /// key that signs messages.
+    fn local(
+        seed: &[u8; 32],
+        node: &NodeId,
+        expected: ContentDigest,
+        message_key: &[u8],
+    ) -> Option<Self> {
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed).ok()?;
+        let public_key = key.public_key().as_ref().to_vec();
+        if node_key_fingerprint(&public_key)? != *expected.as_bytes() || public_key == message_key {
+            return None;
+        }
+        let identity = NodeIdentity {
+            node_id: node.clone(),
+            public_key,
+            key_ref: "provisioned-worker".to_owned(),
+        };
+        let signer = Arc::new(TranscriptWrappedSigner::for_service(SeedSigner(key)));
+        Some(Self::Local(identity, signer))
+    }
+}
+
+/// Read exactly one 32-byte seed and keep its file pinned.
+fn private_seed(deployment: &mut Deployment, path: &Path) -> Option<Zeroizing<[u8; 32]>> {
+    let (pin, mut file) = Pin::open(path)?;
+    if pin.revision.2 != 32 {
+        return None;
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    file.read_exact(&mut *seed).ok()?;
+    deployment.pins.push(pin);
+    Some(seed)
+}
+
 pub(super) struct Credentials {
     issuer: [u8; MESSAGE_PUBLIC_KEY_BYTES],
     sender: Vec<u8>,
@@ -287,7 +362,7 @@ pub(super) struct Credentials {
     pub owner_transport: Vec<u8>,
     /// Pinned key for signed address records, only with a rollover role.
     pub locator_authority: Option<Vec<u8>>,
-    pub hub: Arc<Hub>,
+    transport: Transport,
 }
 
 /// The locator authority is its own key. It is never the owner's transport key.
@@ -322,23 +397,27 @@ impl Credentials {
             }
             None => None,
         };
-        let (pin, mut seed_file) = Pin::open(&root.join("sender-signing.seed"))?;
-        if pin.revision.2 != 32 {
-            return None;
-        }
-        let mut seed = Zeroizing::new([0u8; 32]);
-        seed_file.read_exact(&mut *seed).ok()?;
+        let seed = private_seed(deployment, &root.join("sender-signing.seed"))?;
         let signer = SealedMessageSigner::from_seed(config.sender.signing_version, &seed).ok()?;
-        deployment.pins.push(pin);
-        if let Some(token) = &config.infrastructure.token_file {
-            let (pin, _) = Pin::open(token)?;
-            deployment.pins.push(pin);
-        }
-        let hub = InfrastructureAvailability::from_config(&crate::infrastructure::client_config(
-            &config.infrastructure,
-        ))
-        .ok()?
-        .auth?;
+        let transport = if config.local_transport {
+            Transport::local(
+                &private_seed(deployment, &root.join("transport.seed"))?,
+                &config.sender.node,
+                config.sender.transport_key,
+                signer.public_key(),
+            )?
+        } else {
+            if let Some(token) = &config.infrastructure.token_file {
+                let (pin, _) = Pin::open(token)?;
+                deployment.pins.push(pin);
+            }
+            let hub = InfrastructureAvailability::from_config(
+                &crate::infrastructure::client_config(&config.infrastructure),
+            )
+            .ok()?
+            .auth?;
+            Transport::Hub(Arc::new(Hub(hub)))
+        };
         let keys = Self {
             issuer,
             sender,
@@ -346,7 +425,7 @@ impl Credentials {
             signer,
             owner_transport,
             locator_authority,
-            hub: Arc::new(Hub(hub)),
+            transport,
         };
         let (local, remote) = keys.resolve(config, now_ms()?)?;
         if local.credential().signing_public_key.as_slice() != keys.signer.public_key()
@@ -419,14 +498,29 @@ impl Credentials {
     }
 
     pub(super) async fn local(&self, config: &Settings) -> Option<LocalNode> {
-        let id = self
-            .hub
+        let hub = match &self.transport {
+            Transport::Hub(hub) => hub,
+            Transport::Local(identity, signer) => {
+                return Some(LocalNode::new(identity.clone(), signer.clone()));
+            }
+        };
+        let id = hub
             .identity(&config.sender.node, config.sender.transport_key)
             .await?;
-        let signer = AuthHubNodeSigner::for_service(self.hub.clone(), &id.node_id)
+        let signer = AuthHubNodeSigner::for_service(hub.clone(), &id.node_id)
             .and_then(|signer| signer.with_self_check(id.public_key.clone()))
             .ok()?;
         Some(LocalNode::new(id, Arc::new(signer)))
+    }
+
+    /// The AuthHub that holds further service keys. A worker with a local
+    /// node key has none.
+    #[cfg(feature = "eop-agent-peer")]
+    pub(super) fn hub(&self) -> Option<&Arc<Hub>> {
+        match &self.transport {
+            Transport::Hub(hub) => Some(hub),
+            Transport::Local(..) => None,
+        }
     }
 
     /// The enrolled owner at the one address chosen for this launch. Service,
@@ -553,6 +647,71 @@ mod tests {
             .push(serde_json::json!({"permit": "worker_address"}));
         let settings: Settings = toml::from_str(&toml::to_string(&value)?)?;
         assert!(settings.policy.worker() && !settings.rollover_matches());
+        Ok(())
+    }
+
+    #[test]
+    fn a_local_node_key_excludes_the_auth_hub_and_an_own_inlet() -> TestResult {
+        let parse = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = manifest()?;
+            change(&mut value);
+            let settings: Settings = toml::from_str(&toml::to_string(&value)?)?;
+            Ok::<_, Box<dyn std::error::Error>>(settings)
+        };
+        // Existing manifests keep their AuthHub.
+        let settings = parse(&|value: &mut serde_json::Value| {
+            value["infrastructure"] = serde_json::json!({"auth_socket": "/run/hub.sock"});
+        })?;
+        assert!(!settings.local_transport && settings.transport_matches());
+
+        let local = |value: &mut serde_json::Value| value["local_transport"] = true.into();
+        assert!(parse(&local)?.transport_matches());
+        for (field, foreign) in [
+            (
+                "infrastructure",
+                serde_json::json!({"auth_socket": "/run/hub.sock"}),
+            ),
+            (
+                "infrastructure",
+                serde_json::json!({"token_file": "/run/token"}),
+            ),
+            (
+                "peer",
+                serde_json::json!({
+                    "identity": "peer", "key": ContentDigest::of(b"peer").to_string(),
+                    "directory": "/private/peer",
+                    "publication": {"service": "peer", "locator": A, "generation": 1},
+                }),
+            ),
+        ] {
+            let settings = parse(&|value: &mut serde_json::Value| {
+                local(value);
+                value[field] = foreign.clone();
+            })?;
+            assert!(!settings.transport_matches(), "{field}");
+        }
+        // Nothing was provisioned to this process.
+        assert!(!provision::received());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_the_enrolled_seed_signs_the_service_transcript() -> TestResult {
+        let seed = [7_u8; 32];
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed).map_err(|_| "key")?;
+        let public = key.public_key().as_ref().to_vec();
+        let (node, enrolled) = (NodeId::from_str("worker"), ContentDigest::of(&public));
+        assert!(Transport::local(&[8; 32], &node, enrolled, &[]).is_none());
+        assert!(Transport::local(&seed, &node, enrolled, &public).is_none());
+        let Some(Transport::Local(identity, signer)) =
+            Transport::local(&seed, &node, enrolled, &[])
+        else {
+            return Err("transport".into());
+        };
+        assert_eq!(identity.public_key, public);
+        assert_eq!(identity.node_id, node);
+        // Anything but a transport transcript is refused.
+        assert!(signer.sign(b"foreign payload").await.is_err());
         Ok(())
     }
 

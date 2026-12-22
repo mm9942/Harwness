@@ -2,9 +2,7 @@
 <resources>
     <string name="dod_wake_channel">DoD · Background reminders</string>
     <string name="dod_wake_public">Unlock Harw to check your inbox.</string>
-    <string name="dod_wake_label">Background reminders via Google (FCM)</string>
     <string name="dod_wake_disabled">Off. Direct alerts only while connected.</string>
-    <string name="dod_wake_rotating">The device token changed. Waiting for the same authorized connection.</string>
     <string name="dod_wake_until">Registered until %1$s. Delivery is not guaranteed.</string>
     <string name="dod_wake_expired">The registration expired. Enable reminders again to renew.</string>
     <string name="dod_wake_changed">The grant or registration changed. Review it before enabling reminders again.</string>

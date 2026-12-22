@@ -243,14 +243,33 @@ pub enum EndpointCommand {
     Select {},
     Poll {},
     Status {},
-    Snapshot { reset: bool },
-    Subscribe { seconds: u16 },
+    Snapshot {
+        reset: bool,
+    },
+    Subscribe {
+        seconds: u16,
+    },
     Unsubscribe {},
-    PreviewCapture { seconds: u16 },
-    StartCapture { review: String },
+    PreviewCapture {
+        seconds: u16,
+    },
+    StartCapture {
+        review: String,
+    },
     StopCapture {},
     CaptureStatus {},
-    Inspect { session: String },
+    Inspect {
+        session: String,
+    },
+    /// The target is the row of the phone, `server` the key of the other row.
+    PreviewCompare {
+        server: String,
+        seconds: u16,
+    },
+    StartCompare {
+        review: String,
+    },
+    StopCompare {},
 }
 
 #[derive(Deserialize)]

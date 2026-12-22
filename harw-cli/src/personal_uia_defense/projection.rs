@@ -58,6 +58,9 @@ const DETAILS: [(usize, usize); 4] = [
     (0, 1),
 ];
 
+/// Findings checked against the export for one optional message.
+const NOTICE_CHECKS: usize = 8;
+
 pub(crate) struct AssignedSource {
     frame: Frame,
     installation: Installation,
@@ -158,6 +161,13 @@ fn chat_grant<'s>(
     let a = state.current(principal).ok()?;
     let grant = a.grant.as_ref()?;
     (at < grant.expires_unix && a.live(at) && grant.has(Duty::ChatEvidence)).then_some((a, grant))
+}
+
+/// The live grant, only while it includes optional messages.
+fn notify_grant(a: &Assignment, at: i64) -> Option<&Grant> {
+    let grant = a.grant.as_ref()?;
+    (a.terms.is_some() && a.live(at) && at < grant.expires_unix && grant.has(Duty::Notify))
+        .then_some(grant)
 }
 
 /// Names the source of a snapshot by the live epoch. Its assignments can stem
@@ -485,8 +495,9 @@ impl AssignedSource {
             let source = source_digest(&principal, reader.epoch, &self.installation)?;
             if grant.orient
                 && let Some(details) = details.as_deref_mut()
-                && let Ok(detail) =
-                    self.detail(directory, &pin.state, &principal, &row.rule, &evidence, details)
+                && let Ok(detail) = self.detail(
+                    directory, &pin.state, &principal, &row.rule, &evidence, details,
+                )
             {
                 details.rows.push(detail);
             }
@@ -508,6 +519,173 @@ impl AssignedSource {
             });
         }
         Ok(())
+    }
+
+    /// The assignments of this assistant and device which include optional
+    /// messages. Reads only local grants, never a finding.
+    pub(crate) fn notifying(
+        directory: &File,
+        reader: &Reader<'_>,
+        instance: &AssistantInstanceRef,
+    ) -> Result<Vec<ContentDigest>> {
+        let mut found = Vec::new();
+        for assignment in Principal::assigned(directory, reader.member)? {
+            if !assignment.serves(instance) || notify_grant(&assignment, now()).is_none() {
+                continue;
+            }
+            let principal = assignment.rebind(reader.record, reader.member, reader.epoch)?;
+            if assignment.principal == principal {
+                found.push(principal.id()?);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The assignment `id` of this reader, only while it includes messages.
+    fn notice_slot<'d>(
+        directory: &'d File,
+        reader: &Reader<'_>,
+        id: ContentDigest,
+    ) -> Result<Locked<'d>> {
+        let name = state::slot_name(id);
+        let saved = state::read(directory, &name)?;
+        let assigned = saved.assignment.as_ref().ok_or(HostError::Revoked)?;
+        let principal = assigned.rebind(reader.record, reader.member, reader.epoch)?;
+        if notify_grant(saved.current(&principal)?, now()).is_none() {
+            return Err(HostError::Revoked);
+        }
+        let rule = principal.rule.clone();
+        Ok(Locked::at(directory, principal, saved, name, rule))
+    }
+
+    /// Whether the contact rules allow an optional message now. With a
+    /// severity this reserves it, and a failed message keeps the reservation.
+    /// Mandatory alerts never ask here.
+    pub(crate) fn notice_contact(
+        directory: &File,
+        reader: &Reader<'_>,
+        id: ContentDigest,
+        severity: Option<ImpactSeverity>,
+    ) -> Result<bool> {
+        let locked = Self::notice_slot(directory, reader, id)?;
+        let answer = match severity {
+            Some(severity) => locked.charge(&Charge::Contact { severity }, now()),
+            // Quiet hours and interval only. Each finding has its own severity.
+            None => {
+                let severity = ImpactSeverity::Critical;
+                locked.room(&Charge::Contact { severity }, now())
+            }
+        };
+        match answer {
+            Ok(()) => Ok(true),
+            Err(HostError::Denied(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The gravest verified finding since `since` which `settled` does not
+    /// know, with its incident, observation time and sequence. A finding
+    /// without an incident enters the owner's record first. The caller holds
+    /// the policy, epoch and catalog guards.
+    pub(crate) fn notice(
+        snapshot: &Snapshot,
+        directory: &File,
+        reader: &Reader<'_>,
+        instance: &AssistantInstanceRef,
+        id: ContentDigest,
+        since: i64,
+        settled: &dyn Fn(&IncidentRecord, (i64, u64)) -> bool,
+    ) -> Result<Option<(IncidentRecord, ImpactSeverity, (i64, u64))>> {
+        let mut locked = Self::notice_slot(directory, reader, id)?;
+        if snapshot.findings.is_empty() {
+            return Ok(None);
+        }
+        let Some(source) = Self::open(snapshot, directory, reader.member, &[instance])? else {
+            return Ok(None);
+        };
+        let a = locked.current.current(&locked.principal)?;
+        let (Some(terms), Some(grant)) = (&a.terms, &a.grant) else {
+            return Err(HostError::Revoked);
+        };
+        if a.source != source.installation {
+            return Err(HostError::Revoked);
+        }
+        let access = Access {
+            read: DodReadDuty::Monitor,
+            duty: Some(Duty::Notify),
+            until: reader
+                .until
+                .min(grant.expires_unix)
+                .min(a.expires_unix)
+                .min(horizon(snapshot.as_of_unix)),
+        };
+        let floor = terms.policy.contact.severity_floor;
+        let mut rows: Vec<_> = source
+            .frame
+            .snapshot
+            .findings
+            .iter()
+            .filter_map(|row| {
+                let severity: ImpactSeverity = row.severity.parse().ok()?;
+                let sequence = row.sequence?;
+                (severity >= floor && row.observed_unix >= since && a.covers_rule(&row.rule))
+                    .then_some(((severity, row.observed_unix, sequence), row))
+            })
+            .collect();
+        rows.sort_unstable_by_key(|(rank, _)| Reverse(*rank));
+        let mut records = assessment::recorded(&locked)?;
+        let mut checks = 0;
+        for ((_, observed_unix, sequence), row) in rows {
+            let at = (observed_unix, sequence);
+            let digest = row
+                .record_digest
+                .as_ref()
+                .and_then(|digest| digest.parse::<ContentDigest>().ok());
+            let (Some(sentinel), Some(digest)) = (&row.instance, digest) else {
+                continue;
+            };
+            let position = dod::FeedCursor {
+                instance: sentinel.clone(),
+                sequence,
+            };
+            let known = records
+                .iter()
+                .find(|record| record.occurrence(&position, digest).is_some())
+                .cloned();
+            if known.as_ref().is_some_and(|record| settled(record, at)) {
+                continue;
+            }
+            let Some(pin) = source
+                .assignments
+                .get(&row.rule)
+                .filter(|pin| pin.state == locked.current)
+            else {
+                continue;
+            };
+            if checks == NOTICE_CHECKS {
+                break;
+            }
+            checks += 1;
+            let Some(evidence) = source.observe(directory, pin, &locked.principal, row, access)?
+            else {
+                continue;
+            };
+            let record = if let Some(record) = known {
+                record
+            } else {
+                locked.rule.clone_from(&row.rule);
+                let record = assessment::entered(&locked, &source.frame, &evidence)?;
+                records = assessment::recorded(&locked)?;
+                record
+            };
+            // The finding can have joined an incident that is already known.
+            if settled(&record, at) {
+                continue;
+            }
+            source.confirm(directory)?;
+            return Ok(Some((record, evidence.severity, at)));
+        }
+        Ok(None)
     }
 
     /// Said only next to something released, never as the reason of a refusal.
@@ -940,8 +1118,7 @@ impl<'a> ChatEntry<'a> {
             (None, None) => json!("incident record not readable"),
         };
         if let Some(record) = self.record {
-            let whole =
-                record.omitted_occurrences == 0 && shown.len() == record.occurrences.len();
+            let whole = record.omitted_occurrences == 0 && shown.len() == record.occurrences.len();
             if !whole {
                 view["note"] = json!(PARTS_LEFT_OUT);
             } else if grant.orient {
@@ -1194,8 +1371,8 @@ impl DetailContext<'_> {
         } else {
             Unreadable
         };
-        let (relied_on, against): (&[EvidenceRef], &[EvidenceRef]) =
-            entry.map_or_else(Default::default, |candidate| {
+        let (relied_on, against): (&[EvidenceRef], &[EvidenceRef]) = entry
+            .map_or_else(Default::default, |candidate| {
                 (&candidate.evidence[..], &candidate.counterevidence[..])
             });
         Ok(dod::AssignedIncidentDetail {
@@ -1441,9 +1618,10 @@ mod tests {
             instance.coordinator.epoch = fixture::revision(epoch)?;
             Ok(instance)
         };
-        let admitted = |directory: &File, live: AssistantInstanceRef, record: &PersonalUiaRecord| {
-            AssignedSource::admitted(directory, &member, &[live], |_| Ok(Some(record.clone())))
-        };
+        let admitted =
+            |directory: &File, live: AssistantInstanceRef, record: &PersonalUiaRecord| {
+                AssignedSource::admitted(directory, &member, &[live], |_| Ok(Some(record.clone())))
+            };
 
         let temp = tempfile::tempdir()?;
         let lasting = File::open(temp.path())?;
@@ -1604,11 +1782,10 @@ mod tests {
                 NonZeroU64::MIN,
             )?)
         };
-        let released = |record: &PersonalUiaRecord,
-                        bound: &str,
-                        chosen: &AssistantDefenseProcessor| {
-            AssignedSource::released(home, PROFILE, record, bound, chosen)
-        };
+        let released =
+            |record: &PersonalUiaRecord, bound: &str, chosen: &AssistantDefenseProcessor| {
+                AssignedSource::released(home, PROFILE, record, bound, chosen)
+            };
 
         configure("http://127.0.0.1:39101/v1")?;
         let old = processor::chosen(home, PROFILE, "near/small")?;
@@ -1670,8 +1847,12 @@ mod tests {
         let principal = fixture::principal("assistant-a", "exec")?;
         let terms = fixture::terms(&["exec", "egress-flow"], &[])?;
         let end = now() + 600;
-        let state = fixture::assigned(&principal, Some(terms), end)?
-            .granted(&principal, duties, end, now())?;
+        let state = fixture::assigned(&principal, Some(terms), end)?.granted(
+            &principal,
+            duties,
+            end,
+            now(),
+        )?;
         Ok(state.current(&principal)?.clone())
     }
 
@@ -1793,7 +1974,11 @@ mod tests {
             answers,
             at: 70,
         };
-        Ok(context.detail(60, vec![reference(EvidenceSource::OperatorAnswer)], || records)?)
+        Ok(
+            context.detail(60, vec![reference(EvidenceSource::OperatorAnswer)], || {
+                records
+            })?,
+        )
     }
 
     fn reference(source: EvidenceSource) -> EvidenceRef {
@@ -2066,12 +2251,20 @@ mod tests {
         // Under a selection of sources an occurrence counts only if verified.
         let mut record = grouped()?;
         record.occurrences[1].rule = "exec".into();
-        let covered = part(&a, Some(vec![record.clone()]), vec![finding(evidence(), None)])?;
+        let covered = part(
+            &a,
+            Some(vec![record.clone()]),
+            vec![finding(evidence(), None)],
+        )?;
         assert!(text(covered, &[])?.contains("harmful_activity"));
         let mut selected = a.clone();
         let terms = selected.terms.as_mut().ok_or("terms")?;
         terms.scope.sources = vec!["exec".into()];
-        let hidden = part(&selected, Some(vec![record]), vec![finding(evidence(), None)])?;
+        let hidden = part(
+            &selected,
+            Some(vec![record]),
+            vec![finding(evidence(), None)],
+        )?;
         let hidden = text(hidden, &[])?;
         assert!(hidden.contains(PARTS_LEFT_OUT) && !hidden.contains("harmful_activity"));
         Ok(())

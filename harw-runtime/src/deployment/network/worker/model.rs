@@ -369,6 +369,32 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_credential_file_is_no_worker_credential() -> Result<(), Box<dyn std::error::Error>> {
+        let mut provider: ProviderToml = toml::from_str(
+            r#"
+            name = "approved"
+            api = "openai-responses"
+            base_url = "https://provider.example/v1"
+            auth = "file:/work/harw-worker/provider.token"
+        "#,
+        )?;
+        let model: ModelToml = toml::from_str("id = \"exact\"\nprovider = \"approved\"")?;
+        let signed = Models {
+            provider: Some("approved".into()),
+            model: Some("exact".into()),
+            ..Models::default()
+        };
+        assert!(ApprovedRoute::select("agent", &signed, &provider, &model).is_none());
+        // An endpoint without any credential remains the only alternative to
+        // the signed environment variable.
+        provider.auth = None;
+        assert!(ApprovedRoute::select("agent", &signed, &provider, &model).is_none());
+        provider.auth_header = Some("none".into());
+        assert!(ApprovedRoute::select("agent", &signed, &provider, &model).is_some());
+        Ok(())
+    }
+
     fn request() -> ModelRequest {
         let mut history = ConversationHistory::new();
         history.push_user_text("approved");

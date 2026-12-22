@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use harw_container_model::{ContainerId, ImageDigest};
@@ -33,6 +34,16 @@ pub struct InspectDoc {
     pub image: Option<String>,
     /// Mounts actually attached (`None` when not reported).
     pub mounts: Option<Vec<MountDoc>>,
+    /// Networks the container is attached to (`None` when not reported).
+    pub network_settings: Option<NetworkSettingsDoc>,
+}
+
+/// `NetworkSettings` of an inspect document.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct NetworkSettingsDoc {
+    /// Attached networks by name. Their settings are not evaluated.
+    pub networks: Option<BTreeMap<String, serde_json::Value>>,
 }
 
 /// `Config` of an inspect document.
@@ -225,6 +236,20 @@ impl Engine {
     pub(crate) fn start(&self, id: &ContainerId) -> Result<(), OciError> {
         let response = self.call("POST", &format!("{API}/containers/{id}/start"), None)?;
         self.expect(response, &[204, 304], "start").map(drop)
+    }
+
+    /// Attaches to the stdin of a created container. The caller owns the raw
+    /// stream; closing it closes the container's stdin.
+    pub(crate) fn attach_stdin(&self, id: &ContainerId) -> Result<UnixStream, OciError> {
+        let stream = http::connect(
+            &self.cfg.socket,
+            self.cfg.peer,
+            Some(self.cfg.control_timeout),
+        )?;
+        http::upgrade(
+            stream,
+            &format!("{API}/containers/{id}/attach?stream=1&stdin=1"),
+        )
     }
 
     pub(crate) fn stop(&self, id: &ContainerId, grace_secs: u32) -> Result<(), OciError> {

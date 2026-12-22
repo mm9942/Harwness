@@ -7,9 +7,10 @@ pub(crate) use plan_status::PlanSnapshot;
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use harw_protocol::device_access;
 use harw_protocol::items::{ContentPart, TurnItem};
 use harw_protocol::session_wire::{
     ApprovalRespondParams, AttachAck, AttachParams, CatalogGetParams, CatalogLive, ClientCaps,
@@ -32,6 +33,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::replay::Replay;
 use super::{ConnectionRenewal, HostedConnection, HostedConnector};
+use crate::app::access_prompt::AccessSource;
 use crate::app::hosted::attachments::{
     Outcome, SaveTarget, ShownAttachment, StepResult, Transfer, TransferNote,
 };
@@ -55,7 +57,7 @@ impl Visit {
         Self(Arc::new(()))
     }
 
-    fn same(&self, other: &Self) -> bool {
+    pub(crate) fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
@@ -182,6 +184,8 @@ pub(crate) enum DriverEvent {
     Settings(SessionRef, Vec<ConfigEntry>),
     /// About the model, the settings or a confirmation.
     Control(ControlNote),
+    /// This server began or stopped to offer the requests for device access.
+    Access(Visit, Option<Arc<dyn AccessSource>>),
 }
 
 pub(crate) struct Driver {
@@ -369,6 +373,53 @@ impl ParkedStepUp {
     }
 }
 
+/// The requests for device access of one source. Every call goes through the
+/// connection that is open at that moment, so a renewal between a review and
+/// the decision changes nothing: the host compares the digest itself.
+struct AccessPort {
+    source: Arc<dyn HostedConnector>,
+    /// Set only while a connection is open that offers the feature.
+    port: Mutex<Option<Arc<dyn SessionPort>>>,
+}
+
+impl AccessPort {
+    fn new(source: Arc<dyn HostedConnector>) -> Arc<Self> {
+        Arc::new(Self {
+            source,
+            port: Mutex::new(None),
+        })
+    }
+
+    fn port(&self) -> Option<Arc<dyn SessionPort>> {
+        self.port
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, port: Option<Arc<dyn SessionPort>>) {
+        *self.port.lock().unwrap_or_else(PoisonError::into_inner) = port;
+    }
+}
+
+impl AccessSource for AccessPort {
+    fn call(
+        &self,
+        command: device_access::Command,
+    ) -> harw_protocol::PortFuture<'_, device_access::Reply> {
+        Box::pin(async move {
+            self.source.verify()?;
+            if command.writes() {
+                self.source.verify_caller().await?;
+            }
+            let port = self
+                .port()
+                .ok_or_else(|| PortError::Transport("no open connection".into()))?;
+            port.device_access(command).await
+        })
+    }
+}
+
 struct RemoteSessionOps {
     source: Arc<dyn HostedConnector>,
     scope: Visit,
@@ -381,6 +432,9 @@ struct RemoteSessionOps {
     transfer: Option<Running>,
     reading: Option<Reading>,
     stepup: Option<ParkedStepUp>,
+    access: Arc<AccessPort>,
+    /// What the View was told last about [`Self::access`].
+    access_offered: bool,
     keys: IdempotencyKeys,
     initial: Option<String>,
     attempts: u32,
@@ -401,6 +455,8 @@ impl RemoteSessionOps {
         updates: mpsc::Sender<DriverEvent>,
     ) -> Self {
         Self {
+            access: AccessPort::new(source.clone()),
+            access_offered: false,
             source,
             scope,
             updates,
@@ -593,6 +649,33 @@ impl RemoteSessionOps {
         self.stepup = None;
         self.connection = None;
         self.successor = None;
+        self.access.set(None);
+    }
+
+    /// Sends requests for device access through the current connection, if its
+    /// host granted the feature.
+    fn bind_access(&self) {
+        let port = self.connection.as_ref().and_then(|connection| {
+            connection
+                .hello
+                .features
+                .iter()
+                .any(|feature| feature == device_access::FEATURE)
+                .then(|| Arc::clone(&connection.port))
+        });
+        self.access.set(port);
+    }
+
+    /// Tells the View only about a change. The source itself survives a lost
+    /// connection.
+    async fn announce_access(&mut self) {
+        let offered = self.access.port().is_some();
+        if offered != self.access_offered {
+            self.access_offered = offered;
+            let source = offered.then(|| Arc::clone(&self.access) as Arc<dyn AccessSource>);
+            self.emit(DriverEvent::Access(self.scope.clone(), source))
+                .await;
+        }
     }
 
     /// Stop a transfer and return the message it belonged to. What the host
@@ -681,7 +764,10 @@ impl RemoteSessionOps {
 
     async fn redial(&mut self, result: Result<Connected, PortError>) {
         match result {
-            Ok(connection) => self.connection = Some(connection),
+            Ok(connection) => {
+                self.connection = Some(connection);
+                self.bind_access();
+            }
             Err(error) => {
                 self.on_stream_error(error).await;
                 return;
@@ -694,10 +780,14 @@ impl RemoteSessionOps {
                 self.discover(true).await
             };
         match result {
-            Ok(()) => self.emit(DriverEvent::Connection("connected")).await,
+            Ok(()) => {
+                self.announce_access().await;
+                self.emit(DriverEvent::Connection("connected")).await;
+            }
             Err(PortError::Transport(_)) => self.lost(Duration::ZERO).await,
             Err(PortError::Revoked) => self.revoke().await,
             Err(error) => {
+                self.announce_access().await;
                 self.emit(DriverEvent::Connection("connected")).await;
                 self.notice(error.to_string()).await;
             }
@@ -753,6 +843,8 @@ impl RemoteSessionOps {
         }
         // The host dropped what was parked on the previous connection.
         self.stepup = None;
+        self.bind_access();
+        self.announce_access().await;
         let port = self
             .connection
             .as_ref()
@@ -1560,6 +1652,8 @@ impl RemoteSessionOps {
         self.dialing = None;
         self.detach_selected().await;
         self.disconnect();
+        self.access = AccessPort::new(source.clone());
+        self.access_offered = false;
         self.source = source;
         self.scope = Visit::new();
         self.initial = None;
@@ -2461,6 +2555,8 @@ mod renewal_tests {
         /// What a change of the settings is answered with.
         challenge: Option<StepUpChallenge>,
         loses_confirm: bool,
+        /// Calls about device access.
+        access: AtomicUsize,
     }
 
     fn bare(epoch: u64, refuses_attach: bool) -> Port {
@@ -2485,6 +2581,7 @@ mod renewal_tests {
             control: Mutex::default(),
             challenge: None,
             loses_confirm: false,
+            access: AtomicUsize::new(0),
         }
     }
 
@@ -2842,6 +2939,10 @@ mod renewal_tests {
         fn stepup_cancel(&self, params: StepUpCancelParams) -> PortFuture<'_, ()> {
             self.controlled(format!("stepup_cancel {}", params.stepup_id), Ok(()))
         }
+        fn device_access(&self, _: device_access::Command) -> PortFuture<'_, device_access::Reply> {
+            self.access.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(PortError::NotFound) })
+        }
         refused! {
             detach: SessionId => (),
             interrupt: InterruptParams => (),
@@ -3087,6 +3188,75 @@ mod renewal_tests {
                 "{case}"
             );
         }
+        Ok(())
+    }
+
+    fn deciding() -> Arc<Port> {
+        Arc::new(Port {
+            features: vec![device_access::FEATURE.to_owned()],
+            ..bare(EPOCH, false)
+        })
+    }
+
+    /// Every announcement about device access that is waiting.
+    fn announced(rig: &mut Rig) -> Vec<Option<Arc<dyn AccessSource>>> {
+        let mut found = Vec::new();
+        while let Ok(event) = rig.events.try_recv() {
+            if let DriverEvent::Access(visit, source) = event {
+                assert!(visit.same(&rig.ops.scope));
+                found.push(source);
+            }
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn device_requests_always_use_the_live_connection() -> TestResult {
+        let (first, second) = (deciding(), deciding());
+        let mut rig = rig(&first).await?;
+        let renewal = rig.renewal.clone();
+        rig.ops.redial(Ok(connected(&first, &renewal))).await;
+        let Some(Some(source)) = announced(&mut rig).pop() else {
+            return Err(TestError::Missing("offered source"));
+        };
+        let command = || -> TestResult<device_access::Command> {
+            Ok(device_access::Command::Get {
+                id: device_access::RequestId::parse(&"a".repeat(32)).map_err(ctx("request"))?,
+            })
+        };
+        assert!(source.call(command()?).await.is_err());
+        assert_eq!(first.access.load(Ordering::SeqCst), 1);
+
+        // The renewal replaces the connection below the same source.
+        rig.ops.renewed(Ok(connected(&second, &schedule(2)))).await;
+        assert!(announced(&mut rig).is_empty());
+        assert!(source.call(command()?).await.is_err());
+        assert_eq!(first.access.load(Ordering::SeqCst), 1);
+        assert_eq!(second.access.load(Ordering::SeqCst), 1);
+
+        // Nothing is sent without a connection.
+        rig.ops.disconnect();
+        assert!(matches!(
+            source.call(command()?).await,
+            Err(PortError::Transport(_))
+        ));
+        assert_eq!(second.access.load(Ordering::SeqCst), 1);
+
+        // The host no longer grants the feature.
+        let plain = port(EPOCH, false);
+        rig.ops.redial(Ok(connected(&plain, &schedule(3)))).await;
+        assert!(matches!(announced(&mut rig).as_slice(), [None]));
+        assert!(source.call(command()?).await.is_err());
+        assert_eq!(plain.access.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_host_without_device_requests_is_never_announced() -> TestResult {
+        let first = port(EPOCH, false);
+        let mut rig = rig(&first).await?;
+        rig.ops.redial(Ok(connected(&first, &schedule(1)))).await;
+        assert!(announced(&mut rig).is_empty());
         Ok(())
     }
 

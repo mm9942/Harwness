@@ -92,7 +92,7 @@ macro_rules! review_connection {
                         && !channel.has_feature(harw_protocol::channel::$feature)
                     {
                         return Err(PortError::Denied(
-                            "shared assistant memory unavailable".into(),
+                            "assistant memory extension unavailable".into(),
                         ));
                     }
                 )?
@@ -132,8 +132,9 @@ review_connection!(
 );
 
 impl AssistantMemoryConnection {
-    /// Whether this exact connection acknowledged the shared spaces. Read it
-    /// before the single request, a used visit reports false.
+    /// Whether this exact connection acknowledged the shared spaces and with
+    /// them the profile of a conversation. Read it before the single request,
+    /// a used visit reports false.
     #[must_use]
     pub fn shared_spaces(&self) -> bool {
         self.channel.lock().is_ok_and(|channel| {
@@ -331,8 +332,8 @@ mod tests {
         methods::{METHOD_ASSISTANT_MEMORY, METHOD_SESSION_HELLO},
         session_wire::{ClientCaps, HelloAck, HelloParams, SESSION_WIRE_MINOR},
         uia::{
-            AssistantMemoryAccess, AssistantMemoryAction, AssistantMemoryResult,
-            AssistantMemorySource, AssistantSharedMemoryAction, AssistantSharedMemoryResult,
+            AssistantMemoryAccess, AssistantMemoryAction, AssistantMemoryProfileAction,
+            AssistantMemoryResult, AssistantMemorySource, AssistantSharedMemoryAction, AssistantSharedMemoryResult,
         },
     };
     use harw_session_ws::{
@@ -477,28 +478,34 @@ mod tests {
         let cancel = ConnectCancellation::new();
         let limits = AssistantMemoryConnection::connect_options().limits;
         let plain = memory_ack(SESSION_WIRE_MINOR, &[ASSISTANT_MEMORY_FEATURE]);
-        let (mut server, connection) = memory_visit(&plain, &cancel).await?;
-        assert!(!connection.shared_spaces());
-        let shared = memory_request(AssistantMemoryAction::Shared {
-            action: AssistantSharedMemoryAction::Spaces,
-        })?;
-        assert!(matches!(
-            connection.memory(shared, &cancel).await,
-            Err(PortError::Denied(_))
-        ));
-        // The refused visit is closed. Read everything the peer ever got.
-        let drained = async {
-            while let Some(Ok(frame)) = server.next().await {
-                assert!(!matches!(decode(frame, &limits), Ok(Inbound::Request(_))));
-            }
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(10), drained).await?;
-        // The refusal also spends the visit.
         let overview = memory_request(AssistantMemoryAction::Overview)?;
-        assert!(matches!(
-            connection.memory(overview.clone(), &cancel).await,
-            Err(PortError::Denied(_))
-        ));
+        for extended in [
+            AssistantMemoryAction::Shared {
+                action: AssistantSharedMemoryAction::Spaces,
+            },
+            AssistantMemoryAction::Profile {
+                action: AssistantMemoryProfileAction::Inspect,
+            },
+        ] {
+            let (mut server, connection) = memory_visit(&plain, &cancel).await?;
+            assert!(!connection.shared_spaces());
+            assert!(matches!(
+                connection.memory(memory_request(extended)?, &cancel).await,
+                Err(PortError::Denied(_))
+            ));
+            // The refused visit is closed. Read everything the peer ever got.
+            let drained = async {
+                while let Some(Ok(frame)) = server.next().await {
+                    assert!(!matches!(decode(frame, &limits), Ok(Inbound::Request(_))));
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), drained).await?;
+            // The refusal also spends the visit.
+            assert!(matches!(
+                connection.memory(overview.clone(), &cancel).await,
+                Err(PortError::Denied(_))
+            ));
+        }
 
         let (mut server, connection) = memory_visit(&plain, &cancel).await?;
         let expected = memory_reply(

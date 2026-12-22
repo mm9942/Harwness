@@ -143,7 +143,6 @@ async fn open_local_home(
             shell, files,
         )));
     }
-    #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
     remember_uia_runtime(&model);
     // A phone model has a small context window, so every chat sees a lean set.
     // The host decides this once for all chats, whatever model each one uses;
@@ -165,24 +164,24 @@ async fn open_local_home(
     Ok(backend)
 }
 
-#[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
+#[cfg(feature = "local-host")]
 static UIA_RUNTIME: std::sync::Mutex<Option<std::sync::Weak<SwitchingModel>>> =
     std::sync::Mutex::new(None);
 
-#[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
+#[cfg(feature = "local-host")]
 fn remember_uia_runtime(model: &Arc<SwitchingModel>) {
     if let Ok(mut slot) = UIA_RUNTIME.lock() {
         *slot = Some(Arc::downgrade(model));
     }
 }
 
-#[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
+#[cfg(feature = "local-host")]
 pub(crate) fn uia_runtime_for(files: &std::path::Path) -> Option<Arc<SwitchingModel>> {
     let model = UIA_RUNTIME.lock().ok()?.as_ref()?.upgrade()?;
     matches_uia_home(&model.home, files).then_some(model)
 }
 
-#[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
+#[cfg(feature = "local-host")]
 fn matches_uia_home(home: &crate::home::AppHome, files: &std::path::Path) -> bool {
     if home.files_dir() != files {
         return false;
@@ -448,14 +447,14 @@ fn projector_fingerprint(
 
 #[cfg(feature = "local-host")]
 #[derive(Debug, PartialEq, Eq)]
-struct ProviderRevision {
+pub(crate) struct ProviderRevision {
     route: Option<blake3::Hash>,
     credentials: u64,
 }
 
 /// A route edit or an app-keystore update invalidates an online backend.
 #[cfg(feature = "local-host")]
-fn provider_revision(
+pub(crate) fn provider_revision(
     home: &crate::home::AppHome,
     selection: Option<&(String, String)>,
 ) -> Option<ProviderRevision> {

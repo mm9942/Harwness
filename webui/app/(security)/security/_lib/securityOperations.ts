@@ -184,11 +184,11 @@ function parseFinding(item: JsonObject): Finding {
   const common = {
     ruleId: readText(item, "ruleId"),
     kind: nullable(item, "kind", (source, field) =>
-      readChoice(source, field, ["rule-triggered", "anomaly"]),
+      readChoice(source, field, ["rule-triggered", "anomaly"] as const),
     ),
     severity: readChoice(item, "severity", SEVERITIES),
     hardness: nullable(item, "hardness", (source, field) =>
-      readChoice(source, field, ["observed", "correlated", "inferred"]),
+      readChoice(source, field, ["observed", "correlated", "inferred"] as const),
     ),
     summary: readText(item, "summary"),
     observedAt: readText(item, "observedAt"),

@@ -793,7 +793,7 @@ impl SessionPort for RemotePort {
                     "DoD receipt read unavailable".into(),
                 ));
             }
-            let snapshot: harw_protocol::dod::Snapshot = self
+            let mut snapshot: harw_protocol::dod::Snapshot = self
                 .connection
                 .call(
                     harw_protocol::methods::METHOD_DOD_SNAPSHOT,
@@ -833,6 +833,10 @@ impl SessionPort for RemotePort {
                 return Err(harw_protocol::PortError::Protocol(
                     "unsolicited DoD assignment detail".into(),
                 ));
+            }
+            // An optional detail never costs the alert.
+            if snapshot.validate().is_err() {
+                snapshot.assigned_details.clear();
             }
             snapshot.validate()?;
             if request.assignments_only {

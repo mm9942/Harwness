@@ -4,7 +4,7 @@
 //! hidden file to its target, an item into the trash, and so on. The journal
 //! names this object directly before the move, so after a crash its place tells
 //! whether the change happened. A change whose outcome cannot be told is never
-//! run again.
+//! run again. An uploaded file goes the same way, once all of it is here.
 //!
 //! One limit remains: a local program can still write between the last check
 //! and the move. The locks here hold only within one process, so only one host
@@ -25,7 +25,7 @@ use harw_protocol::cloud_files_v2::{
 };
 use harw_sealed_files::change::{MAX_TEXT_FILE, apply_text_change};
 use rustix::{
-    fs::{AtFlags, fstat, statat},
+    fs::{Access, AtFlags, accessat, fstat, statat},
     io::Errno,
 };
 use std::{
@@ -69,7 +69,7 @@ fn changed<T>(_: T) -> HostRefusal {
     HostRefusal::Changed
 }
 /// Why a step that writes was not possible.
-fn write_error(error: &io::Error) -> HostRefusal {
+pub(crate) fn write_error(error: &io::Error) -> HostRefusal {
     let Some(errno) = Errno::from_io_error(error) else {
         // A folder that everybody may write to is refused without an errno.
         return if error.kind() == io::ErrorKind::PermissionDenied {
@@ -247,6 +247,44 @@ impl<'a> ChangeHost<'a> {
     }
 }
 
+/// Audit word of a received file.
+const UPLOAD: &str = "upload";
+
+/// Where the requested content of a change is known from.
+#[derive(Clone, Copy)]
+enum Content {
+    /// The request holds it, if it is complete.
+    Request,
+    /// BLAKE3 of the uploaded file, if the device has stated it.
+    Upload(Option<[u8; 32]>),
+}
+/// One request as the journal and the audit know it.
+#[derive(Clone, Copy)]
+struct Request<'a> {
+    change: &'a Change,
+    action: &'static str,
+    digest: [u8; 32],
+    content: Content,
+}
+/// A received file as a change. `change.op` is only a stand-in: an upload moves
+/// a finished file like `CreateFile`, also over an existing one, and its content
+/// comes from the parts. Never passed to `apply_change`.
+pub(crate) struct Incoming {
+    pub change: Change,
+    /// Over the complete request of the upload.
+    pub digest: [u8; 32],
+}
+impl Incoming {
+    fn request(&self, content: Option<[u8; 32]>) -> Request<'_> {
+        Request {
+            change: &self.change,
+            action: UPLOAD,
+            digest: self.digest,
+            content: Content::Upload(content),
+        }
+    }
+}
+
 /// Carries out `change` once. The same request with the same ID returns the
 /// stored result. `owner` reads the current Owner role of the device and is
 /// asked again for every decision.
@@ -259,7 +297,29 @@ pub(crate) fn apply_change(
     if !change.is_valid() {
         return Err(HostRefusal::Unsupported);
     }
-    let digest = request_digest(change)?;
+    let request = Request {
+        change,
+        action: action(&change.op),
+        digest: request_digest(change)?,
+        content: Content::Request,
+    };
+    run_once(host, device, owner, &request, |run| run.perform(change))
+}
+/// `perform` runs only if the journal does not know the request, or knows for
+/// certain that it changed nothing.
+fn run_once(
+    host: &ChangeHost<'_>,
+    device: &Recipient,
+    owner: &dyn Fn() -> bool,
+    request: &Request<'_>,
+    perform: impl FnOnce(&Run<'_>) -> Result<ChangeResult>,
+) -> Result<ChangeResult> {
+    let Request {
+        change,
+        action,
+        digest,
+        ..
+    } = *request;
     let _turn = Turn::take(&change.change_id, TURN)?;
     let started = match host
         .policy
@@ -270,20 +330,14 @@ pub(crate) fn apply_change(
         None => None,
     };
     let attempt = || {
-        let run = Run::start(host, device, owner, change, digest)?;
+        let run = Run::start(host, device, owner, request)?;
         if let Some(temporary) = started
             && let Some(result) = run.recover(change, temporary)?
         {
             return Ok(result);
         }
-        if !host
-            .policy
-            .may_write(device, owner(), &run.export.id)
-            .map_err(unavailable)?
-        {
-            return Err(HostRefusal::NotWritable);
-        }
-        run.perform(change)
+        run.may_write()?;
+        perform(&run)
     };
     let outcome = attempt();
     // The journal records success and an unknown outcome itself.
@@ -291,16 +345,72 @@ pub(crate) fn apply_change(
         && !matches!(refusal, HostRefusal::OutcomeUnknown | HostRefusal::Busy)
     {
         host.policy
-            .audit(
-                device,
-                action(&change.op),
-                Some(&change.origin.export),
-                false,
-                0,
-            )
+            .audit(device, action, Some(&change.origin.export), false, 0)
             .map_err(unavailable)?;
     }
     outcome
+}
+
+/// The folder of the target, if the upload could be stored there now. Writes
+/// nothing and no audit row.
+pub(crate) fn upload_folder(
+    host: &ChangeHost<'_>,
+    device: &Recipient,
+    owner: &dyn Fn() -> bool,
+    upload: &Incoming,
+) -> Result<File> {
+    let run = Run::start(host, device, owner, &upload.request(None))?;
+    run.may_write()?;
+    let folder = run.upload_target(&upload.change)?;
+    ensure_not_shared_writable(folder.as_fd()).map_err(|error| write_error(&error))?;
+    // Otherwise a large file would arrive for nothing.
+    let access = Access::WRITE_OK | Access::EXEC_OK;
+    accessat(&folder, ".", access, AtFlags::empty())
+        .map_err(|errno| write_error(&errno.into()))?;
+    Ok(folder)
+}
+/// Writes, checks and publishes the file once. `write` gets the staged hidden
+/// file and must verify the whole content before it returns. `content` is the
+/// BLAKE3 that the device has stated.
+pub(crate) fn store_upload(
+    host: &ChangeHost<'_>,
+    device: &Recipient,
+    owner: &dyn Fn() -> bool,
+    upload: &Incoming,
+    content: [u8; 32],
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<ChangeResult> {
+    let request = upload.request(Some(content));
+    run_once(host, device, owner, &request, |run| {
+        run.store(&upload.change, content, write)
+    })
+}
+/// Finds out whether the upload was stored. If certainly not, `nothing` runs
+/// while no other request can store it. Writes no refusal into the audit.
+pub(crate) fn settle_upload(
+    host: &ChangeHost<'_>,
+    device: &Recipient,
+    owner: &dyn Fn() -> bool,
+    upload: &Incoming,
+    nothing: impl FnOnce() -> Result<()>,
+) -> Result<Option<ChangeResult>> {
+    let change = &upload.change;
+    let _turn = Turn::take(&change.change_id, TURN)?;
+    match host
+        .policy
+        .lookup_change(device, &change.change_id, &upload.digest)?
+    {
+        Some(ChangeState::Done(result)) => return Ok(Some(result)),
+        Some(ChangeState::Started { temporary }) => {
+            let run = Run::start(host, device, owner, &upload.request(None))?;
+            if let Some(result) = run.recover(change, temporary)? {
+                return Ok(Some(result));
+            }
+        }
+        None => {}
+    }
+    nothing()?;
+    Ok(None)
 }
 
 /// Empties the trash after its time and removes what an interrupted change left
@@ -368,7 +478,7 @@ struct Step {
     from: Place,
     to: Place,
     known: Option<Known>,
-    /// Only for an edit: the target exists and is `known`.
+    /// Only for an edit or upload: the target exists and is `known`.
     replace: bool,
     report: Report,
 }
@@ -424,6 +534,7 @@ struct Run<'a> {
     change_id: &'a str,
     action: &'static str,
     digest: [u8; 32],
+    content: Content,
     /// Start of `digest`. It names the hidden objects of this change, so they
     /// are found again after a crash.
     tag: String,
@@ -438,9 +549,14 @@ impl<'a> Run<'a> {
         host: &'a ChangeHost<'a>,
         device: &'a Recipient,
         owner: &'a dyn Fn() -> bool,
-        change: &'a Change,
-        digest: [u8; 32],
+        request: &Request<'a>,
     ) -> Result<Self> {
+        let Request {
+            change,
+            action,
+            digest,
+            content,
+        } = *request;
         let export = host
             .policy
             .authorized(device, &change.origin.export)
@@ -460,14 +576,23 @@ impl<'a> Run<'a> {
             device,
             owner,
             change_id: &change.change_id,
-            action: action(&change.op),
+            action,
             digest,
+            content,
             tag: hex::encode(&digest[..16]),
             export,
             account,
             prefix,
             root,
         })
+    }
+    fn may_write(&self) -> Result<()> {
+        let policy = self.host.policy;
+        match policy.may_write(self.device, (self.owner)(), &self.export.id) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(HostRefusal::NotWritable),
+            Err(error) => Err(unavailable(error)),
+        }
     }
     fn perform(&self, change: &Change) -> Result<ChangeResult> {
         let path = change.origin.path.as_str();
@@ -618,6 +743,65 @@ impl<'a> Run<'a> {
             file.write_all(&new)
         })
     }
+    /// The folder that an upload goes to. Never creates one.
+    fn upload_target(&self, change: &Change) -> Result<File> {
+        if change.expected == Expected::Absent {
+            self.may_name(&change.origin.path, false)?;
+            return Ok(self.target(&change.origin.path)?.folder);
+        }
+        // Reading a large file here would take longer than the device waits.
+        // `store` compares the digest.
+        let mut change = change.clone();
+        if let Expected::Revision { digest, .. } = &mut change.expected {
+            *digest = None;
+        }
+        let found = self.find(&change)?;
+        if !found.metadata.is_file() {
+            return Err(HostRefusal::Unsupported);
+        }
+        Ok(found.place.folder)
+    }
+    /// See [`store_upload`].
+    fn store(
+        &self,
+        change: &Change,
+        content: [u8; 32],
+        write: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<ChangeResult> {
+        let path = change.origin.path.as_str();
+        let (replaced, known) = match &change.expected {
+            Expected::Absent => {
+                self.may_name(path, false)?;
+                (None, None)
+            }
+            Expected::Revision { digest, .. } => {
+                let Found {
+                    object,
+                    metadata,
+                    mut known,
+                    ..
+                } = self.find(change)?;
+                if !metadata.is_file() {
+                    return Err(HostRefusal::Unsupported);
+                }
+                // A commit reads known content twice while every other change
+                // waits, so for a large file only its revision is compared
+                // again there.
+                if metadata.len() <= MAX_TEXT_FILE as u64 {
+                    known.content = digest.map(blake3::Hash::from);
+                }
+                (Some(object), Some(known))
+            }
+        };
+        let mut refused = None;
+        let stored = self.put_file(path, replaced.as_ref().zip(known), content, |file| {
+            write(file).map_err(|refusal| {
+                refused = Some(refusal);
+                io::Error::other("the upload was refused")
+            })
+        });
+        stored.map_err(|refusal| refused.unwrap_or(refusal))
+    }
     /// Rename and move, always within the same export.
     fn relocate(&self, change: &Change, to: String) -> Result<ChangeResult> {
         let found = self.find(change)?;
@@ -688,9 +872,8 @@ impl<'a> Run<'a> {
         );
     }
     /// Writes a whole file beside `path` and moves it there in one step.
-    /// `replaced` is the open file that an edit replaces, `content` the BLAKE3
-    /// of what `write` writes. An upload can use the same steps with its own
-    /// digest, action and content.
+    /// `replaced` is the open file that an edit or upload replaces, `content`
+    /// the BLAKE3 of what `write` writes.
     fn put_file(
         &self,
         path: &str,
@@ -1103,14 +1286,24 @@ impl<'a> Run<'a> {
         {
             bytes = metadata.len();
             let current = revision(&metadata);
-            if let Some(text) = complete_text(&change.op)
-                && read_limited(&file, text.len()).is_ok_and(|read| read == text.as_bytes())
+            let requested = match self.content {
+                Content::Request => complete_text(&change.op)
+                    .filter(|text| {
+                        read_limited(&file, text.len()).is_ok_and(|read| read == text.as_bytes())
+                    })
+                    .map(|text| blake3::hash(text.as_bytes())),
+                // The text of the stand-in says nothing about an upload.
+                Content::Upload(content) => content
+                    .map(blake3::Hash::from)
+                    .filter(|content| content_digest(&file).is_ok_and(|read| read == *content)),
+            };
+            if let Some(content) = requested
                 && file
                     .metadata()
                     .is_ok_and(|after| revision(&after) == current)
             {
                 result.revision = Some(current);
-                result.digest = Some(blake3::hash(text.as_bytes()).into());
+                result.digest = Some(content.into());
             }
         }
         (result, bytes)

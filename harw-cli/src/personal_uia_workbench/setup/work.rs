@@ -112,7 +112,10 @@ impl Source {
                 status: status(entry, &session.state.notes),
                 check: matches!(
                     entry.plan.action,
-                    Action::Research { .. } | Action::SetupHealth { .. }
+                    Action::Research { .. }
+                        | Action::SetupHealth { .. }
+                        | Action::Briefing { .. }
+                        | Action::Reflect { .. }
                 ),
                 revision: entry.revision,
                 approved_at: entry.approved_at,
@@ -156,9 +159,10 @@ fn status(entry: &Entry, notes: &Notebook) -> Status {
 
 fn outcome(observation: &Observation) -> ScheduledOutcome {
     match observation {
-        Observation::Reminder | Observation::Measured(_) | Observation::Setup(_) => {
-            ScheduledOutcome::Completed
-        }
+        Observation::Reminder
+        | Observation::Measured(_)
+        | Observation::Setup(_)
+        | Observation::Wake(_) => ScheduledOutcome::Completed,
         Observation::Unavailable(Gap::Timeout) => ScheduledOutcome::TimedOut,
         Observation::Unavailable(Gap::Interrupted) => ScheduledOutcome::Unknown,
         Observation::Unavailable(

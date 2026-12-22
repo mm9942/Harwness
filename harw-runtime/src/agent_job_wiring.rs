@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+use harw_agent_dsl::roles::AgentRoleId;
+use harw_core::state_store::CORE_REPLACED_REASON;
 use harw_core::{
     BackgroundStatus, ChildRecoveryView, DurableJobRunner, ExecutionControl, JobExecutionRegistry,
     ManagedAgentSpawner, RecoveredChildDisposition, StateStore, TurnInput, TurnOutcome,
@@ -14,6 +16,7 @@ use harw_core::{
 use harw_extension_api::{AgentJobFuture, AgentJobHandle, AgentJobSubmitter, AgentSpawnError};
 use harw_job_core::{Budget, Job, JobKind, JobOutcome, JobScope, JobState, RetryPolicy, StoredJob};
 use harw_session_store::{ApprovalStore, CancelRequest, ClaimRequest, JobListQuery, JobStore};
+use harw_types::cancel::CancelReason;
 use harw_types::{ApprovalActor, SessionId, TenantId, WorkId, WorkspaceId};
 use jiff::{SignedDuration, Timestamp};
 use std::sync::Arc;
@@ -578,14 +581,11 @@ impl RuntimeAgentJobSubmitter {
                                             }
                                         }
                                         RecoveredChildDisposition::AlreadyCompleted { text } => {
-                                            JobOutcome::Succeeded {
-                                                result: serde_json::json!({
-                                                    "child_id": recovered.child.as_str(),
-                                                    "text": text,
-                                                    "budget_exhausted": false,
-                                                    "recovered_without_replay": true,
-                                                }),
-                                            }
+                                            recovered_completion(
+                                                snapshot.organizational_role,
+                                                &recovered.child,
+                                                text,
+                                            )
                                         }
                                         RecoveredChildDisposition::Continue => {
                                             if job_cancel.is_cancelled() {
@@ -612,9 +612,11 @@ impl RuntimeAgentJobSubmitter {
                                                             }),
                                                         },
                                                         TurnOutcome::Cancelled { reason } => {
-                                                            JobOutcome::Cancelled {
-                                                                reason: format!("agent cancelled: {reason:?}"),
-                                                            }
+                                                            cancelled_outcome(
+                                                                state_store.as_ref(),
+                                                                &recovered.child,
+                                                                reason,
+                                                            )
                                                         }
                                                         other => JobOutcome::Failed {
                                                             reason: format!(
@@ -622,9 +624,12 @@ impl RuntimeAgentJobSubmitter {
                                                             ),
                                                         },
                                                     },
-                                                    Err(error) => JobOutcome::Failed {
-                                                        reason: error.to_string(),
-                                                    },
+                                                    Err(error) => failed_run_outcome(
+                                                        &spawner_for_run,
+                                                        state_store.as_ref(),
+                                                        &recovered.child,
+                                                        error.to_string(),
+                                                    ),
                                                 }
                                             }
                                         }
@@ -698,6 +703,63 @@ impl RuntimeAgentJobSubmitter {
             kind: Default::default(),
             message: detail.into(),
         }
+    }
+}
+
+/// How a cancelled agent run is recorded. A child that ended only because the
+/// core of its hosted session was replaced gets its own reason; every other
+/// inherited cancellation keeps the general one.
+fn cancelled_outcome(
+    state_store: &dyn StateStore,
+    child: &SessionId,
+    reason: CancelReason,
+) -> JobOutcome {
+    JobOutcome::Cancelled {
+        reason: if reason == CancelReason::Parent && state_store.core_replaced(child) {
+            CORE_REPLACED_REASON.to_owned()
+        } else {
+            format!("agent cancelled: {reason:?}")
+        },
+    }
+}
+
+/// How an agent run that ended with an error is recorded. A child cancelled
+/// before its first step ends like this too, but only a replaced core makes
+/// that an orderly end.
+fn failed_run_outcome(
+    spawner: &ManagedAgentSpawner,
+    state_store: &dyn StateStore,
+    child: &SessionId,
+    error: String,
+) -> JobOutcome {
+    let inherited = spawner
+        .child_cancel_token(child)
+        .is_some_and(|token| token.reason() == Some(CancelReason::Parent));
+    if inherited && state_store.core_replaced(child) {
+        cancelled_outcome(state_store, child, CancelReason::Parent)
+    } else {
+        JobOutcome::Failed { reason: error }
+    }
+}
+
+/// The outcome of a recovered child whose transcript ends with an answer. An
+/// orchestrator also answers while it waits for its own agents or for a
+/// right, so its last message proves no result.
+fn recovered_completion(role: AgentRoleId, child: &SessionId, text: String) -> JobOutcome {
+    if role == AgentRoleId::ChildOrchestrator {
+        return JobOutcome::Failed {
+            reason: format!(
+                "the orchestrator may still have waited for agents or for a right when the process ended; its last message is not a confirmed result and nothing was repeated. Last message: {text}"
+            ),
+        };
+    }
+    JobOutcome::Succeeded {
+        result: serde_json::json!({
+            "child_id": child.as_str(),
+            "text": text,
+            "budget_exhausted": false,
+            "recovered_without_replay": true,
+        }),
     }
 }
 
@@ -1039,11 +1101,11 @@ impl AgentJobSubmitter for RuntimeAgentJobSubmitter {
                                                 }),
                                             }
                                         }
-                                        TurnOutcome::Cancelled { reason } => {
-                                            JobOutcome::Cancelled {
-                                                reason: format!("agent cancelled: {reason:?}"),
-                                            }
-                                        }
+                                        TurnOutcome::Cancelled { reason } => cancelled_outcome(
+                                            state_store.as_ref(),
+                                            &child_for_run,
+                                            reason,
+                                        ),
                                         TurnOutcome::AwaitingApproval { .. } => {
                                             JobOutcome::Failed {
                                                 reason: "agent paused on an unresolved approval after the durable approval relay exhausted; no resumable agent-job dependency owner is installed"
@@ -1079,9 +1141,12 @@ impl AgentJobSubmitter for RuntimeAgentJobSubmitter {
                                             ),
                                         },
                                     },
-                                    Err(error) => JobOutcome::Failed {
-                                        reason: error.to_string(),
-                                    },
+                                    Err(error) => failed_run_outcome(
+                                        &spawner_for_run,
+                                        state_store.as_ref(),
+                                        &child_for_run,
+                                        error.to_string(),
+                                    ),
                                 };
                                 completion_tx.send_replace(true);
                                 outcome
@@ -1458,6 +1523,66 @@ mod tests {
             assert_eq!(Arc::strong_count(&wake), 1, "hosted: {hosted}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn only_a_replaced_core_gets_its_own_cancellation_reason() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = harw_core::TranscriptStateStore::new(
+            harw_session_store::TranscriptStore::new(dir.path()),
+            |session| harw_types::ThreadRef::from_str(session.as_str()),
+        );
+        let replaced = SessionId::from_str("replaced");
+        let other = SessionId::from_str("other");
+        store
+            .declare_core_replaced(&replaced)
+            .map_err(ctx("declare replaced core"))?;
+        let reason = |child: &SessionId, reason: CancelReason| {
+            match cancelled_outcome(&store, child, reason) {
+                JobOutcome::Cancelled { reason } => reason,
+                other => format!("not cancelled: {other:?}"),
+            }
+        };
+        assert_eq!(
+            reason(&replaced, CancelReason::Parent),
+            CORE_REPLACED_REASON
+        );
+        assert_eq!(
+            reason(&other, CancelReason::Parent),
+            "agent cancelled: Parent"
+        );
+        assert_eq!(
+            reason(&replaced, CancelReason::User),
+            "agent cancelled: User"
+        );
+
+        // Without a cancelled token an error stays an error.
+        let fixture = Fixture::new()?;
+        let submitter = fixture.submitter(None)?;
+        assert!(matches!(
+            failed_run_outcome(&submitter.spawner, &store, &replaced, "broken".to_owned()),
+            JobOutcome::Failed { reason } if reason == "broken"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_recovered_orchestrator_is_never_reported_as_finished() {
+        let child = SessionId::from_str("recovered");
+        let JobOutcome::Failed { reason } = recovered_completion(
+            AgentRoleId::ChildOrchestrator,
+            &child,
+            "waiting for two agents".to_owned(),
+        ) else {
+            panic!("an orchestrator's last message is no result");
+        };
+        assert!(reason.contains("not a confirmed result"), "{reason}");
+        assert!(reason.contains("nothing was repeated"), "{reason}");
+        assert!(reason.ends_with("waiting for two agents"), "{reason}");
+        assert!(matches!(
+            recovered_completion(AgentRoleId::Worker, &child, "done".to_owned()),
+            JobOutcome::Succeeded { result } if result["text"] == "done"
+        ));
     }
 
     #[test]

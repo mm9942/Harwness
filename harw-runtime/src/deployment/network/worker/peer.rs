@@ -23,11 +23,8 @@ pub(super) async fn start(owner: &Owner, lease: &Arc<Lease>) -> Option<OnionSupe
     {
         return None;
     }
-    let identity = owner
-        .credentials
-        .hub
-        .identity(&peer.identity, peer.key)
-        .await?;
+    let hub = owner.credentials.hub()?;
+    let identity = hub.identity(&peer.identity, peer.key).await?;
     let weak = Arc::downgrade(lease);
     // This profile has no Client listener. Exclude the actual outbound
     // identity from both sides of the independent inlet instead.
@@ -35,7 +32,7 @@ pub(super) async fn start(owner: &Owner, lease: &Arc<Lease>) -> Option<OnionSupe
         service.clone(),
         version.clone(),
         identity,
-        owner.credentials.hub.clone(),
+        hub.clone(),
         &owner.local.identity,
         [(
             owner.settings.recipient.node.clone(),

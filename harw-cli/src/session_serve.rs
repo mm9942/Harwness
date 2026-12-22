@@ -343,6 +343,10 @@ impl CoreSessionFactory for GatewayCoreFactory {
         Some(self.store.as_ref())
     }
 
+    fn agent_job_store(&self) -> Option<Arc<JobStore>> {
+        Some(Arc::clone(&self.agent_jobs))
+    }
+
     fn build(
         &self,
         session_id: &SessionId,
@@ -504,6 +508,7 @@ impl GatewayCoreFactory {
             model: Arc::clone(&self.model),
             store: Arc::clone(&self.store),
             spawner: assembly.spawner().cloned(),
+            agent_jobs: assembly.agent_job_ledger().cloned(),
         })
     }
 }
@@ -922,10 +927,7 @@ mod tests {
         let factory = || factory_in(Path::new("/own"), 1);
         assert_eq!(root_of(factory()), JobStore::new(Path::new("/own")).root());
         let shared = factory().with_thread_mapper(cli_session_thread, Path::new("/profile/s"));
-        assert_eq!(
-            root_of(shared),
-            JobStore::new(Path::new("/profile")).root()
-        );
+        assert_eq!(root_of(shared), JobStore::new(Path::new("/profile")).root());
     }
 
     #[test]

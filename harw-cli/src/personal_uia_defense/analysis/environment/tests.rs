@@ -76,3 +76,39 @@ fn unexpected_files_or_content_prevent_launch() -> Result<()> {
     assert!(artifact.verify_bytes(EXPECTED).is_err());
     Ok(())
 }
+
+#[test]
+fn only_a_document_older_than_every_job_is_discarded() -> Result<()> {
+    let owner = tempfile::tempdir()?;
+    let path = owner.path().canonicalize()?;
+    let remote = File::open(&path)?;
+    assert!(discard_leftovers(&remote)?);
+    for name in ["dod-analysis-old", "dod-analysis-fresh", "other-old"] {
+        private(&path.join(name))?;
+        private(&path.join(name).join("input"))?;
+        let document = path.join(name).join("input").join(INPUT);
+        fs::write(&document, EXPECTED)?;
+        if name.ends_with("old") {
+            let before = std::time::SystemTime::now()
+                - std::time::Duration::from_secs(LEFTOVER_SECS as u64 + 60);
+            File::options()
+                .write(true)
+                .open(&document)?
+                .set_modified(before)?;
+        }
+    }
+    private(&path.join("dod-analysis-empty"))?;
+    // The young document can belong to a running job.
+    assert!(!discard_leftovers(&remote)?);
+    let left = |name: &str| path.join(name).join("input").join(INPUT).exists();
+    assert!(!left("dod-analysis-old"));
+    assert!(left("dod-analysis-fresh"));
+    assert!(left("other-old"));
+
+    // A link is neither followed nor removed.
+    fs::remove_file(path.join("dod-analysis-fresh/input").join(INPUT))?;
+    std::os::unix::fs::symlink(path.join("other-old"), path.join("dod-analysis-link"))?;
+    assert!(!discard_leftovers(&remote)?);
+    assert!(left("other-old"));
+    Ok(())
+}

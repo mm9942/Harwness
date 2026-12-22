@@ -1,4 +1,9 @@
-use std::{num::NonZeroU64, path::Path, sync::Arc};
+use std::{
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use harw_core::{
     CoreError, CoreResult, ModelError, TurnOutcome, cancel::CancelToken,
@@ -13,18 +18,25 @@ use harw_local_host::{
 };
 use harw_protocol::{
     PortError,
-    uia::{AssistantInstanceRef, AssistantProviderError},
+    uia::{AssistantInstanceKey, AssistantInstanceRef, AssistantProviderError},
 };
 use harw_runtime::{ModelSource, PersonalUiaComposer, SecretResolver};
 use harw_session_host::{
     AssistantAdmission, AssistantSubmitHorizon, HostConnection,
+    canonical_persistent_uia_user_message_id,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
 use harw_types::ItemId;
 use tokio::sync::Mutex;
 
 use super::live::{self, TurnEnd};
-use crate::{personal_uia_memory::RecallDirectory, personal_uia_recall::ProcessorRoutePolicy};
+use crate::{
+    personal_uia_chat_settings::{
+        PersonalTurnUsage, TurnBudget, TurnDefaults, reserve_turn, turn_defaults_at,
+    },
+    personal_uia_memory::RecallDirectory,
+    personal_uia_recall::ProcessorRoutePolicy,
+};
 
 const HISTORY_BYTES: NonZeroU64 = NonZeroU64::new(64 * 1024 * 1024).unwrap();
 
@@ -58,6 +70,9 @@ pub(super) struct Submission {
     pub(super) processor: Arc<ProcessorRoutePolicy>,
     pub(super) dod_watch: Option<harw_runtime::dod_watch::DodOwnerHandle>,
     follow: Option<super::follow::RouteGuard>,
+    /// Pinned at the mount, so a switched profile changes no limit and no
+    /// restriction of this conversation.
+    remote_dir: PathBuf,
 }
 
 impl Submission {
@@ -85,6 +100,17 @@ impl Submission {
     /// Whether the owner's policy lets a message teach a preference.
     fn captures_memory(&self) -> bool {
         crate::personal_uia_policy::current(&self.catalog, &self.record).captures_memory()
+    }
+
+    /// The stored choices for a message. An unreadable file refuses the turn,
+    /// because it may have held a restriction.
+    pub(super) async fn turn_defaults(&self) -> Result<TurnDefaults, PortError> {
+        let (remote, record) = (self.remote_dir.clone(), self.record.clone());
+        tokio::task::spawn_blocking(move || turn_defaults_at(&remote, &record))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| PortError::Denied("personal UIA chat settings unavailable".into()))
     }
 
     pub(super) fn destination_current(&self) -> bool {
@@ -150,6 +176,9 @@ impl Submission {
             processor,
             dod_watch,
             follow,
+            remote_dir: profile
+                .join(crate::session_serve::STATE_DIR_NAME)
+                .join(crate::session_serve_remote::REMOTE_DIR_NAME),
         }))
     }
 }
@@ -218,6 +247,12 @@ impl Submission {
                 .map_err(|_| PortError::Protocol("invalid personal UIA message ID".into()))?,
             text,
         };
+        let budget_id = canonical_persistent_uia_user_message_id(
+            &admission.instance().key,
+            connection.identity(),
+            &message.client_message_id,
+        )
+        .map_err(|_| PortError::Protocol("invalid personal UIA message ID".into()))?;
         // An unreadable policy captures nothing, and the turn goes on.
         let preference = (learn && self.captures_memory())
             .then(|| {
@@ -309,13 +344,28 @@ impl Submission {
             ));
         }
         let data = super::turn::open(sections).await?;
-        // Stopped during preparation: nothing was sent or stored.
-        if cancel.is_cancelled() {
-            drop(composer);
-            let end = TurnEnd::Stopped { user_message: None };
-            turn.finish(end.clone());
-            return Ok(end);
-        }
+        // The limits decide only here. An admitted reply runs to its end. A
+        // stop or a refusal until now sent and stored nothing.
+        let _ = composer.take_meter();
+        let token_bound = composer.turn_token_bound();
+        let budget = match admit(
+            &self.remote_dir,
+            &self.processor.spec().home,
+            &self.record.instance,
+            budget_id.as_str(),
+            token_bound,
+            &cancel,
+        )
+        .await
+        {
+            Ok(budget) => budget,
+            Err(end) => {
+                drop(composer);
+                turn.finish(end.clone());
+                return Ok(end);
+            }
+        };
+        let started = Instant::now();
         composer.stream_next_turn(Some(turn.opener()));
         // The user's message is durable before the model call. A stop keeps
         // it in the transcript and only leaves out the reply.
@@ -369,6 +419,10 @@ impl Submission {
         } else {
             reply.await
         };
+        // Settle before any check below can return early. No borrow of the
+        // non-Sync composer may reach the await.
+        let meter = composer.take_meter();
+        account(budget, meter.model_calls, meter.tokens, started.elapsed()).await;
         let catalog = Arc::clone(&self.catalog);
         let instance = admission.instance().clone();
         let current = tokio::task::spawn_blocking(move || catalog.read_for_coordinator(&instance))
@@ -436,6 +490,57 @@ impl Submission {
     }
 }
 
+/// Ask the daily limits before anything is sent. `Err` is the certain end of
+/// a turn which never started.
+async fn admit(
+    remote_dir: &Path,
+    home: &Path,
+    key: &AssistantInstanceKey,
+    message_id: &str,
+    token_bound: u64,
+    cancel: &CancelToken,
+) -> Result<TurnBudget, TurnEnd> {
+    if cancel.is_cancelled() {
+        return Err(TurnEnd::Stopped { user_message: None });
+    }
+    let asked = reserve_turn(remote_dir, key, message_id, token_bound).await;
+    if cancel.is_cancelled() {
+        if let Ok(budget) = asked {
+            budget.release().await;
+        }
+        return Err(TurnEnd::Stopped { user_message: None });
+    }
+    match asked {
+        Ok(budget) => Ok(budget),
+        Err(refusal) => {
+            let home = home.to_owned();
+            let language =
+                tokio::task::spawn_blocking(move || crate::onboarding::setup_language(&home))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(harw_config::UiLanguage::English);
+            Err(TurnEnd::Failed {
+                user_message: None,
+                error: refusal.error(language),
+            })
+        }
+    }
+}
+
+/// Charge what the calls of a turn used. Without any call nothing was sent.
+async fn account(budget: TurnBudget, model_calls: u64, tokens: Option<u64>, elapsed: Duration) {
+    if model_calls == 0 {
+        budget.release().await;
+    } else {
+        let usage = PersonalTurnUsage {
+            model_calls: Some(model_calls),
+            tokens,
+        };
+        budget.settle(usage, elapsed).await;
+    }
+}
+
 /// Name the end of a turn that certainly stored no reply. Everything that is
 /// not the provider's own answer stays inconclusive.
 fn unanswered(
@@ -495,8 +600,126 @@ fn provider_answer(error: ModelError) -> (Option<u16>, Option<u64>, Option<Strin
 #[cfg(test)]
 mod tests {
     use harw_core::cancel::CancelReason;
+    use harw_protocol::uia::AssistantBudgetResource;
 
     use super::*;
+    use crate::personal_uia_policy::{
+        Budget,
+        tests::{TestResult, instance, store_policy},
+    };
+
+    /// One assistant with a limit of 100 tokens a day.
+    struct Limited {
+        root: tempfile::TempDir,
+        remote: PathBuf,
+        record: PersonalUiaRecord,
+    }
+
+    impl Limited {
+        fn new() -> TestResult<Self> {
+            let (root, remote, record) = instance()?;
+            store_policy(&remote, &record, |policy| {
+                policy.settings.budget.tokens = Some(100);
+            })?;
+            Ok(Self {
+                root,
+                remote,
+                record,
+            })
+        }
+
+        async fn admit(
+            &self,
+            message_id: &str,
+            cancel: &CancelToken,
+        ) -> Result<TurnBudget, TurnEnd> {
+            admit(
+                &self.remote,
+                self.root.path(),
+                &self.record.instance,
+                message_id,
+                80,
+                cancel,
+            )
+            .await
+        }
+
+        async fn admitted(&self, message_id: &str) -> TestResult<TurnBudget> {
+            Ok(self
+                .admit(message_id, &CancelToken::new())
+                .await
+                .map_err(|_| "the reply was refused")?)
+        }
+
+        /// Used and reserved tokens of the day.
+        fn tokens(&self) -> TestResult<(Option<u64>, Option<u64>)> {
+            let standing = Budget::open(&self.remote, &self.record.instance)?
+                .standing(jiff::Timestamp::now())?
+                .ok_or("no budget")?;
+            let row = standing
+                .rows
+                .iter()
+                .find(|row| row.resource == AssistantBudgetResource::Tokens)
+                .ok_or("no token row")?;
+            Ok((row.used, row.reserved))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_is_settled_and_a_spent_limit_refuses_the_next_one() -> TestResult {
+        let limited = Limited::new()?;
+        let elapsed = Duration::from_millis(1);
+        let first = limited.admitted("one").await?;
+        assert_eq!(limited.tokens()?, (Some(0), Some(80)));
+        account(first, 1, Some(40), elapsed).await;
+        assert_eq!(limited.tokens()?, (Some(40), Some(0)));
+        account(limited.admitted("two").await?, 2, Some(60), elapsed).await;
+
+        let Err(TurnEnd::Failed {
+            user_message: None,
+            error,
+        }) = limited.admit("three", &CancelToken::new()).await
+        else {
+            return Err("the reply was not refused".into());
+        };
+        assert_eq!(error.provider, "harw");
+        assert!(error.message.is_some() && error.retry_after_secs.is_some());
+        assert_eq!(limited.tokens()?, (Some(100), Some(0)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_a_call_is_released_and_unknown_use_stays_unknown() -> TestResult {
+        let limited = Limited::new()?;
+        account(limited.admitted("one").await?, 0, Some(0), Duration::ZERO).await;
+        assert_eq!(limited.tokens()?, (Some(0), Some(0)));
+        account(limited.admitted("two").await?, 1, None, Duration::ZERO).await;
+        assert_eq!(limited.tokens()?, (None, Some(0)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stop_before_the_first_call_holds_no_budget() -> TestResult {
+        let limited = Limited::new()?;
+        let cancel = CancelToken::new();
+        let (stopped, ()) = tokio::join!(limited.admit("one", &cancel), async {
+            cancel.cancel(CancelReason::User);
+        });
+        assert!(matches!(
+            stopped,
+            Err(TurnEnd::Stopped { user_message: None })
+        ));
+        assert_eq!(limited.tokens()?, (Some(0), Some(0)));
+
+        // A stop which came first asks no limit and creates no ledger.
+        let limited = Limited::new()?;
+        assert!(matches!(
+            limited.admit("one", &cancel).await,
+            Err(TurnEnd::Stopped { user_message: None })
+        ));
+        assert_eq!(limited.tokens()?, (None, None));
+        Ok(())
+    }
 
     fn failed(error: ModelError) -> Option<AssistantProviderError> {
         match unanswered(

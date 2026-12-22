@@ -5,6 +5,10 @@
 //! The separately negotiated `Shared` variants manage spaces that several of
 //! the owner's own assistants use. Only they can grant a named assistant
 //! access, and only to such a shared space, never to a private fact.
+//!
+//! `Profile` needs the same extension. It shows or narrows what the current
+//! conversation may use and never grants anything. The first version refuses
+//! unknown fields, so its types stay as they are.
 
 use std::{collections::BTreeSet, num::NonZeroU64};
 
@@ -29,6 +33,8 @@ pub const ASSISTANT_SHARED_MEMORY_RECORDS: usize = 64;
 /// Assistant grants on one shared space.
 pub const ASSISTANT_SHARED_MEMORY_GRANTS: usize = 64;
 const MAX_ROUTE_ID: usize = 128;
+const MAX_NODE_ID: usize = 256;
+const MAX_RETENTION_DAYS: u16 = 3650;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,6 +73,8 @@ impl AssistantMemoryAccess {
             // Not a device right on private facts. The host decides from its
             // own enrollment of this device.
             Shared { .. } => true,
+            // Metadata like the overview. A change is a selection.
+            Profile { action } => !action.writes() || self.select,
         }
     }
 }
@@ -109,6 +117,10 @@ pub enum AssistantMemoryAction {
     Shared {
         action: AssistantSharedMemoryAction,
     },
+    /// What this conversation uses. Needs the same negotiated feature.
+    Profile {
+        action: AssistantMemoryProfileAction,
+    },
 }
 
 impl AssistantMemoryAction {
@@ -119,6 +131,7 @@ impl AssistantMemoryAction {
                 true
             }
             Self::Shared { action } => action.writes(),
+            Self::Profile { action } => action.writes(),
             Self::Overview | Self::Search { .. } | Self::Get { .. } => false,
         }
     }
@@ -126,7 +139,121 @@ impl AssistantMemoryAction {
     /// Only for a peer that acknowledged `assistant.memory.spaces.v2` too.
     #[must_use]
     pub fn requires_spaces_v2(&self) -> bool {
+        matches!(self, Self::Shared { .. } | Self::Profile { .. })
+    }
+
+    /// Works on the store of several assistants, not on this device's facts.
+    #[must_use]
+    pub fn manages_shared(&self) -> bool {
         matches!(self, Self::Shared { .. })
+    }
+}
+
+/// Named ceiling for what a conversation may use. It only narrows the
+/// device's own selection and changes no model route, transcript or grant.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantMemoryPreset {
+    /// The hosted conversation with the selected spaces of its assistant.
+    CloudPersonal,
+    /// Local spaces together with configured mounts and remote references.
+    LocalShared,
+    /// Only spaces that this device keeps itself.
+    LocalIndependent,
+    /// The separate private store without any network use.
+    StrictOffline,
+    /// Leaves nothing behind, so no conversation can be pinned to it.
+    Temporary,
+}
+
+impl AssistantMemoryPreset {
+    pub const ALL: [Self; 5] = [
+        Self::CloudPersonal,
+        Self::LocalShared,
+        Self::LocalIndependent,
+        Self::StrictOffline,
+        Self::Temporary,
+    ];
+
+    #[must_use]
+    pub fn allowed_for(self, class: AssistantConversationClass) -> bool {
+        use AssistantConversationClass as Class;
+        match class {
+            Class::Cloud => self == Self::CloudPersonal,
+            Class::Local => matches!(
+                self,
+                Self::LocalShared | Self::LocalIndependent | Self::Temporary
+            ),
+            Class::Private => matches!(self, Self::StrictOffline | Self::Temporary),
+        }
+    }
+}
+
+/// Fixed by where the conversation lives. No profile can change it.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantConversationClass {
+    Cloud,
+    Local,
+    Private,
+}
+
+/// Part of the device's selection that this conversation uses. A name outside
+/// the selection is refused and never adds anything.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemoryNarrowing {
+    pub read: Vec<String>,
+    /// None allows no writing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<String>,
+}
+
+impl AssistantMemoryNarrowing {
+    fn valid(&self) -> bool {
+        selection(&self.read, self.write.as_deref())
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantMemoryProfileAction {
+    Inspect,
+    /// Pin the current conversation. Answers with `Changed` or `Conflict`,
+    /// whose revision is the one of the pin.
+    Select {
+        /// Revision of the pin, 0 as long as there is none.
+        expected: u64,
+        preset: AssistantMemoryPreset,
+        automatic_recall: bool,
+        /// None follows the device's selection, also when that changes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        narrowed: Option<AssistantMemoryNarrowing>,
+    },
+}
+
+impl AssistantMemoryProfileAction {
+    #[must_use]
+    pub fn writes(&self) -> bool {
+        match self {
+            Self::Select { .. } => true,
+            Self::Inspect => false,
+        }
+    }
+
+    fn valid(&self, sharing: Option<NonZeroU64>) -> bool {
+        match self {
+            Self::Inspect => true,
+            Self::Select {
+                expected, narrowed, ..
+            } => {
+                sharing.is_some()
+                    && *expected != u64::MAX
+                    && narrowed
+                        .as_ref()
+                        .is_none_or(AssistantMemoryNarrowing::valid)
+            }
+        }
     }
 }
 
@@ -364,6 +491,7 @@ impl AssistantMemoryAction {
                 write,
             } => sharing.is_some() && *expected != u64::MAX && selection(read, write.as_deref()),
             Shared { action } => action.valid(sharing),
+            Profile { action } => action.valid(sharing),
         };
         valid.then_some(()).ok_or(UiaProtocolError::Capabilities)
     }
@@ -445,6 +573,189 @@ pub enum AssistantMemoryResult {
     Shared {
         result: AssistantSharedMemoryResult,
     },
+    /// Answer to an inspection only.
+    Profile {
+        profile: Box<AssistantMemoryProfileView>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantMemorySourceKind {
+    Personal,
+    /// Single records released to selected devices.
+    Shared,
+    /// Read-only facts of a project.
+    Project,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantMemorySourceResidence {
+    Host,
+    Device,
+    Remote,
+}
+
+/// Where one shown space lives and in which state the host found it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemoryProfileSource {
+    pub space: String,
+    pub kind: AssistantMemorySourceKind,
+    pub residence: AssistantMemorySourceResidence,
+    pub online: bool,
+    pub writable: bool,
+    /// None if the host does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<bool>,
+    /// Last time the host read this source. None if it does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<Timestamp>,
+}
+
+/// Configured model route of the conversation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemoryProcessor {
+    pub provider: String,
+    pub model: String,
+    /// Whether text leaves the host for this model. None if it does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<bool>,
+}
+
+impl AssistantMemoryProcessor {
+    /// None for a route whose names cannot be shown safely and completely.
+    #[must_use]
+    pub fn shown(provider: &str, model: &str, remote: Option<bool>) -> Option<Self> {
+        let row = Self {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            remote,
+        };
+        row.valid().then_some(row)
+    }
+
+    fn valid(&self) -> bool {
+        route_id(&self.provider) && route_id(&self.model)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantTranscriptResidence {
+    Host,
+    Device,
+    /// Ends with the process.
+    Transient,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemoryTranscript {
+    pub residence: AssistantTranscriptResidence,
+    /// Whether the owner's other devices see the same transcript.
+    pub synced: bool,
+}
+
+/// How memory text can reach a model processor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantMemoryDisclosure {
+    None,
+    /// Only through separately approved grants.
+    PerApproval,
+}
+
+/// How long the host keeps the assistant's own memory spaces.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantMemoryRetention {
+    /// The host could not read its policy. This does not mean no limit.
+    Unknown,
+    UntilDeleted,
+    Days {
+        days: u16,
+    },
+}
+
+/// Everything about the memory of one conversation in a single visit. Hidden
+/// spaces are neither named nor counted, only the reply is partial.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemoryProfileView {
+    pub preset: AssistantMemoryPreset,
+    pub class: AssistantConversationClass,
+    /// Revision of the pin, 0 as long as there is none.
+    pub revision: u64,
+    pub pinned: bool,
+    pub automatic_recall: bool,
+    /// Whether this host can recall without being asked at all.
+    pub automatic_recall_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrowed: Option<AssistantMemoryNarrowing>,
+    /// Revision of the device's selection, 0 as long as there is none.
+    pub selection_revision: u64,
+    /// Effective, after the pin. Every single fact still needs its grants.
+    pub read: Vec<String>,
+    /// Effective, after the pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<String>,
+    pub sources: Vec<AssistantMemoryProfileSource>,
+    pub runtime_node: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processor: Option<AssistantMemoryProcessor>,
+    pub transcript: AssistantMemoryTranscript,
+    pub disclosure: AssistantMemoryDisclosure,
+    pub retention: AssistantMemoryRetention,
+    /// Whether the assistant learns preferences. None if unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<bool>,
+    pub allowed_presets: Vec<AssistantMemoryPreset>,
+    pub can_change: bool,
+}
+
+impl AssistantMemoryProfileView {
+    fn valid(&self, checked_at: Timestamp) -> bool {
+        let mut spaces = BTreeSet::new();
+        let mut presets = BTreeSet::new();
+        self.sources.len() <= MAX_SOURCES
+            && self.sources.iter().all(|row| {
+                name(&row.space)
+                    && (row.online || !row.writable)
+                    && row.verified_at.is_none_or(|time| time <= checked_at)
+                    && spaces.insert(row.space.as_str())
+            })
+            && selection(&self.read, self.write.as_deref())
+            && self
+                .read
+                .iter()
+                .chain(&self.write)
+                .all(|space| spaces.contains(space.as_str()))
+            && (self.selection_revision != 0 || self.read.is_empty() && self.write.is_none())
+            && self
+                .narrowed
+                .as_ref()
+                .is_none_or(AssistantMemoryNarrowing::valid)
+            && self.pinned == (self.revision > 0)
+            && (!self.automatic_recall || self.automatic_recall_available)
+            && self.preset.allowed_for(self.class)
+            && self
+                .allowed_presets
+                .iter()
+                .all(|preset| preset.allowed_for(self.class) && presets.insert(*preset))
+            && !self.runtime_node.trim().is_empty()
+            && text_safe(&self.runtime_node, MAX_NODE_ID, false)
+            && self
+                .processor
+                .as_ref()
+                .is_none_or(AssistantMemoryProcessor::valid)
+            && match self.retention {
+                AssistantMemoryRetention::Days { days } => (1..=MAX_RETENTION_DAYS).contains(&days),
+                AssistantMemoryRetention::Unknown | AssistantMemoryRetention::UntilDeleted => true,
+            }
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -697,7 +1008,8 @@ pub struct AssistantMemoryReply {
     pub expires_at: Timestamp,
     pub access: AssistantMemoryAccess,
     pub writable: bool,
-    /// Some approved sources were unavailable during this overview or search.
+    /// Some approved sources were unavailable during this overview or search,
+    /// or an inspected profile uses spaces this device may not see.
     pub partial: bool,
     pub result: AssistantMemoryResult,
 }
@@ -718,12 +1030,16 @@ impl AssistantMemoryReply {
             || self.partial
                 && !matches!(
                     &request.action,
-                    AssistantMemoryAction::Overview | AssistantMemoryAction::Search { .. }
+                    AssistantMemoryAction::Overview
+                        | AssistantMemoryAction::Search { .. }
+                        | AssistantMemoryAction::Profile {
+                            action: AssistantMemoryProfileAction::Inspect
+                        }
                 )
             // `writable` describes the private facts of this device only.
             || request.action.writes()
                 && !self.writable
-                && !request.action.requires_spaces_v2()
+                && !request.action.manages_shared()
             || match &self.result {
                 AssistantMemoryResult::Overview {
                     can_select,
@@ -738,6 +1054,14 @@ impl AssistantMemoryReply {
                     row.can_save && !self.access.save || row.project && !self.access.view
                 }),
                 AssistantMemoryResult::Record { row, .. } => row.can_save && !self.access.save,
+                AssistantMemoryResult::Profile { profile } => {
+                    profile.can_change && !self.access.select
+                        || !self.access.view
+                            && profile
+                                .sources
+                                .iter()
+                                .any(|row| row.kind == AssistantMemorySourceKind::Project)
+                }
                 _ => false,
             }
         {
@@ -816,6 +1140,18 @@ impl AssistantMemoryResult {
                 action => action.writes() && *revision != 0,
             },
             (A::Shared { action }, R::Shared { result }) => result.valid(action, now),
+            (
+                A::Profile {
+                    action: AssistantMemoryProfileAction::Inspect,
+                },
+                R::Profile { profile },
+            ) => profile.valid(now),
+            (
+                A::Profile {
+                    action: AssistantMemoryProfileAction::Select { expected, .. },
+                },
+                R::Changed { revision, .. },
+            ) => expected.checked_add(1) == Some(*revision),
             (action, R::Conflict { current_revision }) => {
                 action.writes() && *current_revision != Some(0)
             }
@@ -1296,5 +1632,164 @@ mod tests {
             }]
         ));
         Ok(())
+    }
+
+    fn inspected(now: Timestamp) -> AssistantMemoryProfileView {
+        AssistantMemoryProfileView {
+            preset: AssistantMemoryPreset::CloudPersonal,
+            class: AssistantConversationClass::Cloud,
+            revision: 0,
+            pinned: false,
+            automatic_recall: false,
+            automatic_recall_available: false,
+            narrowed: None,
+            selection_revision: 2,
+            read: vec!["ideas".into()],
+            write: Some("ideas".into()),
+            sources: vec![AssistantMemoryProfileSource {
+                space: "ideas".into(),
+                kind: AssistantMemorySourceKind::Personal,
+                residence: AssistantMemorySourceResidence::Host,
+                online: true,
+                writable: true,
+                locked: None,
+                verified_at: Some(now),
+            }],
+            runtime_node: "gateway".into(),
+            processor: AssistantMemoryProcessor::shown("cloud", "large", None),
+            transcript: AssistantMemoryTranscript {
+                residence: AssistantTranscriptResidence::Host,
+                synced: true,
+            },
+            disclosure: AssistantMemoryDisclosure::PerApproval,
+            retention: AssistantMemoryRetention::UntilDeleted,
+            capture: None,
+            allowed_presets: vec![AssistantMemoryPreset::CloudPersonal],
+            can_change: true,
+        }
+    }
+
+    fn pin(narrowed: Option<AssistantMemoryNarrowing>) -> AssistantMemoryAction {
+        AssistantMemoryAction::Profile {
+            action: AssistantMemoryProfileAction::Select {
+                expected: 2,
+                preset: AssistantMemoryPreset::CloudPersonal,
+                automatic_recall: false,
+                narrowed,
+            },
+        }
+    }
+
+    const INSPECT: AssistantMemoryAction = AssistantMemoryAction::Profile {
+        action: AssistantMemoryProfileAction::Inspect,
+    };
+
+    #[test]
+    fn profile_variants_round_trip_and_need_the_extension_but_no_shared_store() -> TestResult {
+        assert_eq!(
+            serde_json::to_string(&INSPECT)?,
+            r#"{"kind":"profile","action":{"kind":"inspect"}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&pin(None))?,
+            r#"{"kind":"profile","action":{"kind":"select","expected":2,"preset":"cloud_personal","automatic_recall":false}}"#
+        );
+        let narrowed = Some(AssistantMemoryNarrowing {
+            read: vec!["ideas".into()],
+            write: None,
+        });
+        let select = AssistantMemoryAccess {
+            select: true,
+            ..Default::default()
+        };
+        for (action, writes) in [(INSPECT, false), (pin(None), true), (pin(narrowed), true)] {
+            let encoded = serde_json::to_string(&action)?;
+            assert!(serde_json::from_str::<AssistantMemoryAction>(&encoded)? == action);
+            assert!(action.requires_spaces_v2() && !action.manages_shared());
+            assert_eq!(action.writes(), writes);
+            assert_eq!(AssistantMemoryAccess::default().admits(&action), !writes);
+            assert!(select.admits(&action));
+            assert!(action.validate(NonZeroU64::new(1)).is_ok());
+            assert_eq!(action.validate(None).is_ok(), !writes);
+        }
+        assert!(shared(Shared::Spaces).manages_shared());
+        assert!(!AssistantMemoryAction::Overview.requires_spaces_v2());
+        let twice = Some(AssistantMemoryNarrowing {
+            read: vec!["ideas".into(), "ideas".into()],
+            write: None,
+        });
+        assert!(pin(twice).validate(NonZeroU64::new(1)).is_err());
+        let result = AssistantMemoryResult::Profile {
+            profile: Box::new(inspected(Timestamp::now())),
+        };
+        let encoded = serde_json::to_string(&result)?;
+        assert!(serde_json::from_str::<AssistantMemoryResult>(&encoded)? == result);
+        // Unknown is absent and never a default value.
+        for absent in ["capture", "locked", "remote", "narrowed"] {
+            assert!(!encoded.contains(absent));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_profile_view_names_every_source_and_stays_in_its_class() -> TestResult {
+        let now = Timestamp::now();
+        let later = now.checked_add(jiff::SignedDuration::from_secs(1))?;
+        let valid = |change: &dyn Fn(&mut AssistantMemoryProfileView)| {
+            let mut view = inspected(now);
+            change(&mut view);
+            AssistantMemoryResult::Profile {
+                profile: Box::new(view),
+            }
+            .validate(&INSPECT, now)
+            .is_ok()
+        };
+        assert!(valid(&|_| {}));
+        assert!(valid(&|view| (view.revision, view.pinned) = (3, true)));
+        assert!(!valid(&|view| view.pinned = true));
+        assert!(!valid(&|view| view.revision = 3));
+        for preset in AssistantMemoryPreset::ALL {
+            let cloud = preset == AssistantMemoryPreset::CloudPersonal;
+            assert_eq!(valid(&|view| view.preset = preset), cloud);
+            assert_eq!(valid(&|view| view.allowed_presets = vec![preset]), cloud);
+        }
+        assert!(!valid(&|view| view.allowed_presets =
+            vec![AssistantMemoryPreset::CloudPersonal; 2]));
+        assert!(!valid(&|view| view.read.push("hidden".into())));
+        assert!(!valid(&|view| view.write = Some("hidden".into())));
+        assert!(!valid(&|view| view.selection_revision = 0));
+        assert!(!valid(&|view| view.automatic_recall = true));
+        assert!(!valid(&|view| view.sources[0].verified_at = Some(later)));
+        assert!(!valid(&|view| view.runtime_node = " ".into()));
+        for (days, fits) in [(0, false), (1, true), (3650, true), (3651, false)] {
+            assert_eq!(
+                valid(&|view| view.retention = AssistantMemoryRetention::Days { days }),
+                fits
+            );
+        }
+        assert!(AssistantMemoryProcessor::shown("cloud", "hidden\u{202e}", None).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_profile_change_answers_with_the_next_revision_of_its_pin() {
+        let now = Timestamp::now();
+        let changed = |revision| AssistantMemoryResult::Changed {
+            revision,
+            replay: false,
+        };
+        let conflict = AssistantMemoryResult::Conflict {
+            current_revision: None,
+        };
+        let view = AssistantMemoryResult::Profile {
+            profile: Box::new(inspected(now)),
+        };
+        assert!(changed(3).validate(&pin(None), now).is_ok());
+        assert!(changed(4).validate(&pin(None), now).is_err());
+        assert!(conflict.validate(&pin(None), now).is_ok());
+        assert!(view.validate(&pin(None), now).is_err());
+        assert!(view.validate(&AssistantMemoryAction::Overview, now).is_err());
+        assert!(changed(3).validate(&INSPECT, now).is_err());
+        assert!(conflict.validate(&INSPECT, now).is_err());
     }
 }

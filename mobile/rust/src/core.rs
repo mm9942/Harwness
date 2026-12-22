@@ -2249,6 +2249,79 @@ impl Drop for MobileCore {
 }
 
 impl MobileCore {
+    /// The model of the on-device host if the active link leads to it.
+    #[cfg(feature = "local-host")]
+    pub(crate) fn on_device_model(
+        &self,
+        expected_link: Option<&str>,
+    ) -> Result<Option<Arc<crate::local::SwitchingModel>>, MobileError> {
+        let link = self.shared.state().active()?;
+        link.require_visit(expected_link)?;
+        Ok(link.backend.hybrid_model.clone())
+    }
+
+    /// One step of a hand-over to a server. The visit, the host, the right and
+    /// all `needed` features are checked before it. The flag tells whether the
+    /// request was started; only then can its outcome be unknown. Never repeated.
+    pub(crate) fn hand_off_step<T, F>(
+        &self,
+        expected_link: &str,
+        needed: &[&'static str],
+        call: F,
+    ) -> (Result<T, MobileError>, bool)
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a dyn SessionPort) -> PortFuture<'a, T> + Send + 'static,
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let link = match self.hand_off_link(expected_link, needed) {
+            Ok(link) => link,
+            Err(error) => return (Err(error), false),
+        };
+        let shared = Arc::clone(&self.shared);
+        let started = Arc::new(AtomicBool::new(false));
+        let sending = Arc::clone(&started);
+        let result = self.run(async move {
+            if link.stop.is_cancelled() {
+                return Err(MobileError::Disconnected);
+            }
+            sending.store(true, Ordering::SeqCst);
+            let value = link.request(call(link.backend.port())).await?;
+            shared.notifier.sessions();
+            Ok(value)
+        });
+        (result, started.load(Ordering::SeqCst))
+    }
+
+    fn hand_off_link(
+        &self,
+        expected: &str,
+        needed: &[&'static str],
+    ) -> Result<Arc<Link>, MobileError> {
+        let link = self.shared.state().active()?;
+        link.require_visit(Some(expected))?;
+        let denied = |detail: &str| MobileError::Denied {
+            detail: detail.into(),
+        };
+        if link.backend.kind() != BackendKind::Remote {
+            return Err(denied("A job can only be handed to a server"));
+        }
+        if !link.backend.granted().steer {
+            return Err(denied("This device cannot create sessions"));
+        }
+        for feature in needed {
+            if !link.backend.features().iter().any(|have| have == feature) {
+                return Err(if *feature == features::PROJECTS {
+                    denied(NO_PROJECTS_DETAIL)
+                } else {
+                    denied("This server does not support choosing an agent")
+                });
+            }
+        }
+        Ok(link)
+    }
+
     fn respond_to_approval(
         &self,
         id: SessionId,
@@ -3581,6 +3654,7 @@ fn requested_features() -> Vec<String> {
         features::STAGED_IMAGES_V1,
         features::SESSION_MEDIA_PREVIEW_V1,
         features::OVERVIEW,
+        features::AGENT_SELECT_V1,
         features::ARCHIVE_CHECKPOINT_V1,
         features::ARCHIVE_RETAINED_REWRITE_V1,
         features::EXACT_REWIND_V1,
@@ -3955,7 +4029,10 @@ async fn drive_attachment(
         };
         attached = true;
         let since = tokio::time::Instant::now();
-        let mut attachment_lifetime = shared.diagnostics.begin_attachment();
+        let mut attachment_lifetime = shared
+            .diagnostics
+            .begin_attachment()
+            .map(|log| log.for_session(&id));
         let mut diagnostic_cursor = ack.head;
         let (next_from, refreshed) = loop {
             let frame = tokio::select! {
@@ -4457,7 +4534,14 @@ async fn submit(
         );
         // Files and Library sends stay on their exact conversation.
         let may_resume = may_resume && pinned_cloud_library_link.is_none() && file_scope.is_none();
-        (link, head, current, state.profile_epoch, may_resume, library)
+        (
+            link,
+            head,
+            current,
+            state.profile_epoch,
+            may_resume,
+            library,
+        )
     };
     let replacement_item_id = rewind_before
         .as_deref()
@@ -5621,8 +5705,7 @@ mod attachment_tests {
 
         // The next loss resumes from what the chat shows.
         assert!(port.say(at(2, 0), "first"));
-        eventually(|| shown(&shared, &id()).is_some_and(|chat| chat.transcript.len() == 1))
-            .await?;
+        eventually(|| shown(&shared, &id()).is_some_and(|chat| chat.transcript.len() == 1)).await?;
         port.end_stream();
         eventually(|| port.attaches().len() == 4).await?;
         assert_eq!(port.attaches()[3], Some(at(2, 0)));
@@ -5643,10 +5726,7 @@ mod attachment_tests {
         eventually(|| chat.shown().is_some_and(|chat| chat.transcript.len() == 1)).await?;
         lock(&chat.port.attach_errors).push_back(PortError::Transport("host error".into()));
         lock(&chat.port.detach_errors).push_back(PortError::Transport("host error".into()));
-        chat.shared
-            .state()
-            .session_mut(&id())?
-            .request_refresh();
+        chat.shared.state().session_mut(&id())?.request_refresh();
         eventually(|| chat.port.attaches().len() == 3 && chat.online()).await?;
         assert_eq!(chat.port.attaches(), [None, None, None]);
         assert!(!chat.link.stop.is_cancelled());

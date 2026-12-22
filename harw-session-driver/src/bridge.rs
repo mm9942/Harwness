@@ -60,6 +60,10 @@
 //! `HarwCoreRuntime::retire`: it stops the child agents, refuses what they wait
 //! for and keeps their finished results for the next turn.
 //!
+//! A result that no core delivered is found again in the job ledger (see
+//! `handoffs`). The transcript decides whether it was delivered: `run_turn`
+//! compares every carried result with it once more, under the slot.
+//!
 //! Lock order: admissions, slots, then one of the other tables. Those are leaf
 //! locks. The synchronous methods run under the host's slot lock, which the
 //! sinks take too, so they never emit.
@@ -95,9 +99,8 @@ use harw_session_host::driver::{
     TurnInput, TurnOutcome,
 };
 use harw_session_store::{
-    ApprovalRecord, ApprovalResolutionRecord, ApprovalStore, SessionStoreError,
+    ApprovalRecord, ApprovalResolutionRecord, ApprovalStore, JobStore, SessionStoreError,
 };
-use harw_types::background_result::{BackgroundResult, BackgroundSource};
 use harw_types::{
     ApprovalActor, ApprovalId, ItemId, ModelId, ReasoningEffort, ReviewDecision, RiskLevel,
     SessionId, ToolCallId, TurnId, WorkId,
@@ -106,6 +109,7 @@ use tokio::sync::mpsc;
 
 use crate::DriverBridgeError;
 use crate::children::{self, ChildApprovals, ChildLink, HostedApprovalBroker};
+use crate::handoffs::{self, Carried, ChildLedger, Handoff};
 use crate::retry::{POLL_INTERVAL, RetryNotices};
 
 /// What the bridge needs to assemble a core runtime.
@@ -360,6 +364,23 @@ pub trait CoreRuntime: Send + Sync + 'static {
     ) -> bool {
         false
     }
+
+    /// Sessions whose child agents left an open job or a recent result that no
+    /// turn has delivered. For the start of a host. Default: none known.
+    fn sessions_with_handoffs(&self) -> CoreFuture<'_, Vec<SessionId>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Open the session so that its open child jobs are recovered and `sink`
+    /// hears of their results. The caller has restored the execution admission
+    /// and the agent choice before: both shape the core that is opened here.
+    fn watch_handoffs<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _sink: Arc<dyn EventSink>,
+    ) -> CoreFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Runtime of a driver built by [`CoreTurnDriver::new`]: nothing composed
@@ -508,6 +529,34 @@ impl CoreTurnDriver {
         Self::with_runtime(config, Arc::new(runtime))
     }
 
+    /// Sessions the host should pass to [`Self::watch_handoffs`] when it
+    /// starts (see [`CoreRuntime::sessions_with_handoffs`]). The host decides
+    /// which of them it may open.
+    pub fn sessions_with_handoffs(&self) -> DriverFuture<'_, Vec<SessionId>> {
+        Box::pin(async move {
+            self.runtime
+                .sessions_with_handoffs()
+                .await
+                .map_err(HostError::from)
+        })
+    }
+
+    /// Open `session_id` for the results of its earlier child agents (see
+    /// [`CoreRuntime::watch_handoffs`]).
+    pub fn watch_handoffs(
+        &self,
+        session_id: &SessionId,
+        sink: Arc<dyn EventSink>,
+    ) -> DriverFuture<'_, ()> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            self.runtime
+                .watch_handoffs(&session_id, sink)
+                .await
+                .map_err(HostError::from)
+        })
+    }
+
     fn controls(
         &self,
     ) -> Result<MutexGuard<'_, HashMap<SessionId, LegControl>>, DriverBridgeError> {
@@ -635,10 +684,12 @@ impl CoreTurnDriver {
                     }
                 }
             }
+            // A hosted root gets a background handoff or a refusal, never an
+            // inline child. Nobody would resume this turn, so it must fail.
             CoreOutcome::AwaitingChild { role, .. } => {
                 self.forget_control(session);
                 Ok(TurnOutcome::Failed(format!(
-                    "turn parked on a child handoff to '{role}', which the session host does not resume"
+                    "turn parked on a child handoff to '{role}', which the session host does not resume; nothing was repeated"
                 )))
             }
             CoreOutcome::Truncated => {
@@ -927,6 +978,27 @@ impl TurnDriver for CoreTurnDriver {
             .committed_fork_head(source)
             .map(|head| head.and_then(std::num::NonZeroU64::new))
             .map_err(|_| HostError::Storage("archive clock is unavailable".into()))
+    }
+
+    fn own_head_since(&self, session_id: &SessionId, seen: u64) -> Result<Option<u64>, HostError> {
+        let Some(store) = self.runtime.archive_state_store() else {
+            return Ok(None);
+        };
+        store
+            .own_head_since(session_id, seen)
+            .map_err(|_| HostError::Storage("transcript writer state is unavailable".into()))
+    }
+
+    fn sessions_with_handoffs(&self) -> DriverFuture<'_, Vec<SessionId>> {
+        CoreTurnDriver::sessions_with_handoffs(self)
+    }
+
+    fn watch_handoffs(
+        &self,
+        session_id: &SessionId,
+        sink: Arc<dyn EventSink>,
+    ) -> DriverFuture<'_, ()> {
+        CoreTurnDriver::watch_handoffs(self, session_id, sink)
     }
 
     fn archive_journal_binding(
@@ -1289,6 +1361,8 @@ pub struct CoreSession {
     /// The session's child-agent spawner, when the assembly has one. Lets the
     /// driver list and stop child agents across sessions.
     pub spawner: Option<Arc<harw_core::ManagedAgentSpawner>>,
+    /// Ledger of the session's child jobs, if it has one.
+    pub agent_jobs: Option<Arc<JobStore>>,
 }
 
 /// Gateway-supplied assembly of one core session (registry, sandbox,
@@ -1300,6 +1374,14 @@ pub trait CoreSessionFactory: Send + Sync + 'static {
     /// Authoritative factory-wide store used by source and future target.
     /// A factory with per-core storage must not claim this capability.
     fn archive_state_store(&self) -> Option<&dyn StateStore> {
+        None
+    }
+
+    /// Shared ledger of the sessions' child jobs. It only serves the search
+    /// for unfinished work when a host starts. A project with its own memory
+    /// keeps its jobs in its own ledger, which is found once such a session is
+    /// opened ([`CoreSession::agent_jobs`]).
+    fn agent_job_store(&self) -> Option<Arc<JobStore>> {
         None
     }
 
@@ -1339,6 +1421,10 @@ struct Slot {
     _live: Option<LiveForwarder>,
     /// Reports finished child agents to the host.
     _results: Option<LiveForwarder>,
+    /// Looks for undelivered results in the job ledger.
+    _handoffs: Option<LiveForwarder>,
+    /// Announces carried results again that a turn could not check.
+    _recheck: Option<LiveForwarder>,
     /// Mode of the last durable session state (as hydrated or persisted).
     persisted_mode: InteractionMode,
     /// Mode selection taken by the current turn, until that turn ends.
@@ -1531,6 +1617,9 @@ pub struct HarwCoreRuntime {
     links: Mutex<HashMap<SessionId, Arc<ChildLink>>>,
     /// Child-agent spawner of every built session (global agent views).
     spawners: Mutex<HashMap<SessionId, Arc<harw_core::ManagedAgentSpawner>>>,
+    /// Job ledger of every published session that has one, reachable without
+    /// waiting for its slot.
+    ledgers: Mutex<HashMap<SessionId, Arc<ChildLedger>>>,
     /// Settings for the next turn start; they outlive the cached slot.
     selections: Mutex<HashMap<SessionId, Selection>>,
     /// Leaf lock: never held across an await or while taking another lock.
@@ -1541,8 +1630,9 @@ pub struct HarwCoreRuntime {
     /// Agent definition chosen per session; no entry = the default root.
     /// Written only under the admission lock.
     agents: Mutex<HashMap<SessionId, String>>,
-    /// Finished results of retired cores, until a turn has taken them.
-    carried: Mutex<HashMap<SessionId, Vec<BackgroundResult>>>,
+    /// Finished results outside the current mailboxes, until a turn has taken
+    /// them.
+    carried: Arc<Carried>,
 }
 
 impl std::fmt::Debug for HarwCoreRuntime {
@@ -1563,11 +1653,12 @@ impl HarwCoreRuntime {
             models: Mutex::new(HashMap::new()),
             links: Mutex::new(HashMap::new()),
             spawners: Mutex::new(HashMap::new()),
+            ledgers: Mutex::new(HashMap::new()),
             selections: Mutex::new(HashMap::new()),
             limits_view: Mutex::new(HashMap::new()),
             child_approvals: Arc::default(),
             agents: Mutex::new(HashMap::new()),
-            carried: Mutex::new(HashMap::new()),
+            carried: Arc::default(),
         }
     }
 
@@ -1583,6 +1674,19 @@ impl HarwCoreRuntime {
                 }
                 None => {
                     spawners.remove(session);
+                }
+            }
+        }
+    }
+
+    fn note_ledger(&self, session: &SessionId, ledger: Option<Arc<ChildLedger>>) {
+        if let Ok(mut ledgers) = self.ledgers.lock() {
+            match ledger {
+                Some(ledger) => {
+                    ledgers.insert(session.clone(), ledger);
+                }
+                None => {
+                    ledgers.remove(session);
                 }
             }
         }
@@ -1712,6 +1816,8 @@ impl HarwCoreRuntime {
     /// Take the cached core of `session` out of service: stop its child
     /// agents, refuse what they wait for and keep their finished results for
     /// the next turn. Without a cached core only waiting approvals are left.
+    /// The agents stopped here are marked first, so that their end is recorded
+    /// as part of the replacement and wakes nobody.
     ///
     /// The caller holds the admission table and has made an in-flight
     /// hydration unpublishable.
@@ -1722,12 +1828,20 @@ impl HarwCoreRuntime {
             .lock()
             .ok()
             .and_then(|mut spawners| spawners.remove(session));
+        let ledger = self
+            .ledgers
+            .lock()
+            .ok()
+            .and_then(|mut ledgers| ledgers.remove(session));
         if let Some(spawner) = spawner {
             spawner.detach_child_approval_broker();
+            if let Some(ledger) = ledger {
+                ledger.mark_replaced(&spawner);
+            }
             children::cancel_descendants(&spawner, session, CancelReason::Parent);
-            self.carry(
+            self.carried.keep(
                 session,
-                children::pending_results(
+                handoffs::retired(
                     spawner.background_children(),
                     spawner.child_comms(),
                     session,
@@ -1750,55 +1864,15 @@ impl HarwCoreRuntime {
             });
         }
         drop(retired);
+        // The next core announces what still waits, so that the chat goes on.
+        if self.carried.wakes(session) {
+            self.link(session).forget_reported();
+        }
         Ok(())
     }
 
-    /// Keep results a retired core did not deliver. A question is left out:
-    /// its child was cancelled and nobody can answer it any more.
-    fn carry(&self, session: &SessionId, results: Vec<BackgroundResult>) {
-        let results: Vec<_> = results
-            .into_iter()
-            .filter(|result| {
-                !matches!(
-                    result.source(),
-                    BackgroundSource::ChildMessage { question: true, .. }
-                )
-            })
-            .collect();
-        if results.is_empty() {
-            return;
-        }
-        if let Ok(mut carried) = self.carried.lock() {
-            let kept = carried.entry(session.clone()).or_default();
-            for result in results {
-                if !kept.iter().any(|old| old.id() == result.id()) {
-                    kept.push(result);
-                }
-            }
-        }
-    }
-
-    fn carried_results(&self, session: &SessionId) -> Vec<BackgroundResult> {
-        self.carried
-            .lock()
-            .ok()
-            .and_then(|carried| carried.get(session).cloned())
-            .unwrap_or_default()
-    }
-
-    /// Forget exactly the carried results a turn has stored.
-    fn settle_carried(&self, session: &SessionId, ids: &[ItemId]) {
-        if ids.is_empty() {
-            return;
-        }
-        if let Ok(mut carried) = self.carried.lock()
-            && let Some(kept) = carried.get_mut(session)
-        {
-            kept.retain(|result| !ids.contains(result.id()));
-            if kept.is_empty() {
-                carried.remove(session);
-            }
-        }
+    fn carried_results(&self, session: &SessionId) -> Vec<Handoff> {
+        self.carried.waiting(session)
     }
 
     fn slots(&self) -> Result<MutexGuard<'_, SlotMap>, DriverBridgeError> {
@@ -2134,6 +2208,7 @@ impl HarwCoreRuntime {
         let delegation = core.spawner.is_some();
         let policy = core.session.auto_compact().copied();
         let submitter = core.session.registry().agent_job_submitter().cloned();
+        let ledger = ChildLedger::of(&core).map(Arc::new);
         // Hydration awaits external storage. Admission may have changed while
         // it ran; never publish a legacy/wider core under a newer admission.
         // Keep the admission lock through insertion (the same lock order as
@@ -2166,6 +2241,7 @@ impl HarwCoreRuntime {
                     selected.model.as_ref().or(core.session.active_model()),
                 );
                 self.note_spawner(session_id, core.spawner.clone());
+                self.note_ledger(session_id, ledger.clone());
                 let link = self.link(session_id);
                 let live = core.session.agent_events().map(|hub| {
                     LiveForwarder(
@@ -2183,7 +2259,19 @@ impl HarwCoreRuntime {
                         tokio::spawn(children::watch_results(
                             Arc::clone(spawner.background_children()),
                             Arc::clone(spawner.child_comms()),
+                            Arc::clone(&self.carried),
                             session_id.clone(),
+                            Arc::clone(&link),
+                        ))
+                        .abort_handle(),
+                    )
+                });
+                let handoffs = core.spawner.as_ref().zip(ledger).map(|(spawner, ledger)| {
+                    LiveForwarder(
+                        tokio::spawn(handoffs::watch_ledger(
+                            ledger,
+                            Arc::clone(spawner.background_children()),
+                            Arc::clone(&self.carried),
                             Arc::clone(&link),
                         ))
                         .abort_handle(),
@@ -2195,6 +2283,8 @@ impl HarwCoreRuntime {
                     turn_events,
                     _live: live,
                     _results: results,
+                    _handoffs: handoffs,
+                    _recheck: None,
                     persisted_mode,
                     taken_mode: None,
                     applied_model: None,
@@ -2235,6 +2325,46 @@ impl HarwCoreRuntime {
                 waiting: Arc::clone(&self.child_approvals),
             }));
         }
+    }
+
+    /// The carried results of `session_id` its transcript does not hold yet.
+    /// The caller holds the slot, so no turn writes meanwhile; a result that is
+    /// added later waits for the next turn. This is what keeps a result from
+    /// being delivered twice.
+    ///
+    /// Without a journal there is nothing to compare with. If the journal
+    /// cannot be read, every result stays carried and none is handed out; the
+    /// host hears of them again once it can be read.
+    async fn undelivered(&self, session_id: &SessionId, slot: &mut Slot) -> Vec<Handoff> {
+        let carried = self.carried_results(session_id);
+        if carried.is_empty() {
+            return carried;
+        }
+        let Some((root, _)) = slot.core.store.archive_journal_binding(session_id) else {
+            return carried;
+        };
+        let Some(evidence) = handoffs::evidence(root.clone(), session_id.clone()).await else {
+            tracing::warn!("session driver: agent results wait; the transcript cannot be read");
+            slot._recheck = Some(LiveForwarder(
+                tokio::spawn(handoffs::announce_when_readable(
+                    root,
+                    session_id.clone(),
+                    Arc::clone(&self.carried),
+                    self.link(session_id),
+                ))
+                .abort_handle(),
+            ));
+            return Vec::new();
+        };
+        let (delivered, left): (Vec<_>, Vec<_>) = carried
+            .into_iter()
+            .partition(|handoff| evidence.covers(handoff));
+        let delivered: Vec<ItemId> = delivered
+            .iter()
+            .map(|handoff| handoff.id().clone())
+            .collect();
+        self.carried.settle(session_id, &delivered);
+        left
     }
 
     async fn existing_slot(
@@ -2467,9 +2597,7 @@ impl CoreRuntime for HarwCoreRuntime {
         if let Ok(mut agents) = self.agents.lock() {
             agents.remove(session_id);
         }
-        if let Ok(mut carried) = self.carried.lock() {
-            carried.remove(session_id);
-        }
+        self.carried.forget(session_id);
         drop(admissions);
         self.selections()?.remove(session_id);
         if let Ok(mut views) = self.limits_view.lock() {
@@ -2581,10 +2709,32 @@ impl CoreRuntime for HarwCoreRuntime {
             {
                 return Ok(CoreOutcome::Completed);
             }
-            let carried = self.carried_results(session_id);
+            let mut carried = self.undelivered(session_id, &mut guard).await;
+            let mailbox = guard
+                .core
+                .spawner
+                .as_ref()
+                .map(|spawner| {
+                    children::pending_results(
+                        spawner.background_children(),
+                        spawner.child_comms(),
+                        session_id,
+                    )
+                })
+                .unwrap_or_default();
+            // The turn takes the mailbox by itself; one report per child.
+            carried.retain(|handoff| !handoff.is_in(&mailbox));
+            if input.background_only
+                && mailbox.is_empty()
+                && carried.iter().all(|handoff| handoff.quiet)
+            {
+                return Ok(CoreOutcome::Completed);
+            }
             let carried_ids: Vec<ItemId> =
-                carried.iter().map(|result| result.id().clone()).collect();
-            input.background_results.extend(carried);
+                carried.iter().map(|handoff| handoff.id().clone()).collect();
+            input
+                .background_results
+                .extend(carried.into_iter().map(|handoff| handoff.result));
             self.start_turn(session_id, &mut guard, input.rewind_before.is_some())
                 .await?;
             input.control = self.begin_turn_budget(session_id, &guard, input.control);
@@ -2610,9 +2760,9 @@ impl CoreRuntime for HarwCoreRuntime {
             let result = drive(leg, session_events, turn_events, &events, &observe).await;
             let result = self.end_leg(session_id, &mut guard, result).await;
             // They were stored before the first model call. After an error that
-            // is uncertain; the same id keeps a repeat from doubling them.
+            // is uncertain; the next turn looks for them in the transcript.
             if result.is_ok() {
-                self.settle_carried(session_id, &carried_ids);
+                self.carried.settle(session_id, &carried_ids);
             }
             result
         })
@@ -2936,11 +3086,7 @@ impl CoreRuntime for HarwCoreRuntime {
     }
 
     fn has_background_results(&self, session_id: &SessionId) -> bool {
-        let carried = self
-            .carried
-            .lock()
-            .is_ok_and(|carried| carried.get(session_id).is_some_and(|kept| !kept.is_empty()));
-        carried
+        self.carried.wakes(session_id)
             || self.spawner_of(session_id).is_some_and(|spawner| {
                 !children::pending_results(
                     spawner.background_children(),
@@ -2957,9 +3103,23 @@ impl CoreRuntime for HarwCoreRuntime {
     }
 
     fn stop_all_agents(&self, session_id: &SessionId) -> usize {
-        self.spawner_of(session_id).map_or(0, |spawner| {
-            children::cancel_descendants(&spawner, session_id, CancelReason::User)
-        })
+        let Some(spawner) = self.spawner_of(session_id) else {
+            return 0;
+        };
+        let stopped = children::cancel_descendants(&spawner, session_id, CancelReason::User);
+        let ledger = self
+            .ledgers
+            .lock()
+            .ok()
+            .and_then(|ledgers| ledgers.get(session_id).cloned());
+        // Jobs still waiting in the ledger must not be recovered later. Not
+        // from here: this runs under the host's slot lock.
+        if let Some(ledger) = ledger
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn_blocking(move || ledger.cancel_waiting(&spawner));
+        }
+        stopped
     }
 
     fn child_approval_waiting(&self, session_id: &SessionId, request: &ApprovalId) -> bool {
@@ -2975,6 +3135,28 @@ impl CoreRuntime for HarwCoreRuntime {
     ) -> bool {
         self.child_approvals
             .resolve(session_id, request, decision, reason)
+    }
+
+    fn sessions_with_handoffs(&self) -> CoreFuture<'_, Vec<SessionId>> {
+        let factory = Arc::clone(&self.factory);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || handoffs::waiting_sessions(factory.as_ref()))
+                .await
+                .map_err(|_| {
+                    DriverBridgeError::Runtime("the search for agent results stopped".to_owned())
+                })?
+        })
+    }
+
+    fn watch_handoffs<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        sink: Arc<dyn EventSink>,
+    ) -> CoreFuture<'a, ()> {
+        Box::pin(async move {
+            self.link(session_id).bind(sink);
+            self.existing_slot(session_id).await.map(|_| ())
+        })
     }
 }
 
@@ -3066,6 +3248,7 @@ mod admission_races {
                 model: Arc::new(harw_core::EchoModelProvider::new("unused")),
                 store: Arc::clone(&self.0) as Arc<dyn StateStore>,
                 spawner: None,
+                agent_jobs: None,
             })
         }
     }
@@ -3199,6 +3382,10 @@ mod child_agents {
     }
 
     impl CoreSessionFactory for ChildFactory {
+        fn archive_state_store(&self) -> Option<&dyn StateStore> {
+            Some(self.store.as_ref())
+        }
+
         fn build(
             &self,
             session_id: &SessionId,
@@ -3227,6 +3414,7 @@ mod child_agents {
                 model: Arc::new(harw_core::EchoModelProvider::new("ok")),
                 store: Arc::clone(&self.store),
                 spawner: Some(spawner),
+                agent_jobs: None,
             })
         }
     }
@@ -3285,6 +3473,266 @@ mod child_agents {
         let stored = factory.store.load_history(&sid).await?;
         let taken = stored.items().iter().filter(|item| *item.id() == id);
         assert_eq!(taken.count(), 1);
+        Ok(())
+    }
+
+    fn transcripts(root: &std::path::Path) -> harw_core::TranscriptStateStore {
+        harw_core::TranscriptStateStore::new(
+            harw_session_store::TranscriptStore::new(root),
+            |session| harw_types::ThreadRef::from_str(session.as_str()),
+        )
+    }
+
+    fn progress(root: &SessionId, child: &SessionId) -> harw_protocol::AgentOrchestrationEvent {
+        harw_protocol::AgentOrchestrationEvent {
+            schema_version: harw_protocol::AgentOrchestrationEvent::CURRENT_SCHEMA_VERSION,
+            event_id: "evt-1".to_owned(),
+            root_session_id: root.clone(),
+            parent_session_id: root.clone(),
+            child_session_id: child.clone(),
+            turn_id: None,
+            role: "worker".to_owned(),
+            depth: 1,
+            task: None,
+            status: AgentOrchestrationStatus::Running,
+            usage: None,
+            duration_ms: None,
+            progress: None,
+            detail: None,
+            tool_calls: None,
+            model: None,
+            provider: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn records_about_a_worker_are_the_drivers_own_ones() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let factory = ChildFactory::over(transcripts(dir.path()));
+        let runtime = Arc::new(runtime(&factory, dir.path()));
+        let driver = CoreTurnDriver::with_runtime(
+            CoreDriverConfig::new(dir.path().to_path_buf()),
+            Arc::clone(&runtime) as Arc<dyn CoreRuntime>,
+        )?;
+        let sid = SessionId::new();
+        let (events, _received) = mpsc::unbounded_channel();
+        runtime
+            .run_turn(&sid, CoreTurnInput::user("hello"), events)
+            .await?;
+        let settled = factory
+            .store
+            .committed_fork_head(&sid)?
+            .ok_or("the turn wrote nothing")?;
+        let own = |seen| TurnDriver::own_head_since(&driver, &sid, seen);
+        assert_eq!(own(settled)?, Some(settled));
+
+        let worker = SessionId::new();
+        for count in 1..3 {
+            factory
+                .store
+                .record_agent_orchestration(&sid, &progress(&sid, &worker))
+                .await?;
+            assert_eq!(own(settled)?, Some(settled + count));
+        }
+        // The same kind of record, written by another process.
+        transcripts(dir.path())
+            .record_agent_orchestration(&sid, &progress(&sid, &worker))
+            .await?;
+        assert_eq!(own(settled)?, None);
+        Ok(())
+    }
+
+    /// Let a child of the last core end without a turn that takes its result.
+    fn finish_child(
+        factory: &ChildFactory,
+        root: &SessionId,
+        status: BackgroundStatus,
+    ) -> TestResult<harw_types::background_result::BackgroundResult> {
+        let (_, spawner) = factory.last()?;
+        let background = spawner.background_children();
+        let child = SessionId::new();
+        background.register(&child, root, "explorer", None);
+        let notice = background
+            .finish(&child, status, "found it".to_owned())
+            .ok_or("no notice")?;
+        Ok(notice.record().ok_or("no record")?)
+    }
+
+    async fn results_in_history(factory: &ChildFactory, sid: &SessionId) -> TestResult<usize> {
+        let stored = factory.store.load_history(sid).await?;
+        Ok(stored
+            .items()
+            .iter()
+            .filter(|item| matches!(item, TurnItem::BackgroundResult(_)))
+            .count())
+    }
+
+    fn delivered(result: harw_types::background_result::BackgroundResult) -> TurnItem {
+        TurnItem::BackgroundResult(harw_protocol::items::BackgroundResultItem {
+            turn: TurnId::new(),
+            result,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_carried_result_that_the_transcript_holds_is_not_repeated() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let factory = ChildFactory::over(transcripts(dir.path()));
+        let runtime = runtime(&factory, dir.path());
+        let sid = SessionId::new();
+        let (events, _received) = mpsc::unbounded_channel();
+        runtime
+            .run_turn(&sid, CoreTurnInput::user("hello"), events.clone())
+            .await?;
+        let result = finish_child(&factory, &sid, BackgroundStatus::Completed)?;
+        runtime.forget_session(&sid)?;
+        assert!(runtime.has_background_results(&sid));
+        // Another process delivered it and compacted the history since.
+        factory.store.save_turn(&sid, &delivered(result)).await?;
+        let mut compacted = ConversationHistory::new();
+        compacted.push_user_text("summary");
+        factory.store.save_history(&sid, &compacted).await?;
+
+        let outcome = runtime
+            .run_turn(&sid, background_only(), events.clone())
+            .await?;
+        assert!(matches!(outcome, CoreOutcome::Completed));
+        assert!(!runtime.has_background_results(&sid));
+        runtime
+            .run_turn(&sid, CoreTurnInput::user("again"), events)
+            .await?;
+        assert_eq!(results_in_history(&factory, &sid).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn results_wait_while_the_transcript_cannot_be_read() -> TestResult {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir()?;
+        let factory = ChildFactory::over(transcripts(dir.path()));
+        let runtime = runtime(&factory, dir.path());
+        let sid = SessionId::new();
+        let (events, _received) = mpsc::unbounded_channel();
+        runtime
+            .run_turn(&sid, CoreTurnInput::user("hello"), events.clone())
+            .await?;
+        finish_child(&factory, &sid, BackgroundStatus::Completed)?;
+        runtime.forget_session(&sid)?;
+        runtime.open_session(&sid, None).await?;
+        // A torn last line; the next append repairs it.
+        let path = harw_session_store::TranscriptStore::new(dir.path()).transcript_path(&sid)?;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)?
+            .write_all(b"{\"torn\"")?;
+
+        let outcome = runtime
+            .run_turn(&sid, background_only(), events.clone())
+            .await?;
+        assert!(matches!(outcome, CoreOutcome::Completed));
+        assert!(runtime.has_background_results(&sid));
+        runtime
+            .run_turn(&sid, CoreTurnInput::user("still there?"), events.clone())
+            .await?;
+        assert!(runtime.has_background_results(&sid));
+        assert_eq!(results_in_history(&factory, &sid).await?, 0);
+
+        runtime.run_turn(&sid, background_only(), events).await?;
+        assert!(!runtime.has_background_results(&sid));
+        assert_eq!(results_in_history(&factory, &sid).await?, 1);
+        Ok(())
+    }
+
+    fn ready(sink: &Recorder) -> usize {
+        sink.0.lock().map_or(0, |events| {
+            events
+                .iter()
+                .filter(|event| matches!(event, DriverEvent::BackgroundResultsReady))
+                .count()
+        })
+    }
+
+    /// Wait until `sink` heard `count` reports, at most two seconds.
+    async fn until_ready(sink: &Recorder, count: usize) {
+        for _ in 0..200 {
+            if ready(sink) >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_host_hears_again_once_the_transcript_can_be_read() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let factory = ChildFactory::over(transcripts(dir.path()));
+        let runtime = runtime(&factory, dir.path());
+        let sid = SessionId::new();
+        let (events, _received) = mpsc::unbounded_channel();
+        runtime
+            .run_turn(&sid, CoreTurnInput::user("hello"), events.clone())
+            .await?;
+        finish_child(&factory, &sid, BackgroundStatus::Completed)?;
+        runtime.forget_session(&sid)?;
+        let sink = Arc::new(Recorder::default());
+        runtime.watch_handoffs(&sid, Arc::clone(&sink) as _).await?;
+        until_ready(&sink, 1).await;
+        assert_eq!(ready(&sink), 1);
+
+        let path = harw_session_store::TranscriptStore::new(dir.path()).transcript_path(&sid)?;
+        let intact = std::fs::read(&path)?;
+        let mut torn = intact.clone();
+        torn.extend_from_slice(b"{\"torn\"");
+        std::fs::write(&path, torn)?;
+        let outcome = runtime
+            .run_turn(&sid, background_only(), events.clone())
+            .await?;
+        assert!(matches!(outcome, CoreOutcome::Completed));
+        // Still unreadable: another turn would be in vain.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(ready(&sink), 1);
+
+        std::fs::write(&path, intact)?;
+        until_ready(&sink, 2).await;
+        assert_eq!(ready(&sink), 2);
+        runtime.run_turn(&sid, background_only(), events).await?;
+        assert!(!runtime.has_background_results(&sid));
+        assert_eq!(results_in_history(&factory, &sid).await?, 1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(ready(&sink), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_next_core_wakes_the_chat_again_unless_the_child_was_cancelled() -> TestResult {
+        for (status, wakes) in [
+            (BackgroundStatus::Completed, true),
+            (BackgroundStatus::Failed, true),
+            (BackgroundStatus::Cancelled, false),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let factory = ChildFactory::over(harw_core::InMemoryStateStore::new());
+            let runtime = runtime(&factory, dir.path());
+            let sid = SessionId::new();
+            let sink = Arc::new(Recorder::default());
+            runtime.watch_handoffs(&sid, Arc::clone(&sink) as _).await?;
+            finish_child(&factory, &sid, status)?;
+            until_ready(&sink, 1).await;
+            assert_eq!(ready(&sink), 1);
+
+            runtime.forget_session(&sid)?;
+            assert_eq!(runtime.has_background_results(&sid), wakes);
+            runtime.open_session(&sid, None).await?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(ready(&sink), if wakes { 2 } else { 1 });
+
+            let (events, _received) = mpsc::unbounded_channel();
+            runtime
+                .run_turn(&sid, CoreTurnInput::user("hello"), events)
+                .await?;
+            assert!(runtime.carried_results(&sid).is_empty());
+            assert_eq!(results_in_history(&factory, &sid).await?, 1);
+        }
         Ok(())
     }
 
@@ -3640,6 +4088,7 @@ mod live_events {
                 model: Arc::new(harw_core::EchoModelProvider::new("unused")),
                 store: Arc::new(InstantStore),
                 spawner: None,
+                agent_jobs: None,
             })
         }
     }
@@ -3847,6 +4296,7 @@ mod live_events {
                 model: Arc::new(harw_core::EchoModelProvider::new("ok")),
                 store: Arc::clone(&self.0) as Arc<dyn StateStore>,
                 spawner: None,
+                agent_jobs: None,
             })
         }
     }
@@ -4209,6 +4659,45 @@ mod live_events {
                 bound.push(session_id.clone());
             }
         }
+
+        fn sessions_with_handoffs(&self) -> CoreFuture<'_, Vec<SessionId>> {
+            let bound = self.0.lock().map(|bound| bound.clone()).unwrap_or_default();
+            Box::pin(async move { Ok(bound) })
+        }
+
+        fn watch_handoffs<'a>(
+            &'a self,
+            session_id: &'a SessionId,
+            sink: Arc<dyn EventSink>,
+        ) -> CoreFuture<'a, ()> {
+            self.bind_live_sink(session_id, Arc::clone(&sink));
+            sink.emit(DriverEvent::BackgroundResultsReady);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_host_reaches_the_search_for_earlier_results() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let driver: Arc<dyn TurnDriver> = Arc::new(CoreTurnDriver::with_runtime(
+            CoreDriverConfig::new(dir.path().to_path_buf()),
+            Arc::new(BindRecorder::default()),
+        )?);
+        let session = SessionId::new();
+        assert!(driver.sessions_with_handoffs().await?.is_empty());
+        let sink = Arc::new(RecordingSink::default());
+        driver
+            .watch_handoffs(&session, Arc::clone(&sink) as Arc<dyn EventSink>)
+            .await?;
+        assert_eq!(driver.sessions_with_handoffs().await?, [session.clone()]);
+        let events = sink.0.lock().map_err(|_| "poisoned")?;
+        assert!(matches!(
+            events.as_slice(),
+            [DriverEvent::BackgroundResultsReady]
+        ));
+        // Without a store nothing is known about the writer.
+        assert_eq!(driver.own_head_since(&session, 0)?, None);
+        Ok(())
     }
 
     fn leg_input(session: &SessionId) -> TurnInput {
@@ -4427,6 +4916,7 @@ mod live_events {
                 model: Arc::clone(&self.model),
                 store: Arc::clone(&self.store),
                 spawner,
+                agent_jobs: None,
             })
         }
     }

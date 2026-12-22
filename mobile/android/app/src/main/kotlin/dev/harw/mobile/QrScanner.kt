@@ -47,9 +47,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import uniffi.harw_mobile_ffi.MobileException
+import uniffi.harw_mobile_ffi.MobileQrException
 import uniffi.harw_mobile_ffi.ScannedProfile
-import uniffi.harw_mobile_ffi.scanPairingFrame
+import uniffi.harw_mobile_ffi.scanServerProfileFrame
 
 private const val REJECT_THROTTLE_MS = 2_000L
 
@@ -60,6 +60,13 @@ internal fun yPlaneBytes(buffer: java.nio.ByteBuffer): ByteArray {
     val bytes = ByteArray(view.remaining())
     view.get(bytes)
     return bytes
+}
+
+internal fun qrRejection(e: MobileQrException): Int = when (e) {
+    is MobileQrException.EnrollmentCode -> R.string.fleet_screen_qr_reason_enrollment
+    is MobileQrException.UnknownCode -> R.string.fleet_screen_qr_reason_unknown
+    is MobileQrException.InvalidServer -> R.string.fleet_screen_qr_reason_server
+    else -> R.string.fleet_screen_qr_reason_damaged
 }
 
 @Composable
@@ -89,12 +96,12 @@ internal fun QrScanner(modifier: Modifier = Modifier, onScanned: (ScannedProfile
                     val plane = image.planes[0]
                     val luma = yPlaneBytes(plane.buffer)
                     val result = try {
-                        scanPairingFrame(luma, image.width.toUInt(), image.height.toUInt(), plane.rowStride.toUInt())
-                    } catch (e: MobileException.InvalidProfile) {
+                        scanServerProfileFrame(luma, image.width.toUInt(), image.height.toUInt(), plane.rowStride.toUInt())
+                    } catch (e: MobileQrException) {
                         val now = System.currentTimeMillis()
                         if (now - lastRejectAt >= REJECT_THROTTLE_MS) {
                             lastRejectAt = now
-                            val detail = e.detail
+                            val detail = context.getString(qrRejection(e))
                             mainHandler.post { if (!done.get()) currentOnRejected(detail) }
                         }
                         null

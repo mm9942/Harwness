@@ -46,7 +46,7 @@ private fun DodOverviewIssue.label() = when (this) {
     DodOverviewIssue.Loading -> R.string.dod_status_loading
     DodOverviewIssue.Offline -> R.string.dod_multi_offline
     DodOverviewIssue.Denied -> R.string.dod_multi_denied
-    DodOverviewIssue.NotEnrolled -> R.string.dod_multi_not_enrolled
+    DodOverviewIssue.NotEnrolled -> R.string.dod_overview_servers_not_enrolled
     DodOverviewIssue.Busy -> R.string.dod_multi_busy
     DodOverviewIssue.NoAssignment -> R.string.dod_multi_no_assignment
     DodOverviewIssue.Stale -> R.string.dod_multi_expired
@@ -132,21 +132,21 @@ internal fun DodMultiNodeOverview(
         CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
             Surface(Modifier.fillMaxSize()) {
                 Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(stringResource(R.string.dod_multi_open), style = MaterialTheme.typography.titleLarge)
+                    Text(stringResource(R.string.dod_overview_servers_open), style = MaterialTheme.typography.titleLarge)
                     val available = sources
                     LazyColumn(
                         Modifier.weight(1f).fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        item { Text(stringResource(R.string.dod_multi_rule)) }
+                        item { Text(stringResource(R.string.dod_overview_servers_rule)) }
                         when {
                             observed != null -> {
                                 item {
                                     Text(stringResource(
                                         if (observed.request.assignmentsOnly) R.string.dod_multi_assigned
-                                        else R.string.dod_multi_summary,
+                                        else R.string.dod_overview_servers_summary,
                                     ))
-                                    Text(stringResource(R.string.dod_multi_count,
+                                    Text(stringResource(R.string.dod_overview_servers_count,
                                         observed.currentCount, observed.request.selected.size))
                                 }
                                 itemsIndexed(observed.request.selected, key = { _, source -> source.key }) { _, source ->
@@ -158,7 +158,7 @@ internal fun DodMultiNodeOverview(
                             else -> {
                                 item {
                                     if (access.skipped) Text(stringResource(R.string.dod_multi_skipped))
-                                    Text(stringResource(R.string.dod_multi_choose, DodSourceLimit))
+                                    Text(stringResource(R.string.dod_overview_servers_choose, DodSourceLimit))
                                     Row(
                                         Modifier.fillMaxWidth().toggleable(assigned, role = Role.Checkbox) { assigned = it },
                                         verticalAlignment = Alignment.CenterVertically,
@@ -166,8 +166,8 @@ internal fun DodMultiNodeOverview(
                                         Checkbox(checked = assigned, onCheckedChange = null)
                                         Text(stringResource(R.string.dod_multi_assigned))
                                     }
-                                    Text(stringResource(if (assigned) R.string.dod_multi_assigned_hint
-                                        else R.string.dod_multi_summary))
+                                    Text(stringResource(if (assigned) R.string.dod_overview_servers_assigned_hint
+                                        else R.string.dod_overview_servers_summary))
                                 }
                                 itemsIndexed(available, key = { _, source -> source.key }) { _, source ->
                                     val checked = source in selected
@@ -183,7 +183,7 @@ internal fun DodMultiNodeOverview(
                                         Column(Modifier.weight(1f)) {
                                             SourceIdentity(source)
                                             if (!enabled) Text(stringResource(if (selected.size == DodSourceLimit)
-                                                R.string.dod_multi_limit else R.string.dod_multi_alias))
+                                                R.string.dod_multi_limit else R.string.dod_overview_servers_alias))
                                         }
                                     }
                                 }
@@ -204,7 +204,8 @@ internal fun DodMultiNodeOverview(
                                 }
                             },
                         ) {
-                            Text(stringResource(if (observed == null) R.string.dod_multi_read else R.string.owner_refresh))
+                            Text(stringResource(if (observed == null) R.string.dod_overview_servers_read
+                                else R.string.owner_refresh))
                         }
                     }
                 }
@@ -221,49 +222,85 @@ private fun SourceIdentity(source: DodOverviewSource) {
     Text(source.profile.onion.orEmpty(), style = MaterialTheme.typography.bodySmall)
 }
 
+/** Null while the sensors are not known. A missing sensor needs attention, an absent or unused one does not. */
+internal fun dodSourceCounts(sensors: DodReportedSensors?, inventory: DodSensorInventory?): DodSensorCounts? {
+    if (sensors == null) return null
+    return DodSensorCounts(
+        working = sensors.bound, attention = sensors.attention + (inventory?.missing?.size ?: 0),
+        notConfigured = sensors.notConfigured, notAvailable = sensors.notPresent,
+    )
+}
+
 @Composable
 private fun DodSourceOverview(source: DodOverviewSource, row: DodOverviewRow, assignmentsOnly: Boolean) {
     DodCard {
-        SourceIdentity(source)
+        DodHeading(source.label)
+        Text(stringResource(R.string.dod_status_node, source.node))
         when (row) {
-            is DodOverviewRow.Problem -> Text(stringResource(row.issue.label()))
+            is DodOverviewRow.Problem -> {
+                Text(stringResource(row.issue.label()))
+                DodSourceDetails(source, null)
+            }
             is DodOverviewRow.Admitted -> {
                 if (SystemClock.elapsedRealtime() >= row.until || !row.lease.valid()) {
                     Text(stringResource(R.string.dod_multi_expired))
+                    DodSourceDetails(source, null)
                     return@DodCard
                 }
                 Text(stringResource(R.string.dod_status_fresh))
-                Text(stringResource(R.string.dod_status_snapshot, dodTime(row.asOf)))
-                Text(stringResource(R.string.dod_multi_epoch, row.epoch.toString()))
                 if (!assignmentsOnly) {
-                    val sensors = row.sensors
-                    if (sensors == null) Text(stringResource(R.string.dod_multi_sensors_unknown))
-                    else Text(stringResource(
-                        if (sensors.truncated) R.string.dod_health_bound_partial else R.string.dod_health_bound,
-                        sensors.bound, sensors.reported - sensors.notPresent,
-                    ))
+                    val counts = dodSourceCounts(row.sensors, row.inventory)
+                    Text(
+                        if (counts == null) stringResource(R.string.dod_overview_row_sensors_unknown)
+                        else stringResource(R.string.dod_overview_row_sensors, dodSensorCountsText(counts)),
+                    )
+                    if (row.sensors?.truncated == true) Text(stringResource(R.string.dod_sensors_cut))
                     val inventory = row.inventory
-                    if (inventory != null) {
-                        Text(stringResource(R.string.dod_inventory_count, inventory.present, inventory.expected))
-                        inventory.missing.forEach { Text(stringResource(R.string.dod_inventory_missing, it)) }
-                    } else Text(stringResource(R.string.dod_multi_inventory_unknown))
-                    if (row.retained == null) Text(stringResource(R.string.dod_total_unknown))
-                    else Text(stringResource(R.string.dod_total_retained, row.retained.toString()))
-                    if (row.pending == null) Text(stringResource(R.string.dod_multi_pending_unknown))
-                    else Text(stringResource(R.string.dod_multi_pending, row.pending.toString()))
+                    if (inventory == null) Text(stringResource(R.string.dod_sensors_roster_unknown))
+                    else inventory.missing.forEach {
+                        Text(stringResource(R.string.dod_inventory_missing, dodSensorName(it, null)))
+                    }
+                    Text(dodReportCountText(row.retained))
+                    Text(dodQuestionCountText(row.pending))
                 }
-                row.assignments.forEach { assignment ->
-                    Text(stringResource(R.string.dod_assigned_title, assignment.name), style = MaterialTheme.typography.titleMedium)
-                    Text(stringResource(R.string.dod_multi_rule_id, assignment.rule))
-                    Text(stringResource(R.string.dod_status_producer_severity, dodStatus(assignment.severity)))
-                    Text(dodTime(assignment.observed), style = MaterialTheme.typography.bodySmall)
-                    Text(stringResource(assignment.advice.dodAdviceLabel()))
-                    Text(stringResource(R.string.dod_assigned_until, dodTime(assignment.expires)))
-                    Text(stringResource(R.string.dod_assigned_instance,
-                        assignment.instance, assignment.revision.toString(), assignment.grantRevision.toString()))
-                    Text(stringResource(R.string.dod_assigned_source,
-                        assignment.source, row.epoch.toString(), assignment.sentinel, assignment.sequence.toString()))
-                }
+                row.assignments.forEach { DodSourceAssignment(it, row) }
+                DodSourceDetails(source, row)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DodSourceAssignment(assignment: DodAssignmentLabel, row: DodOverviewRow.Admitted) {
+    val small = MaterialTheme.typography.bodySmall
+    Text(stringResource(R.string.dod_assigned_title, assignment.name), style = MaterialTheme.typography.titleMedium)
+    Text(dodRuleTitle(assignment.rule)?.let { stringResource(it) } ?: dodVisibleText(assignment.rule))
+    Text(stringResource(R.string.dod_status_severity, dodStatus(assignment.severity)))
+    Text(dodWhenText(assignment.observed, row.asOf), style = small)
+    Text(stringResource(assignment.advice.dodAdviceLabel()))
+    // An end time is absolute: dodWhenText would call the last minute before it "just now".
+    Text(stringResource(R.string.dod_assigned_until, dodNoticeTime(assignment.expires)))
+    DodTechnicalDetails("assignment:" + assignment.instance + ":" + assignment.sequence) {
+        Text(stringResource(R.string.dod_multi_rule_id, dodVisibleText(assignment.rule)), style = small)
+        Text(stringResource(R.string.dod_assigned_instance,
+            assignment.instance, assignment.revision.toString(), assignment.grantRevision.toString()), style = small)
+        Text(stringResource(R.string.dod_assigned_source,
+            assignment.source, row.epoch.toString(), assignment.sentinel, assignment.sequence.toString()), style = small)
+    }
+}
+
+/** [row] only while its answer is still valid. Without it no data of the server is shown. */
+@Composable
+private fun DodSourceDetails(source: DodOverviewSource, row: DodOverviewRow.Admitted?) {
+    DodTechnicalDetails(source.key) {
+        val small = MaterialTheme.typography.bodySmall
+        Text(stringResource(R.string.dod_multi_pin, source.fingerprint), style = small)
+        Text(source.profile.onion.orEmpty(), style = small)
+        if (row != null) {
+            Text(stringResource(R.string.dod_status_snapshot, dodTime(row.asOf)), style = small)
+            Text(stringResource(R.string.dod_multi_epoch, row.epoch.toString()), style = small)
+            row.inventory?.let {
+                Text(stringResource(R.string.dod_inventory_count, it.present, it.expected), style = small)
             }
         }
     }

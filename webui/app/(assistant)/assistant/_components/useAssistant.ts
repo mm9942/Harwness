@@ -62,6 +62,7 @@ function readable(session: Session) {
 const domainReads: Record<string, readonly string[]> = {
   contact: ["inspect", "preview", "why"],
   defense: ["open", "preview"],
+  learning_control: ["activity", "preview", "renew", "show"],
   persona_editor: ["export", "history", "preview", "renew", "show"],
   topics: ["checks", "evidence", "open", "page", "preview", "runs"],
   watches: ["page", "preview"],
@@ -375,7 +376,7 @@ export function useAssistant() {
         window.clearTimeout(notebookLimit.current);
         const effect = changingNote.current || ["send", "start_cycle", "apply_settings", "apply_lifecycle", "mark_read"].includes(action.action)
           || (action.action === "domain" && mayHaveEffect(action.domain, action.operation))
-          || (action.action === "endpoint" && ["start_capture", "stop_capture"].includes(action.operation.op));
+          || (action.action === "endpoint" && ["start_capture", "stop_capture", "start_compare", "stop_compare"].includes(action.operation.op));
         update({ notice: effect || changingManagement.current ? "unknown" : "offline" });
       }
     } finally {

@@ -1,5 +1,6 @@
-//! Creation and retirement of personal assistants from an owner device. The
-//! separate local right of [`super::access`] is required for every action.
+//! Creation, update and retirement of personal assistants from an owner
+//! device. The separate local right of [`super::access`] is required for every
+//! action.
 //!
 //! A visit runs inside a delivery that holds the device policy, the
 //! membership, the owner epoch and the catalog shared. A change needs these
@@ -9,26 +10,32 @@
 //!
 //! Deliberate limits: a creation sets no model route, because the owner
 //! approves models locally. It gives no device a grant and approves no
-//! persona. The move to another definition content is not supported yet.
+//! persona. An update moves an assistant to the installed content of its own
+//! definition, never to another one. It keeps the conversation, the persona
+//! journal and the lifecycle, and it ends every approval that names the earlier
+//! definition. The running gateway refuses the assistant afterwards until its
+//! next start. Pausing and renaming have their own places and rights.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     num::NonZeroU64,
+    os::fd::AsFd as _,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
 use harw_agent_dsl::roles::AgentRoleId;
+use harw_fsutil::open_dir_at;
 use harw_protocol::{
     PortError,
     channel::MAX_ASSISTANT_REVIEW_MESSAGE_BYTES,
     uia::{
-        ASSISTANT_DEFINITIONS_PAGE, ASSISTANT_RETIREMENT_WORK, AssistantDefinitionChoice,
-        AssistantInstalledDefinition, AssistantInstanceId, AssistantInstanceKey,
-        AssistantInstanceRef, AssistantOpenWorkDecision, AssistantOpenWorkRow,
-        AssistantOpenWorkState, AssistantProvisioningAction as Action,
+        ASSISTANT_DEFINITIONS_PAGE, ASSISTANT_RETIREMENT_WORK, AssistantCapability,
+        AssistantDefinitionChoice, AssistantInstalledDefinition, AssistantInstanceId,
+        AssistantInstanceKey, AssistantInstanceRef, AssistantOpenWorkDecision,
+        AssistantOpenWorkRow, AssistantOpenWorkState, AssistantProvisioningAction as Action,
         AssistantProvisioningChange as Change, AssistantProvisioningPreview as Preview,
         AssistantProvisioningRefusal as Refusal, AssistantProvisioningReply as Reply,
         AssistantProvisioningRequest as Request, AssistantProvisioningResult as Outcome,
@@ -48,19 +55,26 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 
 use super::{
-    Ids, SetupProvision,
+    Ids, STORE, SetupProvision,
     access::{self, Share},
     files::{self, digest},
-    installed_definition, load_profile, open_private,
+    installed_definition, load_profile,
+    migration::{self, Known},
+    open_private,
     operations::{self, Basis, Ledger, Operation, State},
-    read_records, setup_instance_id, unrecorded,
+    read_records, require_private_directory, setup_instance_id, unrecorded,
 };
 use crate::{
     admin::{audit, membership::Registry},
+    personal_uia_cycle::require_local_writer,
     personal_uia_grant::{Target, require_delegate_owner},
-    personal_uia_lifecycle::retirement::{
-        self, OpenWork, OpenWorkState, RetirementChoices, RetirementInventory, apply_retirement,
+    personal_uia_lifecycle::{
+        hosted_here,
+        retirement::{
+            self, OpenWork, OpenWorkState, RetirementChoices, RetirementInventory, apply_retirement,
+        },
     },
+    personal_uia_memory::definition_disclosures,
     personal_uia_persona::{self, Edit},
     personal_uia_workbench::setup::{Source, identity},
     session_serve_remote::personal_uia::StoreSlot,
@@ -80,19 +94,58 @@ const EFFORT: Duration = Duration::from_secs(30);
 const PAUSE: Duration = Duration::from_secs(1);
 const SETTLE_TRIES: u32 = 50;
 const SETTLE_PAUSE: Duration = Duration::from_millis(200);
+/// Approvals beside the device grants that end with the definition: the
+/// binding of each one contains the catalog record or its definition. Chat
+/// grants, device management, work control, approval answers and the persona
+/// editor bind neither and stay.
+const BOUND_TO_DEFINITION: [&str; 5] = [
+    "outreach_policy",
+    "outreach_sharing",
+    "notice_sharing",
+    "defense_sharing",
+    "group_release",
+];
 
 type Projection = (Reply, Box<dyn AssistantNotebookWitness>);
 
-/// It starts nothing. An unfinished change needs an explicit request.
+/// It starts nothing. An unfinished change needs an explicit request. The
+/// installed definitions are remembered here, because a later update can only
+/// show differences to a content that was seen before.
 pub(crate) fn provider(
     profile: PathBuf,
     sources: HashMap<AssistantInstanceRef, Source>,
 ) -> Arc<dyn AssistantProvisioningProvider> {
+    // All assistants of one mount share the same profile directory.
+    if let Some(source) = sources.values().next()
+        && remember(source, &profile).is_err()
+    {
+        tracing::warn!("the installed assistant definitions could not be remembered");
+    }
     Arc::new(Fleet {
         profile,
         sources,
         worker: Arc::default(),
     })
+}
+
+fn remember(source: &Source, profile: &Path) -> Result<(), HostError> {
+    migration::remember(&current_remote(source)?, &installed(&source.home, profile)?)
+}
+
+fn current_remote(source: &Source) -> Result<File, HostError> {
+    source.current()?;
+    let remote = open_private(&source.remote)?;
+    if identity(&remote)? != source.identity {
+        return Err(HostError::Revoked);
+    }
+    Ok(remote)
+}
+
+/// The definitions as they are installed now, without the AuthHub.
+fn installed(home: &Path, profile: &Path) -> Result<ConfigAgents, HostError> {
+    let config = harw_config::discover_config(&[home.to_owned(), profile.to_owned()])
+        .map_err(|_| files::unreadable())?;
+    ConfigAgents::from_config(&config).map_err(|_| files::unreadable())
 }
 
 struct Fleet {
@@ -185,12 +238,7 @@ struct Site {
 
 impl Site {
     fn remote(&self) -> Result<File, HostError> {
-        self.source.current()?;
-        let remote = open_private(&self.source.remote)?;
-        if identity(&remote)? != self.source.identity {
-            return Err(HostError::Revoked);
-        }
-        Ok(remote)
+        current_remote(&self.source)
     }
 
     fn admitted(
@@ -207,12 +255,8 @@ impl Site {
         )
     }
 
-    /// The definitions as they are installed now, without the AuthHub.
     fn installed(&self) -> Result<ConfigAgents, HostError> {
-        let config =
-            harw_config::discover_config(&[self.source.home.clone(), self.profile.clone()])
-                .map_err(|_| files::unreadable())?;
-        ConfigAgents::from_config(&config).map_err(|_| files::unreadable())
+        installed(&self.source.home, &self.profile)
     }
 
     fn key(&self, instance_id: AssistantInstanceId) -> AssistantInstanceKey {
@@ -257,7 +301,7 @@ impl Visit {
             || self.record.instance != instance.key
             || self.record.coordinator_node != instance.coordinator.node
             || self.record.coordinator_key != instance.coordinator.key_fingerprint
-            || !crate::personal_uia_lifecycle::hosted_here(&source.home, &self.record)
+            || !hosted_here(&source.home, &self.record)
             || Timestamp::now() >= self.expires_at
         {
             return Err(HostError::Revoked);
@@ -293,7 +337,7 @@ impl Visit {
         let result = match &request.action {
             Action::Inspect { offset } => self.view(&remote, usize::from(*offset))?,
             Action::Inventory { subject } => self.inventory(&remote, subject)?,
-            Action::Preview { change } => match self.check(&remote, change)? {
+            Action::Preview { change } => match self.check(&remote, &share, change)? {
                 Checked::Answer(outcome) => outcome,
                 Checked::Ready(ready) => Outcome::Review {
                     review: review(&share, request, change, until, &ready)?
@@ -367,52 +411,64 @@ impl Visit {
 
     fn view(&self, remote: &File, offset: usize) -> Result<Outcome, HostError> {
         let installed = self.site.installed()?;
-        let all = definitions(&installed);
+        let records = self.changeable(remote)?;
+        // Every page has to find the same order.
+        let all = definitions(
+            &installed,
+            &records
+                .iter()
+                .map(|record| record.definition.id.as_str())
+                .collect(),
+        );
         let mut assistants = Vec::new();
         let mut last_request = None;
         if offset == 0 {
-            assistants = self.assistants(remote, &installed)?;
+            assistants = self.assistants(remote, records, &installed);
             last_request = operations::latest(remote, &self.site.member.device, self.owner)?;
         }
         bounded(&all, offset, assistants, last_request)
     }
 
-    /// The other assistants of this owner. A retired or handed over one can
-    /// no longer change here.
-    fn assistants(
-        &self,
-        remote: &File,
-        installed: &ConfigAgents,
-    ) -> Result<Vec<AssistantProvisioningTarget>, HostError> {
-        let speaking = &self.site.source.instance;
+    /// The assistants of this owner with the speaking one. A retired or handed
+    /// over one can no longer change here.
+    fn changeable(&self, remote: &File) -> Result<Vec<PersonalUiaRecord>, HostError> {
+        let scope = &self.site.source.instance.key.scope;
         Ok(read_records(remote, &self.site.member)?
             .into_iter()
             .filter(|record| {
-                record.instance.scope == speaking.key.scope && record.instance != speaking.key
-            })
-            .filter_map(|record| {
-                let paused = match record.lifecycle.state {
-                    PersonalUiaState::Active => false,
-                    PersonalUiaState::Paused => true,
-                    PersonalUiaState::Released { .. } | PersonalUiaState::Retired => return None,
-                };
-                let name = installed_definition(installed, &record.definition.id)
-                    .ok()
-                    .map(|(_, name)| name);
-                Some(AssistantProvisioningTarget {
-                    subject: AssistantProvisioningSubject {
-                        instance: AssistantInstanceRef {
-                            key: record.instance,
-                            coordinator: speaking.coordinator.clone(),
-                        },
-                        definition: record.definition,
-                        config_revision: record.config_revision,
-                    },
-                    name,
-                    paused,
-                })
+                record.instance.scope == *scope
+                    && matches!(
+                        record.lifecycle.state,
+                        PersonalUiaState::Active | PersonalUiaState::Paused
+                    )
             })
             .collect())
+    }
+
+    /// The other assistants of this owner.
+    fn assistants(
+        &self,
+        remote: &File,
+        records: Vec<PersonalUiaRecord>,
+        installed: &ConfigAgents,
+    ) -> Vec<AssistantProvisioningTarget> {
+        let speaking = &self.site.source.instance;
+        records
+            .into_iter()
+            .filter(|record| record.instance != speaking.key)
+            .map(|record| AssistantProvisioningTarget {
+                name: shown_name(remote, &record, installed),
+                paused: matches!(record.lifecycle.state, PersonalUiaState::Paused),
+                subject: AssistantProvisioningSubject {
+                    instance: AssistantInstanceRef {
+                        key: record.instance,
+                        coordinator: speaking.coordinator.clone(),
+                    },
+                    definition: record.definition,
+                    config_revision: record.config_revision,
+                },
+            })
+            .collect()
     }
 
     /// The catalog record, but only in exactly the state the device has read.
@@ -432,11 +488,11 @@ impl Visit {
 
     /// The mounted coordinator already proved its key, so this needs no
     /// AuthHub under the guards of the visit.
-    fn read_inventory(
+    fn mounted(
         &self,
         subject: &AssistantProvisioningSubject,
         record: &PersonalUiaRecord,
-    ) -> Result<RetirementInventory, HostError> {
+    ) -> Result<Target, HostError> {
         let source = &self.site.source;
         let target =
             Target::open_mounted(&source.home, &self.site.member.device, &subject.instance)
@@ -444,7 +500,15 @@ impl Visit {
         if target.record() != record || target.member() != &self.site.member {
             return Err(HostError::Revoked);
         }
-        Ok(retirement::read_inventory(&target))
+        Ok(target)
+    }
+
+    fn read_inventory(
+        &self,
+        subject: &AssistantProvisioningSubject,
+        record: &PersonalUiaRecord,
+    ) -> Result<RetirementInventory, HostError> {
+        Ok(retirement::read_inventory(&self.mounted(subject, record)?))
     }
 
     fn inventory(
@@ -462,7 +526,10 @@ impl Visit {
 
     /// Read only. The same check runs for the preview and again before the
     /// change is stored.
-    fn check(&self, remote: &File, change: &Change) -> Result<Checked, HostError> {
+    fn check(&self, remote: &File, share: &Share, change: &Change) -> Result<Checked, HostError> {
+        if !covers(share, change) {
+            return Ok(Checked::Answer(Outcome::Protected {}));
+        }
         match change {
             Change::Create {
                 definition,
@@ -476,7 +543,7 @@ impl Visit {
                 self.check_create(remote, definition, name)
             }
             Change::Retire { subject, open_work } => self.check_retire(remote, subject, open_work),
-            Change::Migrate { .. } => Ok(refused(Refusal::NotSupported)),
+            Change::Migrate { subject, target } => self.check_migrate(remote, subject, target),
         }
     }
 
@@ -561,6 +628,80 @@ impl Visit {
         })))
     }
 
+    /// An active or paused assistant can move, also the speaking one itself.
+    fn check_migrate(
+        &self,
+        remote: &File,
+        subject: &AssistantProvisioningSubject,
+        target: &AssistantDefinitionChoice,
+    ) -> Result<Checked, HostError> {
+        let Some(record) = self
+            .exact_record(remote, subject)?
+            .filter(|record| hosted_here(&self.site.source.home, record))
+        else {
+            return Ok(Checked::Answer(Outcome::Conflict {}));
+        };
+        let Some((known, to)) = self.successor(&record, target)? else {
+            return Ok(refused(Refusal::DefinitionNotInstalled));
+        };
+        // An approval that cannot be read is never reported as none.
+        let Some(ended) = self
+            .mounted(subject, &record)
+            .and_then(|target| ending(&target))
+            .ok()
+            .flatten()
+        else {
+            return Ok(refused(Refusal::InventoryIncomplete));
+        };
+        let preview = migration::preview(
+            (&record.definition, &to),
+            (
+                migration::known(remote, record.definition.digest).as_ref(),
+                &known,
+            ),
+            ended,
+            MAX_ASSISTANT_REVIEW_MESSAGE_BYTES - ENVELOPE_BYTES,
+        )?;
+        Ok(Checked::Ready(Box::new(Ready {
+            evidence: digest(&(identity(remote)?, &preview))?,
+            basis: Basis::Migrate {
+                profile: self.site.source.profile.clone(),
+                record: digest(&record)?,
+                definition: to,
+            },
+            preview,
+        })))
+    }
+
+    /// The facts of the exact installed content and its reference on the next
+    /// revision. None if this content is not installed.
+    fn successor(
+        &self,
+        record: &PersonalUiaRecord,
+        target: &AssistantDefinitionChoice,
+    ) -> Result<Option<(Known, DefinitionRef)>, HostError> {
+        let installed = self.site.installed()?;
+        if !offers(&installed, &target.id, target.digest) {
+            return Ok(None);
+        }
+        let Some(known) = Known::of(&installed, &target.id) else {
+            return Ok(None);
+        };
+        let revision = record
+            .definition
+            .revision
+            .checked_add(1)
+            .ok_or(HostError::Revoked)?;
+        Ok(Some((
+            known,
+            DefinitionRef {
+                id: target.id.clone(),
+                revision,
+                digest: target.digest,
+            },
+        )))
+    }
+
     fn work(&self, request_id: &str) -> Key {
         Key {
             device: self.site.member.device.clone(),
@@ -596,7 +737,7 @@ impl Visit {
         if Timestamp::now() >= review_until {
             return Ok(Outcome::Conflict {});
         }
-        let ready = match self.check(remote, change)? {
+        let ready = match self.check(remote, share, change)? {
             Checked::Answer(outcome) => return Ok(outcome),
             Checked::Ready(ready) => ready,
         };
@@ -776,6 +917,88 @@ fn review(
     Ok(blake3::keyed_hash(&share.key, &bytes))
 }
 
+/// A right from before updates existed does not include them.
+fn covers(share: &Share, change: &Change) -> bool {
+    share.updates || !matches!(change, Change::Migrate { .. })
+}
+
+/// Whether exactly this content of the definition is installed.
+fn offers(installed: &ConfigAgents, id: &str, digest: ContentDigest) -> bool {
+    installed_definition(installed, id).is_ok_and(|(exact, _)| exact.digest == digest)
+}
+
+/// Memory approvals and other approvals that end with the definition. None if
+/// one of the sources cannot be read, which is not the same as zero.
+fn ending(target: &Target) -> Result<Option<(u16, u16)>, HostError> {
+    let record = target.record();
+    let directory = open_private(&target.instance_dir())?;
+    let now = Timestamp::now();
+    let devices = target
+        .device_grants()?
+        .iter()
+        .filter(|(_, grant)| {
+            !grant.revoked
+                && grant.expires_at > now
+                && grant.capabilities.iter().any(|right| {
+                    matches!(
+                        right,
+                        AssistantCapability::Configure | AssistantCapability::ManageLifecycle
+                    )
+                })
+        })
+        .count();
+    let Some(held) = bound_holdings(&retirement::read_inventory(target)) else {
+        return Ok(None);
+    };
+    let learning = personal_uia_persona::learning_policies(&directory, record)?;
+    let memories = definition_disclosures(&directory, record)?;
+    Ok(u16::try_from(memories)
+        .ok()
+        .zip(u16::try_from(devices + held + learning).ok()))
+}
+
+/// Only the areas with counted rows matter here. For an active assistant other
+/// areas can never be read completely.
+fn bound_holdings(inventory: &RetirementInventory) -> Option<usize> {
+    [&inventory.outreach, &inventory.defense, &inventory.groups]
+        .into_iter()
+        .map(|area| {
+            area.known().map(|rows| {
+                rows.iter()
+                    .filter(|row| BOUND_TO_DEFINITION.contains(&row.kind))
+                    .count()
+            })
+        })
+        .sum()
+}
+
+/// The name that the owner gave, otherwise the one of the installed
+/// definition. None means unknown, for example for an unreadable persona.
+fn shown_name(
+    remote: &File,
+    record: &PersonalUiaRecord,
+    installed: &ConfigAgents,
+) -> Option<String> {
+    let own = persona_name(remote, record).ok()?;
+    own.or_else(|| {
+        installed_definition(installed, &record.definition.id)
+            .ok()
+            .map(|(_, name)| name)
+    })
+    .filter(|name| is_safe_display_name(name))
+}
+
+fn persona_name(remote: &File, record: &PersonalUiaRecord) -> Result<Option<String>, HostError> {
+    let state = open_dir_at(remote.as_fd(), Path::new(STORE))?;
+    require_private_directory(&state)?;
+    let directory = load_profile(remote)?
+        .slot(&record.instance)
+        .ok_or(HostError::NotFound)?
+        .open_root(&state, &record.instance)?;
+    let snapshot = personal_uia_persona::peek(&directory, record)?;
+    Ok(snapshot.fields.name().map(str::to_owned))
+}
+
 /// The persona editor applies the same rules again when the name is stored.
 fn name_allowed(name: &str) -> bool {
     is_safe_display_name(name)
@@ -783,17 +1006,27 @@ fn name_allowed(name: &str) -> bool {
         && !harw_memory::learning_gate::looks_like_instruction(name)
 }
 
-/// Every installed definition of a personal assistant, sorted by its ID. One
-/// without a valid name is left out, because a creation would refuse it.
-fn definitions(installed: &ConfigAgents) -> Vec<AssistantInstalledDefinition> {
-    let mut ids: Vec<_> = installed
+/// Used definitions first, then by the ID.
+fn ordered<'a>(ids: impl Iterator<Item = &'a str>, used: &BTreeSet<&str>) -> Vec<&'a str> {
+    let mut ids: Vec<_> = ids.collect();
+    ids.sort_unstable_by_key(|id| (!used.contains(id), *id));
+    ids
+}
+
+/// Every installed definition of a personal assistant. A used one comes first,
+/// so that its update is on the first page. One without a valid name is left
+/// out, because a creation would refuse it.
+fn definitions(
+    installed: &ConfigAgents,
+    used: &BTreeSet<&str>,
+) -> Vec<AssistantInstalledDefinition> {
+    let ids = installed
         .executable_agents
         .iter()
         .filter(|(_, agent)| agent.role() == AgentRoleId::UserInterface)
-        .map(|(id, _)| id)
-        .collect();
-    ids.sort_unstable();
-    ids.into_iter()
+        .map(|(id, _)| id.as_str());
+    ordered(ids, used)
+        .into_iter()
         .filter_map(|id| {
             let (definition, name) = installed_definition(installed, id).ok()?;
             Some(AssistantInstalledDefinition {
@@ -960,8 +1193,8 @@ struct Job {
 
 impl Job {
     /// Each attempt first looks at what is already done, so a repetition never
-    /// creates or retires a second assistant. Without a result the change
-    /// stays unfinished.
+    /// creates or retires a second assistant and never updates one twice.
+    /// Without a result the change stays unfinished.
     fn run(self) {
         let started = Instant::now();
         let result = tokio::runtime::Builder::new_current_thread()
@@ -1043,6 +1276,12 @@ impl Job {
                 self.retire(&remote, subject, open_work, (*record, *inventory))
                     .await
             }
+            (
+                Change::Migrate { subject, .. },
+                Basis::Migrate {
+                    record, definition, ..
+                },
+            ) => self.migrate(&remote, subject, *record, definition).await,
             _ => Err(HostError::Revoked),
         }
     }
@@ -1227,6 +1466,73 @@ impl Job {
             Err(HostError::Denied(_)) => Ok(State::Changed),
             Err(error) => Err(error),
         }
+    }
+
+    /// The catalog record is the only thing that decides whether the update
+    /// happened. The persona journal is copied before, and until the record is
+    /// published the earlier journal stays the valid one.
+    async fn migrate(
+        &self,
+        remote: &File,
+        subject: &AssistantProvisioningSubject,
+        reviewed: ContentDigest,
+        definition: &DefinitionRef,
+    ) -> Result<State, HostError> {
+        let id = subject.instance.key.instance_id.as_str();
+        let home = &self.site.source.home;
+        let applied = |config_revision| -> Result<State, HostError> {
+            Ok(State::Applied {
+                receipt: digest(&(
+                    "harw.personal-uia.provisioning-receipt/v1",
+                    &self.operation.request_id,
+                    id,
+                    definition,
+                    reviewed,
+                ))?,
+                instance: id.to_owned(),
+                definition: definition.clone(),
+                config_revision,
+            })
+        };
+        let record = read_records(remote, &self.site.member)?
+            .into_iter()
+            .find(|record| record.instance == subject.instance.key)
+            .ok_or(HostError::Revoked)?;
+        if record.definition == *definition {
+            return applied(record.config_revision);
+        }
+        // Held until this attempt ends, so a withdrawal cannot interleave.
+        let _right = match self.site.admitted(remote, Some(self.right)) {
+            Ok((share, guard)) if share.updates => guard,
+            Ok(_) | Err(HostError::Revoked) => return Ok(State::Changed),
+            Err(error) => return Err(error),
+        };
+        if digest(&record)? != reviewed || !hosted_here(home, &record) {
+            return Ok(State::Changed);
+        }
+        if !offers(&self.site.installed()?, &definition.id, definition.digest) {
+            return Ok(State::Refused {
+                reason: Refusal::DefinitionNotInstalled,
+            });
+        }
+        let target = Target::open_for_lifecycle(home, &self.site.member.device, Some(id))
+            .await
+            .map_err(HostError::Storage)?;
+        if target.member() != &self.site.member || target.record().instance != subject.instance.key
+        {
+            return Err(HostError::Revoked);
+        }
+        if digest(target.record())? != reviewed {
+            return Ok(State::Changed);
+        }
+        let directory = open_private(&target.instance_dir())?;
+        let next = target.with_current_catalog(|catalog, record| {
+            require_local_writer(&target)?;
+            catalog.replace_definition(record, definition, |next| {
+                personal_uia_persona::rebind(&directory, record, next)
+            })
+        })?;
+        applied(next.config_revision)
     }
 }
 

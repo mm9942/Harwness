@@ -17,12 +17,17 @@ use harw_knowledge::{
 };
 use harw_memory::facts::redact;
 use harw_ops::workbench::agenda::{
-    Action, Binding, Control, Entry, LinkChoice, MAX_ACTIVE, MAX_WEB_BYTES, MAX_WEB_PER_DAY,
-    Notification, Observation, Plan, Status, WEB_TIMEOUT_SECS,
+    Action, Binding, Control, Entry, LinkChoice, MAX_ACTIVE, MAX_WAKES_PER_DAY, MAX_WEB_BYTES,
+    MAX_WEB_PER_DAY, MemoryPick, Notification, Observation, Plan, Question, Status,
+    WEB_TIMEOUT_SECS,
 };
-use harw_protocol::uia::{AssistantOwnerWorkReference, MAX_ASSISTANT_SUBMIT_TEXT_BYTES};
+use harw_protocol::uia::{
+    AssistantOwnerWorkReference, AssistantWatchSource, AssistantWatchStatus,
+    MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
+};
 use harw_session_host::{
     HostError, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
+    uia_catalog::PersonalUiaRecord,
 };
 use harw_session_store::TranscriptStore;
 use harw_types::{ContentDigest, WorkId};
@@ -31,14 +36,14 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::{
-    personal_uia_grant::Target, personal_uia_outreach::withdraw_reminder,
-    personal_uia_provision::INVALID_CONFIRMATION,
+    personal_uia_grant::Target, personal_uia_memory::valid_fact_name,
+    personal_uia_outreach::withdraw_reminder, personal_uia_provision::INVALID_CONFIRMATION,
 };
 
 use super::{
     Owner, Session, denied, digest, jobs, research, scheduler,
     store::{MAX_DEVICES, State},
-    unavailable, with_owner,
+    unavailable, wake, with_owner,
 };
 
 mod recurrence;
@@ -336,6 +341,38 @@ enum Command {
         /// Änderungsmeldungen mit --every sofort zustellen statt außerhalb von 22:00 bis 08:00 Uhr.
         #[arg(long, requires_all = ["every", "notify_changes"], conflicts_with = "quiet_from")]
         no_quiet_hours: bool,
+    },
+    /// Prüft oder bestätigt einen wiederkehrenden Überblick über neue Ergebnisse.
+    ///
+    /// Die Notiz nennt den Schwerpunkt. Jeder Lauf stellt dem Modell der UIA höchstens eine Frage
+    /// und legt nur dann einen Eintrag in die Inbox, wenn es etwas Neues oder eine neue Lücke gibt.
+    /// Benötigt --every.
+    Briefing {
+        #[command(flatten)]
+        schedule: Schedule,
+        #[command(flatten)]
+        repeat: Repeat,
+    },
+    /// Lässt das Modell der UIA zu einem Zeitpunkt oder wiederholt über die Frage einer Notiz
+    /// nachdenken.
+    ///
+    /// Ohne Werkzeuge und ohne Netzwerkzugriff. Jeder Lauf stellt höchstens eine Frage an das
+    /// Modell und setzt beim letzten Zwischenstand fort.
+    Reflect {
+        #[command(flatten)]
+        schedule: Schedule,
+        #[command(flatten)]
+        repeat: Repeat,
+        /// Forschungsthema, das mit der Frage übergeben wird.
+        #[arg(long, value_name = "ID", conflicts_with = "goal_watch")]
+        topic: Option<String>,
+        /// Eigene Beobachtung eines Ziels. Gefragt wird nur, solange das Ziel blockiert ist.
+        #[arg(long, value_name = "ID")]
+        goal_watch: Option<String>,
+        /// Gespeicherte Erinnerung, bis zu achtmal. Jede benötigt eine eigene Freigabe für
+        /// Kontaktaufnahmen, sonst wird sie ausgelassen.
+        #[arg(long = "memory", value_name = "SPACE/FACT")]
+        memories: Vec<String>,
     },
     /// Zeigt Termine, letzte Ergebnisse und die nächste Fälligkeit dieses Gerätes.
     Scheduled,
@@ -821,6 +858,43 @@ fn dispatch(
                 },
             )
         }
+        Command::Briefing {
+            schedule: input,
+            repeat,
+        } => {
+            let calendar = briefing_calendar(&repeat, &input.time_zone)?;
+            without_credentials(session, &input)?;
+            let processor = wake::route(owner.home, owner.target.profile_name(), owner.record)?;
+            let action = Action::Briefing { processor };
+            schedule(owner, session, binding, input, action, calendar)
+        }
+        Command::Reflect {
+            schedule: input,
+            repeat,
+            topic,
+            goal_watch,
+            memories,
+        } => {
+            let calendar = Calendar {
+                recurrence: repeat.recurrence(&input.time_zone, 0)?,
+                quiet_hours: None,
+            };
+            without_credentials(session, &input)?;
+            let action = Action::Reflect {
+                about: question(
+                    &session.state,
+                    &binding,
+                    topic.as_deref(),
+                    goal_watch.as_deref(),
+                )?,
+                memories: memories
+                    .iter()
+                    .map(|name| memory_pick(name))
+                    .collect::<Result<_, _>>()?,
+                processor: wake::route(owner.home, owner.target.profile_name(), owner.record)?,
+            };
+            schedule(owner, session, binding, input, action, calendar)
+        }
         Command::Scheduled => {
             let rows = session.state.agenda.entries.iter()
                 .filter(|row| row.binding == binding)
@@ -863,6 +937,9 @@ fn dispatch(
             withdraw_reminder(owner.dir, owner.record, owner.target.member(), &run.work_id)?;
             if run.inbox != Notification::Withdrawn {
                 run.inbox = Notification::Withdrawn;
+                if let Observation::Wake(result) = &mut run.observation {
+                    result.forget();
+                }
                 entry.release_source();
                 session.save(owner.grant.expires_at)?;
             }
@@ -1156,7 +1233,124 @@ fn kind(action: &Action) -> &'static str {
         Action::PersonaAnniversary { .. } => "persona_anniversary",
         Action::SetupHealth { .. } => "setup_health",
         Action::Research { .. } => "research",
+        Action::Briefing { .. } => "briefing",
+        Action::Reflect { .. } => "reflect",
     }
+}
+
+/// A briefing covers the time since the last one, so a single one has no use.
+fn briefing_calendar(repeat: &Repeat, time_zone: &str) -> Result<Calendar, HostError> {
+    let recurrence = repeat
+        .recurrence(time_zone, 0)?
+        .ok_or_else(|| denied("Ein Überblick benötigt eine Kalenderregel mit --every und --at."))?;
+    Ok(Calendar {
+        recurrence: Some(recurrence),
+        quiet_hours: None,
+    })
+}
+
+/// The text of the note goes to the model at every wake.
+fn without_credentials(session: &Session<'_>, input: &Schedule) -> Result<(), HostError> {
+    let secret = session
+        .state
+        .notes
+        .get(&id(&input.note)?)
+        .and_then(|note| note.current.content.as_ref())
+        .is_some_and(|content| redact(&content.text) != content.text);
+    if secret {
+        return Err(denied(
+            "Die Notiz enthält Zugangsdaten und darf nicht an ein Modell gehen.",
+        ));
+    }
+    Ok(())
+}
+
+/// The plan validation checks the topic itself.
+fn question(
+    state: &State,
+    binding: &Binding,
+    topic: Option<&str>,
+    goal_watch: Option<&str>,
+) -> Result<Question, HostError> {
+    if let Some(topic) = topic {
+        return Ok(Question::Topic { id: id(topic)? });
+    }
+    let Some(name) = goal_watch else {
+        return Ok(Question::Note {});
+    };
+    let key = id(name)?;
+    let now = Timestamp::now();
+    state
+        .watches
+        .iter()
+        .find(|watch| {
+            watch.id == key
+                && &watch.binding == binding
+                && matches!(watch.source, AssistantWatchSource::Goal { .. })
+                && watch.status_at(now) == AssistantWatchStatus::Active
+        })
+        .map(|watch| Question::Goal {
+            watch: watch.id.clone(),
+            created: watch.created,
+        })
+        .ok_or_else(|| denied("Eine aktive eigene Beobachtung eines Ziels angeben."))
+}
+
+fn memory_pick(name: &str) -> Result<MemoryPick, HostError> {
+    name.split_once('/')
+        .filter(|(space, fact)| valid_fact_name(space) && valid_fact_name(fact))
+        .map(|(space, fact)| MemoryPick {
+            space: space.to_owned(),
+            fact: fact.to_owned(),
+        })
+        .ok_or_else(|| denied("Erinnerung als SPACE/FACT angeben."))
+}
+
+/// Exactly what one wake may send and where, for the owner's review.
+fn wake_budget(plan: &Plan, record: &PersonalUiaRecord) -> Value {
+    let route = record.model_route.as_ref();
+    let mut sent = Vec::new();
+    let mut memories: &[MemoryPick] = &[];
+    match &plan.action {
+        Action::Reflect {
+            about,
+            memories: picks,
+            ..
+        } => {
+            sent.extend(["question_note", "previous_progress_of_this_schedule"]);
+            match about {
+                Question::Note {} => {}
+                Question::Topic { .. } => sent.push("selected_research_topic"),
+                Question::Goal { .. } => sent.push("state_of_the_selected_goal_watch"),
+            }
+            if !picks.is_empty() {
+                sent.push("selected_memories");
+            }
+            memories = picks;
+        }
+        _ => sent.extend([
+            "focus_note",
+            "outcomes_of_research_and_setup_checks",
+            "excerpts_of_delivered_reminders",
+            "states_of_own_watches",
+            "number_of_waiting_approvals",
+            "active_research_topics",
+            "messages_of_reflections",
+        ]),
+    }
+    json!({
+        "role": kind(&plan.action),
+        "provider": route.map(|route| &route.provider),
+        "model": route.map(|route| &route.model),
+        "model_calls_per_wake": 1, "tools": false, "network": false,
+        "max_wakes_per_day": MAX_WAKES_PER_DAY,
+        "sent_to_model": sent,
+        "never_sent": ["search_terms", "urls", "page_text"],
+        "not_checked": ["work_list", "approvals_without_a_watch"],
+        "memories": memories,
+        "each_memory_needs_its_own_outreach_release": true,
+        "missed": "coalesce_one", "retries": 0,
+    })
 }
 
 fn mutate(
@@ -1197,7 +1391,11 @@ fn mutate(
                     let due = row
                         .next_due
                         .map_or_else(|| "ohne nächsten Termin".to_owned(), |at| at.to_string());
-                    format!("{} ({}, {due})", row.plan.id.as_str(), kind(&row.plan.action))
+                    format!(
+                        "{} ({}, {due})",
+                        row.plan.id.as_str(),
+                        kind(&row.plan.action)
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -1330,6 +1528,8 @@ fn schedule(
                 "checks":["local_configuration","private_auth_metadata","local_storage","provider_and_uia_configuration"],
                 "missed":"coalesce_one","change_rule":"local_status_or_configuration_revision_changed"}),
             )
+        } else if plan.thinks() {
+            Some(wake_budget(&plan, owner.record))
         } else {
             plan.research().then(|| {
                 json!({
@@ -1342,8 +1542,18 @@ fn schedule(
             })
         };
         let mut preview = json!({"state": "preview", "plan": plan, "due_local": local.to_string(),
-            "budget": budget, "model_calls": 0, "confirmation": approval,
+            "budget": budget, "model_calls": u8::from(plan.thinks()), "confirmation": approval,
             "notification_destination": "this_device_reminder_inbox"});
+        if plan.thinks() {
+            preview["notification_destination"] = json!("assistant_inbox");
+            preview["approved_message"] = json!(
+                session
+                    .state
+                    .notes
+                    .resolve(&plan.source)
+                    .map(|note| &note.text)
+            );
+        }
         if matches!(
             plan.action,
             Action::Research {
@@ -1803,9 +2013,8 @@ mod link_tests {
     fn only_note_changes_accept_a_choice_for_linked_schedules() {
         let prefix = ["notebook", "--device", "owner", "--instance", "named"];
         let exact = ["--id", "trip", "--revision", "1", "--linked", "detach"];
-        let accepted = |tail: &[&str]| {
-            Parse::try_parse_from([&prefix[..], tail, &exact[..]].concat()).is_ok()
-        };
+        let accepted =
+            |tail: &[&str]| Parse::try_parse_from([&prefix[..], tail, &exact[..]].concat()).is_ok();
         for tail in [
             &["edit"][..],
             &["pin"],
@@ -1818,5 +2027,170 @@ mod link_tests {
         for tail in [&["pause"][..], &["resume"], &["cancel"]] {
             assert!(!accepted(tail), "{tail:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use clap::Parser;
+    use harw_knowledge::workbench::assistant::{AssistantScope, Notebook};
+    use harw_ops::workbench::agenda::Agenda;
+
+    use super::*;
+    use crate::personal_uia_workbench::watches::sample;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[derive(Parser)]
+    struct Parse {
+        #[command(flatten)]
+        args: NotebookArgs,
+    }
+
+    fn parse(command: &str, tail: &[&str]) -> Result<Command, clap::Error> {
+        let head = [
+            "notebook",
+            "--device",
+            "owner",
+            "--instance",
+            "named",
+            command,
+            "--id",
+            "think",
+            "--note",
+            "question",
+            "--revision",
+            "1",
+            "--due-at",
+            "2026-10-23T00:00:00Z",
+            "--expires-at",
+            "2026-12-23T00:00:00Z",
+        ];
+        Parse::try_parse_from([&head[..], tail].concat()).map(|parsed| parsed.args.command)
+    }
+
+    #[test]
+    fn a_briefing_needs_a_calendar_rule() -> TestResult {
+        let Command::Briefing { schedule, repeat } = parse("briefing", &[])? else {
+            return Err("another command".into());
+        };
+        assert!(briefing_calendar(&repeat, &schedule.time_zone).is_err());
+        let daily = ["--every", "daily", "--at", "08:00", "--count", "5"];
+        let Command::Briefing { schedule, repeat } = parse("briefing", &daily)? else {
+            return Err("another command".into());
+        };
+        let calendar = briefing_calendar(&repeat, &schedule.time_zone)?;
+        assert_eq!(calendar.recurrence.map(|rule| rule.jitter_seconds), Some(0));
+        assert!(calendar.quiet_hours.is_none());
+        assert!(parse("briefing", &["--memory", "home/garden"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_reflection_has_one_question_and_named_memories() -> TestResult {
+        let both = ["--topic", "offers", "--goal-watch", "launch"];
+        assert!(parse("reflect", &both).is_err());
+        let tail = ["--memory", "home/garden", "--memory", "home/trip"];
+        let Command::Reflect {
+            repeat, memories, ..
+        } = parse("reflect", &tail)?
+        else {
+            return Err("another command".into());
+        };
+        assert!(repeat.recurrence("UTC", 0)?.is_none());
+        let picks = memories
+            .iter()
+            .map(|name| memory_pick(name))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(picks[1].space, "home");
+        assert_eq!(picks[1].fact, "trip");
+        for invalid in ["garden", "/garden", "home/", "home/../garden"] {
+            assert!(memory_pick(invalid).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_active_own_goal_watch_is_a_question() -> TestResult {
+        let mut goal = sample("goal")?;
+        goal.source = AssistantWatchSource::Goal {
+            node: None,
+            goal: "launch".into(),
+        };
+        goal.created = 7;
+        let binding = goal.binding.clone();
+        let scope = AssistantScope::from_catalog_digest(ContentDigest::of(b"instance"));
+        let mut state = State {
+            notes: Notebook::new(scope),
+            setup_proposal: None,
+            agenda: Agenda::default(),
+            enrolled: vec![binding.clone()],
+            sharing: Vec::new(),
+            planning: Vec::new(),
+            scheduling: Vec::new(),
+            diagnosis: Default::default(),
+            watches: vec![goal, sample("work")?],
+        };
+        assert_eq!(
+            question(&state, &binding, None, Some("goal"))?,
+            Question::Goal {
+                watch: WorkId::try_from_str("goal")?,
+                created: 7,
+            }
+        );
+        assert_eq!(question(&state, &binding, None, None)?, Question::Note {});
+        assert!(question(&state, &binding, None, Some("work")).is_err());
+        let mut other = binding.clone();
+        other.enrollment = 9;
+        assert!(question(&state, &other, None, Some("goal")).is_err());
+        state.watches[0].status = AssistantWatchStatus::Finished;
+        assert!(question(&state, &binding, None, Some("goal")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_review_names_the_model_and_everything_it_gets() -> TestResult {
+        let record: PersonalUiaRecord = serde_json::from_value(json!({
+            "instance": {"scope": {"issuer": "issuer", "issuer_key_fingerprint": vec![1_u8; 32],
+                "tenant": "tenant", "user_id": "user"}, "instance_id": "assistant"},
+            "coordinator_node": "issuer",
+            "coordinator_key": vec![1_u8; 32],
+            "canonical_session": "canonical",
+            "definition": {"id": "definition", "revision": 1, "digest": "ab".repeat(32)},
+            "config_revision": 1,
+            "model_route": {"provider": "local", "model": "small"},
+        }))?;
+        let now = Timestamp::now();
+        let plan = Plan {
+            id: WorkId::try_from_str("think")?,
+            source: harw_knowledge::workbench::assistant::NoteRef {
+                id: WorkId::try_from_str("question")?,
+                revision: 1,
+                receipt: ContentDigest::of(b"note"),
+            },
+            action: Action::Reflect {
+                about: Question::Note {},
+                memories: vec![memory_pick("home/garden")?],
+                processor: ContentDigest::of(b"route"),
+            },
+            due_at: now,
+            timezone: "UTC".into(),
+            expires_at: now,
+            recurrence: None,
+            quiet_hours: None,
+        };
+        let budget = wake_budget(&plan, &record);
+        assert_eq!(budget["role"], "reflect");
+        assert_eq!(budget["model_calls_per_wake"], 1);
+        assert_eq!(budget["tools"], false);
+        assert_eq!(budget["memories"][0]["fact"], "garden");
+        assert!(
+            budget["sent_to_model"]
+                .as_array()
+                .is_some_and(|sent| sent.contains(&json!("selected_memories")))
+        );
+        assert_eq!(budget["provider"], "local");
+        assert_eq!(budget["model"], "small");
+        Ok(())
     }
 }

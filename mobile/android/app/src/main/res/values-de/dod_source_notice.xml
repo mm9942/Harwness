@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_notice_stopped_title">Neue Meldungen werden nicht geprüft</string>
+    <string name="dod_notice_stopped_meaning">Die Sensoren zeichnen vielleicht weiter auf, aber neue Meldungen werden nicht bewertet.</string>
+    <string name="dod_notice_stopped_advice">Führe auf dem Server „harw dod doctor“ aus, um zu sehen, was nicht stimmt. Starte Harw dort danach neu.</string>
+    <string name="dod_notice_stopped_storage_advice">Prüfe den freien Speicherplatz auf dem Server. Starte Harw dort danach neu.</string>
+
+    <string name="dod_notice_waiting_title">Die Prüfung neuer Meldungen verzögert sich</string>
+    <string name="dod_notice_waiting_meaning">Neue Meldungen werden vielleicht erst spät bewertet.</string>
+
+    <string name="dod_notice_health_title">Die Sensoren haben sich länger nicht gemeldet</string>
+    <string name="dod_notice_health_meaning">Neue Vorgänge auf dem Server bleiben vielleicht unbemerkt.</string>
+
+    <string name="dod_notice_unverified_title">Die Sicherheitsdaten konnten nicht bestätigt werden</string>
+    <string name="dod_notice_health_age_title">Das Alter der Sensordaten ist nicht bekannt</string>
+    <string name="dod_notice_state_title">Der Stand der Prüfung ist nicht bekannt</string>
+    <string name="dod_notice_unverified_meaning">Was du hier siehst, ist vielleicht unvollständig oder veraltet.</string>
+
+    <string name="dod_notice_legacy_title">Meldungen werden vielleicht nicht vollständig geprüft</string>
+    <string name="dod_notice_legacy_unknown">Der Server sagt nicht, warum und seit wann.</string>
+    <string name="dod_notice_legacy_advice">Aktualisiere Harw auf dem Server, um den Grund hier zu sehen.</string>
+
+    <string name="dod_notice_catching_title">Ältere Meldungen sind nicht vollständig geprüft</string>
+    <string name="dod_notice_catching_meaning">Einige Meldungen fehlen oder werden noch abgearbeitet. Zahlen sind vielleicht unvollständig.</string>
+    <string name="dod_notice_catching_advice">Du musst jetzt nichts tun. Sieh später noch einmal nach.</string>
+
+    <string name="dod_notice_starting_title">Wartet auf die nächste Prüfung</string>
+    <string name="dod_notice_working_title">Meldungen werden bewertet</string>
+
+    <string name="dod_notice_setup_title">Die Sicherheitsüberwachung ist nicht eingerichtet</string>
+    <string name="dod_notice_setup_advice">Führe zum Einrichten auf dem Server „harw dod config suggest“ aus und danach „sudo harw dod enable“.</string>
+
+    <string name="dod_notice_assessment_title">Meldungen werden nicht automatisch bewertet</string>
+    <string name="dod_notice_assessment_meaning">Die automatische Prüfung ist auf diesem Server nicht eingerichtet oder läuft nicht. Die Sensoren zeichnen vielleicht weiter auf.</string>
+
+    <string name="dod_notice_check_advice">Wenn das so bleibt, führe auf dem Server „harw dod doctor“ aus.</string>
+
+    <string name="dod_notice_since_at_least">Mindestens seit: %1$s.</string>
+    <string name="dod_notice_since_check">Letzte vollständige Prüfung: %1$s.</string>
+    <string name="dod_notice_since_report">Letzte Meldung der Sensoren: %1$s.</string>
+    <string name="dod_notice_since_gap">Bemerkt: %1$s.</string>
+    <string name="dod_notice_since_unknown">Es ist nicht bekannt, seit wann.</string>
+
+    <string name="dod_notice_past_between">Zwischen %1$s und %2$s konnten einige Meldungen nicht gelesen werden oder sie fehlen. Neue Meldungen sind nicht betroffen.</string>
+    <string name="dod_notice_past_until">Bis %1$s konnten einige Meldungen nicht gelesen werden oder sie fehlen. Neue Meldungen sind nicht betroffen.</string>
+    <plurals name="dod_notice_past_lines">
+        <item quantity="one">%1$d Zeile konnte nicht gelesen werden.</item>
+        <item quantity="other">%1$d Zeilen konnten nicht gelesen werden.</item>
+    </plurals>
+    <plurals name="dod_notice_past_missing">
+        <item quantity="one">%1$d Meldung fehlt.</item>
+        <item quantity="other">%1$d Meldungen fehlen.</item>
+    </plurals>
+
+    <string name="dod_notice_show">Details anzeigen</string>
+    <string name="dod_notice_dismiss">Auf diesem Handy ausblenden</string>
+    <string name="dod_notice_close">Schließen</string>
+    <string name="dod_notice_not_saved">Das konnte nicht gespeichert werden. Der Hinweis bleibt deshalb sichtbar.</string>
+
+    <string name="dod_notice_alert_message">Öffne den Sicherheitsbereich, um zu sehen, was das bedeutet und was zu tun ist.</string>
+</resources>

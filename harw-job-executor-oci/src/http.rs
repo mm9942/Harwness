@@ -14,6 +14,8 @@ use crate::error::OciError;
 
 const MAX_LINE: u64 = 8 * 1024;
 const MAX_HEADERS: usize = 64;
+/// Largest accepted response head of an upgraded connection.
+const MAX_UPGRADE_HEAD: usize = 16 * 1024;
 /// API version prefix understood by Docker and Podman's compat service.
 pub(crate) const API: &str = "/v1.41";
 
@@ -205,6 +207,44 @@ pub(crate) fn open(
         }
     }
     Err(OciError::Protocol("too many headers".into()))
+}
+
+/// Asks the engine to switch the connection to a raw byte stream and returns
+/// it. The response head is read byte by byte, so nothing that belongs to the
+/// raw stream is consumed. Docker answers 101, older engines 200.
+pub(crate) fn upgrade(mut stream: UnixStream, path: &str) -> Result<UnixStream, OciError> {
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: engine\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: 0\r\n\r\n"
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| OciError::Io(format!("write request: {e}")))?;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= MAX_UPGRADE_HEAD {
+            return Err(OciError::Protocol("upgrade response head too long".into()));
+        }
+        stream
+            .read_exact(&mut byte)
+            .map_err(|e| OciError::Io(format!("read response: {e}")))?;
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head)
+        .map_err(|_| OciError::Protocol("non-utf8 upgrade response".into()))?;
+    let mut parts = head.lines().next().unwrap_or_default().splitn(3, ' ');
+    let status = match (parts.next(), parts.next()) {
+        (Some(version), Some(code)) if version.starts_with("HTTP/1.") => code,
+        _ => return Err(OciError::Protocol("bad status line".into())),
+    };
+    match status {
+        "101" | "200" => Ok(stream),
+        "404" => Err(OciError::NotFound),
+        _ => Err(OciError::Protocol(
+            "the engine refused the stream upgrade".into(),
+        )),
+    }
 }
 
 /// Sends one request and buffers at most `max_body` response bytes.

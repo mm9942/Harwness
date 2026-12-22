@@ -37,6 +37,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
     private val personalUiaNoticesFile = AtomicFile(File(context.noBackupFilesDir, "personal-uia-notices-v1.aes"))
     private val dodAnswerFile = AtomicFile(File(context.noBackupFilesDir, "dod-answer-v1.aes"))
     private val dodPolicyFile = AtomicFile(File(context.noBackupFilesDir, "dod-alert-policies-v1.aes"))
+    private val dodDismissalFile = AtomicFile(File(context.noBackupFilesDir, "dod-dismissals-v1.aes"))
     private val dodWakeFile = AtomicFile(File(context.noBackupFilesDir, "dod-wake-v1.aes"))
     private val dodCheckpointFile = AtomicFile(File(context.noBackupFilesDir, "dod-reconnect-v1.aes"))
     private val resetMarker = AtomicFile(File(context.noBackupFilesDir, "setup-reset.pending"))
@@ -107,6 +108,16 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
             // Unsent messages must not outlive their profile. A changed document keeps its row id.
             val kept = next.rows.map { it.id }.toSet()
             expected.rows.map { it.id }.filterNot { it in kept }.forEach(followUps::eraseProfile)
+            // Dismissed warnings name their profile, so they leave with it as well.
+            synchronized(DodCheckpointStorageLock) {
+                try {
+                    val before = checkNotNull(dodDismissalRows())
+                    val after = before.retaining(kept)
+                    if (after != before) writeDodDismissals(after)
+                } catch (_: Exception) {
+                    dodDismissalFile.deleteChecked()
+                }
+            }
         }
         expected.commitWithRecovery(next, erase = { slot -> personalUiaRecoveryFiles[slot].deleteChecked() }) {
             profileFile.writeAtomically(it, durableDirectory = true)
@@ -300,6 +311,66 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
         true
     }
 
+    // Null means confirmed damage, as in dodCheckpoints. Platform failures propagate.
+    private fun dodDismissalRows(): DodDismissalStore? {
+        val plain = try {
+            readProtectedState(dodDismissalFile, MaxDodDismissalBytes, DodDismissalData)
+        } catch (_: MalformedProtectedState) {
+            return null
+        } catch (_: AEADBadTagException) {
+            return null
+        } ?: return DodDismissalStore()
+        return try {
+            DodDismissalStore.decode(plain)
+        } catch (_: IOException) {
+            // This decoder reads an in-memory byte array, never the device filesystem.
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        } finally {
+            plain.fill(0)
+        }
+    }
+
+    // Called with DodCheckpointStorageLock.
+    private fun writeDodDismissals(rows: DodDismissalStore) {
+        val encoded = rows.encode()
+        try {
+            writeProtectedState(dodDismissalFile, encoded, MaxDodDismissalBytes, DodDismissalData)
+            dodDismissalRevision.value++
+        } finally {
+            encoded.fill(0)
+        }
+    }
+
+    /** Never throws. What cannot be read hides nothing. */
+    fun readDodDismissals(scope: DodCheckpointScope): DodDismissals = synchronized(DodCheckpointStorageLock) {
+        try {
+            if (hasPendingReset()) DodDismissals() else dodDismissalRows()?.get(scope) ?: DodDismissals()
+        } catch (_: Exception) {
+            DodDismissals()
+        }
+    }
+
+    /** Null means that nothing was saved. [current] runs under the storage lock and must not take another one.
+     * Confirmed damage starts a new store. A store that only cannot be read right now is never replaced. */
+    fun saveDodDismissals(
+        scope: DodCheckpointScope, current: () -> Boolean, change: (DodDismissals) -> DodDismissals,
+    ): DodDismissals? = synchronized(DodCheckpointStorageLock) {
+        try {
+            if (!current() || hasPendingReset()) return@synchronized null
+            val rows = dodDismissalRows() ?: DodDismissalStore()
+            val before = rows.get(scope)
+            val after = change(before)
+            if (after == before) return@synchronized before
+            if (!current() || hasPendingReset()) return@synchronized null
+            writeDodDismissals(rows.replace(scope, after))
+            after
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun readDodCheckpoint(scope: DodCheckpointScope): DodReconnectCheckpoint? =
         synchronized(DodCheckpointStorageLock) { dodCheckpoints()?.get(scope) }
 
@@ -401,6 +472,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
             runCatching { AtomicFile(File(context.noBackupFilesDir, "standing-diagnosis-v1.json")).deleteChecked() }.exceptionOrNull(),
             runCatching { synchronized(DodCheckpointStorageLock) { dodCheckpointFile.deleteChecked() } }.exceptionOrNull(),
             runCatching { synchronized(DodCheckpointStorageLock) { dodPolicyFile.deleteChecked() } }.exceptionOrNull(),
+            runCatching { synchronized(DodCheckpointStorageLock) { dodDismissalFile.deleteChecked() } }.exceptionOrNull(),
             runCatching { siwcHostFile.deleteChecked() }.exceptionOrNull(),
             runCatching { siwcRegistrationFile.deleteChecked() }.exceptionOrNull(),
             runCatching { filePins.deleteChecked() }.exceptionOrNull(),
@@ -543,6 +615,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
         val WorkspaceAgentData = "$KeyAlias:workspace-agent-v1".encodeToByteArray()
         val DodAssociatedData = "$KeyAlias:exact-dod-answer-v1".encodeToByteArray()
         val DodPolicyData = "$KeyAlias:dod-alert-policies-v1".encodeToByteArray()
+        val DodDismissalData = "$KeyAlias:dod-dismissals-v1".encodeToByteArray()
         val DodCheckpointAssociatedData = "$KeyAlias:dod-reconnect-v1".encodeToByteArray()
     }
 }

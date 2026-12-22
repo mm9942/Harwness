@@ -43,7 +43,10 @@ fn owned<'a>(
 
 /// A reminder is only a completed run once its delivery is decided.
 fn undecided(run: &Run) -> bool {
-    matches!(run.observation, Observation::Reminder) && run.inbox == Notification::Pending
+    matches!(
+        run.observation,
+        Observation::Reminder | Observation::Wake(_)
+    ) && run.inbox == Notification::Pending
 }
 
 fn change(delta: Delta) -> Change {
@@ -138,6 +141,18 @@ fn row(notes: &Notebook, run: &Run) -> Result<Row, HostError> {
         },
         Observation::Unavailable(gap) => Outcome::Unavailable {
             gap: recorded(*gap),
+        },
+        Observation::Wake(wake) => match run.inbox {
+            Notification::Published | Notification::Withdrawn => Outcome::Delivered {},
+            // The period had nothing new.
+            Notification::None => Outcome::Checked {
+                observed_at: wake.until,
+                change: Change::Unchanged,
+            },
+            Notification::Suppressed => Outcome::Unavailable {
+                gap: RecordedGap::Stale,
+            },
+            Notification::Pending => return Err(HostError::Revoked),
         },
     };
     Ok(Row {
@@ -376,11 +391,7 @@ mod tests {
     }
 
     /// Note, revision and replay. None if nothing was saved.
-    fn keep(
-        case: &mut Case,
-        schedule: &str,
-        run: &str,
-    ) -> TestResult<Option<(String, u64, bool)>> {
+    fn keep(case: &mut Case, schedule: &str, run: &str) -> TestResult<Option<(String, u64, bool)>> {
         let action = Action::SaveResult {
             schedule: schedule.into(),
             run: work(run)?,

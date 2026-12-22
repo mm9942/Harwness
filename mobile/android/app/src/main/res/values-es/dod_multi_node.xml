@@ -1,17 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="dod_multi_open">Comparar nodos DoD</string>
-    <string name="dod_multi_required">Conecta un perfil Onion administrado. Cada nodo seleccionado necesita su propio registro.</string>
-    <string name="dod_multi_rule">Solo lectura. Cada nodo verifica su permiso para el mismo titular, emisor e inquilino. Para responder, abre el perfil original por separado.</string>
-    <string name="dod_multi_choose">Elige hasta %1$d perfiles Onion directos.</string>
     <string name="dod_multi_assigned">Solo asignaciones</string>
-    <string name="dod_multi_assigned_hint">Solicitar solo incidentes asignados. No se consultará el estado general.</string>
-    <string name="dod_multi_summary">Consultar cobertura de sensores, cantidad de hallazgos conservados, preguntas abiertas e incidentes asignados.</string>
     <string name="dod_multi_limit">Límite de selección alcanzado.</string>
-    <string name="dod_multi_alias">Nodo, clave o dirección Onion ya seleccionados.</string>
-    <string name="dod_multi_read">Comprobar nodos elegidos</string>
     <string name="dod_multi_pin">Clave fijada · SHA-256 · %1$s</string>
-    <string name="dod_multi_count">Resultados actuales · %1$d de %2$d nodos</string>
     <string name="dod_multi_offline">Sin conexión o inaccesible</string>
     <string name="dod_multi_denied">Acceso denegado o revocado</string>
     <string name="dod_multi_busy">Ocupado. Inténtalo más tarde.</string>
@@ -19,11 +10,6 @@
     <string name="dod_multi_no_assignment">No hay asignación visible</string>
     <string name="dod_multi_unverified">No se pudo verificar el origen o el acceso.</string>
     <string name="dod_multi_epoch">Época del coordinador · %1$s</string>
-    <string name="dod_multi_sensors_unknown">Estado de sensores desconocido</string>
-    <string name="dod_multi_inventory_unknown">Sensores previstos desconocidos</string>
-    <string name="dod_multi_pending_unknown">Número de preguntas abiertas desconocido</string>
-    <string name="dod_multi_pending">Preguntas abiertas · %1$s</string>
     <string name="dod_multi_rule_id">Regla · %1$s</string>
     <string name="dod_multi_skipped">No se pudieron verificar algunos orígenes guardados y no están disponibles.</string>
-    <string name="dod_multi_not_enrolled">Este nodo no cuenta con registro Onion administrado</string>
 </resources>

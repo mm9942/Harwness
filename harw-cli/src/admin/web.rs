@@ -1112,7 +1112,8 @@ Die Freigabe ist gespeichert.</p><p><a class=\"btn\" href=\"/enroll?req={}\">Pro
         match lock(&self.enroll).issue_nonce() {
             Ok(nonce) => Reply::json(
                 StatusCode::OK,
-                &serde_json::json!({ "nonce": nonce, "expires_in": 120 }),
+                // Tells the phone that a repeat may name its open request.
+                &serde_json::json!({ "nonce": nonce, "expires_in": 120, "resume": true }),
             ),
             Err(_) => Reply::json(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1130,6 +1131,8 @@ Die Freigabe ist gespeichert.</p><p><a class=\"btn\" href=\"/enroll?req={}\">Pro
             public_key_hex: String,
             label: String,
             signature_hex: String,
+            #[serde(default)]
+            resume: Option<String>,
         }
         let denied = || {
             Reply::json(
@@ -1153,6 +1156,7 @@ Die Freigabe ist gespeichert.</p><p><a class=\"btn\" href=\"/enroll?req={}\">Pro
             &parsed.label,
             &parsed.signature_hex,
             ip,
+            parsed.resume.as_deref(),
         );
         match result {
             Ok(submission) => {

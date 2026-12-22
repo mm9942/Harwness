@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_overview_act_now">Hay algo que requiere tu acción ahora.</string>
+    <string name="dod_overview_worth_a_look">Hay algo que conviene revisar.</string>
+    <string name="dod_overview_working">Todo funciona.</string>
+    <string name="dod_overview_not_known">No se sabe si todo está bien.</string>
+
+    <string name="dod_overview_reason_working">Los sensores funcionan y los avisos nuevos se evalúan. En las últimas 24 horas no se ha notificado nada importante.</string>
+    <string name="dod_overview_reason_report_urgent">En las últimas 24 horas ha llegado un aviso urgente.</string>
+    <string name="dod_overview_reason_report_notable">Conviene revisar un aviso de las últimas 24 horas.</string>
+    <string name="dod_overview_reason_question_urgent">Una pregunta urgente espera una respuesta.</string>
+    <string name="dod_overview_reason_question">Una pregunta espera una respuesta.</string>
+    <string name="dod_overview_reason_sensor_failed">Un sensor que debería funcionar aquí falta o no funciona bien.</string>
+    <string name="dod_overview_reason_sensor_look">Un sensor requiere atención.</string>
+    <string name="dod_overview_reason_refreshing">Se está volviendo a leer el estado actual.</string>
+    <string name="dod_overview_reason_source_unknown">El servidor no indica si se evalúan los avisos nuevos.</string>
+    <string name="dod_overview_reason_sensors_unknown">No hay datos actuales de los sensores.</string>
+    <string name="dod_overview_reason_sensors_unproven">No es seguro que estén todos los sensores y que funcionen.</string>
+    <string name="dod_overview_reason_questions_unknown">No se sabe si hay alguna pregunta abierta.</string>
+    <string name="dod_overview_reason_reports_unknown">No se sabe si han llegado avisos importantes últimamente.</string>
+
+    <string name="dod_overview_row_open">Abrir %1$s</string>
+    <string name="dod_overview_row_sensors">Sensores: %1$s</string>
+    <string name="dod_overview_row_sensors_unknown">Sensores: estado desconocido</string>
+    <plurals name="dod_overview_sensors_working">
+        <item quantity="one">%1$d funciona</item>
+        <item quantity="other">%1$d funcionan</item>
+    </plurals>
+    <plurals name="dod_overview_sensors_attention">
+        <item quantity="one">%1$d requiere atención</item>
+        <item quantity="other">%1$d requieren atención</item>
+    </plurals>
+    <plurals name="dod_overview_sensors_not_configured">
+        <item quantity="one">%1$d sin configurar</item>
+        <item quantity="other">%1$d sin configurar</item>
+    </plurals>
+    <plurals name="dod_overview_sensors_not_available">
+        <item quantity="one">%1$d no disponible</item>
+        <item quantity="other">%1$d no disponibles</item>
+    </plurals>
+    <string name="dod_overview_row_questions">Preguntas abiertas: %1$s</string>
+    <string name="dod_overview_row_questions_none">No hay preguntas abiertas</string>
+    <string name="dod_overview_row_questions_unknown">Preguntas abiertas: número desconocido</string>
+    <string name="dod_overview_row_reports">Avisos guardados: %1$s</string>
+    <string name="dod_overview_row_reports_none">No hay avisos guardados</string>
+    <string name="dod_overview_row_reports_unknown">Avisos guardados: número desconocido</string>
+    <string name="dod_overview_row_incidents">Incidentes abiertos: %1$s</string>
+    <string name="dod_overview_newest">Avisos más recientes</string>
+    <string name="dod_overview_newest_open">Mostrar este aviso</string>
+    <string name="dod_overview_incidents_unknown">No se conoce el número de incidentes abiertos. Solo está disponible mientras la revisión en el servidor esté al día y completa.</string>
+
+    <string name="dod_overview_servers_open">Comparar servidores</string>
+    <string name="dod_overview_servers_required">Conéctate primero mediante una dirección Onion guardada. Cada servidor debe autorizar este teléfono por separado.</string>
+    <string name="dod_overview_servers_rule">Aquí solo puedes leer. Cada servidor comprueba lo que puedes ver, y todos deben pertenecer al mismo titular y a la misma cuenta. Para responder a una pregunta, abre ese servidor por separado.</string>
+    <string name="dod_overview_servers_choose">Elige hasta %1$d servidores.</string>
+    <string name="dod_overview_servers_assigned_hint">Solo se leen los incidentes asignados a un asistente, no el estado completo.</string>
+    <string name="dod_overview_servers_summary">Se leen los sensores, el número de avisos, las preguntas abiertas y los incidentes asignados.</string>
+    <string name="dod_overview_servers_alias">Ya hay seleccionado un servidor con el mismo nombre, clave o dirección.</string>
+    <string name="dod_overview_servers_read">Comprobar los servidores elegidos</string>
+    <string name="dod_overview_servers_count">Respuestas actuales: %1$d de %2$d servidores</string>
+    <string name="dod_overview_servers_not_enrolled">Este teléfono no está registrado en este servidor.</string>
+
+    <string name="dod_overview_alerts_open">Notificaciones de este servidor</string>
+    <string name="dod_overview_alerts_note">Solo llegan mientras la aplicación está conectada. Desactivarlas no borra nada.</string>
+    <string name="dod_overview_alerts_high">Avisos urgentes</string>
+    <string name="dod_overview_alerts_medium">Avisos de gravedad media</string>
+    <string name="dod_overview_alerts_sensors">Problemas con los sensores</string>
+    <string name="dod_overview_alerts_questions">Preguntas para ti</string>
+    <string name="dod_overview_alerts_evaluation">Problemas al revisar los avisos</string>
+    <string name="dod_overview_alerts_protection">Medidas de protección</string>
+    <string name="dod_overview_alerts_muted">Desactivadas en los ajustes de Android, donde se llaman «%1$s».</string>
+
+    <string name="dod_overview_wake_label">Avisos en segundo plano (a través de Google)</string>
+    <string name="dod_overview_wake_rotating">Google ha asignado un nuevo identificador a este teléfono. Se espera la misma conexión autorizada.</string>
+    <string name="dod_overview_wake_offline">No hay una conexión autorizada con el área de seguridad. Conéctate manualmente para consultar la bandeja.</string>
+    <string name="dod_overview_wake_unavailable">No disponible ahora. Se necesita una conexión mediante una dirección Onion guardada y permiso para el área de seguridad.</string>
+</resources>

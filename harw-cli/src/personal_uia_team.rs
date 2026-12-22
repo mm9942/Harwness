@@ -51,6 +51,7 @@ pub(crate) mod groups;
 #[cfg(feature = "onion-internal-probe")]
 pub(crate) mod peer;
 mod planning;
+pub(crate) mod requests;
 
 #[derive(Args, Debug)]
 pub struct UiaTeamArgs {
@@ -70,6 +71,8 @@ enum TeamCommand {
     Group(groups::GroupArgs),
     /// Release team management to this enrolled device, or withdraw it.
     Share(groups::ShareArgs),
+    /// Let one assistant ask another by itself, within existing grants.
+    Request(requests::RequestArgs),
     /// Suggest, approve and prove the steps of a team's shared plan.
     Plan(planning::PlanArgs),
     /// Give one task to several assistants and compare their answers.
@@ -207,6 +210,7 @@ impl TeamOperation {
             TeamCommand::Peer(_) => return Err("Peer work requires its own admission.".into()),
             TeamCommand::Group(_)
             | TeamCommand::Share(_)
+            | TeamCommand::Request(_)
             | TeamCommand::Plan(_)
             | TeamCommand::Compare(_) => {
                 return Err("Team management is not a contribution.".into());
@@ -260,6 +264,9 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
         }
         TeamCommand::Share(command) => {
             return groups::share(global, &home, &profile, &device, command);
+        }
+        TeamCommand::Request(command) => {
+            return requests::execute(global, &home, &profile, &device, command);
         }
         // An approved step continues below exactly like `contribute`.
         TeamCommand::Plan(command) => {

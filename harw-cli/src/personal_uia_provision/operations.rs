@@ -1,5 +1,5 @@
-//! Durable record of every confirmed creation or retirement. A change is
-//! stored here before anything happens, so a repeated request finds its own
+//! Durable record of every confirmed creation, update or retirement. A change
+//! is stored here before anything happens, so a repeated request finds its own
 //! row and never acts twice. An unfinished row is never dropped and is never
 //! continued without an explicit request of the same device.
 
@@ -34,12 +34,20 @@ pub(super) enum Basis {
         record: ContentDigest,
         inventory: ContentDigest,
     },
+    Migrate {
+        profile: String,
+        record: ContentDigest,
+        /// The definition after the change, on the next revision.
+        definition: DefinitionRef,
+    },
 }
 
 impl Basis {
     pub(super) fn profile(&self) -> &str {
         match self {
-            Self::Create { profile, .. } | Self::Retire { profile, .. } => profile,
+            Self::Create { profile, .. }
+            | Self::Retire { profile, .. }
+            | Self::Migrate { profile, .. } => profile,
         }
     }
 }
@@ -384,6 +392,32 @@ pub(super) mod tests {
         })
     }
 
+    fn migrate(id: &str) -> TestResult<(Change, Basis)> {
+        let from = definition();
+        let to = DefinitionRef {
+            revision: some_or(from.revision.checked_add(1), "revision")?,
+            digest: ContentDigest::of(b"next definition"),
+            ..from.clone()
+        };
+        let change = Change::Migrate {
+            subject: AssistantProvisioningSubject {
+                instance: instance(id, 1)?,
+                definition: from,
+                config_revision: NonZeroU64::MIN,
+            },
+            target: AssistantDefinitionChoice {
+                id: to.id.clone(),
+                digest: to.digest,
+            },
+        };
+        let basis = Basis::Migrate {
+            profile: "default".into(),
+            record: ContentDigest::of(b"record"),
+            definition: to,
+        };
+        Ok((change, basis))
+    }
+
     fn operation(request: &str, change: Change, review: &str) -> TestResult<Operation> {
         let device = DeviceId::try_from_str("phone").map_err(ctx("device"))?;
         Operation::accepted(
@@ -433,6 +467,25 @@ pub(super) mod tests {
         let other = operation("request-2", create("Mira", 1)?, "one")?;
         assert_ne!(other.seed, first.seed);
         assert_eq!(Rows::load(&remote).map_err(ctx("rows"))?.rows.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn an_update_is_stored_and_blocks_a_retirement_of_the_same_assistant() -> TestResult {
+        let root = tempfile::tempdir().map_err(ctx("root"))?;
+        let remote = directory(root.path())?;
+        let (change, basis) = migrate("assistant-1")?;
+        let mut first = operation("request-1", change, "one")?;
+        first.basis = basis;
+        assert_eq!(first.basis.profile(), "default");
+        accept(&remote, &first).map_err(ctx("accept"))?;
+        let row = stored(&remote, &first.device, first.owner, "request-1")
+            .map_err(ctx("stored row"))?;
+        assert!(row.as_ref() == Some(&first));
+        let ledger = Ledger::open(&remote).map_err(ctx("ledger"))?;
+        assert!(ledger.conflicts(&operation("request-2", retire("assistant-1")?, "two")?));
+        assert!(ledger.conflicts(&operation("request-3", migrate("assistant-1")?.0, "three")?));
+        assert!(!ledger.conflicts(&operation("request-4", retire("assistant-2")?, "four")?));
         Ok(())
     }
 

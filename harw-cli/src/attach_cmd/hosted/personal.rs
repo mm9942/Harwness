@@ -120,6 +120,8 @@ enum Operation {
     Topics(slots::TopicsArguments),
     /// Zeigt Beobachtungen, legt sie nach Vorschau an oder beendet sie.
     Watches(slots::WatchesArguments),
+    /// Zeigt, worauf eigene Aufträge des Assistenten warten, und beantwortet es.
+    Approvals(slots::ApprovalsArguments),
     /// Startet, beendet, pausiert und steuert Aufträge nach Vorschau.
     Work(slots::WorkArguments),
     /// Lädt eine Seite. --before lädt ältere sichtbare Einträge vor dieser ID.
@@ -967,6 +969,9 @@ impl Chat {
             Operation::Topics(arguments) => self.domain(Domain::Topics(arguments.action()?)).await,
             Operation::Watches(arguments) => {
                 self.domain(Domain::Watches(arguments.action()?)).await
+            }
+            Operation::Approvals(arguments) => {
+                self.domain(Domain::Approvals(arguments.action()?)).await
             }
             Operation::Work(arguments) => {
                 self.domain(Domain::WorkControl(arguments.action()?)).await

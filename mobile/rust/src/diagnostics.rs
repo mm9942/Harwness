@@ -6,8 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use harw_protocol::TurnEvent;
-use harw_types::TurnId;
+use harw_protocol::{TurnEvent, endpoint::UI_STALL_MS};
+use harw_types::{SessionId, TurnId};
+
+use crate::SessionCursor;
 
 #[cfg(feature = "onion")]
 mod remote;
@@ -18,6 +20,11 @@ pub const MAX_EVENTS: usize = 256;
 pub const MAX_EXPORT_BYTES: usize = 64 * 1024;
 pub const MAX_TRACE_DURATION: Duration = Duration::from_secs(10 * 60);
 
+/// Without a frame for this long after new data, the screen stands still.
+const STALL: Duration = Duration::from_millis(UI_STALL_MS);
+/// The closest distance between two recorded changes of the screen.
+const PACE: Duration = Duration::from_millis(500);
+
 const EXPORT_PREFIX: &str = "harw-diagnostics-v1 dropped=";
 // Reserve space for a full u64 drop count even when it currently has fewer digits.
 const EXPORT_HEADER_MAX_BYTES: usize = EXPORT_PREFIX.len() + 20 + 1;
@@ -27,6 +34,8 @@ pub enum Domain {
     Chat,
     Stream,
     Onion,
+    /// What the phone showed of the open chat. Off unless someone asks for it.
+    Ui,
 }
 
 impl Domain {
@@ -35,6 +44,7 @@ impl Domain {
             Self::Chat => 0,
             Self::Stream => 1,
             Self::Onion => 2,
+            Self::Ui => 3,
         }
     }
 }
@@ -252,6 +262,19 @@ impl StreamSignal {
         }
     }
 
+    /// Whether the phone received something which the chat shows.
+    const fn delivers(self) -> bool {
+        matches!(
+            self,
+            Self::TurnStarted
+                | Self::TurnCompleted
+                | Self::TurnAborted
+                | Self::TurnFailed
+                | Self::AnswerDelta
+                | Self::ReasoningDelta
+        )
+    }
+
     const fn domain(self) -> Domain {
         match self {
             Self::TurnStarted | Self::TurnCompleted | Self::TurnAborted | Self::TurnFailed => {
@@ -310,11 +333,23 @@ pub enum OnionEvent {
     },
 }
 
+/// Steps of the display. Never which chat or turn, and never its content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiEvent {
+    /// Received data became the state of the chat.
+    Applied,
+    /// A frame with that state was shown.
+    Rendered,
+    /// No frame followed for this long.
+    Stalled { waited_ms: u64 },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiagnosticEvent {
     Chat(ChatEvent),
     Stream(StreamEvent),
     Onion(OnionEvent),
+    Ui(UiEvent),
 }
 
 impl DiagnosticEvent {
@@ -324,6 +359,7 @@ impl DiagnosticEvent {
             Self::Stream(StreamEvent::Signal { signal, .. }) => signal.domain(),
             Self::Stream(_) => Domain::Stream,
             Self::Onion(_) => Domain::Onion,
+            Self::Ui(_) => Domain::Ui,
         }
     }
 
@@ -428,6 +464,11 @@ impl DiagnosticEvent {
                     connection.0
                 )
             }
+            Self::Ui(UiEvent::Applied) => "domain=ui event=reducer_applied".into(),
+            Self::Ui(UiEvent::Rendered) => "domain=ui event=frame_rendered".into(),
+            Self::Ui(UiEvent::Stalled { waited_ms }) => {
+                format!("domain=ui event=ui_stalled waited_ms={waited_ms}")
+            }
         }
     }
 }
@@ -443,6 +484,84 @@ pub enum RecordResult {
 struct DomainSetting {
     base: BaseLevel,
     trace_until: Option<Duration>,
+}
+
+/// The display is not even measured by default.
+fn default_settings() -> [DomainSetting; 4] {
+    let mut settings = [DomainSetting::default(); 4];
+    settings[Domain::Ui.index()].base = BaseLevel::Off;
+    settings
+}
+
+fn milliseconds(value: Duration) -> u64 {
+    u64::try_from(value.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Compares what the phone received with what it showed of the open chat.
+/// Nothing here runs on its own: stream events, reads and frames look at the
+/// times. So a blocked main thread is noticed, and an idle phone does no work.
+/// The ids stay in memory and are never formatted.
+#[derive(Default)]
+struct Screen {
+    chat: Option<SessionId>,
+    /// Whether the last look measured. Nothing from another time counts.
+    active: bool,
+    turn: Option<TurnId>,
+    head: Option<SessionCursor>,
+    /// The latest ticket for a frame, and the latest one that is settled.
+    tickets: u64,
+    settled: u64,
+    /// When the latest ticket was given.
+    published: Duration,
+    /// Data arrived which no ticket covers yet.
+    received: bool,
+    /// Since when something was not shown yet.
+    waiting: Option<Duration>,
+    /// This wait is already reported.
+    stalled: bool,
+    /// A recorded change or stall still needs its frame.
+    awaits_frame: bool,
+    /// The last recorded change, and the last three records, newest first.
+    applied: Option<Duration>,
+    recorded: [Option<Duration>; 3],
+}
+
+impl Screen {
+    /// Forget the measurement and refuse its tickets. The chat stays, and so
+    /// does the pace of the records.
+    fn restart(&mut self) {
+        *self = Self {
+            chat: self.chat.take(),
+            active: self.active,
+            tickets: self.tickets,
+            settled: self.tickets,
+            applied: self.applied,
+            recorded: self.recorded,
+            ..Self::default()
+        };
+    }
+
+    /// Whether a change and its frame still fit into four records per second.
+    fn paced(&self, now: Duration) -> bool {
+        let since = |at: Duration| now.saturating_sub(at);
+        self.applied.is_none_or(|at| since(at) >= PACE)
+            && self.recorded[2].is_none_or(|at| since(at) >= Duration::from_secs(1))
+    }
+
+    fn receive(&mut self, now: Duration) {
+        self.received = true;
+        self.waiting.get_or_insert(now);
+    }
+
+    /// Nothing is applied without a connection. That is no frozen screen,
+    /// unless a frame is still due.
+    fn disconnect(&mut self) {
+        self.received = false;
+        if self.settled == self.tickets {
+            self.waiting = None;
+            self.stalled = false;
+        }
+    }
 }
 
 struct Entry {
@@ -479,7 +598,8 @@ pub struct DiagnosticRing {
     dropped: u64,
     last_number: u64,
     last_elapsed: Duration,
-    settings: [DomainSetting; 3],
+    settings: [DomainSetting; 4],
+    screen: Screen,
 }
 
 impl Default for DiagnosticRing {
@@ -503,7 +623,8 @@ impl DiagnosticRing {
             dropped: 0,
             last_number: 0,
             last_elapsed: Duration::ZERO,
-            settings: [DomainSetting::default(); 3],
+            settings: default_settings(),
+            screen: Screen::default(),
         }
     }
 
@@ -587,6 +708,146 @@ impl DiagnosticRing {
         RecordResult::Stored(number)
     }
 
+    /// Whether the display is measured now. A window of the owner's choice or
+    /// a local level asks for it. Each change starts the measurement over.
+    fn measuring(&mut self, elapsed: Duration) -> bool {
+        let now = self.advance_clock(elapsed);
+        let active = self.level(Domain::Ui, now) != Level::Off || self.shares_screen(now);
+        if self.screen.active != active {
+            self.screen.active = active;
+            self.screen.restart();
+        }
+        active
+    }
+
+    /// Change what is measured, and notice a pause on either side of it.
+    fn retune(&mut self, elapsed: Duration, change: impl FnOnce(&mut Self)) {
+        self.measuring(elapsed);
+        change(self);
+        self.measuring(elapsed);
+    }
+
+    /// Which chat is on the screen. `None` also while the app is hidden.
+    fn show(&mut self, chat: Option<SessionId>) {
+        if self.screen.chat == chat {
+            return;
+        }
+        self.screen.restart();
+        self.screen.chat = chat;
+        #[cfg(feature = "onion")]
+        if let Some(window) = self.remote.as_mut() {
+            window.show(self.screen.chat.clone());
+        }
+    }
+
+    /// The state of the chat was published to the display. A ticket asks to be
+    /// told about the frame which shows it.
+    fn publish(
+        &mut self,
+        elapsed: Duration,
+        chat: &SessionId,
+        turn: Option<TurnId>,
+        head: Option<SessionCursor>,
+    ) -> Option<u64> {
+        let now = self.advance_clock(elapsed);
+        if self.screen.chat.as_ref() != Some(chat) || !self.measuring(now) {
+            return None;
+        }
+        self.check_screen(now);
+        let fresh = self.screen.head != head;
+        self.screen.turn = turn;
+        if !fresh && self.screen.waiting.is_none() {
+            return None;
+        }
+        let ticket = self.screen.tickets.checked_add(1)?;
+        self.screen.tickets = ticket;
+        self.screen.head = head;
+        self.screen.published = now;
+        self.screen.received = false;
+        self.screen.waiting.get_or_insert(now);
+        if fresh {
+            if self.screen.paced(now) {
+                self.screen.applied = Some(now);
+                self.screen.awaits_frame = true;
+                self.display(now, Severity::Trace, UiEvent::Applied, Some(0));
+            } else {
+                self.mark(now, DiagnosticEvent::Ui(UiEvent::Applied));
+            }
+        }
+        Some(ticket)
+    }
+
+    /// The frame of a ticket was shown. Older tickets are shown with it.
+    fn rendered(&mut self, elapsed: Duration, ticket: u64) {
+        let now = self.advance_clock(elapsed);
+        if !self.measuring(now) || ticket <= self.screen.settled || ticket > self.screen.tickets {
+            return;
+        }
+        // A freeze which ends with this frame comes before it.
+        self.check_screen(now);
+        let screen = &mut self.screen;
+        let latest = ticket == screen.tickets;
+        let late_ms = latest.then(|| milliseconds(now.saturating_sub(screen.published)));
+        screen.settled = ticket;
+        screen.waiting = (screen.received || !latest).then_some(now);
+        screen.stalled = false;
+        if std::mem::take(&mut screen.awaits_frame) {
+            self.display(now, Severity::Trace, UiEvent::Rendered, late_ms);
+        } else {
+            self.mark(now, DiagnosticEvent::Ui(UiEvent::Rendered));
+        }
+    }
+
+    /// Report a wait which is too long, once. Needs no call from the display.
+    fn check_screen(&mut self, elapsed: Duration) {
+        let now = self.advance_clock(elapsed);
+        if !self.measuring(now) || self.screen.stalled {
+            return;
+        }
+        let Some(over) = self
+            .screen
+            .waiting
+            .and_then(|since| now.saturating_sub(since).checked_sub(STALL))
+        else {
+            return;
+        };
+        self.screen.stalled = true;
+        self.screen.awaits_frame = true;
+        let waited_ms = milliseconds(STALL.saturating_add(over));
+        let event = UiEvent::Stalled { waited_ms };
+        self.display(now, Severity::Warn, event, Some(milliseconds(over)));
+    }
+
+    fn display(&mut self, now: Duration, severity: Severity, event: UiEvent, late_ms: Option<u64>) {
+        let [first, second, _] = self.screen.recorded;
+        self.screen.recorded = [Some(now), first, second];
+        let turn = self.screen.turn.clone();
+        self.reveal(now, DiagnosticEvent::Ui(event), late_ms, turn.as_ref());
+        self.record(now, severity, DiagnosticEvent::Ui(event));
+    }
+
+    /// Credit a stream event to its chat. Only the open chat counts.
+    fn attribute(
+        &mut self,
+        elapsed: Duration,
+        event: StreamEvent,
+        chat: &SessionId,
+        turn: Option<&TurnId>,
+    ) {
+        let now = self.advance_clock(elapsed);
+        if self.screen.chat.as_ref() != Some(chat) || !self.measuring(now) {
+            return;
+        }
+        self.check_screen(now);
+        match event {
+            StreamEvent::Attached { .. } => self.screen.receive(now),
+            StreamEvent::Signal { signal, .. } if signal.delivers() => self.screen.receive(now),
+            StreamEvent::AttachmentEnded { .. } => self.screen.disconnect(),
+            _ => {}
+        }
+        self.reveal(now, DiagnosticEvent::Stream(event), Some(0), turn);
+    }
+
     fn count_drop(&mut self) {
         self.dropped = self.dropped.saturating_add(1);
     }
@@ -623,6 +884,55 @@ impl DiagnosticRing {
             text.push_str(&entry.serialize());
         }
         text
+    }
+}
+
+/// The way to a window for the display. The grant is the consent, so the local
+/// levels do not matter here.
+#[cfg(feature = "onion")]
+impl DiagnosticRing {
+    fn shares_screen(&self, now: Duration) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|window| window.shows_screen(now))
+    }
+
+    /// Remember a step as the latest one without recording it.
+    fn mark(&mut self, now: Duration, event: DiagnosticEvent) {
+        if let Some(window) = self.remote.as_mut() {
+            window.mark(now, event);
+        }
+    }
+
+    fn reveal(
+        &mut self,
+        now: Duration,
+        event: DiagnosticEvent,
+        late_ms: Option<u64>,
+        turn: Option<&TurnId>,
+    ) {
+        if let (Some(window), Some(chat)) = (self.remote.as_mut(), self.screen.chat.as_ref()) {
+            window.reveal(now, event, late_ms, chat, turn);
+        }
+    }
+}
+
+/// Without Onion there is no remote window.
+#[cfg(not(feature = "onion"))]
+impl DiagnosticRing {
+    fn shares_screen(&self, _now: Duration) -> bool {
+        false
+    }
+
+    fn mark(&mut self, _now: Duration, _event: DiagnosticEvent) {}
+
+    fn reveal(
+        &mut self,
+        _now: Duration,
+        _event: DiagnosticEvent,
+        _late_ms: Option<u64>,
+        _turn: Option<&TurnId>,
+    ) {
     }
 }
 
@@ -673,7 +983,8 @@ impl DiagnosticLog {
     }
 
     pub(crate) fn snapshot(&self) -> DiagnosticSnapshot {
-        let state = self.state();
+        let mut state = self.state();
+        state.ring.check_screen(self.origin.elapsed());
         DiagnosticSnapshot {
             text: state.ring.export_text(),
             // The ring is bounded to MAX_EVENTS, far below u32::MAX.
@@ -694,16 +1005,47 @@ impl DiagnosticLog {
 
     pub(crate) fn set_level(&self, domain: Domain, level: BaseLevel) {
         let mut state = self.state();
-        state.ring.set_level(domain, level);
+        state
+            .ring
+            .retune(self.origin.elapsed(), |ring| ring.set_level(domain, level));
         if domain == Domain::Stream && level == BaseLevel::Off {
             state.summary_barrier = state.last_scope;
         }
     }
 
     pub(crate) fn enable_trace(&self, domain: Domain) {
-        self.state()
-            .ring
-            .enable_trace(domain, self.origin.elapsed(), MAX_TRACE_DURATION);
+        let mut state = self.state();
+        let now = self.origin.elapsed();
+        state.ring.retune(now, |ring| {
+            ring.enable_trace(domain, now, MAX_TRACE_DURATION);
+        });
+    }
+
+    /// Which chat is on the screen, or `None` while the app is hidden. It is
+    /// kept in memory even while nothing is measured.
+    #[cfg_attr(not(feature = "onion"), allow(dead_code))] // Exported with the Onion visits.
+    pub(crate) fn ui_shown(&self, chat: Option<SessionId>) {
+        self.state().ring.show(chat);
+    }
+
+    /// `None` if no frame has to be reported, always while nothing is measured.
+    #[cfg_attr(not(feature = "onion"), allow(dead_code))]
+    pub(crate) fn ui_published(
+        &self,
+        chat: &SessionId,
+        turn: Option<TurnId>,
+        head: Option<SessionCursor>,
+    ) -> Option<u64> {
+        let mut state = self.state();
+        let now = self.origin.elapsed();
+        state.ring.publish(now, chat, turn, head)
+    }
+
+    #[cfg_attr(not(feature = "onion"), allow(dead_code))]
+    pub(crate) fn ui_rendered(&self, ticket: u64) {
+        let mut state = self.state();
+        let now = self.origin.elapsed();
+        state.ring.rendered(now, ticket);
     }
 
     fn next_scope(&self) -> Option<u64> {
@@ -753,6 +1095,8 @@ impl DiagnosticLog {
             log: self,
             attachment,
             observed_turn: None,
+            chat: None,
+            turn: None,
         })
     }
 }
@@ -833,6 +1177,10 @@ pub(crate) struct AttachmentDiagnostic<'a> {
     log: &'a DiagnosticLog,
     attachment: AttachmentEpoch,
     observed_turn: Option<ObservedTurn>,
+    /// Both only name the source of an event within the process. They reach a
+    /// viewer as an alias of one capture, and never the ring or its export.
+    chat: Option<SessionId>,
+    turn: Option<TurnId>,
 }
 
 struct ObservedTurn {
@@ -845,7 +1193,41 @@ struct ObservedTurn {
 }
 
 impl AttachmentDiagnostic<'_> {
+    /// Name the chat of this attachment. Its start is already recorded, so it
+    /// is only credited to the chat here.
+    pub(crate) fn for_session(mut self, chat: &SessionId) -> Self {
+        self.credit(
+            StreamEvent::Attached {
+                attachment: self.attachment,
+            },
+            Some(chat),
+        );
+        self.chat = Some(chat.clone());
+        self
+    }
+
+    fn credit(&self, event: StreamEvent, chat: Option<&SessionId>) {
+        if let Some(chat) = chat {
+            let mut state = self.log.state();
+            let now = self.log.origin.elapsed();
+            state.ring.attribute(now, event, chat, self.turn.as_ref());
+        }
+    }
+
     pub(crate) fn observe_turn(&mut self, event: &TurnEvent) {
+        match event {
+            TurnEvent::TurnStarted { turn_id, .. }
+            | TurnEvent::AssistantDelta { turn_id, .. }
+            | TurnEvent::ReasoningDelta { turn_id, .. } => {
+                if self.turn.as_ref() != Some(turn_id) {
+                    self.turn = Some(turn_id.clone());
+                }
+            }
+            TurnEvent::TurnCompleted { .. }
+            | TurnEvent::TurnAborted { .. }
+            | TurnEvent::TurnFailed { .. } => self.turn = None,
+            _ => {}
+        }
         let (wire_id, outcome) = match event {
             TurnEvent::TurnStarted { turn_id, .. } => {
                 if self
@@ -933,23 +1315,26 @@ impl AttachmentDiagnostic<'_> {
     }
 
     pub(crate) fn signal(&self, signal: StreamSignal) {
+        let event = StreamEvent::Signal {
+            attachment: self.attachment,
+            signal,
+        };
+        self.credit(event, self.chat.as_ref());
         self.log.state().ring.record(
             self.log.origin.elapsed(),
             signal.severity(),
-            DiagnosticEvent::Stream(StreamEvent::Signal {
-                attachment: self.attachment,
-                signal,
-            }),
+            DiagnosticEvent::Stream(event),
         );
     }
 }
 
 impl Drop for AttachmentDiagnostic<'_> {
     fn drop(&mut self) {
-        self.log
-            .info(DiagnosticEvent::Stream(StreamEvent::AttachmentEnded {
-                attachment: self.attachment,
-            }));
+        let event = StreamEvent::AttachmentEnded {
+            attachment: self.attachment,
+        };
+        self.credit(event, self.chat.as_ref());
+        self.log.info(DiagnosticEvent::Stream(event));
     }
 }
 
@@ -981,6 +1366,7 @@ mod tests {
         assert_eq!(ring.level(Domain::Chat, at(0)), Level::Warn);
         assert_eq!(ring.level(Domain::Onion, at(0)), Level::Warn);
         assert_eq!(ring.level(Domain::Stream, at(0)), Level::Warn);
+        assert_eq!(ring.level(Domain::Ui, at(0)), Level::Off);
         assert_eq!(
             ring.record(at(1), Severity::Error, chat()),
             RecordResult::Stored(1)
@@ -1138,6 +1524,291 @@ mod tests {
             RecordResult::Dropped
         );
         assert_eq!(ring.dropped(), 1);
+    }
+}
+
+#[cfg(test)]
+mod screen_tests {
+    use super::*;
+
+    fn at(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    fn head(live: u32) -> Option<SessionCursor> {
+        Some(SessionCursor {
+            generation: 1,
+            durable: 2,
+            live,
+        })
+    }
+
+    fn signal(signal: StreamSignal) -> StreamEvent {
+        StreamEvent::Signal {
+            attachment: AttachmentEpoch(7),
+            signal,
+        }
+    }
+
+    fn watched(chat: &SessionId) -> DiagnosticRing {
+        let mut ring = DiagnosticRing::default();
+        ring.show(Some(chat.clone()));
+        ring.retune(at(0), |ring| {
+            ring.enable_trace(Domain::Ui, at(0), MAX_TRACE_DURATION);
+        });
+        ring
+    }
+
+    fn steps(ring: &DiagnosticRing) -> Vec<(u64, UiEvent)> {
+        ring.entries
+            .iter()
+            .filter_map(|entry| match entry.event {
+                DiagnosticEvent::Ui(event) => Some((milliseconds(entry.elapsed), event)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stall_is_found_without_any_call_from_the_display_and_only_once() {
+        let chat = SessionId::from_str("chat");
+        let stalled = |waited_ms| UiEvent::Stalled { waited_ms };
+
+        // By the next stream event.
+        let mut ring = watched(&chat);
+        ring.attribute(at(10), signal(StreamSignal::AnswerDelta), &chat, None);
+        ring.attribute(at(3_009), signal(StreamSignal::AnswerDelta), &chat, None);
+        assert!(steps(&ring).is_empty());
+        ring.attribute(at(3_110), signal(StreamSignal::Refresh), &chat, None);
+        ring.attribute(at(9_000), signal(StreamSignal::AnswerDelta), &chat, None);
+        assert_eq!(steps(&ring), [(3_110, stalled(3_100))]);
+
+        // By a read alone, also while the chat still loads.
+        let mut ring = watched(&chat);
+        let attached = StreamEvent::Attached {
+            attachment: AttachmentEpoch(7),
+        };
+        ring.attribute(at(0), attached, &chat, None);
+        ring.check_screen(at(2_999));
+        assert!(steps(&ring).is_empty());
+        ring.check_screen(at(3_000));
+        ring.check_screen(at(8_000));
+        assert_eq!(steps(&ring), [(3_000, stalled(3_000))]);
+    }
+
+    #[test]
+    fn the_local_snapshot_reports_a_stall_by_itself() -> Result<(), &'static str> {
+        let chat = SessionId::from_str("chat");
+        let mut log = DiagnosticLog::default();
+        log.ui_shown(Some(chat.clone()));
+        log.set_level(Domain::Ui, BaseLevel::Warn);
+        log.ui_published(&chat, None, head(1)).ok_or("no ticket")?;
+        assert!(!log.snapshot().text.contains("ui_stalled"));
+        log.origin = log
+            .origin
+            .checked_sub(STALL)
+            .ok_or("the clock just started")?;
+        assert!(log.snapshot().text.contains("domain=ui event=ui_stalled"));
+        assert_eq!(log.snapshot().retained, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_frame_ends_the_stall_which_it_reports_first() -> Result<(), &'static str> {
+        let chat = SessionId::from_str("chat");
+        let mut ring = watched(&chat);
+        let ticket = ring
+            .publish(at(0), &chat, None, head(1))
+            .ok_or("no ticket")?;
+        ring.rendered(at(5_000), ticket);
+        assert_eq!(
+            steps(&ring),
+            [
+                (0, UiEvent::Applied),
+                (5_000, UiEvent::Stalled { waited_ms: 5_000 }),
+                (5_000, UiEvent::Rendered),
+            ]
+        );
+        ring.check_screen(at(20_000));
+        assert_eq!(steps(&ring).len(), 3);
+        // Nothing new and nothing due, so no frame is asked for.
+        assert_eq!(ring.publish(at(20_000), &chat, None, head(1)), None);
+        Ok(())
+    }
+
+    #[test]
+    fn data_behind_a_shown_frame_still_waits() -> Result<(), &'static str> {
+        let chat = SessionId::from_str("chat");
+        let mut ring = watched(&chat);
+        let first = ring
+            .publish(at(0), &chat, None, head(1))
+            .ok_or("no ticket")?;
+        ring.attribute(at(5), signal(StreamSignal::AnswerDelta), &chat, None);
+        ring.rendered(at(10), first);
+        assert_eq!(ring.screen.waiting, Some(at(10)));
+        // The same state again covers it, although nothing new was applied.
+        let second = ring
+            .publish(at(1_000), &chat, None, head(1))
+            .ok_or("no ticket")?;
+        ring.rendered(at(1_020), second);
+        assert_eq!(ring.screen.waiting, None);
+        assert_eq!(
+            steps(&ring),
+            [(0, UiEvent::Applied), (10, UiEvent::Rendered)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_display_records_at_most_four_paired_steps_per_second() -> Result<(), &'static str> {
+        let chat = SessionId::from_str("chat");
+        let mut ring = watched(&chat);
+        let mut now = 0;
+        for live in 1..=600 {
+            // One freeze in between must not lead to a burst after it.
+            now += if live == 300 { 4_000 } else { 17 };
+            let ticket = ring
+                .publish(at(now), &chat, None, head(live))
+                .ok_or("no ticket")?;
+            now += if live == 300 { 4_000 } else { 9 };
+            ring.rendered(at(now), ticket);
+        }
+        let steps = steps(&ring);
+        assert!(steps.len() > 20);
+        for (index, (time, step)) in steps.iter().enumerate() {
+            let within = steps[index..]
+                .iter()
+                .take_while(|(later, _)| later - time < 1_000)
+                .count();
+            assert!(within <= 4, "{within} steps from {time}");
+            if !matches!(step, UiEvent::Rendered) {
+                assert!(matches!(
+                    steps.get(index + 1),
+                    Some((_, UiEvent::Rendered | UiEvent::Stalled { .. }))
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_repeated_and_foreign_tickets_change_nothing() -> Result<(), &'static str> {
+        let (chat, other) = (SessionId::from_str("chat"), SessionId::from_str("other"));
+        let mut ring = watched(&chat);
+        assert_eq!(ring.publish(at(0), &other, None, head(1)), None);
+        let first = ring
+            .publish(at(0), &chat, None, head(1))
+            .ok_or("no ticket")?;
+        ring.rendered(at(1), first + 1);
+        assert_eq!(ring.screen.waiting, Some(at(0)));
+        ring.rendered(at(2), first);
+        ring.attribute(at(3), signal(StreamSignal::AnswerDelta), &chat, None);
+        ring.rendered(at(4), first);
+        assert_eq!(ring.screen.waiting, Some(at(3)));
+        let second = ring
+            .publish(at(5), &chat, None, head(2))
+            .ok_or("no ticket")?;
+        ring.show(Some(other.clone()));
+        ring.show(Some(chat.clone()));
+        let third = ring
+            .publish(at(600), &chat, None, head(2))
+            .ok_or("no ticket")?;
+        ring.rendered(at(601), second);
+        assert_eq!(ring.screen.waiting, Some(at(600)));
+        ring.rendered(at(602), third);
+        assert_eq!(ring.screen.waiting, None);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unmeasured_time_leaves_no_stall_behind() {
+        let chat = SessionId::from_str("chat");
+        let mut ring = DiagnosticRing::default();
+        ring.show(Some(chat.clone()));
+        assert_eq!(ring.publish(at(0), &chat, None, head(1)), None);
+        ring.attribute(at(0), signal(StreamSignal::AnswerDelta), &chat, None);
+        assert_eq!(ring.screen.waiting, None);
+        let level = |ring: &mut DiagnosticRing, ms, level| {
+            ring.retune(at(ms), |ring| ring.set_level(Domain::Ui, level));
+        };
+        level(&mut ring, 1_000, BaseLevel::Warn);
+        assert!(ring.publish(at(1_000), &chat, None, head(1)).is_some());
+        level(&mut ring, 1_100, BaseLevel::Off);
+        level(&mut ring, 9_000, BaseLevel::Warn);
+        ring.check_screen(at(9_000));
+        assert!(steps(&ring).is_empty());
+
+        // The same if a trace just ran out.
+        level(&mut ring, 9_000, BaseLevel::Off);
+        ring.retune(at(9_000), |ring| {
+            ring.enable_trace(Domain::Ui, at(9_000), at(100));
+        });
+        assert!(ring.publish(at(9_000), &chat, None, head(2)).is_some());
+        ring.retune(at(20_000), |ring| {
+            ring.enable_trace(Domain::Ui, at(20_000), at(100));
+        });
+        ring.check_screen(at(20_000));
+        assert_eq!(steps(&ring), [(9_000, UiEvent::Applied)]);
+    }
+
+    #[test]
+    fn a_hidden_app_or_a_lost_connection_is_no_frozen_screen() {
+        let chat = SessionId::from_str("chat");
+        let ended = StreamEvent::AttachmentEnded {
+            attachment: AttachmentEpoch(7),
+        };
+        let mut ring = watched(&chat);
+        ring.attribute(at(0), signal(StreamSignal::AnswerDelta), &chat, None);
+        ring.show(None);
+        ring.check_screen(at(10_000));
+        ring.show(Some(chat.clone()));
+        ring.attribute(at(10_000), signal(StreamSignal::AnswerDelta), &chat, None);
+        ring.attribute(at(10_001), ended, &chat, None);
+        ring.check_screen(at(20_000));
+        assert!(steps(&ring).is_empty());
+        // A frame which was asked for before is still due.
+        assert!(ring.publish(at(20_000), &chat, None, head(1)).is_some());
+        ring.attribute(at(20_001), ended, &chat, None);
+        ring.check_screen(at(23_000));
+        assert_eq!(steps(&ring).len(), 2);
+    }
+
+    #[test]
+    fn an_attachment_names_its_turn_in_memory_only() -> Result<(), &'static str> {
+        let chat = SessionId::from_str("secret-chat");
+        let turn = TurnId::from_str("secret-turn");
+        let log = DiagnosticLog::default();
+        for domain in [Domain::Chat, Domain::Stream, Domain::Ui] {
+            log.enable_trace(domain);
+        }
+        log.ui_shown(Some(chat.clone()));
+        {
+            let mut attachment = log
+                .begin_attachment()
+                .ok_or("no attachment")?
+                .for_session(&chat);
+            assert!(log.state().ring.screen.received);
+            attachment.signal(StreamSignal::AnswerDelta);
+            attachment.observe_turn(&TurnEvent::AssistantDelta {
+                turn_id: turn.clone(),
+                text: "secret-text".into(),
+            });
+            assert_eq!(attachment.turn.as_ref(), Some(&turn));
+            let ticket = log
+                .ui_published(&chat, Some(turn.clone()), head(1))
+                .ok_or("no ticket")?;
+            log.ui_rendered(ticket);
+            attachment.observe_turn(&TurnEvent::TurnAborted { turn_id: turn });
+            assert!(attachment.turn.is_none());
+        }
+        let text = log.snapshot().text;
+        assert_eq!(text.matches("event=attached").count(), 1);
+        assert_eq!(text.matches("event=attachment_ended").count(), 1);
+        assert_eq!(text.matches("event=answer_delta").count(), 1);
+        assert!(text.contains("domain=ui event=reducer_applied\n"));
+        assert!(text.contains("domain=ui event=frame_rendered\n"));
+        assert!(!text.contains("secret"));
+        Ok(())
     }
 }
 

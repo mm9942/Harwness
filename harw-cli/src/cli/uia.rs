@@ -183,7 +183,8 @@ pub enum UiaAction {
                 "allow_manage_devices",
                 "allow_cancel_tasks",
                 "allow_steer_tasks",
-                "allow_start_tasks"
+                "allow_start_tasks",
+                "allow_approval_answers"
             ]
         )]
         duration: Option<u32>,
@@ -250,6 +251,14 @@ pub enum UiaAction {
             conflicts_with = "expires_at"
         )]
         allow_start_tasks: Vec<std::path::PathBuf>,
+        /// Erlaubt einem Owner-Gerät mit approve, offene Rückfragen und Freigaben der
+        /// Aufträge dieser UIA zu beantworten. Gilt bis zum Widerruf.
+        #[arg(
+            long,
+            requires_all = ["instance", "read_conversation", "send_messages", "observe_activity"],
+            conflicts_with = "expires_at"
+        )]
+        allow_approval_answers: bool,
         #[arg(long)]
         confirm: Option<String>,
     },
@@ -645,6 +654,7 @@ mod tests {
             "--allow-steer-tasks",
             "--allow-start-tasks=/srv/notes",
             "--allow-start-tasks=/srv/offers",
+            "--allow-approval-answers",
         ];
         let complete = base.into_iter().chain(required).chain(rights);
         let cli = Cli::try_parse_from(complete.clone()).map_err(ctx("rights over work"))?;
@@ -656,9 +666,26 @@ mod tests {
                     allow_cancel_tasks: true,
                     allow_steer_tasks: true,
                     allow_start_tasks,
+                    allow_approval_answers: true,
                     ..
                 }
             }) if allow_start_tasks.len() == 2
+        ));
+        // None of the other rights brings the answer right along.
+        let others = rights
+            .into_iter()
+            .filter(|right| *right != "--allow-approval-answers");
+        let cli = Cli::try_parse_from(base.into_iter().chain(required).chain(others))
+            .map_err(ctx("other rights over work"))?;
+        assert!(matches!(
+            cli.command,
+            Some(crate::cli::Command::Uia {
+                action: super::UiaAction::GrantPersonal {
+                    allow_steer_tasks: true,
+                    allow_approval_answers: false,
+                    ..
+                }
+            })
         ));
         for right in rights {
             for end in ["--for=7d", "--expires-at=2027-01-01T10:00:00Z"] {

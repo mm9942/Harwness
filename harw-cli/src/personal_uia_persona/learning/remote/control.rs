@@ -5,6 +5,7 @@
 //! Reading and narrowing keep working while learning is paused or while the
 //! conversation is excluded.
 
+use harw_memory::facts::Sensitivity;
 use harw_protocol::{
     channel::MAX_ASSISTANT_REVIEW_MESSAGE_BYTES,
     uia::{
@@ -33,6 +34,7 @@ use super::super::{
 use super::*;
 use crate::personal_uia_grant::require_permanent_owner;
 
+mod sharing;
 #[cfg(test)]
 mod tests;
 
@@ -111,6 +113,7 @@ impl AssistantLearningControlProvider for Fleet {
                 expires_at: admission.expires_at(),
             },
             instance: &source.instance,
+            home: &source.home,
             directory: &source.directory,
             path: &source.path,
             base: &base,
@@ -155,6 +158,18 @@ fn bounded(mut reply: Reply, offset: u16) -> Result<Reply, HostError> {
                 rows.pop();
                 *next_offset = Some(position(usize::from(offset) + rows.len())?);
             }
+            Outcome::Notes { rows, next_offset } if rows.len() > 1 => {
+                rows.pop();
+                *next_offset = Some(position(usize::from(offset) + rows.len())?);
+            }
+            Outcome::Sharing {
+                copies,
+                next_offset,
+                ..
+            } if copies.len() > 1 => {
+                copies.pop();
+                *next_offset = Some(position(usize::from(offset) + copies.len())?);
+            }
             _ => return Err(HostError::Revoked),
         }
     }
@@ -168,6 +183,7 @@ fn position(index: usize) -> Result<u16, HostError> {
 struct Control<'a> {
     device: Device<'a>,
     instance: &'a AssistantInstanceRef,
+    home: &'a Path,
     directory: &'a File,
     path: &'a Path,
     base: &'a PersonalPersonaProjection,
@@ -202,7 +218,9 @@ impl Control<'_> {
     ) -> Result<(Reply, Snapshot), HostError> {
         let (result, snapshot, generation) = self.run(&request.action, live)?;
         let offset = match &request.action {
-            Action::Activity { offset, .. } => *offset,
+            Action::Activity { offset, .. }
+            | Action::Notes { offset, .. }
+            | Action::Sharing { offset } => *offset,
             _ => 0,
         };
         let reply = bounded(
@@ -258,6 +276,14 @@ impl Control<'_> {
                 };
                 return self.apply(&apply, live);
             }
+            Action::Notes { offset, expected } => {
+                if expected.is_some_and(|expected| expected != self.state.generation) {
+                    Outcome::Conflict {}
+                } else {
+                    self.notes(*offset)?
+                }
+            }
+            Action::Sharing { offset } => self.sharing(*offset)?,
         };
         Ok(self.answered(outcome))
     }
@@ -328,8 +354,7 @@ impl Control<'_> {
                         .iter()
                         .find(|check| check.id == row.source)
                         .map(|check| self.evidence(check)),
-                    // Nothing classifies a learned preference or limits it.
-                    sensitivity: AssistantSensitivity::Unspecified,
+                    sensitivity: sensitivity_to_wire(row.value.field().sensitivity()),
                     valid_until: None,
                 }
             })
@@ -503,6 +528,9 @@ impl Control<'_> {
         if expected != self.state.generation {
             return Ok(Outcome::Conflict {});
         }
+        if matches!(change, Change::Share { .. } | Change::Unshare { .. }) {
+            return self.preview_share(change);
+        }
         // The real identity of a correction exists only in the request that
         // applies it. It does not decide whether the correction is possible.
         let unnamed = ContentDigest::of(b"learning control preview");
@@ -522,9 +550,11 @@ impl Control<'_> {
                     .any(|new| new.scope == old.scope && new.value.field() == old.value.field())
             })
             .count();
-        let discards = self.state.pending.len() - next.state.pending.len();
+        let discards = self.state.pending.len() - next.state.pending.len()
+            + self.state.proposals()
+            - next.state.proposals();
         Ok(Outcome::Review {
-            review: self.review(change, self.until)?,
+            review: self.review(change, self.until, None)?,
             review_until: self.until,
             discards: position(discards)?,
             preferences_removed: position(removed)?,
@@ -555,8 +585,14 @@ impl Control<'_> {
     }
 
     /// Only this process can create a review, and it covers the exact state,
-    /// the change, the device and the end of the review.
-    fn review(&self, change: &Change, until: Timestamp) -> Result<String, HostError> {
+    /// the change, the device and the end of the review. `basis` adds the
+    /// shared space of a change that concerns one.
+    fn review(
+        &self,
+        change: &Change,
+        until: Timestamp,
+        basis: Option<ContentDigest>,
+    ) -> Result<String, HostError> {
         let bytes = Zeroizing::new(
             serde_json::to_vec(&(
                 "harw.personal-uia.learning-control.review/v1",
@@ -566,6 +602,7 @@ impl Control<'_> {
                 self.state.generation,
                 change,
                 until,
+                basis,
             ))
             .map_err(|_| HostError::Revoked)?,
         );
@@ -603,6 +640,17 @@ impl Control<'_> {
                 replayed: true,
             }));
         }
+        let latest = self
+            .now
+            .checked_add(SignedDuration::from_secs(ASSISTANT_REVIEW_SECS))
+            .map_err(|_| HostError::Revoked)?;
+        if matches!(
+            request.change,
+            Change::Share { .. } | Change::Unshare { .. }
+        ) {
+            let outcome = self.apply_share(request, id, content, latest, live)?;
+            return Ok(self.answered(outcome));
+        }
         if request.expected != self.state.generation {
             return Ok(self.answered(Outcome::Conflict {}));
         }
@@ -616,11 +664,7 @@ impl Control<'_> {
             Ok(next) => next,
             Err(outcome) => return Ok(self.answered(outcome)),
         };
-        let latest = self
-            .now
-            .checked_add(SignedDuration::from_secs(ASSISTANT_REVIEW_SECS))
-            .map_err(|_| HostError::Revoked)?;
-        let review = self.review(request.change, request.review_until)?;
+        let review = self.review(request.change, request.review_until, None)?;
         if request.review_until <= self.now
             || request.review_until > latest
             || !bool::from(request.review.as_bytes().ct_eq(review.as_bytes()))
@@ -737,9 +781,13 @@ impl Control<'_> {
                 }
                 remember = Some(*included);
             }
+            // These have their own path and never touch the learning state.
+            Change::Share { .. } | Change::Unshare { .. } => return Err(HostError::Revoked),
         }
         let changed = match remember {
-            Some(included) => self.conversation().changes(&self.state, included)?,
+            Some(included) => {
+                self.conversation().changes(&self.state, included)? || state != self.state
+            }
             None => state != self.state,
         };
         if !changed {
@@ -904,14 +952,26 @@ fn source_of(slot: Slot) -> AssistantLearningSource {
 fn slot_to_wire(slot: Slot) -> AssistantLearningSlot {
     AssistantLearningSlot {
         field: field_to_wire(slot.field),
-        scope: match slot.scope {
-            PreferenceScope::Instance => AssistantLearningScope::Instance,
-            PreferenceScope::Converse => AssistantLearningScope::Converse,
-            PreferenceScope::Explain => AssistantLearningScope::Explain,
-            PreferenceScope::ExploreIdea => AssistantLearningScope::ExploreIdea,
-            PreferenceScope::Draft => AssistantLearningScope::Draft,
-            PreferenceScope::Plan => AssistantLearningScope::Plan,
-        },
+        scope: scope_to_wire(slot.scope),
+    }
+}
+
+fn scope_to_wire(scope: PreferenceScope) -> AssistantLearningScope {
+    match scope {
+        PreferenceScope::Instance => AssistantLearningScope::Instance,
+        PreferenceScope::Converse => AssistantLearningScope::Converse,
+        PreferenceScope::Explain => AssistantLearningScope::Explain,
+        PreferenceScope::ExploreIdea => AssistantLearningScope::ExploreIdea,
+        PreferenceScope::Draft => AssistantLearningScope::Draft,
+        PreferenceScope::Plan => AssistantLearningScope::Plan,
+    }
+}
+
+fn sensitivity_to_wire(sensitivity: Sensitivity) -> AssistantSensitivity {
+    match sensitivity {
+        Sensitivity::Unspecified => AssistantSensitivity::Unspecified,
+        Sensitivity::Normal => AssistantSensitivity::Normal,
+        Sensitivity::Sensitive => AssistantSensitivity::Sensitive,
     }
 }
 

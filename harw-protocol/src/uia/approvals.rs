@@ -1,6 +1,36 @@
 //! Questions and approvals that the selected assistant's own background work
 //! waits for. The answer right is granted separately and is reported only
 //! here. No tool approval, actor or changed scope can enter this channel.
+//!
+//! # Contract for clients
+//!
+//! - The list is its own section and is never mixed with messages. It needs
+//!   the right to observe activity. `can_answer` reports the answer right.
+//!   Without that right the list stays readable and shows no actions. The v1
+//!   permission reply does not report the right.
+//! - Only pauses of the assistant's own WorkDriver jobs are listed. A pause
+//!   which the owner made belongs to the resume of the work control. Device
+//!   access requests have their own channel and never appear here.
+//! - The approval ID commits to everything the row shows and to the exact
+//!   stored pause. It is valid for every device with the answer right and
+//!   works once. A stale, repeated or foreign ID gets `Conflict` and changes
+//!   nothing, also when the same device repeats its own answer.
+//! - A row with `local_only` has no ID and no button. It says that the owner
+//!   answers on the coordinator. Clients render reasons, kinds, effects and
+//!   states from their own resources.
+//! - `RecheckOnly` means that nobody reads a note, so clients hide the note
+//!   field. A denial ends the job and never carries a note.
+//! - `Answered` with `Approve` and the state `Approved` mean that the decision
+//!   is recorded, not that the work already continues.
+//! - After a lost reply or `Unconfirmed` a client reads with `Inspect` and
+//!   never sends the answer again. `Pending` proves that nothing was recorded,
+//!   and the owner may then decide anew.
+//! - `Closed` means that exactly this question is no longer open and that no
+//!   decision of this channel belongs to it. An ID which this assistant does
+//!   not know gets the same state. `Unknown` is shown as unknown, never as a
+//!   success or a failure.
+//! - `Protected` means that this device has no answer right. `pending` counts
+//!   all open entries, also the local ones. None means not countable, not zero.
 
 use std::{collections::HashSet, num::NonZeroU64};
 
@@ -59,6 +89,8 @@ pub enum AssistantApprovalLocalReason {
     QuestionIncomplete,
     QuestionTooLong,
     LaunchUnbound,
+    /// The time budget of the job is used up, so no approval can continue it.
+    Expired,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -69,6 +101,8 @@ pub enum AssistantApprovalState {
     Denied,
     /// Ended without a decision that can be attributed to this approval.
     Closed,
+    /// An answer was begun and its outcome cannot be proven.
+    Unknown,
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -101,7 +135,10 @@ pub struct AssistantApprovalRow {
 }
 
 impl AssistantApprovalRow {
-    fn valid(&self, checked_at: Timestamp) -> bool {
+    /// Whether this row alone can be part of a page. One invalid row voids the
+    /// whole reply, so the host checks each of them first.
+    #[must_use]
+    pub fn valid(&self, checked_at: Timestamp) -> bool {
         let answer = match (self.approval_id.as_deref(), self.local_only) {
             (Some(id), None) => {
                 approval_id(id)
@@ -126,7 +163,9 @@ impl AssistantApprovalRow {
             && self.created_at <= checked_at
     }
 
-    fn text_bytes(&self) -> usize {
+    /// The share of this row in [`ASSISTANT_APPROVALS_PAGE_TEXT_BYTES`].
+    #[must_use]
+    pub fn text_bytes(&self) -> usize {
         self.question.len()
             + [&self.title, &self.workspace, &self.scope]
                 .into_iter()
@@ -150,6 +189,7 @@ pub enum AssistantApprovalsAction {
     Answer {
         approval_id: String,
         decision: AssistantApprovalDecision,
+        /// Only with `Approve`. Nobody would read the note of a denial.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
@@ -185,10 +225,11 @@ impl AssistantApprovalsRequest {
             Inspect { approval_id: id } => approval_id(id),
             Answer {
                 approval_id: id,
+                decision,
                 note,
-                ..
             } => {
                 approval_id(id)
+                    && (*decision == AssistantApprovalDecision::Approve || note.is_none())
                     && note
                         .as_deref()
                         .is_none_or(|note| body(note, ASSISTANT_APPROVAL_NOTE_BYTES))
@@ -222,6 +263,10 @@ pub enum AssistantApprovalsResult {
     },
     /// The pause is no longer the displayed one. Nothing was changed.
     Conflict {
+        approval_id: String,
+    },
+    /// The decision may or may not be recorded. It is read with `Inspect`.
+    Unconfirmed {
         approval_id: String,
     },
     Protected,
@@ -315,6 +360,12 @@ impl AssistantApprovalsReply {
                 },
                 R::Conflict { approval_id: found },
             ) => found == id,
+            (
+                A::Answer {
+                    approval_id: id, ..
+                },
+                R::Unconfirmed { approval_id: found },
+            ) => self.can_answer && found == id,
             (A::Answer { .. }, R::Protected) => true,
             _ => false,
         };
@@ -414,6 +465,10 @@ mod tests {
         assert!(!rows_valid(vec![both.clone()], None)?);
         both.approval_id = None;
         assert!(rows_valid(vec![both.clone()], None)?);
+        // A used-up job may have ended its time before the page was read.
+        both.local_only = Some(AssistantApprovalLocalReason::Expired);
+        both.expires_at = Some(at(50)?);
+        assert!(rows_valid(vec![both.clone()], None)?);
         both.local_only = None;
         assert!(!rows_valid(vec![both], None)?);
         for foreign in [id("other"), id("jo"), "job".into(), "job@short".into()] {
@@ -476,6 +531,79 @@ mod tests {
     }
 
     #[test]
+    fn a_denial_carries_no_note() -> TestResult {
+        use AssistantApprovalDecision::{Approve, Deny};
+        for (decision, note, valid) in [
+            (Approve, None, true),
+            (Approve, Some("Go on"), true),
+            (Deny, None, true),
+            (Deny, Some("Nobody reads this"), false),
+        ] {
+            let request = select(AssistantApprovalsAction::Answer {
+                approval_id: id("job"),
+                decision,
+                note: note.map(str::to_owned),
+            })?;
+            assert_eq!(request.validate().is_ok(), valid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unconfirmed_answer_belongs_to_the_same_id_and_right() -> TestResult {
+        let unconfirmed = |work| AssistantApprovalsResult::Unconfirmed {
+            approval_id: id(work),
+        };
+        for decision in [
+            AssistantApprovalDecision::Approve,
+            AssistantApprovalDecision::Deny,
+        ] {
+            let request = select(AssistantApprovalsAction::Answer {
+                approval_id: id("job"),
+                decision,
+                note: None,
+            })?;
+            let mut answer = reply(&request, unconfirmed("job"))?;
+            answer.validate_for(&request)?;
+            answer.can_answer = false;
+            assert!(answer.validate_for(&request).is_err());
+            assert!(
+                reply(&request, unconfirmed("other"))?
+                    .validate_for(&request)
+                    .is_err()
+            );
+        }
+        let inspect = select(AssistantApprovalsAction::Inspect {
+            approval_id: id("job"),
+        })?;
+        for request in [inspect, select(list())?] {
+            assert!(
+                reply(&request, unconfirmed("job"))?
+                    .validate_for(&request)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_added_names_are_fixed_on_the_wire() -> TestResult {
+        assert_eq!(
+            serde_json::to_value(AssistantApprovalLocalReason::Expired)?,
+            "expired"
+        );
+        assert_eq!(
+            serde_json::to_value(AssistantApprovalState::Unknown)?,
+            "unknown"
+        );
+        let result = AssistantApprovalsResult::Unconfirmed {
+            approval_id: id("job"),
+        };
+        assert_eq!(serde_json::to_value(result)?["kind"], "unconfirmed");
+        Ok(())
+    }
+
+    #[test]
     fn a_decision_time_needs_a_decision() -> TestResult {
         use AssistantApprovalState::*;
         let request = select(AssistantApprovalsAction::Inspect {
@@ -487,6 +615,8 @@ mod tests {
             (Denied, None, true),
             (Closed, Some(at(50)?), false),
             (Pending, Some(at(50)?), false),
+            (Unknown, None, true),
+            (Unknown, Some(at(50)?), false),
             (Approved, Some(at(101)?), false),
         ] {
             let result = AssistantApprovalsResult::State {

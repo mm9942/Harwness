@@ -86,7 +86,26 @@ impl Namespace {
         if scope.user_id != member.user_id || scope.tenant != member.tenant {
             return Err(unavailable());
         }
-        let device = (mode != Mode::Hosted).then(|| Identity::from_member(member));
+        match mode {
+            Mode::Hosted => Self::hosted(catalog),
+            Mode::Local | Mode::Private => {
+                Self::of(catalog, mode, Some(Identity::from_member(member)))
+            }
+        }
+    }
+
+    /// The assistant's own hosted store. It depends on no device, so a run
+    /// without a member finds the same one. The caller verifies the record.
+    pub(super) fn hosted(catalog: &PersonalUiaRecord) -> Result<Self, HostError> {
+        Self::of(catalog, Mode::Hosted, None)
+    }
+
+    /// Every stored file name depends on exactly these fields in this order.
+    fn of(
+        catalog: &PersonalUiaRecord,
+        mode: Mode,
+        device: Option<Identity>,
+    ) -> Result<Self, HostError> {
         let id = digest(&(
             "uia-space-namespace/v1",
             &catalog.instance,
@@ -179,6 +198,12 @@ pub(super) struct State {
     pub remote: remote::Federation,
     #[serde(default)]
     pub turns: BTreeMap<String, inference::Turn>,
+    /// Preset that a device gives its new conversations, by identity slot.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub presets: BTreeMap<String, profile::StoredDefault>,
+    /// Profile of one conversation of one device, by conversation digest.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pins: BTreeMap<String, profile::Pin>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -411,6 +436,8 @@ impl State {
             retired: 0,
             remote: remote::Federation::default(),
             turns: BTreeMap::new(),
+            presets: BTreeMap::new(),
+            pins: BTreeMap::new(),
         }
     }
 
@@ -418,6 +445,8 @@ impl State {
     // value. Filling the normal quota must never lock out cleanup.
     pub(super) fn cleanup_slots(&self) -> usize {
         self.turns.len()
+            + self.presets.len()
+            + self.pins.len()
             + self
                 .clients
                 .values()
@@ -492,6 +521,7 @@ impl State {
                 .turns
                 .iter()
                 .all(|(key, turn)| turn.valid(key, self.revision))
+            && self.valid_profiles()
             && self.grants.len() <= MAX_GRANTS
             && self.spaces.len() <= MAX_SPACES
             && self

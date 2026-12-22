@@ -1,8 +1,9 @@
-//! The local right of one owner device to create and retire personal
+//! The local right of one owner device to create, update and retire personal
 //! assistants of its owner. It is off by default, only the local owner command
 //! gives it, and it has no expiry. It is stored apart from the device grants,
 //! because no assistant exists yet for a creation. Neither the right to pause
-//! and resume nor the management of devices includes it.
+//! and resume nor the management of devices includes it. A right from before
+//! updates existed never covers them, so the owner has to give it again.
 
 use std::{
     fs::File,
@@ -43,7 +44,8 @@ pub(crate) struct Args {
     /// Exakte Geräte-ID eines Owner-Geräts mit approve.
     #[arg(long)]
     device: String,
-    /// allow erlaubt das Anlegen und Stilllegen bis zum Widerruf, off widerruft es.
+    /// allow erlaubt das Anlegen, Aktualisieren und Stilllegen bis zum Widerruf,
+    /// off widerruft es.
     #[arg(long, value_enum)]
     access: Access,
     /// Bestätigungscode aus der Vorschau.
@@ -66,6 +68,9 @@ pub(super) struct Share {
     pub(super) binding: ContentDigest,
     pub(super) revision: NonZeroU64,
     pub(super) key: [u8; 32],
+    /// Absent in a right whose confirmation did not name updates.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) updates: bool,
 }
 
 impl Drop for Share {
@@ -206,7 +211,7 @@ impl Site {
         let revision = state.next()?;
         let binding = binding(&self.profile, &self.remote, member)?;
         let confirmation = digest(&(
-            "harw.personal-uia.provisioning-access/v1",
+            "harw.personal-uia.provisioning-access/v2",
             binding,
             revision,
             Access::Allow,
@@ -228,6 +233,7 @@ impl Site {
             binding,
             revision,
             key: *key,
+            updates: true,
         });
         state.revision = revision.get();
         files::save(&self.remote, FILE, &state, || {
@@ -318,6 +324,7 @@ pub(crate) fn run(global: &GlobalArgs, args: Args) -> Result<(), String> {
             "version": 1, "state": state, "access": args.access, "device": device,
             "provisioning_revision": revision, "until_revoked": args.access == Access::Allow,
             "creates_and_retires": args.access == Access::Allow,
+            "updates": args.access == Access::Allow,
             "chat_right": false, "work_right": false, "model_right": false,
             "confirmation": confirmation,
         }),
@@ -362,7 +369,7 @@ fn text(language: UiLanguage, access: Access, device: &str, outcome: &Outcome) -
             return tr_for(
                 language,
                 "uia_provisioning.access_absent",
-                "This device has no right to add or retire UIAs. Nothing was changed.",
+                "This device has no right to add, update or retire UIAs. Nothing was changed.",
             )
             .to_owned();
         }
@@ -370,7 +377,7 @@ fn text(language: UiLanguage, access: Access, device: &str, outcome: &Outcome) -
             return tr_args_for(
                 language,
                 "uia_provisioning.access_allowed",
-                "{device} can now add and retire your UIAs until you revoke this right.",
+                "{device} can now add, update and retire your UIAs until you revoke this right.",
                 &named,
             );
         }
@@ -378,20 +385,20 @@ fn text(language: UiLanguage, access: Access, device: &str, outcome: &Outcome) -
             return tr_args_for(
                 language,
                 "uia_provisioning.access_withdrawn",
-                "{device} can no longer add or retire UIAs.",
+                "{device} can no longer add, update or retire UIAs.",
                 &named,
             );
         }
         (Outcome::Preview { .. }, Access::Allow) => tr_args_for(
             language,
             "uia_provisioning.access_allow_preview",
-            "{device} would be allowed to add and retire UIAs of this owner. This gives no right to chats, work or models. It lasts until you revoke it. The rights to pause and resume or to manage devices do not include it.",
+            "{device} would be allowed to add, update and retire UIAs of this owner. This gives no right to chats, work or models. It lasts until you revoke it. The rights to pause and resume or to manage devices do not include it.",
             &named,
         ),
         (Outcome::Preview { .. }, Access::Off) => tr_args_for(
             language,
             "uia_provisioning.access_off_preview",
-            "{device} would lose the right to add and retire UIAs. Existing UIAs stay as they are.",
+            "{device} would lose the right to add, update and retire UIAs. Existing UIAs stay as they are.",
             &named,
         ),
     };
@@ -525,6 +532,43 @@ pub(super) mod tests {
         assert!(admits(&site, &phone, None) && admits(&site, &phone, Some(1)));
         // The used confirmation names the earlier revision.
         assert!(site.allow(&phone, token(&preview).as_deref()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_right_given_for_updates_covers_them() -> TestResult {
+        let root = tempfile::tempdir().map_err(ctx("root"))?;
+        let site = site(root.path())?;
+        let phone = member("phone")?;
+        enroll(root.path(), &phone, PermissionTier::Owner, true)?;
+        let updates = || -> TestResult<bool> {
+            admitted(&site.profile, &site.path, &site.remote, &phone, None)
+                .map(|(share, _)| share.updates)
+                .map_err(ctx("current right"))
+        };
+        let binding = binding(&site.profile, &site.remote, &phone).map_err(ctx("binding"))?;
+        // A row from before updates existed.
+        let old = json!({
+            "version": 1,
+            "revision": 1,
+            "rows": [{"device": "phone", "binding": binding, "revision": 1, "key": vec![7_u8; 32]}],
+        });
+        drop(files::exclusive(&site.remote, FILE).map_err(ctx("lock"))?);
+        files::save(&site.remote, FILE, &old, || true).map_err(ctx("store"))?;
+        assert!(!updates()?);
+
+        // A code whose preview did not name updates gives nothing.
+        let earlier = digest(&(
+            "harw.personal-uia.provisioning-access/v1",
+            binding,
+            2,
+            Access::Allow,
+        ))
+        .map_err(ctx("earlier code"))?;
+        assert!(site.allow(&phone, Some(&earlier.to_string())).is_err());
+        assert!(!updates()?);
+        allowed(&site, &phone)?;
+        assert!(updates()?);
         Ok(())
     }
 

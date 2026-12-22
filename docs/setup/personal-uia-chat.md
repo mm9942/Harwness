@@ -116,7 +116,7 @@ harw uia grant-personal --device DEVICE --instance UIA --manage-lifecycle
 harw uia grant-personal --device DEVICE --instance UIA --manage-lifecycle --confirm TOKEN
 ```
 
-Das Recht erfordert ein Owner-Gerät und gilt deshalb bis zum Widerruf mit `harw uia revoke-personal`. `--expires-at` wird für Owner-Geräte abgelehnt. Bei einer aktiven Instanz weitere gewünschte Rechte ausdrücklich in beide Aufrufe aufnehmen. Während einer Pause bleiben bisherige Leserechte wirksam. Neue Nachrichten und Aufträge sind gesperrt. Die Wiederherstellung der Betriebsfreigabe für eine pausierte Instanz kann ohne weitere Zugriffe erfolgen. Übergabe, Übernahme und Stilllegung sind lokale Owner-Aktionen.
+Das Recht erfordert ein Owner-Gerät und gilt deshalb bis zum Widerruf mit `harw uia revoke-personal`. `--expires-at` wird für Owner-Geräte abgelehnt. Bittet ein Gerät selbst um Zugang, beantwortet `harw device approve` die Anfrage. Bei einer aktiven Instanz weitere gewünschte Rechte ausdrücklich in beide Aufrufe aufnehmen. Während einer Pause bleiben bisherige Leserechte wirksam. Neue Nachrichten und Aufträge sind gesperrt. Die Wiederherstellung der Betriebsfreigabe für eine pausierte Instanz kann ohne weitere Zugriffe erfolgen. Übergabe, Übernahme und Stilllegung sind lokale Owner-Aktionen.
 
 ## Hintergrundarbeit und lokale Daten
 

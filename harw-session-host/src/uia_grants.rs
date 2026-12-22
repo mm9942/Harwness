@@ -78,6 +78,8 @@ struct GrantRow {
     control_scope: Option<ContentDigest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     work_start: Option<Vec<WorkStart>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approval_scope: Option<ContentDigest>,
     revoked: bool,
 }
 
@@ -89,6 +91,16 @@ pub struct WorkStart {
     pub name: String,
     /// Canonical when the grant was written. The admission checks it again.
     pub path: PathBuf,
+}
+
+/// The rights over work which no capability names. The v1 permission reply
+/// does not report them, and no capability implies one of them.
+#[derive(Clone, Copy, Default)]
+pub struct HostRights<'a> {
+    /// The directories in which the device may start work.
+    pub start: &'a [WorkStart],
+    /// Answers the questions and approvals that work waits for.
+    pub answer: bool,
 }
 
 /// The separate rights of one device over the work of an assistant.
@@ -190,6 +202,7 @@ struct OwnerScopes {
     devices: Option<ContentDigest>,
     control: Option<ContentDigest>,
     start: Option<Vec<WorkStart>>,
+    approvals: Option<ContentDigest>,
 }
 
 enum GrantRead {
@@ -492,13 +505,14 @@ impl PersonalUiaGrantStore {
     }
 
     /// Issue only under an exact local Owner review of an active instance. The
-    /// rights to stop, to steer and to start work have no timed form, and no
-    /// other publisher can grant them. Each is reviewed on its own, and the
-    /// delegation right implies none of them. `start` is the right to start
-    /// work in exactly these directories.
+    /// rights to stop, to steer and to start work and to answer its approvals
+    /// have no timed form, and no other publisher can grant them. Each is
+    /// reviewed on its own, and the delegation right implies none of them.
+    /// `rights` names those that are no capability: the exact directories for
+    /// new work and the answer right.
     ///
     /// # Errors
-    /// Refuses a timed grant, a grant without one of the three rights, an
+    /// Refuses a timed grant, a grant without one of the four rights, an
     /// invalid directory list and everything the other publishers refuse.
     pub fn try_publish_control_grant(
         &self,
@@ -506,15 +520,16 @@ impl PersonalUiaGrantStore {
         expected: Option<NonZeroU64>,
         expires_at: Timestamp,
         capabilities: &[AssistantCapability],
-        start: &[WorkStart],
+        rights: HostRights<'_>,
         record: &crate::uia_catalog::PersonalUiaRecord,
     ) -> Result<NonZeroU64, HostError> {
+        let controls = controls_work(capabilities) || !rights.start.is_empty();
         let epoch = self.live_epoch.ok_or_else(denied)?;
         if !self.owns_record(record)
             || !record.lifecycle.visible_at(epoch)
             || !record.is_active()
             || !valid_capabilities(capabilities)
-            || !(controls_work(capabilities) || !start.is_empty())
+            || !(controls || rights.answer)
             || expires_at != UNTIL_REVOKED
         {
             return Err(denied());
@@ -529,8 +544,10 @@ impl PersonalUiaGrantStore {
             devices: permits_devices(capabilities)
                 .then(|| devices_scope(record))
                 .transpose()?,
-            control: Some(control_scope(record)?),
-            start: (!start.is_empty()).then(|| start.to_vec()),
+            // The answer right alone is no control of work.
+            control: controls.then(|| control_scope(record)).transpose()?,
+            start: (!rights.start.is_empty()).then(|| rights.start.to_vec()),
+            approvals: rights.answer.then(|| approval_scope(record)).transpose()?,
         };
         self.publish_grant(member, expected, expires_at, capabilities, scopes, false)
     }
@@ -609,6 +626,71 @@ impl PersonalUiaGrantStore {
             steer: permits(AssistantCapability::SteerTasks),
             start: row.work_start.unwrap_or_default(),
         })
+    }
+
+    /// Whether this exact current grant includes the right to answer the
+    /// questions and approvals of the work. It creates nothing, waits for
+    /// nobody and is safe inside a delivery of the same store.
+    ///
+    /// # Errors
+    /// Refuses maintenance stores, foreign records, changed memberships or
+    /// grants and a contended or unreadable store.
+    pub fn answers_approvals(
+        &self,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        record: &crate::uia_catalog::PersonalUiaRecord,
+    ) -> Result<bool, HostError> {
+        if self.live_epoch.is_none() || !self.owns_record(record) || !self.valid_member(member) {
+            return Err(denied());
+        }
+        self.with_member(member, || {
+            let _lock = self.read_lock(GrantRead::Delivery)?;
+            self.current_approver(member, revision, expires_at, record)
+        })
+    }
+
+    /// Run one short effect while the answer right is current. The store stays
+    /// locked against every change of a grant until the effect returned.
+    ///
+    /// # Errors
+    /// As [`Self::answers_approvals`], and `Revoked` without this right.
+    pub fn with_current_approval_right(
+        &self,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        record: &crate::uia_catalog::PersonalUiaRecord,
+        effect: &mut dyn FnMut() -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        if self.live_epoch.is_none() || !self.owns_record(record) || !self.valid_member(member) {
+            return Err(denied());
+        }
+        self.with_member(member, || {
+            let _lock = self.read_lock(GrantRead::Delivery)?;
+            if !self.current_approver(member, revision, expires_at, record)? {
+                return Err(HostError::Revoked);
+            }
+            effect()
+        })
+    }
+
+    /// The caller holds the membership and a lock of this store. Another host
+    /// has no answer right, even if the row survived.
+    fn current_approver(
+        &self,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        record: &crate::uia_catalog::PersonalUiaRecord,
+    ) -> Result<bool, HostError> {
+        let scope = approval_scope(record)?;
+        let row = self
+            .current_row(member)?
+            .filter(|row| row.revision == revision && row.expires_at == expires_at)
+            .ok_or(HostError::Revoked)?;
+        Ok(row.approval_scope == Some(scope))
     }
 
     /// Whether this exact current grant includes the management of devices for
@@ -738,6 +820,7 @@ impl PersonalUiaGrantStore {
                 scopes.control.is_some(),
                 scopes.start.as_deref(),
             )
+            || (scopes.approvals.is_some() && !observes_work(capabilities))
             || (self.live_epoch.is_none()
                 && !matches!(capabilities, [AssistantCapability::Discover]))
         {
@@ -773,6 +856,7 @@ impl PersonalUiaGrantStore {
                     devices_scope: scopes.devices,
                     control_scope: scopes.control,
                     work_start: scopes.start,
+                    approval_scope: scopes.approvals,
                     revoked: false,
                 },
             )?;
@@ -898,6 +982,7 @@ impl PersonalUiaGrantStore {
                 row.control_scope.is_some(),
                 row.work_start.as_deref(),
             )
+            || (row.approval_scope.is_some() && !observes_work(&row.capabilities))
         {
             return Err(corrupt());
         }
@@ -1204,6 +1289,13 @@ fn control_scope(
     record: &crate::uia_catalog::PersonalUiaRecord,
 ) -> Result<ContentDigest, HostError> {
     host_scope("harw.personal-uia.work-control/v1", record)
+}
+
+/// Bound like [`devices_scope`], but to the answers of approvals.
+fn approval_scope(
+    record: &crate::uia_catalog::PersonalUiaRecord,
+) -> Result<ContentDigest, HostError> {
+    host_scope("harw.personal-uia.approval-answers/v1", record)
 }
 
 fn host_scope(
@@ -1543,7 +1635,10 @@ mod tests {
                 expected,
                 expires_at,
                 capabilities,
-                start,
+                HostRights {
+                    start,
+                    ..HostRights::default()
+                },
                 &record,
             )
         };
@@ -1638,7 +1733,10 @@ mod tests {
             None,
             UNTIL_REVOKED,
             &all,
-            &starts(&["notes", "offers"]),
+            HostRights {
+                start: &starts(&["notes", "offers"]),
+                ..HostRights::default()
+            },
             &record,
         )?;
         // The other reviewed rights keep their own scopes.
@@ -1717,7 +1815,10 @@ mod tests {
             Some(ordinary),
             UNTIL_REVOKED,
             &WATCHER,
-            &starts(&["notes"]),
+            HostRights {
+                start: &starts(&["notes"]),
+                ..HostRights::default()
+            },
             &record,
         )?;
         let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
@@ -1730,6 +1831,219 @@ mod tests {
             std::fs::write(&path, serde_json::to_vec(&damaged)?)?;
             assert!(store.current_grant(&instance, &member).is_err(), "{field}");
         }
+        Ok(())
+    }
+
+    const ANSWER: HostRights<'static> = HostRights {
+        start: &[],
+        answer: true,
+    };
+
+    /// Whether the store reports the answer right and runs an effect with it.
+    fn answers(
+        store: &PersonalUiaGrantStore,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        record: &crate::uia_catalog::PersonalUiaRecord,
+    ) -> TestResult<bool> {
+        let reported = store.answers_approvals(member, revision, UNTIL_REVOKED, record)?;
+        let mut ran = false;
+        let outcome = store.with_current_approval_right(
+            member,
+            revision,
+            UNTIL_REVOKED,
+            record,
+            &mut || {
+                ran = true;
+                Ok(())
+            },
+        );
+        assert_eq!((outcome.is_ok(), ran), (reported, reported));
+        Ok(reported)
+    }
+
+    #[test]
+    fn the_answer_right_is_reviewed_and_used_on_its_own() -> TestResult {
+        use AssistantCapability::{
+            CancelTasks, Configure, DelegateTasks, ManageDevices, ManageLifecycle, SteerTasks,
+        };
+
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let record = active_record(&instance)?;
+        let forever = UNTIL_REVOKED;
+        let expiry = Timestamp::now().checked_add(jiff::SignedDuration::from_hours(1))?;
+        let with = |extra: &[AssistantCapability]| {
+            let mut capabilities = WATCHER.to_vec();
+            capabilities.extend_from_slice(extra);
+            capabilities
+        };
+        let issue = |expected,
+                     expires_at,
+                     capabilities: &[AssistantCapability],
+                     rights: HostRights<'_>| {
+            store.try_publish_control_grant(
+                &member,
+                expected,
+                expires_at,
+                capabilities,
+                rights,
+                &record,
+            )
+        };
+
+        // No timed form, no partial basis and no grant without any right.
+        assert!(issue(None, expiry, &WATCHER, ANSWER).is_err());
+        assert!(issue(None, forever, &WATCHER, HostRights::default()).is_err());
+        for missing in 0..WATCHER.len() {
+            let mut partial = WATCHER.to_vec();
+            partial.remove(missing);
+            assert!(issue(None, forever, &partial, ANSWER).is_err());
+        }
+
+        // Alone it is no right over the work itself.
+        let alone = issue(None, forever, &WATCHER, ANSWER)?;
+        assert!(answers(&store, &member, alone, &record)?);
+        assert!(
+            store.work_control(&member, alone, forever, &record)? == WorkControlGrant::default()
+        );
+        assert!(
+            store
+                .answers_approvals(&member, alone, expiry, &record)
+                .is_err()
+        );
+
+        // None of the rights over work brings it along, and both can hold.
+        let start = starts(&["notes"]);
+        let mut expected = Some(alone);
+        for (capabilities, start) in [
+            (with(&[CancelTasks]), &start[..0]),
+            (with(&[SteerTasks]), &start[..0]),
+            (WATCHER.to_vec(), &start[..]),
+        ] {
+            for answer in [false, true] {
+                let rights = HostRights { start, answer };
+                let revision = issue(expected, forever, &capabilities, rights)?;
+                expected = Some(revision);
+                assert_eq!(answers(&store, &member, revision, &record)?, answer);
+                let granted = store.work_control(&member, revision, forever, &record)?;
+                assert!(granted != WorkControlGrant::default());
+                assert_eq!(granted.start.len(), start.len());
+            }
+        }
+
+        // No other publisher yields it, with whatever capabilities.
+        let sent = store.grant(&member, expected, forever, &WATCHER)?;
+        assert!(!answers(&store, &member, sent, &record)?);
+        let delegated = store.grant(&member, Some(sent), forever, &with(&[DelegateTasks]))?;
+        assert!(!answers(&store, &member, delegated, &record)?);
+        let coordinated =
+            store.try_publish_coordinator_grant(&member, Some(delegated), forever, &WATCHER)?;
+        assert!(!answers(&store, &member, coordinated, &record)?);
+        let settings = store.try_publish_settings_grant(
+            &member,
+            Some(coordinated),
+            forever,
+            &with(&[Configure]),
+            &record,
+        )?;
+        assert!(!answers(&store, &member, settings, &record)?);
+        let lifecycle = store.try_publish_lifecycle_grant(
+            &member,
+            Some(settings),
+            forever,
+            &with(&[ManageLifecycle]),
+            &record,
+        )?;
+        assert!(!answers(&store, &member, lifecycle, &record)?);
+        let devices = store.try_publish_devices_grant(
+            &member,
+            Some(lifecycle),
+            forever,
+            &with(&[ManageDevices]),
+            &record,
+        )?;
+        assert!(!answers(&store, &member, devices, &record)?);
+        Ok(())
+    }
+
+    #[test]
+    fn the_answer_right_ends_with_the_grant_and_with_the_host() -> TestResult {
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let record = active_record(&instance)?;
+        let revision = store.try_publish_control_grant(
+            &member,
+            None,
+            UNTIL_REVOKED,
+            &WATCHER,
+            ANSWER,
+            &record,
+        )?;
+        let mut redefined = record.clone();
+        redefined.definition.digest = ContentDigest::of(b"other definition");
+        assert!(answers(&store, &member, revision, &redefined)?);
+        let mut moved = record.clone();
+        moved.lifecycle.host = Some(ContentDigest::of(b"other host"));
+        moved.lifecycle.minimum_epoch = Some(instance.coordinator.epoch);
+        assert!(!answers(&store, &member, revision, &moved)?);
+
+        store.revoke(&member.device, revision)?;
+        let mut ran = false;
+        assert!(
+            store
+                .with_current_approval_right(
+                    &member,
+                    revision,
+                    UNTIL_REVOKED,
+                    &record,
+                    &mut || {
+                        ran = true;
+                        Ok(())
+                    },
+                )
+                .is_err()
+        );
+        assert!(!ran);
+        assert!(matches!(
+            store.answers_approvals(&member, revision, UNTIL_REVOKED, &record),
+            Err(HostError::Revoked)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_answer_right_is_optional_but_needs_the_sight_of_the_work() -> TestResult {
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let record = active_record(&instance)?;
+        let path = directory.path().join(store.record_name(&member.device)?);
+
+        // An earlier row is read and written back in exactly the same form.
+        let ordinary = store.grant(&member, None, UNTIL_REVOKED, &WATCHER)?;
+        let text = std::fs::read_to_string(&path)?;
+        assert!(!text.contains("approval_scope"));
+        let row: GrantRow = serde_json::from_str(&text)?;
+        assert_eq!(serde_json::to_string(&row)?, text);
+
+        store.try_publish_control_grant(
+            &member,
+            Some(ordinary),
+            UNTIL_REVOKED,
+            &WATCHER,
+            ANSWER,
+            &record,
+        )?;
+        let mut stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert!(stored.get("approval_scope").is_some());
+        assert!(stored.get("control_scope").is_none());
+        assert!(store.current_grant(&instance, &member)?.is_some());
+        stored["capabilities"]
+            .as_array_mut()
+            .ok_or("capabilities")?
+            .retain(|capability| *capability != "observe_activity");
+        std::fs::write(&path, serde_json::to_vec(&stored)?)?;
+        assert!(store.current_grant(&instance, &member).is_err());
         Ok(())
     }
 

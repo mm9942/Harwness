@@ -55,7 +55,6 @@
     <string name="dod_status_history_next">Nächste gespeicherte Seite</string>
     <string name="dod_status_history_browse">Gespeicherten Verlauf ansehen</string>
     <string name="dod_status_history_empty">Keine Befunde auf dieser Seite (%1$s).</string>
-    <string name="dod_status_producer_severity">Schweregrad laut Quelle · %1$s</string>
     <string name="dod_status_basis">Beleggrundlage · %1$s</string>
     <string name="dod_status_sensor">Sentinel-Sensor · %1$s</string>
     <string name="dod_status_producer_digest">Prüfsumme des Quelldatensatzes · %1$s</string>
@@ -67,11 +66,7 @@
     <string name="dod_status_next">Weiter</string>
     <string name="dod_status_incident">Vorfall · %1$s</string>
     <string name="dod_status_finding">Befund · %1$s</string>
-    <string name="dod_status_membership">Letzte Zuordnung · %1$s</string>
     <string name="dod_status_annotation">Modellurteile sind Anmerkungen. Eine Eindämmung muss unabhängig belegt werden.</string>
-    <string name="dod_status_recent_answers">Letzte Antworten des Bedieners</string>
-    <string name="dod_status_dispatch_history">Dispatcher-Verlauf</string>
-    <string name="dod_status_triage_outcomes">Gespeicherte Triage-Ergebnisse</string>
     <string name="dod_status_committed">Bis zur Quellsequenz %1$s gespeichert</string>
     <string name="dod_status_record">Datensatz · %1$s</string>
     <string name="dod_status_representative_finding">Repräsentativer Befund · %1$s</string>
@@ -95,10 +90,8 @@
     <string name="dod_status_job">Auftrag · %1$s</string>
     <string name="dod_status_merged_into">Zusammengeführt mit · %1$s</string>
 
-    <string name="dod_status_operator_inbox">Posteingang für Rückfragen</string>
     <string name="dod_status_inbox_missing">Posteingang nicht verfügbar.</string>
     <string name="dod_status_inbox_counts">Ausstehend · %1$s · In der Warteschlange · %2$s · In Bearbeitung · %3$s</string>
-    <string name="dod_status_source_stale">Quelle veraltet. Antworten deaktiviert.</string>
     <string name="dod_status_skipped">Übersprungene Befunde ohne Zuordnung · %1$s</string>
     <string name="dod_status_questions_gap">Der Fragenverlauf hat sich geändert. Wähle die erste Seite.</string>
     <string name="dod_status_first_page">Erste Seite</string>
@@ -110,7 +103,6 @@
     <string name="dod_status_request">Anfrage · %1$s</string>
     <string name="dod_status_receipt_missing">Hier ist kein passender Beleg sichtbar. Die vorherige Antwort wurde möglicherweise gespeichert.</string>
     <string name="dod_status_check_receipt">Beleg prüfen</string>
-    <string name="dod_status_recent_receipts">Letzte gespeicherte Belege</string>
     <string name="dod_status_receipt_skipped">Antwort gespeichert · Aktuelle Triage übersprungen</string>
     <string name="dod_status_receipt_queued">Antwort gespeichert · Triage in der Warteschlange, noch nicht abgeschlossen</string>
     <string name="dod_status_receipt_not_queued">Antwort gespeichert · Triage nicht in die Warteschlange aufgenommen</string>
@@ -120,7 +112,6 @@
     <string name="dod_status_answer_unknown">Ausgang unbekannt. Prüfe den gespeicherten Beleg auf dieser Quelle.</string>
     <string name="dod_status_answer_unavailable">Antwort vor dem Senden nicht verfügbar.</string>
     <string name="dod_status_answer_clear_failed">Der verschlüsselte Antwortstatus konnte nicht gelöscht werden. Prüfe den gespeicherten Beleg.</string>
-    <string name="dod_status_question">Rückfrage zu ausgehendem Loopback-Verkehr · %1$s</string>
     <string name="dod_status_sensor_uid">Sensor · %1$s · UID · %2$s</string>
     <string name="dod_status_cgroup">Cgroup · %1$s</string>
     <string name="dod_status_asked">Gefragt · %1$s · Läuft ab · %2$s</string>

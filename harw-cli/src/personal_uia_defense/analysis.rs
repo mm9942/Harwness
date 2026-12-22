@@ -1,11 +1,13 @@
-//! Single-use local metadata analysis. A durable reservation precedes every
-//! submission. Recovery reads the original fenced record, never starts a job,
-//! resumes the source target or retries an ambiguous effect.
+//! Single-use local analysis of metadata or stored evidence. A durable
+//! reservation precedes every submission. Recovery reads the original fenced
+//! record, never starts a job, resumes the source target or retries an
+//! ambiguous effect.
 
 mod environment;
 mod launch;
 mod payload;
 
+use std::fs::File;
 use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -22,13 +24,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    DodOccurrence, DodReview, Evidence, Result, Session, commit, denied, digest, show_end,
-    state::{Locked, State, now},
+    Action, DodEvidenceAction, DodOccurrence, DodReview, Evidence, Result, Session, commit,
+    custody, denied, digest, show_end,
+    state::{Locked, Principal, State, now},
 };
 use crate::personal_uia_grant::require_delegate_owner;
 use crate::personal_uia_provision::open_private;
 use environment::{Artifact, Environment};
-use payload::Input;
+pub(super) use environment::{discard_leftovers, trusted_tool};
+pub(super) use payload::LogStructure;
+use payload::{Input, Report};
 
 const PARSER: &str = "/usr/bin/jq";
 const RUNNER: &str = "dod-analysis";
@@ -167,7 +172,24 @@ impl Execution {
     }
 }
 
+/// The one document of a command. Snapshots come from the owner's store, and
+/// only those which belong to this exact finding.
+fn input_for(
+    action: &Action,
+    remote: &File,
+    principal: &Principal,
+    evidence: &Evidence,
+) -> Result<Input> {
+    match action {
+        Action::Evidence {
+            action: DodEvidenceAction::Examine { ids, .. },
+        } => Input::from_snapshots(custody::opened(remote, principal, evidence, ids)?),
+        _ => Input::from_evidence(evidence),
+    }
+}
+
 struct Pending {
+    input: Input,
     coordinator: AnalysisRunner,
     artifact: Arc<Artifact>,
     handle: JobHandle,
@@ -202,12 +224,13 @@ pub(super) fn run(
 ) -> Result<Value> {
     let (state, frame, evidence) = session.acquire(occurrence)?;
     recheck(session, &state)?;
-    let input = Input::from_evidence(&evidence)?;
     let environment = Environment::inspect(session)?;
     let (view, pending) = session.locked(|mut locked| {
         let assignment = session.require(&locked, &state)?;
         frame.revalidate(&assignment.source)?;
         require_delegate_owner(session.target.remote_dir(), session.target.member())?;
+        let action = &session.args.action;
+        let input = input_for(action, locked.remote, &locked.principal, &evidence)?;
         let grant = assignment.grant.as_ref().ok_or(HostError::Revoked)?;
         if grant.expires_unix <= now().saturating_add(payload::WALL_SECONDS + 2)
             || assignment
@@ -227,14 +250,14 @@ pub(super) fn run(
             grant.revision,
             &input,
         ))?;
-        let spec = payload::spec(scope)?;
+        let spec = payload::spec(scope, &input)?;
         let plan = digest(&(
             "harw.dod.analysis.v1",
             scope,
             &environment.platform,
             &spec,
             SCRATCH_BYTES,
-            payload::MAX_OUTPUT,
+            input.max_output(),
         ))?;
         let mut reserved = state.clone();
         reserved.revision = reserved.next_revision()?.get();
@@ -248,27 +271,21 @@ pub(super) fn run(
             "plan":plan, "scope":scope, "occurrence":evidence.position,
             "finding_id":evidence.finding, "record_digest":evidence.record,
             "source":assignment.source, "grant_revision":grant.revision,
-            "input":input, "input_digest":digest(&input)?, "processor":PARSER,
+            "input":input.described(), "input_digest":digest(&input)?, "processor":PARSER,
             "platform":environment.platform, "spec_digest":digest(&spec)?,
             "sandbox":"required_bwrap_trampoline", "network":"denied",
             "workspace":"readonly_single_document", "max_attempts":1,
             "resources":spec.spec.resources, "scratch_bytes":SCRATCH_BYTES,
             "wall_seconds":payload::WALL_SECONDS,
-            "output_limit_per_stream":payload::MAX_OUTPUT,
-            "retention":"private_job_metadata_and_digest_only",
+            "output_limit_per_stream":input.max_output(),
+            "retention":input.retention(),
         });
         show_end(&mut details, "approval_expires_unix", grant.expires_unix);
         // The preview stays available. A confirmation would admit a new job.
         if review.confirm.is_some() {
             session.target.require_new_work()?;
         }
-        let view = commit(
-            &locked,
-            reserved.clone(),
-            "analyze_metadata",
-            review,
-            details,
-        )?;
+        let view = commit(&locked, reserved.clone(), input.purpose(), review, details)?;
         if review.confirm.is_none() {
             return Ok((view, None));
         }
@@ -281,11 +298,16 @@ pub(super) fn run(
             return Err(failure());
         }
         let gate = Arc::new(OnceLock::new());
-        let coordinator =
-            current.coordinator(session, &artifact.directory, plan, Arc::clone(&gate))?;
+        let coordinator = current.coordinator(
+            session,
+            &artifact.directory,
+            plan,
+            input.max_output(),
+            Arc::clone(&gate),
+        )?;
         artifact.verify(&input)?;
         frame.revalidate(&assignment.source)?;
-        assignment.authorize(&locked.principal, &session.args.action, now())?;
+        custody::entitled(assignment, &locked.principal, action, now())?;
         let options = SubmitOptions {
             persistence: Persistence::MetadataOnly,
             ..SubmitOptions::default()
@@ -321,6 +343,7 @@ pub(super) fn run(
         Ok((
             view,
             Some(Pending {
+                input,
                 coordinator,
                 artifact,
                 handle,
@@ -332,16 +355,12 @@ pub(super) fn run(
     let Some(pending) = pending else {
         return Ok(view);
     };
-    finish(session, occurrence, input, pending)
+    finish(session, occurrence, pending)
 }
 
-fn finish(
-    session: &Session<'_>,
-    occurrence: &DodOccurrence,
-    input: Input,
-    pending: Pending,
-) -> Result<Value> {
+fn finish(session: &Session<'_>, occurrence: &DodOccurrence, pending: Pending) -> Result<Value> {
     let Pending {
+        input,
         coordinator,
         handle,
         artifact,
@@ -393,30 +412,66 @@ fn finish(
         sandbox: outcome.sandbox,
         report_digest,
     };
+    let examined = input.examined();
     let Some(report) = input.verify(&outcome) else {
-        session.locked(|locked| {
-            session.require(&locked, &expected)?;
-            update(&locked, status(None))
-        })?;
-        return Err(failure());
+        return session.locked(|locked| {
+            let assignment = session.require(&locked, &expected)?;
+            let execution = assignment.execution.as_ref().ok_or_else(failure)?;
+            let receipt = status(None);
+            update(&locked, receipt.clone())?;
+            // A parser which gives up on hostile content is a finding itself.
+            let Some(ids) = examined.filter(|_| payload::confined(&outcome)) else {
+                return Err(failure());
+            };
+            custody::examined(&locked, &ids, execution.plan, None)?;
+            Ok(json!({
+                "state":"parser_failed", "finding":"parser_failure_or_truncation",
+                "record_digest":execution.record, "plan":execution.plan,
+                "grant_revision":execution.grant, "input_digest":digest(&input)?,
+                "evidence":ids, "receipt":receipt, "automatic_retry":false,
+                "defense_authority":false, "source_target_changed":false,
+            }))
+        });
     };
     // Never release a result to a changed profile, expired grant or moved
     // target. Reacquire both the dispatcher and descriptor-checked evidence.
     let (current, frame, evidence) = session.acquire(occurrence)?;
-    if expected != current || Input::from_evidence(&evidence)? != input {
+    if expected != current {
         return Err(failure());
     }
     session.locked(|locked| {
         let assignment = session.require(&locked, &expected)?;
+        let action = &session.args.action;
+        if input_for(action, locked.remote, &locked.principal, &evidence)? != input {
+            return Err(failure());
+        }
         require_delegate_owner(session.target.remote_dir(), session.target.member())?;
         frame.revalidate(&assignment.source)?;
         let receipt = status(Some(digest(&report)?));
         let execution = assignment.execution.as_ref().ok_or_else(failure)?;
         update(&locked, receipt.clone())?;
+        let (state, result) = match (&report, &examined) {
+            (Report::Snapshots(report), Some(ids)) => {
+                let rows = report.structures();
+                let snapshots = custody::examined(&locked, ids, execution.plan, Some(&rows))?;
+                let items: Vec<_> = snapshots
+                    .iter()
+                    .zip(&rows)
+                    .map(|(snapshot, row)| {
+                        json!({
+                            "id":snapshot.id, "structure":row, "findings":snapshot.gaps,
+                            "untrusted_content":true,
+                        })
+                    })
+                    .collect();
+                ("evidence_examined", json!({"items":items}))
+            }
+            _ => ("analysis_verified", json!(report)),
+        };
         Ok(json!({
-            "state":"analysis_verified", "record_digest":evidence.record,
+            "state":state, "record_digest":evidence.record,
             "plan":execution.plan, "grant_revision":execution.grant, "input_digest":digest(&input)?,
-            "source":assignment.source, "receipt":receipt, "result":report,
+            "source":assignment.source, "receipt":receipt, "result":result,
             "defense_authority":false, "source_target_changed":false,
         }))
     })

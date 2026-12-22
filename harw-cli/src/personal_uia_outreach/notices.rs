@@ -3,7 +3,7 @@
 //! and grant that wrote it are still authorized.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     num::NonZeroU64,
     os::fd::AsFd as _,
@@ -12,10 +12,12 @@ use std::{
     time::Instant,
 };
 
+use harw_config::UiLanguage;
 use harw_fsutil::open_dir_at;
 use harw_node_listener::DeviceRegistry;
 use harw_protocol::{
     PortError,
+    dod::incident::IncidentRecord,
     uia::{
         ASSISTANT_NOTICES_PAGE_TEXT_BYTES, AssistantCapability, AssistantInstanceRef,
         AssistantNoticeKind, AssistantNoticeRow, AssistantNoticeSource,
@@ -30,15 +32,18 @@ use harw_session_host::{
     uia_catalog::PersonalUiaRecord,
     uia_grants::{PersonalUiaGrantState, PersonalUiaGrantStore, UNTIL_REVOKED},
 };
-use harw_types::{ContentDigest, PermissionTier, WorkId};
+use harw_tui::i18n::{tr_args_for, tr_for};
+use harw_types::{ContentDigest, ImpactSeverity, PermissionTier, WorkId};
 use jiff::{SignedDuration, Timestamp};
+use serde::{Deserialize, Serialize};
 
 use super::{
+    authority::SecurityWriter,
     inbox::{self, Body, ReadState, Reminders},
     owner,
     policy::{Opening, Outbox, State},
     remote::{Visit, fresh, snapshot},
-    storage::{self, Transaction, invalid},
+    storage::{self, Journal, Transaction, invalid},
 };
 use crate::{
     admin::membership::Registry,
@@ -47,6 +52,7 @@ use crate::{
     personal_uia_workbench::setup::{Source, identity},
 };
 
+pub(crate) use super::driver::security_tick as report_security;
 pub(crate) use super::work::{notice_id as work_notice_id, reported, tick as report_work};
 
 /// Bound into every stored notice release. Never change it.
@@ -54,6 +60,9 @@ pub(super) const RELEASE: &str = "harw.personal-uia.notices.release/v1";
 const REVIEW: SignedDuration = SignedDuration::from_secs(90);
 /// The content of a notice never changes. Withdrawal removes it.
 const REVISION: u64 = 1;
+/// Assignments of one assistant with the duty to report incidents.
+const MAX_NOTIFYING: usize = 64;
+const MAX_REPORTED: usize = 256;
 
 /// The exact authorized writer and occasion. The caller holds its owner,
 /// epoch, catalog and grant guards, as the workbench scheduler does.
@@ -81,6 +90,182 @@ pub(crate) fn enqueue(
     expires_at: Option<Timestamp>,
 ) -> Result<(), HostError> {
     inbox::publish(writer, kind, dedup_key, source, text, expires_at)
+}
+
+/// Observation time and sequence of one occurrence.
+type Observed = (i64, u64);
+
+/// Which security incidents were reported. An occurrence is entered before its
+/// message, so a lost or unclear delivery is never repeated.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SecurityNotices {
+    /// Assignments with the duty and when it was first seen here. Only later
+    /// occurrences are news.
+    since: BTreeMap<ContentDigest, i64>,
+    /// Oldest entry first.
+    reported: Vec<ReportedIncident>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReportedIncident {
+    incident: ContentDigest,
+    /// The newest reported occurrence.
+    at: Observed,
+}
+
+impl ReportedIncident {
+    /// A joined record keeps only one id, the others are absorbed.
+    fn names(&self, record: &IncidentRecord) -> bool {
+        self.incident == record.id || record.absorbed.contains(&self.incident)
+    }
+}
+
+impl Journal for SecurityNotices {
+    const PURPOSE: &'static str = "security-notices";
+    const FILE: &'static str = "security-notices-v1.sealed";
+    const LOCK: &'static str = ".security-notices.lock";
+
+    fn valid(&self) -> bool {
+        let mut ids = BTreeSet::new();
+        self.since.len() <= MAX_NOTIFYING
+            && self.reported.len() <= MAX_REPORTED
+            && self.reported.iter().all(|row| ids.insert(row.incident))
+    }
+}
+
+impl SecurityNotices {
+    /// Follow the current duties and return whether anything changed. A duty
+    /// given again starts anew. One beyond the limit has no start and reports
+    /// nothing.
+    pub(super) fn align(&mut self, ids: &[ContentDigest], now: Timestamp) -> bool {
+        let before = self.since.len();
+        self.since.retain(|id, _| ids.contains(id));
+        let mut changed = self.since.len() != before;
+        for id in ids {
+            if self.since.len() < MAX_NOTIFYING && !self.since.contains_key(id) {
+                self.since.insert(*id, now.as_second());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub(super) fn since(&self, id: ContentDigest) -> Option<i64> {
+        self.since.get(&id).copied()
+    }
+
+    /// Whether any occurrence of this incident was reported.
+    pub(super) fn known(&self, record: &IncidentRecord) -> bool {
+        self.reported.iter().any(|row| row.names(record))
+    }
+
+    /// Whether this or a later occurrence of the incident was reported.
+    pub(super) fn settled(&self, record: &IncidentRecord, at: Observed) -> bool {
+        self.reported
+            .iter()
+            .any(|row| row.names(record) && at <= row.at)
+    }
+
+    /// Reserve an occurrence. The returned list is only for [`Self::restore`].
+    pub(super) fn enter(&mut self, record: &IncidentRecord, at: Observed) -> Vec<ReportedIncident> {
+        let before = self.reported.clone();
+        self.reported.retain(|row| !row.names(record));
+        self.reported.push(ReportedIncident {
+            incident: record.id,
+            at,
+        });
+        let excess = self.reported.len().saturating_sub(MAX_REPORTED);
+        self.reported.drain(..excess);
+        before
+    }
+
+    /// Only after a delivery which certainly wrote nothing.
+    pub(super) fn restore(&mut self, before: Vec<ReportedIncident>) {
+        self.reported = before;
+    }
+}
+
+/// One optional message about a security incident. It names only the severity
+/// and links to the incident, never a rule, host, path or finding text.
+pub(super) struct SecurityNotice {
+    pub(super) id: WorkId,
+    incident: ContentDigest,
+    text: String,
+}
+
+impl SecurityNotice {
+    /// `severity` belongs to a verified finding of the assignment. The record
+    /// can span findings outside of it. `changed` is a later occurrence of an
+    /// incident that was already reported.
+    pub(super) fn of(
+        record: &PersonalUiaRecord,
+        incident: &IncidentRecord,
+        severity: ImpactSeverity,
+        at: Observed,
+        changed: bool,
+        language: UiLanguage,
+    ) -> Result<Self, HostError> {
+        let digest = super::digest(&(
+            "harw.personal-uia.security-notice/v1",
+            &record.instance,
+            incident.id,
+            at,
+        ))?;
+        let (key, english) = if changed {
+            (
+                "uia_notices.security_changed",
+                "There is a new finding for a security incident I already reported. Severity: {severity}. This is a suspicion, not a confirmed attack. Open the incident for details.",
+            )
+        } else {
+            (
+                "uia_notices.security_new",
+                "A new security incident was recorded in the area I watch for you. Severity: {severity}. This is a suspicion, not a confirmed attack. Open the incident for details.",
+            )
+        };
+        let (label, fallback) = match severity {
+            ImpactSeverity::Info => ("uia_defense.severity_info", "Information"),
+            ImpactSeverity::Low => ("uia_defense.severity_low", "Low"),
+            ImpactSeverity::Medium => ("uia_defense.severity_medium", "Medium"),
+            ImpactSeverity::High => ("uia_defense.severity_high", "High"),
+            ImpactSeverity::Critical => ("uia_defense.severity_critical", "Critical"),
+        };
+        let label = tr_for(language, label, fallback);
+        Ok(Self {
+            id: WorkId::try_from_str(format!("security-{digest}")).map_err(|_| invalid())?,
+            incident: incident.id,
+            text: tr_args_for(language, key, english, &[("severity", label)]),
+        })
+    }
+
+    /// The caller reserved the occurrence before. Only `Busy` proves that
+    /// nothing was written, and nothing retries this by itself.
+    pub(super) fn publish(
+        &self,
+        writer: &SecurityWriter<'_>,
+        member: &VerifiedUserMembership,
+    ) -> Result<(), HostError> {
+        let now = Timestamp::now();
+        enqueue(
+            &Writer {
+                dir: writer.dir,
+                record: writer.record,
+                member,
+                grant_revision: writer.grant.revision,
+                due: None,
+                created_at: now,
+                retry_until: now.checked_add(REVIEW).map_err(|_| invalid())?,
+            },
+            AssistantNoticeKind::Security,
+            &self.id,
+            Some(AssistantNoticeSource::Incident {
+                id: self.incident.to_string(),
+            }),
+            &self.text,
+            None,
+        )
+    }
 }
 
 /// Each instance comes with its pinned private directory and that path.
@@ -789,6 +974,14 @@ impl AssistantNotebookWitness for Witness {
 
 #[cfg(test)]
 mod tests {
+    use harw_protocol::dod::{
+        FeedCursor,
+        incident::{FactRevisions, FindingOccurrence, IncidentGrouping},
+    };
+    use harw_protocol::uia::AssistantInstanceId;
+    use harw_session_host::uia_catalog::PersonalUiaCatalog;
+    use harw_types::NodeId;
+
     use super::super::tests::{approved, fixture, private_directory, timing};
     use super::*;
 
@@ -1168,6 +1361,242 @@ mod tests {
         let body = row.body.as_ref().ok_or("no body")?;
         assert!(body.kind == Some(AssistantNoticeKind::Watch) && body.source == Some(source));
         assert_eq!((body.due, body.expires_at), (now, Some(later)));
+        Ok(())
+    }
+
+    fn incident(id: &str, absorbed: &[&str]) -> TestResult<IncidentRecord> {
+        let uuid = "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b";
+        let record = IncidentRecord {
+            version: 1,
+            id: ContentDigest::of(id.as_bytes()),
+            owner: ContentDigest::of(b"owner"),
+            node: NodeId::try_from_str("server")?,
+            epoch: uuid.into(),
+            grouping: IncidentGrouping::Unknown,
+            revision: 1,
+            facts: FactRevisions::FIRST,
+            opened_unix: 100,
+            updated_unix: 100,
+            occurrences: vec![FindingOccurrence {
+                finding_id: uuid.into(),
+                position: FeedCursor {
+                    instance: uuid.into(),
+                    sequence: 1,
+                },
+                record_digest: ContentDigest::of(b"record"),
+                rule: "exec".into(),
+                severity: ImpactSeverity::Medium,
+                basis: None,
+                observed_unix: 100,
+                boot: None,
+                target: None,
+                process: None,
+            }],
+            omitted_occurrences: 0,
+            containment: None,
+            evidence: Vec::new(),
+            counterevidence: Vec::new(),
+            hypotheses: Vec::new(),
+            candidates: Vec::new(),
+            assessments: Vec::new(),
+            receipts: Vec::new(),
+            omitted_receipts: 0,
+            recovery: None,
+            absorbed: absorbed
+                .iter()
+                .map(|id| ContentDigest::of(id.as_bytes()))
+                .collect(),
+        };
+        assert!(record.valid());
+        Ok(record)
+    }
+
+    #[test]
+    fn a_duty_keeps_its_start_until_it_is_withdrawn() -> TestResult {
+        let [first, second] = [b"first", b"other"].map(|id| ContentDigest::of(id));
+        let mut notices = SecurityNotices::default();
+        assert!(!notices.align(&[], at(0)?));
+        assert!(notices.align(&[first], at(10)?));
+        assert!(!notices.align(&[first], at(20)?));
+        assert!(notices.align(&[first, second], at(30)?));
+        assert_eq!(notices.since(first), Some(at(10)?.as_second()));
+        assert_eq!(notices.since(second), Some(at(30)?.as_second()));
+        assert!(notices.align(&[second], at(40)?));
+        assert_eq!(notices.since(first), None);
+        // The time without the duty never becomes news.
+        assert!(notices.align(&[first, second], at(50)?));
+        assert_eq!(notices.since(first), Some(at(50)?.as_second()));
+
+        let many: Vec<_> = (0..MAX_NOTIFYING + 1)
+            .map(|index| ContentDigest::of(index.to_string().as_bytes()))
+            .collect();
+        assert!(notices.align(&many, at(60)?));
+        assert!(notices.valid() && notices.since(many[MAX_NOTIFYING]).is_none());
+        assert!(!notices.align(&many, at(70)?));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_later_occurrence_of_a_reported_incident_is_news() -> TestResult {
+        let mut notices = SecurityNotices::default();
+        let first = incident("first", &[])?;
+        assert!(!notices.known(&first) && !notices.settled(&first, (100, 5)));
+        notices.enter(&first, (100, 5));
+        assert!(notices.known(&first));
+        for (at, settled) in [
+            ((100, 5), true),
+            ((100, 4), true),
+            ((99, 9), true),
+            ((100, 6), false),
+            ((101, 1), false),
+        ] {
+            assert_eq!(notices.settled(&first, at), settled, "{at:?}");
+        }
+        assert!(!notices.known(&incident("second", &[])?));
+
+        // A joined record keeps what was reported under its former id.
+        let joined = incident("joined", &["first"])?;
+        assert!(notices.known(&joined) && notices.settled(&joined, (100, 5)));
+        assert!(!notices.settled(&joined, (101, 1)));
+        let before = notices.enter(&joined, (101, 1));
+        assert!(notices.settled(&joined, (101, 1)));
+        assert_eq!(notices.reported.len(), 1);
+        notices.restore(before);
+        assert!(notices.settled(&first, (100, 5)) && !notices.settled(&joined, (101, 1)));
+
+        for index in 0..MAX_REPORTED {
+            notices.enter(&incident(&format!("i{index}"), &[])?, (200, 1));
+        }
+        assert!(notices.valid() && notices.reported.len() == MAX_REPORTED);
+        // The oldest entry made room.
+        assert!(!notices.known(&first));
+        assert!(notices.known(&incident("i0", &[])?));
+        Ok(())
+    }
+
+    #[test]
+    fn a_reserved_occurrence_survives_a_restart() -> TestResult {
+        let (folder, dir) = private_directory()?;
+        let (record, _) = fixture()?;
+        let key = &record.instance;
+        let duty = ContentDigest::of(b"duty");
+        let first = incident("first", &[])?;
+        let mut store = Transaction::<SecurityNotices>::begin(&dir, key)?;
+        store.data.align(&[duty], at(0)?);
+        store.data.enter(&first, (100, 5));
+        store.save()?;
+        drop(store);
+        let reopened = crate::personal_uia_provision::open_private(folder.path())?;
+        let stored = storage::read::<SecurityNotices>(&reopened, key)?;
+        assert_eq!(stored.since(duty), Some(at(0)?.as_second()));
+        assert!(stored.settled(&first, (100, 5)) && !stored.settled(&first, (100, 6)));
+        Ok(())
+    }
+
+    #[test]
+    fn one_occurrence_keeps_one_message_id() -> TestResult {
+        let (record, _) = fixture()?;
+        let id = |record: &PersonalUiaRecord, name: &str, at, severity, changed| -> TestResult<_> {
+            let incident = incident(name, &[])?;
+            let language = UiLanguage::German;
+            Ok(SecurityNotice::of(record, &incident, severity, at, changed, language)?.id)
+        };
+        let medium = ImpactSeverity::Medium;
+        let first = id(&record, "first", (100, 5), medium, false)?;
+        assert_eq!(
+            first,
+            id(&record, "first", (100, 5), ImpactSeverity::High, true)?
+        );
+        let mut foreign = record.clone();
+        foreign.instance.instance_id = AssistantInstanceId::parse("second")?;
+        for other in [
+            id(&record, "first", (100, 6), medium, false)?,
+            id(&record, "first", (101, 5), medium, false)?,
+            id(&record, "second", (100, 5), medium, false)?,
+            id(&foreign, "first", (100, 5), medium, false)?,
+        ] {
+            assert_ne!(first, other);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_security_message_is_stored_once_and_links_to_its_incident() -> TestResult {
+        let (_folder, dir) = private_directory()?;
+        let (_state, state) = private_directory()?;
+        let (record, member) = fixture()?;
+        let catalog = PersonalUiaCatalog::from_directory(state)?;
+        let writer = SecurityWriter {
+            dir: &dir,
+            catalog: &catalog,
+            record: &record,
+            epoch: NonZeroU64::MIN,
+            grant: PersonalUiaGrantState {
+                node: member.node.clone(),
+                key_fingerprint: member.key_fingerprint,
+                membership_revision: member.issued_revision,
+                revision: NonZeroU64::MIN,
+                expires_at: UNTIL_REVOKED,
+                capabilities: Vec::new(),
+                revoked: false,
+            },
+        };
+        let incident = incident("first", &[])?;
+        let notice = SecurityNotice::of(
+            &record,
+            &incident,
+            ImpactSeverity::Medium,
+            (100, 5),
+            false,
+            UiLanguage::English,
+        )?;
+        assert!(!reported(&dir, &record.instance, &notice.id)?);
+        notice.publish(&writer, &member)?;
+        assert!(reported(&dir, &record.instance, &notice.id)?);
+        let stored = storage::read::<Reminders>(&dir, &record.instance)?;
+        let [row] = stored.events.as_slice() else {
+            return Err("not exactly one row".into());
+        };
+        let body = row.body.as_ref().ok_or("no body")?;
+        let source = AssistantNoticeSource::Incident {
+            id: incident.id.to_string(),
+        };
+        assert!(source.valid() && body.source == Some(source));
+        assert!(body.kind == Some(AssistantNoticeKind::Security));
+        assert!(body.expires_at.is_none() && body.due == body.created_at);
+        assert!(body.message.contains("Severity: Medium."));
+        Ok(())
+    }
+
+    #[test]
+    fn a_security_text_names_only_the_severity() -> TestResult {
+        let (record, _) = fixture()?;
+        let incident = incident("first", &[])?;
+        for language in [
+            UiLanguage::English,
+            UiLanguage::German,
+            UiLanguage::Spanish,
+            UiLanguage::French,
+        ] {
+            for severity in [
+                ImpactSeverity::Info,
+                ImpactSeverity::Low,
+                ImpactSeverity::Medium,
+                ImpactSeverity::High,
+                ImpactSeverity::Critical,
+            ] {
+                let text = |changed| {
+                    SecurityNotice::of(&record, &incident, severity, (100, 5), changed, language)
+                        .map(|notice| notice.text)
+                };
+                let (new, changed) = (text(false)?, text(true)?);
+                assert_ne!(new, changed);
+                for text in [new, changed] {
+                    assert!(!text.trim().is_empty() && !text.contains('{'));
+                    assert!(!text.contains(&incident.id.to_string()) && !text.contains("exec"));
+                }
+            }
+        }
         Ok(())
     }
 }

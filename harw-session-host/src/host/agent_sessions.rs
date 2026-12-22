@@ -8,6 +8,10 @@
 //! `settle`, like a user turn. Before it starts, `background_ready` is cleared,
 //! so a failed or interrupted one is not repeated; only new results start
 //! another. User input goes first, and its turn delivers the results itself.
+//!
+//! After a restart [`resume_handoffs`] opens the sessions whose child agents
+//! left something behind. It only opens them: their results arrive as
+//! `BackgroundResultsReady` like any other and start the one background turn.
 
 use harw_protocol::methods::METHOD_AGENTS_SELECT;
 use harw_protocol::session_wire::{AgentDefinition, SelectedAgent};
@@ -114,7 +118,7 @@ pub(super) fn begin_background(
         state.background_ready = true;
         return None;
     }
-    state.background_base = Some(state.durable_head);
+    state.background_base = Some(state.settled_head());
     let (cancel_tx, cancel) = watch::channel(false);
     state.cancel = Some(cancel_tx);
     state.set_state(HostedState::Running);
@@ -185,6 +189,272 @@ fn schedule_retry(host: &Arc<HostInner>, slot: &Arc<Slot>, state: &mut SlotState
             pump(host, slot);
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Results from before a restart
+// ---------------------------------------------------------------------------
+
+/// Which sessions still have to be opened for the results of their earlier
+/// child agents. A leaf lock: never held across an `.await` or a slot lock.
+#[derive(Default)]
+pub(super) struct HandoffSearch {
+    /// [`SessionHost::resume_handoffs`] was called.
+    asked: bool,
+    /// The driver has not named the sessions yet.
+    search: bool,
+    /// Named by the driver, but not admitted or free yet.
+    waiting: Vec<SessionId>,
+    /// Resumed after an interruption and not looked up yet.
+    resumed: Vec<SessionId>,
+    /// The next pass also looks at `search` and `waiting`.
+    retry: bool,
+    /// A pass runs. At most one does.
+    running: bool,
+    /// Something was added while it ran.
+    again: bool,
+}
+
+pub(super) fn resume_handoffs(host: &Arc<HostInner>) {
+    {
+        let Ok(mut search) = host.handoffs.lock() else {
+            return;
+        };
+        if std::mem::replace(&mut search.asked, true) {
+            return;
+        }
+        search.search = true;
+        search.retry = true;
+    }
+    start_pass(host);
+}
+
+/// A client may be the creator that a waiting session needs, so the sessions
+/// that were refused before get another look.
+pub(super) fn client_arrived(host: &Arc<HostInner>) {
+    {
+        let Ok(mut search) = host.handoffs.lock() else {
+            return;
+        };
+        if !search.asked
+            || (!search.search && search.waiting.is_empty() && search.resumed.is_empty())
+        {
+            return;
+        }
+        search.retry = true;
+    }
+    start_pass(host);
+}
+
+/// An interrupted session was passed over; only `session.resume` lets it
+/// continue. Looks at no other session.
+pub(super) fn session_resumed(host: &Arc<HostInner>, id: &SessionId) {
+    {
+        let Ok(mut search) = host.handoffs.lock() else {
+            return;
+        };
+        if !search.asked {
+            return;
+        }
+        if !search.resumed.contains(id) {
+            search.resumed.push(id.clone());
+        }
+    }
+    start_pass(host);
+}
+
+fn start_pass(host: &Arc<HostInner>) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        // The wish stays for the next hello.
+        return;
+    };
+    {
+        let Ok(mut search) = host.handoffs.lock() else {
+            return;
+        };
+        if search.running {
+            search.again = true;
+            return;
+        }
+        search.running = true;
+    }
+    runtime.spawn(handoff_pass(Arc::downgrade(host)));
+}
+
+/// Open the sessions that are due, one after another. Between two of them the
+/// task keeps the host alive only weakly.
+async fn handoff_pass(host: Weak<HostInner>) {
+    loop {
+        let Some(due) = due_handoffs(&host).await else {
+            return;
+        };
+        for id in due {
+            let Some(strong) = host.upgrade() else { return };
+            if strong.is_draining() {
+                break;
+            }
+            // A task of its own, so that a panic does not end the pass.
+            let wait = tokio::spawn(open_for_handoffs(strong, id.clone()))
+                .await
+                .unwrap_or(false);
+            let Some(strong) = host.upgrade() else { return };
+            let Ok(mut search) = strong.handoffs.lock() else {
+                return;
+            };
+            search.waiting.retain(|waiting| *waiting != id);
+            if wait {
+                search.waiting.push(id);
+            }
+        }
+        let Some(strong) = host.upgrade() else { return };
+        let Ok(mut search) = strong.handoffs.lock() else {
+            return;
+        };
+        if strong.is_draining() || !std::mem::take(&mut search.again) {
+            search.running = false;
+            return;
+        }
+    }
+}
+
+/// The sessions this pass looks at; `None` when the host is gone.
+async fn due_handoffs(host: &Weak<HostInner>) -> Option<Vec<SessionId>> {
+    let host = host.upgrade()?;
+    if host.is_draining() {
+        return Some(Vec::new());
+    }
+    let (retry, resumed, ask) = {
+        let mut search = host.handoffs.lock().ok()?;
+        search.again = false;
+        let retry = std::mem::take(&mut search.retry);
+        let resumed = std::mem::take(&mut search.resumed);
+        let ask = (retry && search.search) || !resumed.is_empty();
+        (retry, resumed, ask)
+    };
+    let found = if ask {
+        Some(host.driver.sessions_with_handoffs().await)
+    } else {
+        None
+    };
+    let mut search = host.handoffs.lock().ok()?;
+    let mut due = Vec::new();
+    match found {
+        None => {}
+        Some(Ok(found)) => {
+            due.extend(resumed.into_iter().filter(|id| found.contains(id)));
+            if retry && std::mem::take(&mut search.search) {
+                for id in found {
+                    if !search.waiting.contains(&id) {
+                        search.waiting.push(id);
+                    }
+                }
+            }
+        }
+        Some(Err(_)) => {
+            // The next hello asks again.
+            tracing::warn!("session host: results of earlier child agents could not be looked up");
+            for id in resumed {
+                if !search.resumed.contains(&id) {
+                    search.resumed.push(id);
+                }
+            }
+        }
+    }
+    if retry {
+        for id in &search.waiting {
+            if !due.contains(id) {
+                due.push(id.clone());
+            }
+        }
+    }
+    Some(due)
+}
+
+/// Open the core of one session, so that its driver reports what is waiting.
+/// `true`: not possible yet, look again after the next hello.
+///
+/// The session ledger alone never creates a hosted record here, and the only
+/// authority is [`HostInner::execution_admission`].
+async fn open_for_handoffs(host: Arc<HostInner>, id: SessionId) -> bool {
+    match host.records.load(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return false,
+        Err(_) => return true,
+    }
+    if let Some(share) = host.share()
+        && !matches!(peek_holder(share.index.sessions_root(), &id), Ok(None))
+    {
+        return true;
+    }
+    let slot = match host.slot(&id) {
+        Ok(slot) => slot,
+        Err(HostError::NotFound) => return false,
+        Err(_) => return true,
+    };
+    match can_open(&host, &slot) {
+        Opening::Now => {}
+        Opening::Later => return true,
+        Opening::Never => return false,
+    }
+    let Ok(head) = host.transcripts.head(&id) else {
+        return true;
+    };
+    if host.prepare_execution(&slot).await.is_err() {
+        // Not repeated: a changed admission would take the core out of service.
+        tracing::warn!("session host: a session with earlier agent results was not admitted");
+        return false;
+    }
+    if host.is_draining() {
+        return true;
+    }
+    let sink: Arc<dyn EventSink> = Arc::new(SlotSink {
+        host: Arc::downgrade(&host),
+        slot: Arc::clone(&slot),
+        rewrite_receipt: None,
+    });
+    if host.driver.watch_handoffs(&id, sink).await.is_err() {
+        tracing::warn!("session host: a session with earlier agent results could not be opened");
+        return false;
+    }
+    let Ok(mut state) = slot.lock() else {
+        return false;
+    };
+    if state.record.state.is_terminal() || host.execution_admission(&state.record).is_err() {
+        // Closed or revoked meanwhile, when there was no core to stop yet.
+        host.driver.stop_all_agents(&id);
+    } else if state.driver_head.is_none() && !state.arbiter.is_running() && !state.parked {
+        // The core reflects the transcript from before it was opened, so a
+        // later record of another process is noticed.
+        state.driver_head = Some(head);
+    }
+    false
+}
+
+enum Opening {
+    Now,
+    Later,
+    Never,
+}
+
+fn can_open(host: &HostInner, slot: &Slot) -> Opening {
+    let Ok(state) = slot.lock() else {
+        return Opening::Never;
+    };
+    if state.ephemeral
+        || state.record.state.is_terminal()
+        || state.record.state == HostedState::Interrupted
+        || state.arbiter.is_running()
+        || state.arbiter.depth() > 0
+        || state.parked
+        || state.driver_head.is_some()
+    {
+        // A turn opens the core itself, and `session.resume` asks again.
+        return Opening::Never;
+    }
+    match host.execution_admission(&state.record) {
+        Ok(_) => Opening::Now,
+        Err(_) => Opening::Later,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -541,6 +811,12 @@ mod tests {
         /// Turns wait for `release` or their cancel signal.
         hold: AtomicBool,
         release: Notify,
+        /// Head up to which the driver knows its own records.
+        own: Mutex<Option<u64>>,
+        /// Sessions with results from before a restart.
+        handoffs: Mutex<Vec<SessionId>>,
+        searches: AtomicUsize,
+        watched: Mutex<Vec<SessionId>>,
     }
 
     impl Scripted {
@@ -678,6 +954,29 @@ mod tests {
 
         fn has_running_agents(&self, _: &SessionId) -> bool {
             self.running_agents.load(Ordering::SeqCst)
+        }
+
+        fn own_head_since(&self, _: &SessionId, _: u64) -> Result<Option<u64>, HostError> {
+            Ok(*lock(&self.own))
+        }
+
+        fn sessions_with_handoffs(&self) -> DriverFuture<'_, Vec<SessionId>> {
+            self.searches.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(lock(&self.handoffs).clone()) })
+        }
+
+        fn watch_handoffs(
+            &self,
+            id: &SessionId,
+            sink: Arc<dyn EventSink>,
+        ) -> DriverFuture<'_, ()> {
+            lock(&self.watched).push(id.clone());
+            Box::pin(async move {
+                if self.results.load(Ordering::SeqCst) {
+                    sink.emit(DriverEvent::BackgroundResultsReady);
+                }
+                Ok(())
+            })
         }
 
         fn stop_all_agents(&self, _: &SessionId) -> usize {
@@ -931,6 +1230,57 @@ mod tests {
     }
 
     impl Fixture {
+        /// The same files under a new host and a new driver.
+        fn restarted(self) -> TestResult<Self> {
+            let Self {
+                state,
+                profile,
+                tenant,
+                library,
+                host,
+                ..
+            } = self;
+            drop(host);
+            let driver = Arc::new(Scripted::default());
+            let host = open(state.path(), profile.path(), &tenant, &library, &driver)?;
+            Ok(Self {
+                state,
+                profile,
+                tenant,
+                library,
+                driver,
+                host,
+            })
+        }
+
+        /// The search for earlier results has nothing to do any more.
+        async fn searched(&self) -> TestResult {
+            for _ in 0..400 {
+                let busy = {
+                    let search = lock(&self.host.inner.handoffs);
+                    search.running || search.retry
+                };
+                if !busy {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err("the search never ended".into())
+        }
+
+        fn watched(&self) -> Vec<SessionId> {
+            lock(&self.driver.watched).clone()
+        }
+
+        fn still_waiting(&self) -> Vec<SessionId> {
+            lock(&self.host.inner.handoffs).waiting.clone()
+        }
+
+        fn set_state(&self, id: &SessionId, state: HostedState) -> TestResult {
+            self.host.inner.slot(id)?.lock()?.record.state = state;
+            Ok(())
+        }
+
         /// The owner's connection and a new session of theirs.
         async fn session(&self) -> TestResult<(HostConnection, SessionId)> {
             let connection = connect(&self.host, operator()).await?;
@@ -1552,6 +1902,190 @@ mod tests {
         drop(file);
         fx.until_turns(&["background"]).await?;
         fx.settled(&id).await
+    }
+
+    #[tokio::test]
+    async fn records_about_agents_do_not_make_a_queued_message_stale() -> TestResult {
+        let fx = fixture()?;
+        let (owner, id) = fx.session().await?;
+        let message = fx.message(&id, "hi")?;
+        // A turn ended, then a child agent reported its state.
+        fx.host.inner.slot(&id)?.lock()?.driver_head = Some(0);
+        fx.driver.transcripts.append(TranscriptRecord::new(
+            id.clone(),
+            ThreadRef::from_str("root"),
+            0,
+            jiff::Timestamp::now(),
+            RecordKind::Lifecycle,
+            serde_json::Value::Null,
+        ));
+        *lock(&fx.driver.own) = Some(1);
+
+        fx.driver.hold.store(true, Ordering::SeqCst);
+        fx.results_ready(&id)?;
+        fx.until_turns(&["background"]).await?;
+        fx.until(&id, |state| state.durable_head == 2).await?;
+        assert_eq!(fx.read(&id, |state| state.background_base)?, Some(0));
+        assert_eq!(
+            owner.submit(message).await?,
+            SubmitResult::Accepted { position: 1 }
+        );
+        fx.driver.hold.store(false, Ordering::SeqCst);
+        fx.driver.release.notify_one();
+        fx.until_turns(&["background", "user:hi"]).await?;
+        fx.settled(&id).await
+    }
+
+    // -- results from before a restart --------------------------------------
+
+    #[tokio::test]
+    async fn a_restarted_host_opens_a_waiting_session_once() -> TestResult {
+        let fx = fixture()?;
+        let (owner, id) = fx.session().await?;
+        drop(owner);
+        let fx = fx.restarted()?;
+        let _owner = connect(&fx.host, operator()).await?;
+        *lock(&fx.driver.handoffs) = vec![id.clone()];
+        fx.driver.results.store(true, Ordering::SeqCst);
+        assert_eq!(fx.driver.searches.load(Ordering::SeqCst), 0);
+
+        fx.host.resume_handoffs();
+        fx.host.resume_handoffs();
+        fx.until_turns(&["background"]).await?;
+        fx.settled(&id).await?;
+        fx.searched().await?;
+        connect(&fx.host, operator()).await?;
+        fx.searched().await?;
+        assert_eq!(fx.watched(), [id]);
+        assert_eq!(fx.driver.searches.load(Ordering::SeqCst), 1);
+        assert_eq!(fx.driver.turns(), ["background"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_session_without_a_record_never_gets_one_from_the_ledger() -> TestResult {
+        let fx = fixture()?;
+        let unknown = SessionId::new();
+        *lock(&fx.driver.handoffs) = vec![unknown.clone()];
+        fx.host.resume_handoffs();
+        fx.searched().await?;
+        assert_eq!(fx.driver.searches.load(Ordering::SeqCst), 1);
+        assert!(fx.host.inner.records.load(&unknown)?.is_none());
+        assert!(fx.host.inner.loaded_slot(&unknown).is_none());
+        assert!(fx.watched().is_empty() && fx.still_waiting().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn closed_interrupted_held_and_drained_sessions_are_not_opened() -> TestResult {
+        let fx = fixture()?;
+        let (owner, closed) = fx.session().await?;
+        owner.close(closed.clone()).await?;
+        let create = || owner.create(CreateParams::default());
+        let interrupted = create().await?.session_id;
+        fx.set_state(&interrupted, HostedState::Interrupted)?;
+        let used = create().await?.session_id;
+        fx.host.inner.slot(&used)?.lock()?.driver_head = Some(0);
+        let held = create().await?.session_id;
+        // flock is per open file description, so this acts like another process.
+        let lease = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(harw_session_store::lease_path(fx.profile.path(), &held)?)?;
+        fs4::FileExt::try_lock(&lease).map_err(|_| "lease already locked")?;
+        *lock(&fx.driver.handoffs) = vec![closed, interrupted, used, held.clone()];
+
+        fx.host.resume_handoffs();
+        fx.searched().await?;
+        assert!(fx.watched().is_empty());
+        assert_eq!(fx.still_waiting(), [held.clone()]);
+
+        drop(lease);
+        connect(&fx.host, operator()).await?;
+        fx.searched().await?;
+        assert_eq!(fx.watched(), [held.clone()]);
+        // A foreign record is noticed by the first turn of the opened core.
+        assert_eq!(fx.read(&held, |state| state.driver_head)?, Some(0));
+
+        let fx = fixture()?;
+        let (_owner, id) = fx.session().await?;
+        *lock(&fx.driver.handoffs) = vec![id];
+        fx.host.drain(100);
+        fx.host.resume_handoffs();
+        fx.searched().await?;
+        assert!(fx.watched().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_session_continues_once_after_the_hello_of_its_creator() -> TestResult {
+        let fx = fixture()?;
+        let (owner, id) = fx.session().await?;
+        drop(owner);
+        let fx = fx.restarted()?;
+        *lock(&fx.driver.handoffs) = vec![id.clone()];
+        fx.driver.results.store(true, Ordering::SeqCst);
+        fx.host.resume_handoffs();
+        fx.searched().await?;
+        assert!(fx.watched().is_empty());
+        assert_eq!(fx.still_waiting(), [id.clone()]);
+
+        let _other = connect(&fx.host, local(2, PermissionTier::Operator)).await?;
+        fx.searched().await?;
+        assert!(fx.watched().is_empty(), "nobody else can admit it");
+
+        let _owner = connect(&fx.host, operator()).await?;
+        fx.until_turns(&["background"]).await?;
+        fx.settled(&id).await?;
+        let _again = connect(&fx.host, operator()).await?;
+        fx.searched().await?;
+        assert_eq!(fx.watched(), [id]);
+        assert_eq!(fx.driver.turns(), ["background"]);
+        assert_eq!(fx.driver.searches.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resuming_a_session_looks_only_at_that_one() -> TestResult {
+        let fx = fixture()?;
+        let (owner, first) = fx.session().await?;
+        let second = owner.create(CreateParams::default()).await?.session_id;
+        let plain = owner.create(CreateParams::default()).await?.session_id;
+        for id in [&first, &second, &plain] {
+            fx.set_state(id, HostedState::Interrupted)?;
+        }
+        *lock(&fx.driver.handoffs) = vec![first.clone(), second];
+        fx.host.resume_handoffs();
+        fx.searched().await?;
+        assert!(fx.watched().is_empty() && fx.still_waiting().is_empty());
+
+        // One without earlier results is not opened.
+        for id in [&plain, &first, &first] {
+            owner.resume(id.clone()).await?;
+            fx.searched().await?;
+        }
+        assert_eq!(fx.watched(), [first]);
+        Ok(())
+    }
+
+    #[test]
+    fn without_a_runtime_the_search_waits_for_the_next_hello() -> TestResult {
+        let fx = fixture()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (_owner, id) = runtime.block_on(fx.session())?;
+        *lock(&fx.driver.handoffs) = vec![id.clone()];
+        fx.host.resume_handoffs();
+        assert_eq!(fx.driver.searches.load(Ordering::SeqCst), 0);
+        runtime.block_on(async {
+            connect(&fx.host, operator()).await?;
+            fx.searched().await
+        })?;
+        assert_eq!(fx.watched(), [id]);
+        Ok(())
     }
 
     // -- stop ---------------------------------------------------------------

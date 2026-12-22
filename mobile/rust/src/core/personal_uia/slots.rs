@@ -26,6 +26,19 @@ mod work_control;
 mod work_list;
 
 use super::MobilePersonalUiaVisit;
+pub use approvals::{
+    MobileWorkApproval, MobileWorkApprovalDecision, MobileWorkApprovalEffect,
+    MobileWorkApprovalKind, MobileWorkApprovalLocalReason, MobileWorkApprovalRequest,
+    MobileWorkApprovalState, MobileWorkApprovalsCommand, MobileWorkApprovalsPage,
+    MobileWorkApprovalsResult, MobileWorkApprovalsReview,
+};
+pub use chat_settings::{
+    MobileChatSettingsBudget, MobileChatSettingsBudgetRow, MobileChatSettingsChange,
+    MobileChatSettingsCommand, MobileChatSettingsDisclosure, MobileChatSettingsDisclosureKind,
+    MobileChatSettingsPage, MobileChatSettingsPurpose, MobileChatSettingsRefusal,
+    MobileChatSettingsResource, MobileChatSettingsRestriction, MobileChatSettingsResult,
+    MobileChatSettingsReview, MobileChatSettingsRoute, MobileChatSettingsWorkingContext,
+};
 pub use contact::{
     MobileContactChange, MobileContactCommand, MobileContactFeedback, MobileContactKind,
     MobileContactMode, MobileContactPage, MobileContactQuiet, MobileContactResult,
@@ -40,6 +53,13 @@ pub use defense::{
 pub use devices::{
     MobilePersonalUiaDevice, MobilePersonalUiaDeviceRight, MobilePersonalUiaDeviceState,
     MobilePersonalUiaDevices, MobilePersonalUiaDevicesResult, MobilePersonalUiaDevicesReview,
+};
+pub use learning_control::{
+    MobileLearnedField, MobileLearnedPreference, MobileLearningActivityReason,
+    MobileLearningActivityRow, MobileLearningActivityState, MobileLearningChange,
+    MobileLearningCommand, MobileLearningEvidence, MobileLearningFieldRow, MobileLearningMode,
+    MobileLearningPage, MobileLearningPolicy, MobileLearningRefusal, MobileLearningResult,
+    MobileLearningReview, MobileLearningRow, MobileLearningSource, MobileSensitivity,
 };
 #[cfg(feature = "onion")]
 pub(super) use live::make_room;

@@ -3860,6 +3860,53 @@ impl AgentSpawner for DeferredManagedSpawner {
         }
     }
 
+    // Befristete Rechte auch unterhalb der Wurzel; sonst sähe ein Orchestrator
+    // weder seine Rechte noch seine Bitten und könnte keine stellen. Ohne
+    // Spawner gilt das Verhalten des Trait-Defaults: ablehnen, nichts melden,
+    // nichts vermerken, nichts zeigen.
+    fn review_grant(
+        &self,
+        caller: &harw_types::SessionId,
+        call_id: &harw_types::ToolCallId,
+        arguments: &serde_json::Value,
+    ) -> Result<String, String> {
+        self.slot.get().and_then(Weak::upgrade).map_or_else(
+            || Err("temporary rights are not available in this session".to_owned()),
+            |spawner| spawner.review_grant(caller, call_id, arguments),
+        )
+    }
+
+    fn note_grant_answer(
+        &self,
+        caller: &harw_types::SessionId,
+        call_id: &harw_types::ToolCallId,
+        answer: harw_extension_api::GrantAnswer,
+    ) {
+        if let Some(spawner) = self.slot.get().and_then(Weak::upgrade) {
+            spawner.note_grant_answer(caller, call_id, answer);
+        }
+    }
+
+    fn record_missing_rights(
+        &self,
+        session: &harw_types::SessionId,
+        call_id: Option<&harw_types::ToolCallId>,
+        missing: harw_extension_api::MissingRights,
+    ) -> Option<String> {
+        self.slot
+            .get()
+            .and_then(Weak::upgrade)
+            .and_then(|spawner| spawner.record_missing_rights(session, call_id, missing))
+    }
+
+    fn grant_view(&self, session: &harw_types::SessionId) -> harw_extension_api::GrantView {
+        self.slot
+            .get()
+            .and_then(Weak::upgrade)
+            .map(|spawner| spawner.grant_view(session))
+            .unwrap_or_default()
+    }
+
     // Auch unterhalb der Wurzel: sonst gälte der Trait-Default `false`, und
     // ein im Hintergrund weiterlaufendes Kind würde als beendet gemeldet.
     fn child_runs_in_background(&self, child: &harw_types::SessionId) -> bool {
@@ -6849,6 +6896,21 @@ specialization = "web-scout"
     /// lokale Wurzeldecke, Sandbox mit `ReadWorkspace` über `dir/ws`), deren
     /// Aktivierung genau `disabled` sperrt.
     fn explorer_spawner(dir: &std::path::Path, disabled: &[&str]) -> TestResult<ExplorerSpawner> {
+        explorer_spawner_below(
+            dir,
+            disabled,
+            harw_agent_dsl::roles::AgentRoleId::RootOrchestrator,
+            Vec::new(),
+        )
+    }
+
+    /// Wie [`explorer_spawner`], mit Rolle und Child-Orchestratoren der Wurzel.
+    fn explorer_spawner_below(
+        dir: &std::path::Path,
+        disabled: &[&str],
+        root_role: harw_agent_dsl::roles::AgentRoleId,
+        allowed_child_orchestrators: Vec<String>,
+    ) -> TestResult<ExplorerSpawner> {
         use harw_agent_dsl::roles::AgentRoleId;
 
         let factory = Arc::new(factory_with_bundled_skills()?);
@@ -6904,8 +6966,8 @@ specialization = "web-scout"
                         approval_actor: Some(harw_types::ApprovalActor::Operator {
                             id: "skill-injector-handover-test".to_owned(),
                         }),
-                        organizational_role: AgentRoleId::RootOrchestrator,
-                        allowed_child_orchestrators: Vec::new(),
+                        organizational_role: root_role,
+                        allowed_child_orchestrators,
                         trace: None,
                         ceiling: Some(crate::ceiling::root_ceiling(
                             crate::spec::CeilingPolicy::LocalRoot,
@@ -7045,6 +7107,133 @@ specialization = "web-scout"
             explorer_selection(),
         );
         assert!(slot.get().is_none());
+    }
+
+    /// Befristete Rechte: der Spawner-Adapter der Kind-Registries vermerkt,
+    /// zeigt, prüft und meldet die Antwort wie der Spawner selbst.
+    #[tokio::test]
+    async fn deferred_spawner_forwards_temporary_rights() -> TestResult {
+        use harw_agent_dsl::roles::AgentRoleId;
+
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ExplorerSpawner {
+            spawner,
+            manager: _manager,
+            input,
+            sandbox,
+        } = explorer_spawner_below(
+            dir.path(),
+            &[],
+            AgentRoleId::UserInterface,
+            vec![role_names::RESEARCH_ORCHESTRATOR.to_owned()],
+        )?;
+        let mut spawner =
+            spawner.with_grant_policy(harw_registry_defaults::tool_permission, Vec::new());
+        for (role, organizational_role) in [
+            (
+                role_names::RESEARCH_ORCHESTRATOR,
+                AgentRoleId::ChildOrchestrator,
+            ),
+            (role_names::PLANNER, AgentRoleId::Worker),
+        ] {
+            spawner = spawner.with_role(
+                role,
+                harw_types::AgentRole::Agent {
+                    name: role.to_owned(),
+                },
+                organizational_role,
+                Arc::new(factory_with_bundled_skills()?),
+            );
+        }
+        let spawner = Arc::new(spawner);
+        let slot = Arc::new(OnceLock::new());
+        slot.set(Arc::downgrade(&spawner))
+            .map_err(|_| TestError::Unexpected("spawner slot already set".to_owned()))?;
+        let deferred = DeferredManagedSpawner { slot };
+        let root = input.parent_session_id.clone();
+        let orchestrator = AgentSpawner::spawn_child(
+            &deferred,
+            role_names::RESEARCH_ORCHESTRATOR,
+            input,
+            sandbox,
+            None,
+        )
+        .await
+        .map_err(|error| TestError::Unexpected(error.message))?;
+
+        // `planner` steht nicht in den Zielen des Orchestrators.
+        let request = deferred
+            .record_missing_rights(
+                &orchestrator,
+                Some(&harw_types::ToolCallId::new()),
+                harw_extension_api::MissingRights {
+                    target: role_names::PLANNER.to_owned(),
+                    target_not_granted: true,
+                    ..harw_extension_api::MissingRights::default()
+                },
+            )
+            .ok_or(TestError::Missing("the recorded request"))?;
+        for session in [&orchestrator, &root] {
+            let view = deferred.grant_view(session);
+            assert_eq!(view, spawner.grant_view(session));
+            assert_eq!(view.requests.len(), 1, "{view:?}");
+            assert_eq!(view.requests[0].id, request);
+        }
+
+        let call = harw_types::ToolCallId::new();
+        assert_eq!(
+            deferred.review_grant(&root, &call, &serde_json::json!({"request_id": request})),
+            Err("a reason is required".to_owned())
+        );
+        let question = deferred
+            .review_grant(
+                &root,
+                &call,
+                &serde_json::json!({"request_id": request, "reason": "a plan is needed"}),
+            )
+            .map_err(TestError::Unexpected)?;
+        assert!(question.contains(role_names::PLANNER), "{question}");
+        // Nur mit der weitergereichten Antwort gilt der Aufruf als genehmigt.
+        deferred.note_grant_answer(&root, &call, harw_extension_api::GrantAnswer::Approved);
+        let right = spawner
+            .activate_grant(&root, &call)
+            .map_err(|error| TestError::Unexpected(error.message))?;
+        assert_eq!(right.receiver, orchestrator);
+        assert_eq!(deferred.grant_view(&orchestrator).rights.len(), 1);
+        Ok(())
+    }
+
+    /// Ohne verbundenen Spawner gibt es keine befristeten Rechte: ablehnen,
+    /// nichts vermerken, nichts zeigen.
+    #[test]
+    fn deferred_spawner_without_a_spawner_has_no_temporary_rights() {
+        let deferred = DeferredManagedSpawner {
+            slot: Arc::new(OnceLock::new()),
+        };
+        let session = harw_types::SessionId::new();
+        let call = harw_types::ToolCallId::new();
+        assert!(
+            deferred
+                .review_grant(&session, &call, &serde_json::json!({"reason": "r"}))
+                .is_err()
+        );
+        deferred.note_grant_answer(&session, &call, harw_extension_api::GrantAnswer::Approved);
+        assert_eq!(
+            deferred.record_missing_rights(
+                &session,
+                Some(&call),
+                harw_extension_api::MissingRights {
+                    target: role_names::EXECUTOR.to_owned(),
+                    target_not_granted: true,
+                    ..harw_extension_api::MissingRights::default()
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            deferred.grant_view(&session),
+            harw_extension_api::GrantView::default()
+        );
     }
 
     /// Der Spawner-Adapter der Kind-Registries meldet ein abgekoppeltes Kind

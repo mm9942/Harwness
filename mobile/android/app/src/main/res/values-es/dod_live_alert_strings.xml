@@ -20,8 +20,6 @@
     <string name="dod_alert_defense_channel">DoD · Historial de medidas de protección</string>
     <string name="dod_alert_defense_title">Medidas de protección de Harw</string>
     <string name="dod_alert_defense_message">El registro de seguridad tiene un nuevo resultado. Revísalo en DoD.</string>
-    <string name="dod_alert_controls">Notificaciones de este nodo</string>
-    <string name="dod_alert_controls_note">Solo durante la conexión. Desactivar los avisos no cambia la bandeja de entrada ni el registro.</string>
     <string name="dod_alert_save_failed">Ajustes de notificaciones no disponibles. Revisa el almacenamiento y vuelve a intentarlo.</string>
     <string name="dod_alert_muted_os">Silenciado en Android</string>
     <string name="dod_alert_test">Probar</string>
@@ -45,7 +43,4 @@
     <string name="dod_sensor_findings">Ver hallazgos de %1$s</string>
     <string name="dod_sensor_filter">Sensor %1$s · %2$d coincidencias en esta página</string>
     <string name="dod_sensor_all">Mostrar todos los sensores</string>
-    <string name="dod_timeline_show">Mostrar cronología</string>
-    <string name="dod_timeline_hide">Ocultar cronología</string>
-    <string name="dod_timeline_partial">Se incluyen solo los vínculos verificados de las páginas actuales. Puede haber más registros fuera de esta vista.</string>
 </resources>

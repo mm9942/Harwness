@@ -166,7 +166,9 @@ fn report(id: &str, activity: Option<u64>) -> Report {
 fn filled(entries: u64) -> History {
     let mut history = History::new();
     for key in 1..=entries {
-        history.book.add(report(&format!("finding-{key}"), Some(key)), None);
+        history
+            .book
+            .add(report(&format!("finding-{key}"), Some(key)), None);
     }
     history
 }
@@ -365,7 +367,12 @@ fn only_a_routing_result_sets_the_outcome() {
             "triage-verdict-recovered",
             Some(Outcome::Verdict),
         ),
-        (Kind::Notice, Some(3), "triage-failed", Some(Outcome::Failed)),
+        (
+            Kind::Notice,
+            Some(3),
+            "triage-failed",
+            Some(Outcome::Failed),
+        ),
         (Kind::Dropped, None, "eviction", Some(Outcome::Dropped)),
         (Kind::Starved, None, "breaker", Some(Outcome::Starved)),
         (Kind::QuestionWithdrawn, None, "x", Some(Outcome::Withdrawn)),
@@ -573,6 +580,112 @@ fn a_position_that_left_the_tail_continues_in_the_retained_export() -> TestResul
     assert!(expected.iter().all(|row| row.reports == 1));
     drop(owner);
     assert_replayed(home.path(), &export, &copy, &expected)
+}
+
+#[test]
+fn a_burst_after_an_empty_first_fill_is_read_from_the_retained_export() -> TestResult {
+    let mut rows = several(1..=320)?;
+    for row in &mut rows {
+        row.summary = "x".repeat(500);
+    }
+    for reopened in [false, true] {
+        let home = tempfile::tempdir()?;
+        let export = Export::new()?;
+        let mut owner = fixture(home.path())?;
+        export.write(b"")?;
+        // The same journal throughout, so that it never asks for the export.
+        record_with(&owner, &export, &[]);
+        let page = read(&owner)?;
+        assert_eq!((page.total, page.complete), (0, true));
+        if reopened {
+            drop(owner);
+            owner = fixture(home.path())?;
+        }
+
+        export.write(&sealed(&rows)?)?;
+        let tail = capture(&export.source, export.now).ok_or("capture")?;
+        assert!(tail.tail.lines.first().and_then(|row| row.seq) > Some(1));
+        record_with(&owner, &export, &[]);
+        let shown = all(&owner)?;
+        assert_eq!(shown.len(), rows.len());
+        assert!(shown.iter().all(|row| row.reports == 1));
+        let mut found: Vec<String> = shown.into_iter().flat_map(|row| row.findings).collect();
+        found.reverse();
+        assert_eq!(found, ids(&rows));
+        assert!(read(&owner)?.complete);
+
+        let inode = fs::metadata(stored(&owner))?.ino();
+        let due = lock(&owner.history).map(|history| history.needs_export(&tail, None));
+        assert_eq!(due, Some(false));
+        record_with(&owner, &export, &[]);
+        assert_eq!(fs::metadata(stored(&owner))?.ino(), inode);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_burst_behind_the_retained_read_waits_for_the_next_round() -> TestResult {
+    let mut rows = several(1..=320)?;
+    for row in &mut rows {
+        row.summary = "x".repeat(500);
+    }
+    for known in [0, 1] {
+        let home = tempfile::tempdir()?;
+        let export = Export::new()?;
+        let owner = fixture(home.path())?;
+        export.write(&sealed(&rows[..known])?)?;
+        record_with(&owner, &export, &[]);
+        assert_eq!(read(&owner)?.total, known as u64);
+
+        // The capture that follows the retained read no longer reaches back to
+        // the last recorded row. It is refused and the export is read again.
+        export.write(&sealed(&rows)?)?;
+        let current = capture(&export.source, export.now).ok_or("capture")?;
+        assert!(current.tail.lines.first().and_then(|row| row.seq) > Some(2));
+        {
+            let mut history = lock(&owner.history).ok_or("lock")?;
+            assert!(!history.continues(&current));
+            assert!(history.searched.is_none());
+            assert!(history.needs_export(&current, None));
+        }
+        record_with(&owner, &export, &[]);
+        let mut found: Vec<String> = all(&owner)?
+            .into_iter()
+            .flat_map(|row| row.findings)
+            .collect();
+        found.reverse();
+        assert_eq!(found, ids(&rows));
+
+        let mut history = lock(&owner.history).ok_or("lock")?;
+        assert!(history.continues(&current));
+        assert!(!history.needs_export(&current, None));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_export_without_any_position_is_searched_once() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let export = Export::new()?;
+    let owner = fixture(home.path())?;
+    record_with(&owner, &export, &[]);
+    let mut bytes = glued(90, 91)?;
+    export.write(&bytes)?;
+    let current = capture(&export.source, export.now).ok_or("capture")?;
+    let due = || lock(&owner.history).map(|history| history.needs_export(&current, None));
+    assert_eq!(due(), Some(true));
+    for _ in 0..2 {
+        record_with(&owner, &export, &[]);
+        assert_eq!(due(), Some(false));
+        assert_eq!(read(&owner)?.unreadable_lines, 1);
+    }
+    bytes.extend(glued(92, 93)?);
+    export.write(&bytes)?;
+    for _ in 0..2 {
+        record_with(&owner, &export, &[]);
+        assert_eq!(read(&owner)?.unreadable_lines, 2);
+    }
+    Ok(())
 }
 
 #[test]

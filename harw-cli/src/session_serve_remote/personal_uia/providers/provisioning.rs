@@ -1,6 +1,8 @@
 //! Mount point for the `Provisioning` review. It binds each mounted assistant
 //! to the pinned profile directory. It starts nothing, so a change which an
-//! earlier process left unfinished waits for an explicit request.
+//! earlier process left unfinished waits for an explicit request. It only
+//! keeps a private copy of the installed definitions, so that a later update
+//! can show what changes.
 
 use std::collections::HashMap;
 

@@ -4,8 +4,12 @@
 //!
 //! The owner's assistant policy only holds an opening back. It never suppresses
 //! a queued one, and an interrupted publication is reconciled in any case.
+//!
+//! Optional security messages have their own lane, [`security_tick`], which
+//! needs no opening, calls no model and never touches a mandatory alert.
 
 use std::{
+    cell::OnceCell,
     fs::File,
     num::NonZeroU64,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
@@ -17,13 +21,22 @@ use std::{
     time::Instant,
 };
 
+use harw_config::UiLanguage;
 use harw_fsutil::open_dir_at;
 use harw_local_host::build_personal_uia_composer;
 use harw_ops::proactive::{ContactCandidate, ContactDecision, ContactKind};
-use harw_protocol::uia::{AssistantBackgroundMode, AssistantInstanceRef, AssistantNoticeKind};
-use harw_runtime::{ModelSource, SecretResolver, personal_persona::PersonalPersonaOverrides};
+use harw_protocol::{
+    dod::{ExportSource, ReadState as SourceState, Snapshot, SnapshotRequest},
+    uia::{AssistantBackgroundMode, AssistantInstanceRef, AssistantNoticeKind},
+};
+use harw_runtime::{
+    ModelSource, SecretResolver, dod_watch::DodOwnerHandle,
+    personal_persona::PersonalPersonaOverrides,
+};
 use harw_session_host::{
     AssistantInteractionCheck, AssistantInteractionHorizon, HostError, SessionHost,
+    dod_read::DodReadOptions,
+    membership::VerifiedUserMembership,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
 use harw_types::ContentDigest;
@@ -31,18 +44,21 @@ use jiff::Timestamp;
 use zeroize::Zeroizing;
 
 use crate::{
+    personal_uia_defense::{AssignedReader, AssignedSource},
     personal_uia_grant::Target,
     personal_uia_policy::{
         self, Bound, Budget, Decision, Demand, EffectivePolicy, Expiry, Refusal, Usage, Want,
     },
     personal_uia_provision::{STORE, open_private},
     personal_uia_recall::ProcessorRoutePolicy,
+    personal_uia_workbench::setup::{Source, identity},
     session_serve_remote::personal_uia::load_profile,
 };
 
 use super::{
-    authority::{self, Evidence},
+    authority::{self, Evidence, SecurityWriter},
     inbox::{ReadState, Reminder, Reminders},
+    notices::{self, SecurityNotice, SecurityNotices},
     owner,
     policy::{
         AllowedTopic, Authorization, CONVERSATION_GAP, Opening, Outbox, State, Suppression, Topic,
@@ -809,6 +825,332 @@ impl Attempt {
     }
 }
 
+/// Report new security incidents to the owner's inbox under a notify duty.
+/// Called on a blocking thread for the currently mounted local instances. It
+/// reads only what the mandatory alerts already have, and none of them waits
+/// for it.
+pub(crate) fn security_tick(
+    home: &Path,
+    host: &SessionHost,
+    remote_dir: &Path,
+    catalog: &PersonalUiaCatalog,
+    dod_watch: Option<&DodOwnerHandle>,
+    instances: &[AssistantInstanceRef],
+) -> Result<(), HostError> {
+    // Without a mounted dispatcher there is no verified inbox.
+    let Some(owner) = dod_watch else {
+        return Ok(());
+    };
+    let remote = open_private(remote_dir)?;
+    let roster = load_profile(&remote)?;
+    let root = open_private(&remote_dir.join(STORE))?;
+    let profile = harw_home::active_profile_name(home);
+    let identity = identity(&remote)?;
+    let findings = Findings {
+        home,
+        owner,
+        page: OnceCell::new(),
+    };
+    let mut failed = false;
+    for instance in instances {
+        if !host.admits_owner_epoch(instance.coordinator.epoch) {
+            return Err(HostError::Revoked);
+        }
+        let pass = || -> Result<(), HostError> {
+            let Some(record) = catalog
+                .read_for_coordinator(instance)?
+                .filter(PersonalUiaRecord::is_active)
+            else {
+                return Ok(());
+            };
+            let slot = roster.slot(&instance.key).ok_or(HostError::Revoked)?;
+            let source = Source {
+                home: home.to_owned(),
+                remote: remote_dir.to_owned(),
+                profile: profile.clone(),
+                identity,
+                instance: instance.clone(),
+                directory: Arc::new(slot.open_root(&root, &instance.key)?),
+            };
+            source.current()?;
+            SecurityPass {
+                host,
+                remote: &remote,
+                source: &source,
+                record: &record,
+                findings: &findings,
+            }
+            .run()
+        };
+        // The caller logs without details.
+        if !deferred(&pass()) {
+            failed = true;
+        }
+    }
+    if failed {
+        Err(storage::invalid())
+    } else {
+        Ok(())
+    }
+}
+
+/// Contention and a right that is gone are no failures of the lane.
+fn deferred(done: &Result<(), HostError>) -> bool {
+    matches!(
+        done,
+        Ok(())
+            | Err(HostError::Busy(_)
+                | HostError::Revoked
+                | HostError::NotFound
+                | HostError::Denied(_))
+    )
+}
+
+/// The current findings, read at most once per tick and only when a message
+/// could be sent. They are too old for the next tick.
+struct Findings<'a> {
+    home: &'a Path,
+    owner: &'a DodOwnerHandle,
+    /// None inside when the source does not show what it currently holds.
+    page: OnceCell<Option<Snapshot>>,
+}
+
+impl Findings<'_> {
+    /// This can wait for another process. The caller holds no guard.
+    fn page(&self) -> Result<&Snapshot, HostError> {
+        let read = || {
+            crate::dod_session_view::snapshot(
+                self.home,
+                SnapshotRequest {
+                    include_inbox: true,
+                    ..SnapshotRequest::default()
+                },
+                DodReadOptions::default(),
+                Some(self.owner),
+            )
+            .ok()
+            .filter(|page| {
+                page.installed
+                    && page.inbox.is_some()
+                    && page.source == ExportSource::System
+                    && page.findings_state == SourceState::Readable
+            })
+        };
+        self.page
+            .get_or_init(read)
+            .as_ref()
+            .ok_or_else(storage::invalid)
+    }
+}
+
+/// One assignment with the notify duty and the device that granted it.
+struct NotifyDuty {
+    id: ContentDigest,
+    member: VerifiedUserMembership,
+    until: i64,
+}
+
+/// One pass over the notify duties of one instance.
+struct SecurityPass<'a> {
+    host: &'a SessionHost,
+    remote: &'a File,
+    source: &'a Source,
+    record: &'a PersonalUiaRecord,
+    findings: &'a Findings<'a>,
+}
+
+impl SecurityPass<'_> {
+    /// At most one message per assignment. A failure of one does not stop the
+    /// others.
+    fn run(&self) -> Result<(), HostError> {
+        let duties = self.duties()?;
+        self.align(&duties)?;
+        if duties.is_empty() {
+            return Ok(());
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let mut failed = false;
+        for duty in &duties {
+            if !deferred(&self.report(&runtime, duty)) {
+                failed = true;
+            }
+        }
+        if failed {
+            Err(storage::invalid())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn reader<'r>(&'r self, member: &'r VerifiedUserMembership, until: i64) -> AssignedReader<'r> {
+        let instance = &self.source.instance;
+        AssignedReader {
+            record: self.record,
+            member,
+            epoch: instance.coordinator.epoch,
+            name: instance.key.instance_id.as_str(),
+            until,
+        }
+    }
+
+    fn duties(&self) -> Result<Vec<NotifyDuty>, HostError> {
+        let mut duties = Vec::new();
+        for (member, grant) in notices::authorized_writers(self.source, self.record)? {
+            let until = grant.expires_at.as_second();
+            let ids = AssignedSource::notifying(
+                self.remote,
+                &self.reader(&member, until),
+                &self.source.instance,
+            )?;
+            duties.extend(ids.into_iter().map(|id| NotifyDuty {
+                id,
+                member: member.clone(),
+                until,
+            }));
+        }
+        Ok(duties)
+    }
+
+    /// Note when each duty was first seen. A profile that never had one gets
+    /// neither a file nor a lock.
+    fn align(&self, duties: &[NotifyDuty]) -> Result<(), HostError> {
+        let instance = &self.source.instance;
+        let directory = &self.source.directory;
+        let ids: Vec<_> = duties.iter().map(|duty| duty.id).collect();
+        let now = Timestamp::now();
+        if !storage::read::<SecurityNotices>(directory, &instance.key)?.align(&ids, now) {
+            return Ok(());
+        }
+        let mut store = Transaction::<SecurityNotices>::begin(directory, &instance.key)?;
+        if store.data.align(&ids, now) {
+            self.host
+                .with_live_catalog_epoch(instance.coordinator.epoch, || store.save())
+                .ok_or(HostError::Revoked)??;
+        }
+        Ok(())
+    }
+
+    fn report(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        duty: &NotifyDuty,
+    ) -> Result<(), HostError> {
+        // Quiet hours and the minimum interval end here without any read of
+        // the findings.
+        let reader = self.reader(&duty.member, duty.until);
+        if !AssignedSource::notice_contact(self.remote, &reader, duty.id, None)? {
+            return Ok(());
+        }
+        let page = self.findings.page()?;
+        if page.findings.is_empty() {
+            return Ok(());
+        }
+        let opened = runtime.block_on(Target::open(
+            &self.source.home,
+            &duty.member.device,
+            Some(self.source.instance.key.instance_id.as_str()),
+        ));
+        // A device that is gone receives nothing. No other one replaces it.
+        let Ok(target) = opened else {
+            return Ok(());
+        };
+        authority::with_security_writer(self.host, self.source, &target, |writer| {
+            self.deliver(writer, &target, duty.id, page)
+        })
+        .map(|_| ())
+    }
+
+    /// Budget, contact limits and the occurrence are reserved in this order
+    /// before the message. After that only a delivery which certainly wrote
+    /// nothing gives the occurrence back.
+    fn deliver(
+        &self,
+        writer: &SecurityWriter<'_>,
+        target: &Target,
+        id: ContentDigest,
+        page: &Snapshot,
+    ) -> Result<(), HostError> {
+        let key = &writer.record.instance;
+        let reader = AssignedReader {
+            record: writer.record,
+            member: target.member(),
+            epoch: writer.epoch,
+            name: key.instance_id.as_str(),
+            until: writer.grant.expires_at.as_second(),
+        };
+        let mut store = Transaction::<SecurityNotices>::begin(writer.dir, key)?;
+        let Some(since) = store.data.since(id) else {
+            return Ok(());
+        };
+        let found = AssignedSource::notice(
+            page,
+            self.remote,
+            &reader,
+            &self.source.instance,
+            id,
+            since,
+            &|record, at| store.data.settled(record, at),
+        )?;
+        let Some((incident, severity, at)) = found else {
+            return Ok(());
+        };
+        let language =
+            crate::onboarding::setup_language(&self.source.home).unwrap_or(UiLanguage::English);
+        let changed = store.data.known(&incident);
+        let notice = SecurityNotice::of(writer.record, &incident, severity, at, changed, language)?;
+        if notices::reported(writer.dir, key, &notice.id)? {
+            store.data.enter(&incident, at);
+            return store.save();
+        }
+
+        let demand = Demand {
+            wakes: Bound::Known(1),
+            ..Demand::default()
+        };
+        let budget = Budget::of(
+            &self.source.remote,
+            writer.dir,
+            writer.catalog,
+            writer.record,
+        )?;
+        let reservation = match budget.reserve(notice.id.as_str(), &demand, Want::Observe)? {
+            Decision::Unmetered => None,
+            Decision::Granted(reservation) => Some(reservation),
+            Decision::Waiting(reason) => {
+                tracing::debug!(%reason, "an optional security message waits");
+                return Ok(());
+            }
+        };
+        let contact = AssignedSource::notice_contact(self.remote, &reader, id, Some(severity));
+        if !matches!(contact, Ok(true)) {
+            if let Some(reservation) = reservation {
+                reservation.release();
+            }
+            return contact.map(|_| ());
+        }
+        let before = store.data.enter(&incident, at);
+        store.save()?;
+        let sent = notice.publish(writer, target.member());
+        if matches!(sent, Err(HostError::Busy(_))) {
+            store.data.restore(before);
+            let restored = store.save();
+            if let Some(reservation) = reservation {
+                reservation.release();
+            }
+            return restored.and(sent);
+        }
+        if let Some(reservation) = reservation {
+            reservation.settle(Usage {
+                wakes: Some(1),
+                ..Usage::default()
+            });
+        }
+        sent
+    }
+}
+
 impl Expiry<'_> {
     /// Count or empty notices over age. The row stays as a tombstone, so no
     /// retry publishes it again. An unread security or approval notice stays.
@@ -919,6 +1261,20 @@ mod tests {
         row.suppress(Suppression::Withdrawn);
         assert!(!give_back(row, epoch));
         Ok(())
+    }
+
+    #[test]
+    fn only_a_real_failure_reports_the_security_lane_as_unavailable() {
+        for error in [
+            HostError::Busy("held".into()),
+            HostError::Revoked,
+            HostError::NotFound,
+            HostError::Denied("limit".into()),
+        ] {
+            assert!(deferred(&Err(error)));
+        }
+        assert!(deferred(&Ok(())));
+        assert!(!deferred(&Err(storage::invalid())));
     }
 
     #[test]

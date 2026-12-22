@@ -165,6 +165,8 @@ fn inspect(
         receipt.witness_digest(),
         trust_digest,
         (metadata.dev(), metadata.ino()),
+        // The frozen route of the approved job, never the current setting.
+        Some(prepared.route().clone()),
     )?;
     let original = if selected
         .approval

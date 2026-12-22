@@ -20,8 +20,6 @@
     <string name="dod_alert_defense_channel">DoD · Historique des mesures de protection</string>
     <string name="dod_alert_defense_title">Mesures de protection Harw</string>
     <string name="dod_alert_defense_message">Un nouveau résultat figure dans le journal de sécurité. Consultez-le dans DoD.</string>
-    <string name="dod_alert_controls">Notifications pour ce nœud</string>
-    <string name="dod_alert_controls_note">Uniquement pendant la connexion. La désactivation conserve la boîte de réception et le journal.</string>
     <string name="dod_alert_save_failed">Réglages de notification indisponibles. Vérifiez le stockage et réessayez.</string>
     <string name="dod_alert_muted_os">Désactivé dans Android</string>
     <string name="dod_alert_test">Tester</string>
@@ -45,7 +43,4 @@
     <string name="dod_sensor_findings">Afficher les signalements de %1$s</string>
     <string name="dod_sensor_filter">Capteur %1$s · %2$d résultats sur cette page</string>
     <string name="dod_sensor_all">Afficher tous les capteurs</string>
-    <string name="dod_timeline_show">Afficher la chronologie</string>
-    <string name="dod_timeline_hide">Masquer la chronologie</string>
-    <string name="dod_timeline_partial">Seuls les liens vérifiés des pages actuelles sont inclus. D’autres entrées peuvent se trouver ailleurs.</string>
 </resources>

@@ -1605,6 +1605,7 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 allow_cancel_tasks,
                 allow_steer_tasks,
                 allow_start_tasks,
+                allow_approval_answers,
                 confirm,
             } => personal_uia_grant::grant(
                 &global,
@@ -1626,6 +1627,7 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                     manage_devices: allow_manage_devices,
                     cancel_tasks: allow_cancel_tasks,
                     steer_tasks: allow_steer_tasks,
+                    answer_approvals: allow_approval_answers,
                 },
                 &allow_start_tasks,
                 confirm.as_deref(),

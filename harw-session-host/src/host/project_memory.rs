@@ -167,7 +167,8 @@ fn occupied(state: &SlotState) -> bool {
 
 impl HostInner {
     /// Idle chats of a changed project rebuild their context with the next
-    /// turn. A running one checks the project again before its next step.
+    /// turn. A running one checks the project again before its next step. One
+    /// with running child agents rebuilds with the first turn after they ended.
     fn refresh_project_chats(&self, share: &ProfileShare, memory: &ProjectMemoryView) {
         let root = share.index.sessions_root();
         for slot in self.all_slots() {
@@ -185,13 +186,17 @@ impl HostInner {
                 continue;
             }
             let Ok(mut state) = slot.lock() else { continue };
+            if self.driver.has_running_agents(&slot.id) {
+                state.core_outdated = true;
+                continue;
+            }
             if occupied(&state) {
                 continue;
             }
             if self.forget_driver_state(&slot.id).is_err() {
                 tracing::warn!("session host: chat context of a changed project was not dropped");
             }
-            state.driver_head = None;
+            state.core_dropped();
         }
     }
 
@@ -209,7 +214,11 @@ impl HostInner {
                 // It may be one of them.
                 Err(_) => true,
             };
-            if belongs && occupied(&*slot.lock()?) {
+            if !belongs {
+                continue;
+            }
+            let state = slot.lock()?;
+            if occupied(&state) || self.driver.has_running_agents(&slot.id) {
                 return Err(HostError::Busy(BUSY_CHAT.into()));
             }
         }
@@ -651,7 +660,7 @@ mod tests {
     use harw_protocol::project_memory::{
         ProjectId, ProjectMemoryChoice, ProjectMemorySettings, ProjectMemoryState,
     };
-    use harw_protocol::session_wire::{HelloParams, SESSION_WIRE_MINOR};
+    use harw_protocol::session_wire::{CreateParams, HelloParams, SESSION_WIRE_MINOR};
     use harw_types::TenantId;
 
     use super::*;
@@ -670,10 +679,24 @@ mod tests {
 
     const KEY: &str = "garden-0123456789ab";
 
-    /// No test here creates a session or runs a turn.
-    struct QuietDriver;
+    /// No test here runs a turn.
+    #[derive(Default)]
+    struct QuietDriver {
+        /// Child agents run.
+        running: AtomicBool,
+        forgotten: AtomicUsize,
+    }
 
     impl TurnDriver for QuietDriver {
+        fn has_running_agents(&self, _: &SessionId) -> bool {
+            self.running.load(Ordering::SeqCst)
+        }
+
+        fn forget_session(&self, _: &SessionId) -> Result<(), HostError> {
+            self.forgotten.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
         fn prepare_execution(&self, _: &SessionId, _: ExecutionAdmission) -> DriverFuture<'_, ()> {
             Box::pin(async { Ok(()) })
         }
@@ -868,6 +891,7 @@ mod tests {
         _state: tempfile::TempDir,
         _profile: tempfile::TempDir,
         host: SessionHost,
+        driver: Arc<QuietDriver>,
         index: Arc<Scripted>,
         tenant: TenantId,
     }
@@ -880,9 +904,10 @@ mod tests {
             root: profile.path().to_path_buf(),
             ..Scripted::default()
         });
+        let driver = Arc::new(QuietDriver::default());
         let host = SessionHost::open_with_profile(
             HostConfig::new(state.path().to_path_buf()),
-            Arc::new(QuietDriver),
+            Arc::clone(&driver) as Arc<dyn TurnDriver>,
             Arc::new(MemoryTranscripts::new()),
             Arc::new(MemoryApprovals::new()),
             crate::tool_host::ToolHost::disabled(),
@@ -900,6 +925,7 @@ mod tests {
             _state: state,
             _profile: profile,
             host,
+            driver,
             index,
             tenant,
         })
@@ -1141,6 +1167,41 @@ mod tests {
             ));
         }
         visible.check_project_move(share, &ordinary, None)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn running_agents_delay_a_changed_project_and_refuse_its_deletion() -> TestResult {
+        let fx = fixture(ShareMode::Continue)?;
+        let owner = fx.granted().await?;
+        let id = owner.create(CreateParams::default()).await?.session_id;
+        let part = PartId::parse(&"2".repeat(64))?;
+        harw_session_store::bind_session(
+            &fx.index.root,
+            &id,
+            &harw_session_store::PartId::parse(part.as_str())?,
+        )?;
+        let inner = &fx.host.inner;
+        let share = inner.profile.as_ref().ok_or("missing share")?;
+        let slot = inner.slot(&id)?;
+        slot.lock()?.driver_head = Some(0);
+
+        fx.driver.running.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            inner.check_project_chats_idle(share, &part),
+            Err(HostError::Busy(_))
+        ));
+        inner.refresh_project_chats(share, &view(2)?);
+        assert_eq!(fx.driver.forgotten.load(Ordering::SeqCst), 0);
+        assert!(slot.lock()?.core_outdated);
+        assert_eq!(slot.lock()?.driver_head, Some(0));
+
+        fx.driver.running.store(false, Ordering::SeqCst);
+        inner.check_project_chats_idle(share, &part)?;
+        inner.refresh_project_chats(share, &view(3)?);
+        assert_eq!(fx.driver.forgotten.load(Ordering::SeqCst), 1);
+        assert!(!slot.lock()?.core_outdated);
+        assert_eq!(slot.lock()?.driver_head, None);
         Ok(())
     }
 }

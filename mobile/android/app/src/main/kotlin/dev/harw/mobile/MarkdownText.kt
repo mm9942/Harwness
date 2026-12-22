@@ -3,6 +3,7 @@ package dev.harw.mobile
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.PersistableBundle
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -224,9 +225,13 @@ private fun inlinePlain(text: String): String =
         }
     }
 
-private fun copyToClipboard(context: Context, label: String, text: String) {
+private fun copyToClipboard(context: Context, label: String, text: String, confidential: Boolean) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    val clip = ClipData.newPlainText(label, text)
+    if (confidential) {
+        clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+    }
+    cm.setPrimaryClip(clip)
 }
 
 @Composable
@@ -255,9 +260,9 @@ private fun inlineAnnotated(text: String): AnnotatedString {
 
 /** Renders markdown: headings, lists, quotes, links, inline code and code blocks with a copy button. */
 @Composable
-fun MarkdownText(text: String, modifier: Modifier = Modifier) {
+fun MarkdownText(text: String, modifier: Modifier = Modifier, confidential: Boolean = false) {
     val blocks = remember(text) { parseMarkdown(text) }
-    SelectionContainer {
+    val content = @Composable {
         Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             for (block in blocks) {
                 when (block) {
@@ -289,15 +294,17 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier) {
                         )
                     }
                     MdBlock.Rule -> HorizontalDivider()
-                    is MdBlock.CodeBlock -> CodeBlockView(block)
+                    is MdBlock.CodeBlock -> CodeBlockView(block, confidential)
                 }
             }
         }
     }
+    // Selected text could be copied without the mark for private content.
+    if (confidential) content() else SelectionContainer { content() }
 }
 
 @Composable
-private fun CodeBlockView(block: MdBlock.CodeBlock) {
+private fun CodeBlockView(block: MdBlock.CodeBlock, confidential: Boolean) {
     val context = LocalContext.current
     var copied by remember { mutableStateOf(false) }
     Column(
@@ -314,7 +321,7 @@ private fun CodeBlockView(block: MdBlock.CodeBlock) {
                 modifier = Modifier.padding(top = 10.dp),
             )
             TextButton(onClick = {
-                copyToClipboard(context, "code", block.code)
+                copyToClipboard(context, "code", block.code, confidential)
                 copied = true
             }) { Text(if (copied) "Kopiert" else "Kopieren") }
         }

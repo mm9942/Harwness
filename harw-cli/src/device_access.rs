@@ -13,8 +13,8 @@
 //!
 //! IDs, names, keys, digests and people never reach a log or the audit entry.
 
-// The gateway mounts the list and its worker. `LocalOwner` still waits for the
-// admin page and the device command (plan 26, OA-5 to OA-7).
+// The gateway and the admin page use the list. `LocalOwner::set_default` and the
+// terminal parts still wait for plan 26, OA-6 and OA-7.
 #![allow(dead_code)]
 
 mod assistant;
@@ -38,9 +38,7 @@ use harw_protocol::{
         Approval, Ask, AssistantAccess, Choice, Command, DecidedBy, Decision, End, Enrollment,
         FailureCode, Kind, MAX_ROWS, Page, Reply, RequestId, Row, State, Subject, Term,
     },
-    uia::{
-        AssistantCapability, AssistantInstanceId, AssistantInstanceKey, MAX_PROFILE_ASSISTANTS,
-    },
+    uia::{AssistantCapability, AssistantInstanceId, AssistantInstanceKey, MAX_PROFILE_ASSISTANTS},
 };
 use harw_session_host::{
     HostError, SessionHost,
@@ -59,15 +57,12 @@ use crate::{
 };
 use assistant::{Assistants, Local, Mounted};
 use ledger::{Book, Ledger, MAX_OPEN, Stored};
-use terms::{
-    DAY, HOUR, end_at, end_of, key_code, owner_only, remaining, safe_label, wire_order,
-};
+use terms::{DAY, HOUR, end_at, end_of, key_code, owner_only, remaining, safe_label, wire_order};
 use worker::Applied;
 
 pub(crate) use ledger::{Permanent, WorkerLock, take_worker_lock, worker_running};
 pub(crate) use terms::{
-    approve_permanent, default_term, forget_permanent, permanent_access_current,
-    permanent_approved,
+    approve_permanent, default_term, forget_permanent, permanent_access_current, permanent_approved,
 };
 pub(crate) use worker::Worker;
 
@@ -344,10 +339,7 @@ fn grant_now(mounted: &Mounted, member: &AccessMember) -> Result<ReviewedGrant, 
 
 /// Whether a stored grant belongs to this exact membership and is not revoked.
 /// It may have ended.
-fn grant_matches(
-    state: &PersonalUiaGrantState,
-    member: &VerifiedUserMembership,
-) -> bool {
+fn grant_matches(state: &PersonalUiaGrantState, member: &VerifiedUserMembership) -> bool {
     !state.revoked
         && state.node == member.node
         && state.key_fingerprint == member.key_fingerprint
@@ -995,15 +987,9 @@ impl Desk {
                 ));
             }
         };
-        let exact = serde_json::to_vec(&(
-            REVIEW,
-            &self.node,
-            &self.profile,
-            stored,
-            &current,
-            &after,
-        ))
-        .map_err(|_| inadmissible())?;
+        let exact =
+            serde_json::to_vec(&(REVIEW, &self.node, &self.profile, stored, &current, &after))
+                .map_err(|_| inadmissible())?;
         let member = world
             .policy
             .device(&row.subject)
@@ -1182,11 +1168,7 @@ fn asked_access<'a>(
         })
     });
     Ok(Draft {
-        kind: if renewal {
-            Kind::Renewal
-        } else {
-            Kind::Access
-        },
+        kind: if renewal { Kind::Renewal } else { Kind::Access },
         device,
         assistant: Some((mounted, permissions.to_vec())),
         requested_role: None,

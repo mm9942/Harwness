@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="uia_provisioning_title">Add or retire a UIA</string>
+    <string name="uia_provisioning_title">Add, update or retire a UIA</string>
     <string name="uia_provisioning_no_access">A new UIA has no model yet, and no device may chat with it. You approve both separately on the server.</string>
     <string name="uia_provisioning_no_definitions">No definition for a personal UIA is installed on the server.</string>
     <string name="uia_provisioning_add">Add: %1$s</string>
@@ -21,7 +21,7 @@
     <string name="uia_provisioning_area_triggers">Schedules and triggers</string>
     <string name="uia_provisioning_area_outreach">Permission to contact you first</string>
     <string name="uia_provisioning_area_defense">Protection duties</string>
-    <string name="uia_provisioning_area_shared">Shared memories</string>
+    <string name="uia_provisioning_area_shared">Sharing of memories</string>
     <string name="uia_provisioning_area_exports">Stored data</string>
     <string name="uia_provisioning_area_recovery">Data for recovery</string>
     <string name="uia_provisioning_open_work">Open work</string>
@@ -36,8 +36,8 @@
     <string name="uia_provisioning_choose_end">Open work %1$d: end it</string>
     <string name="uia_provisioning_choose_keep">Open work %1$d: leave it open</string>
     <string name="uia_provisioning_partial">Not all open work can be shown here.</string>
-    <string name="uia_provisioning_keep_effect">Work that stays open is not changed. A running process is not stopped.</string>
-    <string name="uia_provisioning_final">A retirement is final. The history and notes stay stored on the server.</string>
+    <string name="uia_provisioning_keep_effect">Work that stays open is not changed and keeps its schedule. A running process is not stopped.</string>
+    <string name="uia_provisioning_final">A retirement is final. The history, notes, memories, personality and receipts are not deleted. Groups and their records stay too.</string>
     <string name="uia_provisioning_incomplete">The server could not read everything. Unknown does not mean empty, so the retirement is blocked.</string>
     <string name="uia_provisioning_check">Check the retirement on the server</string>
     <string name="uia_provisioning_new">New UIA: %1$s</string>
@@ -53,13 +53,13 @@
     <string name="uia_provisioning_changed">The state on the server has changed. This change was not carried out. Reload the view.</string>
     <string name="uia_provisioning_protected">The server does not allow this right now. Nothing was changed.</string>
     <string name="uia_provisioning_unknown">The server does not know this change. It can still arrive. Check again later.</string>
-    <string name="uia_provisioning_no_right">This device may not add or retire UIAs. Run this on the server, check the preview, then repeat it with the --confirm value shown:</string>
+    <string name="uia_provisioning_no_right">This device may not add, update or retire UIAs. Run this on the server, check the preview, then repeat it with the --confirm value shown:</string>
     <string name="uia_provisioning_right_until">The right lasts until you revoke it with “--access off”.</string>
     <string name="uia_provisioning_not_offered">This server does not offer this function. It needs a newer harw version and a running gateway.</string>
     <string name="uia_provisioning_refused_definition">This definition is no longer installed on the server.</string>
     <string name="uia_provisioning_refused_name">This name is not allowed.</string>
     <string name="uia_provisioning_refused_model">A model cannot be chosen here.</string>
-    <string name="uia_provisioning_refused_not_paused">Only another, paused UIA can be retired.</string>
+    <string name="uia_provisioning_refused_not_paused">This is only possible for another, paused UIA.</string>
     <string name="uia_provisioning_refused_inventory">The server could not read everything that is affected.</string>
     <string name="uia_provisioning_refused_full">This profile has no room for another UIA.</string>
     <string name="uia_provisioning_refused_not_supported">The server does not support this change yet.</string>
@@ -74,4 +74,28 @@
     <string name="uia_provisioning_read_only">The server accepts no change right now.</string>
     <string name="uia_provisioning_identity">%1$s (%2$s)</string>
     <string name="uia_provisioning_count">%1$s: %2$s</string>
+    <string name="uia_provisioning_affected">This is affected</string>
+    <string name="uia_provisioning_ends">No device can chat with this UIA afterwards. Its permissions and sharing end. Its schedules end, except those of work that stays open.</string>
+    <string name="uia_provisioning_stays">This stays on the server</string>
+    <string name="uia_provisioning_change_hint">Open a UIA to change it. There, “%1$s” pauses it and “%2$s” changes its name and personality.</string>
+    <string name="uia_provisioning_updates">Installed definition differs</string>
+    <string name="uia_provisioning_update_hint">These UIAs use other content than the definition that is installed now. Nothing changes until you confirm a preview.</string>
+    <string name="uia_provisioning_update">Update: %1$s</string>
+    <string name="uia_provisioning_revision">Definition %1$s: revision %2$s becomes %3$s</string>
+    <string name="uia_provisioning_update_keeps">The conversation, topics, history, your own personality changes and what the UIA has learned stay.</string>
+    <string name="uia_provisioning_update_restart">After the update, this UIA can be used again only after the next start of the gateway.</string>
+    <string name="uia_provisioning_update_unknown">The server no longer has the previous content of the definition. It cannot show what changes in personality, rules and tools.</string>
+    <string name="uia_provisioning_update_persona">Personality</string>
+    <string name="uia_provisioning_update_policy">Rules</string>
+    <string name="uia_provisioning_tools_added">New tools: %1$s</string>
+    <string name="uia_provisioning_tools_removed">Removed tools: %1$s</string>
+    <string name="uia_provisioning_update_none">The preview names no difference in personality, rules or tools.</string>
+    <string name="uia_provisioning_disclosures">Approvals to send personal details to the model</string>
+    <string name="uia_provisioning_grants">Access permissions</string>
+    <string name="uia_provisioning_approve_again">These approvals end with the change. You give them again afterwards.</string>
+    <string name="uia_provisioning_update_own">This is the UIA you have open. Its view can close during the change. After the next start of the gateway, open it again and check the last change there.</string>
+    <string name="uia_provisioning_confirm_update">Update this UIA</string>
+    <string name="uia_provisioning_updated">The UIA was updated. It can be used again only after the next start of the gateway.</string>
+    <string name="uia_provisioning_update_right">The permission of this device can also be older than updates. Then give it again on the server. Check the preview there, then repeat the command with the --confirm value shown:</string>
+    <string name="uia_provisioning_done">The change was carried out. After an addition or an update, the UIA can be used only after the next start of the gateway. Reload the view to see the current state.</string>
 </resources>

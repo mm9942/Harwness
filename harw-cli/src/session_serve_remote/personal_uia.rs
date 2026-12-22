@@ -404,6 +404,7 @@ pub(super) fn mount_services(
         .collect();
     let events = history_available.then(|| {
         events::EventMount::new(home, remote_dir, remote, &instances, Arc::clone(&catalog))
+            .with_dod_watch(dod_watch.cloned())
     });
     let presentation = Arc::new(
         CatalogPersonalUiaPresentation::new(
@@ -755,12 +756,16 @@ impl PersonalUiaSubmitPort for FleetSubmissions {
             let turn = conversation
                 .begin(owner, &cancel)
                 .ok_or_else(|| PortError::Busy("personal UIA already composing".into()))?;
+            // An unreadable file refuses the turn. It may hold a restriction.
+            let defaults = submission.turn_defaults().await?;
+            let purpose =
+                live::selected_purpose(&request.text, &[], defaults.purpose).unwrap_or(purpose);
             let message = submission::Message {
                 request_id: request.request_id,
                 text: request.text,
                 config_revision: request.config_revision,
                 purpose,
-                learn: true,
+                learn: defaults.restriction.is_none(),
             };
             let end = submission
                 .compose(
@@ -772,24 +777,7 @@ impl PersonalUiaSubmitPort for FleetSubmissions {
                     cancel.clone(),
                 )
                 .await?;
-            // After a stop, `RefreshRequired` promises that no reply was
-            // committed. An uncertain end must not confirm it.
-            match end {
-                live::TurnEnd::Committed {
-                    user_message,
-                    assistant_message,
-                } => Ok(AssistantSubmitOutcome::Completed {
-                    user_message,
-                    assistant_message,
-                }),
-                live::TurnEnd::Stopped { .. } | live::TurnEnd::Failed { .. } => {
-                    Ok(AssistantSubmitOutcome::RefreshRequired)
-                }
-                live::TurnEnd::RefreshRequired if cancel.is_cancelled() => Err(
-                    PortError::Transport("personal UIA turn outcome is uncertain".into()),
-                ),
-                live::TurnEnd::RefreshRequired => Ok(AssistantSubmitOutcome::RefreshRequired),
-            }
+            end.first_version(cancel.is_cancelled())
         })
     }
 }

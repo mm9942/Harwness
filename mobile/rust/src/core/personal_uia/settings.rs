@@ -502,6 +502,15 @@ reviewed_exchange!(
 
 #[cfg(feature = "onion")]
 reviewed_exchange!(
+    exchange_approvals,
+    harw_protocol::uia::AssistantApprovalsRequest,
+    harw_protocol::uia::AssistantApprovalsReply,
+    connect_assistant_approvals,
+    approvals
+);
+
+#[cfg(feature = "onion")]
+reviewed_exchange!(
     exchange_devices,
     harw_protocol::uia::AssistantDevicesRequest,
     harw_protocol::uia::AssistantDevicesReply,
@@ -569,6 +578,22 @@ reviewed_exchange!(
     harw_protocol::uia::AssistantPersonaEditorReply,
     connect_assistant_persona_editor,
     persona_editor
+);
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_chat_settings,
+    harw_protocol::uia::AssistantChatSettingsRequest,
+    harw_protocol::uia::AssistantChatSettingsReply,
+    connect_assistant_chat_settings,
+    chat_settings
+);
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_learning_control,
+    harw_protocol::uia::AssistantLearningControlRequest,
+    harw_protocol::uia::AssistantLearningControlReply,
+    connect_assistant_learning_control,
+    learning_control
 );
 
 #[cfg(feature = "onion")]

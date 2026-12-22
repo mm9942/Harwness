@@ -6,8 +6,8 @@
 mod tests;
 
 use harw_fsutil::{
-    OpenMode, ensure_private_regular, mkdir_at, open_beneath, open_dir_nofollow, open_nofollow,
-    read_dir_names, same_file_at, unlink_at,
+    OpenMode, ensure_private_regular, mkdir_at, open_beneath, open_dir_at, open_dir_nofollow,
+    open_nofollow, read_dir_names, same_file_at, unlink_at,
 };
 use harw_job_runtime::{
     BackendKind, BackendPreferences, BackendRequest, Coordinator, CoordinatorConfig,
@@ -27,15 +27,19 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
+use zeroize::Zeroizing;
 
 use super::{
-    AnalysisRunner, PARSER, Result, SCRATCH_BYTES, Session, denied, digest, failure, payload::Input,
+    AnalysisRunner, PARSER, Result, SCRATCH_BYTES, Session, denied, digest, failure, now,
+    payload::{Input, MAX_SNAPSHOT_BYTES},
 };
 use crate::personal_uia_provision::{open_private, private_child};
 
 const INPUT: &str = "evidence.json";
 const MAX_TOOL_BYTES: u64 = 256 << 20;
-const MAX_INPUT_BYTES: usize = 2048;
+const DIRECTORY: &str = "dod-analysis-";
+/// No job lives this long. An older document was left behind by a crash.
+const LEFTOVER_SECS: i64 = 300;
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub(super) struct Platform {
@@ -148,6 +152,49 @@ fn tool(path: &Path, allow_installed_user: bool) -> Result<(ContentDigest, Tool)
     ))
 }
 
+/// Identity and handle of a system program which only root can change.
+pub(in crate::personal_uia_defense) fn trusted_tool(path: &Path) -> Result<(ContentDigest, File)> {
+    tool(path, false).map(|(identity, tool)| (identity, tool.file))
+}
+
+/// Removes documents which a crash left in a job directory, because they can
+/// hold evidence in the clear. True only if none is left, a younger one can
+/// still belong to a running job.
+pub(in crate::personal_uia_defense) fn discard_leftovers(remote: &File) -> Result<bool> {
+    let mut clear = true;
+    for name in read_dir_names(remote.as_fd())? {
+        if name
+            .to_str()
+            .is_some_and(|name| name.starts_with(DIRECTORY))
+        {
+            clear &= discard(remote, Path::new(&name)).unwrap_or(false);
+        }
+    }
+    Ok(clear)
+}
+
+fn discard(remote: &File, directory: &Path) -> std::io::Result<bool> {
+    let input = Path::new(INPUT);
+    let opened = open_dir_at(remote.as_fd(), directory)
+        .and_then(|root| open_dir_at(root.as_fd(), Path::new("input")))
+        .and_then(|workspace| {
+            let file = open_beneath(workspace.as_fd(), input, OpenMode::read_only())?;
+            Ok((workspace, file))
+        });
+    let (workspace, file) = match opened {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        other => other?,
+    };
+    if now().saturating_sub(file.metadata()?.mtime()) <= LEFTOVER_SECS
+        || !same_file_at(workspace.as_fd(), input, &file)?
+    {
+        return Ok(false);
+    }
+    unlink_at(workspace.as_fd(), input)?;
+    workspace.sync_all()?;
+    Ok(true)
+}
+
 fn unprivileged() -> bool {
     use rustix::process::{getegid, geteuid, getgid, getuid};
     if getuid().as_raw() == 0
@@ -246,6 +293,7 @@ impl Environment {
         session: &Session<'_>,
         directory: &Path,
         plan: ContentDigest,
+        max_output: usize,
         gate: Arc<OnceLock<super::launch::Release>>,
     ) -> Result<AnalysisRunner> {
         let LinuxSandboxBackend::BwrapTrampoline {
@@ -285,7 +333,7 @@ impl Environment {
         let mut config = CoordinatorConfig::new(runner, workspace);
         config.scope = scope(session, plan)?;
         config.retry.max_attempts = 1;
-        config.output_capture.head_bytes = super::payload::MAX_OUTPUT;
+        config.output_capture.head_bytes = max_output;
         config.output_capture.tail_bytes = 0;
         let store = FsJobRecordStore::create_ambient(&jobs).map_err(|_| failure())?;
         Coordinator::new(store, executor, config).map_err(|_| failure())
@@ -303,7 +351,7 @@ pub(super) fn scope(session: &Session<'_>, plan: ContentDigest) -> Result<JobSco
 }
 
 pub(super) fn name(plan: ContentDigest) -> String {
-    format!("dod-analysis-{plan}")
+    format!("{DIRECTORY}{plan}")
 }
 
 /// Only this directory is bound read-only into the sandbox. The job store,
@@ -345,12 +393,11 @@ impl Artifact {
         if !same_file_at(remote.as_fd(), Path::new(&root), &dir)? {
             return Err(HostError::Revoked);
         }
-        let bytes = serde_json::to_vec(input).map_err(|_| failure())?;
-        Self::prepare(directory, dir, &bytes)
+        Self::prepare(directory, dir, &input.encoded()?)
     }
 
     fn prepare(directory: PathBuf, root: File, bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > MAX_INPUT_BYTES {
+        if bytes.len() > MAX_SNAPSHOT_BYTES {
             return Err(failure());
         }
         let jobs = private_child(&root, "jobs")?;
@@ -377,7 +424,7 @@ impl Artifact {
     }
 
     pub fn verify(&self, input: &Input) -> Result<()> {
-        self.verify_bytes(&serde_json::to_vec(input).map_err(|_| failure())?)
+        self.verify_bytes(&input.encoded()?)
     }
 
     fn verify_bytes(&self, expected: &[u8]) -> Result<()> {
@@ -407,9 +454,9 @@ impl Artifact {
         let file = open_beneath(workspace.as_fd(), name, OpenMode::read_only())?;
         ensure_private_regular(&file)?;
         let metadata = file.metadata()?;
-        let mut observed = Vec::new();
+        let mut observed = Zeroizing::new(Vec::new());
         (&file)
-            .take((MAX_INPUT_BYTES + 1) as u64)
+            .take(expected.len() as u64 + 1)
             .read_to_end(&mut observed)?;
         let after = file.metadata()?;
         if metadata.nlink() != 1
@@ -417,7 +464,7 @@ impl Artifact {
             || (metadata.ctime(), metadata.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
             || !same_identity(&file, &self.original)?
             || !same_file_at(workspace.as_fd(), name, &file)?
-            || observed != expected
+            || observed.as_slice() != expected
         {
             return Err(HostError::Revoked);
         }

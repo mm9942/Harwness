@@ -10,7 +10,9 @@ use std::{
 
 use harw_fsutil::{ensure_owned_directory, open_dir_at};
 use harw_knowledge::workbench::assistant::Notebook;
-use harw_ops::workbench::agenda::{Action, Binding, Entry, MAX_ACTIVE, Notification, Run, Status};
+use harw_ops::workbench::agenda::{
+    Action, Binding, Entry, Gap, MAX_ACTIVE, Notification, Observation, Run, Status,
+};
 use harw_protocol::uia::{
     AssistantBackgroundMode, AssistantInstanceRef, AssistantNoticeKind, AssistantNoticeSource,
 };
@@ -20,7 +22,7 @@ use harw_types::{ContentDigest, DeviceId, WorkId};
 use jiff::{SignedDuration, Timestamp};
 
 use crate::{
-    personal_uia_budget::{CheckBudget, Permit, reserve_check},
+    personal_uia_budget::{CheckBudget, Permit, reserve_check, reserve_wake},
     personal_uia_grant::Target,
     personal_uia_outreach::{
         enqueue_reminder,
@@ -38,11 +40,11 @@ use super::{
     jobs::{self, Attempt, Receipt, Step},
     research::Started,
     store::due_devices,
-    unavailable, with_owner,
+    unavailable, wake, with_owner,
 };
 
 const SWEEP_ERROR: &str = "Ein geplanter Notizbuchvorgang konnte nicht geprüft werden.";
-/// Retry window of one recurring reminder. The inbox keeps every event until
+/// Retry window of one recurring reminder or wake. The inbox keeps every event until
 /// its retries are over, so the expiry of a long series would fill it.
 const RECURRING_RETRY: SignedDuration = SignedDuration::from_hours(7 * 24);
 /// Reserved wall time of one check, equal to the job budgets in `jobs.rs`.
@@ -137,6 +139,8 @@ pub(crate) async fn tick(
 enum Advance {
     /// The reservations are settled once the result is recorded.
     Fetch(Attempt, Started, Charge),
+    /// One model call, with everything it may use.
+    Think(Attempt, Box<wake::Material>, Charge),
     Done(Option<Run>),
 }
 
@@ -145,6 +149,10 @@ struct Charge {
     pool: Option<Box<Permit>>,
     policy: Option<Box<Reservation>>,
     web_requests: u64,
+    /// Only for a wake. None is unknown and keeps the reservation.
+    model_calls: Option<u64>,
+    tokens: Option<u64>,
+    thinks: bool,
     started: Instant,
 }
 
@@ -154,7 +162,20 @@ impl Charge {
             pool: None,
             policy: None,
             web_requests,
+            model_calls: None,
+            tokens: None,
+            thinks: false,
             started: Instant::now(),
+        }
+    }
+
+    /// Nothing is sent until the answer says otherwise.
+    fn wake() -> Self {
+        Self {
+            model_calls: Some(0),
+            tokens: Some(0),
+            thinks: true,
+            ..Self::new(0)
         }
     }
 
@@ -168,18 +189,30 @@ impl Charge {
         }
     }
 
+    fn usage(&self) -> Usage {
+        Usage {
+            model_calls: self.model_calls,
+            tokens: self.tokens,
+            // Only a wake without a request is known to cost nothing.
+            cost_micro_usd: (self.thinks && self.model_calls == Some(0)).then_some(0),
+            wall_seconds: Some(whole_seconds(self.started.elapsed())),
+            web_requests: Some(self.web_requests),
+            wakes: Some(1),
+        }
+    }
+
     /// The attempt is over, recorded or not.
     fn settle_check(self) {
+        let used = self.usage();
         if let Some(pool) = self.pool {
-            pool.settle_check();
+            if self.thinks {
+                pool.settle_wake(self.tokens);
+            } else {
+                pool.settle_check();
+            }
         }
         if let Some(policy) = self.policy {
-            policy.settle(Usage {
-                wall_seconds: Some(whole_seconds(self.started.elapsed())),
-                web_requests: Some(self.web_requests),
-                wakes: Some(1),
-                ..Usage::default()
-            });
+            policy.settle(used);
         }
     }
 }
@@ -192,7 +225,7 @@ fn whole_seconds(time: Duration) -> u64 {
 
 /// A manual pass cannot force an early occurrence, enlarge a budget or skip
 /// review. Process reminder publications first and at most one network check
-/// per pass. The notebook transaction protects against competing callers.
+/// or wake per pass. The notebook transaction protects against competing callers.
 pub(super) async fn run_due(
     home: &Path,
     target: &Target,
@@ -213,17 +246,18 @@ pub(super) async fn run_due(
             .filter(|row| row.binding == binding && selected.is_none_or(|id| &row.plan.id == id))
             .filter_map(|row| {
                 let wake = row.wake()?;
-                (wake <= now).then(|| (row.plan.research(), wake, row.plan.id.clone()))
+                let slow = row.plan.research() || row.plan.thinks();
+                (wake <= now).then(|| (slow, wake, row.plan.id.clone()))
             })
             .collect::<Vec<_>>();
-        ids.sort_by_key(|(web, at, _)| (*web, *at));
+        ids.sort_by_key(|(slow, at, _)| (*slow, *at));
         Ok(ids)
     })?;
     let mut results = Vec::new();
-    let mut fetch_started = false;
+    let mut slow_started = false;
     let mut error = None;
-    for (web, _, id) in ids.into_iter().take(MAX_ACTIVE) {
-        if web && fetch_started {
+    for (slow, _, id) in ids.into_iter().take(MAX_ACTIVE) {
+        if slow && slow_started {
             continue;
         }
         let advance = with_owner(home, target, mount, |owner, session| {
@@ -232,7 +266,7 @@ pub(super) async fn run_due(
         let result = match advance {
             Ok(Advance::Done(result)) => Ok(result),
             Ok(Advance::Fetch(attempt, request, charge)) => {
-                fetch_started = true;
+                slow_started = true;
                 let observation = request.observe().await;
                 let result = with_owner(home, target, mount, |owner, session| {
                     let binding = owner.enrollment(session)?;
@@ -250,6 +284,18 @@ pub(super) async fn run_due(
                 charge.settle_check();
                 result
             }
+            Ok(Advance::Think(mut attempt, material, mut charge)) => {
+                slow_started = true;
+                let answer = wake::think(home, *material, &attempt).await;
+                attempt.tokens = answer.tokens.unwrap_or(0);
+                charge.model_calls = answer.model_calls;
+                charge.tokens = answer.tokens;
+                let result = with_owner(home, target, mount, |owner, session| {
+                    finish_wake(owner, session, &id, &attempt, answer.observation).map(Some)
+                });
+                charge.settle_check();
+                result
+            }
             Err(reason) => Err(reason),
         };
         match result {
@@ -262,6 +308,29 @@ pub(super) async fn run_due(
         Some(error) => Err(error),
         None => Ok(results),
     }
+}
+
+/// Record the result of one wake under the same authority it started with.
+fn finish_wake(
+    owner: &Owner<'_>,
+    session: &mut Session<'_>,
+    id: &WorkId,
+    attempt: &Attempt,
+    mut observation: Observation,
+) -> Result<Run, HostError> {
+    let binding = owner.enrollment(session)?;
+    let row = authorized(owner, session, &binding, id)?;
+    if !row.source_live(&session.state.notes) || !row.plan.thinks() {
+        return Err(HostError::Revoked);
+    }
+    if let Observation::Wake(result) = &observation
+        && !wake::stands(owner, &session.state, &result.sources)?
+    {
+        observation = Observation::Unavailable(Gap::Stale);
+    }
+    let deadline = row.plan.expires_at;
+    let receipt = jobs::complete(owner, row, attempt, observation)?;
+    record(owner, session, id, receipt, deadline)
 }
 
 fn authorized<'a>(
@@ -342,6 +411,7 @@ fn begin_current(
     let wall = match &row.plan.action {
         Action::Research { .. } => Some(RESEARCH_WALL),
         Action::SetupHealth { .. } => Some(SETUP_WALL),
+        Action::Briefing { .. } | Action::Reflect { .. } => Some(wake::WALL),
         Action::Reminder | Action::PersonaAnniversary { .. } => None,
     };
     // Held rows are not saved, so they stay due and use no daily web slot.
@@ -360,6 +430,15 @@ fn begin_current(
     if !already_reserved && wall.is_some() && owner.catalog.work_intake(owner.record)?.paused {
         return Ok(Advance::Done(None));
     }
+    // An owner limit in the policy replaces the default one.
+    let limited = policy
+        .stored
+        .as_ref()
+        .is_some_and(|policy| policy.settings.budget.wakes.is_some());
+    let thinks = row.plan.thinks();
+    if thinks && !already_reserved && !limited && !session.state.agenda.wake_free(now) {
+        return Ok(Advance::Done(None));
+    }
     // The same before and after the calendar reservation and a restart.
     let web_requests = u64::from(row.plan.research());
     let check = match wall {
@@ -376,6 +455,10 @@ fn begin_current(
         )),
         None => None,
     };
+    if thinks {
+        // Saved together with the reservation.
+        wake::tidy(owner, session, id)?;
+    }
     let Some(_) = session
         .state
         .agenda
@@ -384,16 +467,20 @@ fn begin_current(
     else {
         return Ok(Advance::Done(None));
     };
-    let mut charge = Charge::new(web_requests);
+    let mut charge = if thinks {
+        Charge::wake()
+    } else {
+        Charge::new(web_requests)
+    };
     if let Some((occurrence, wall)) = check {
-        match shared_budget(owner, occurrence, wall)? {
+        match shared_budget(owner, occurrence, wall, thinks)? {
             CheckBudget::Unmetered => {}
             CheckBudget::Reserved(permit) => charge.pool = Some(permit),
             // The calendar changed only in memory. Without a save the
             // occurrence stays due and uses no daily web slot.
             CheckBudget::Waiting => return Ok(Advance::Done(None)),
         }
-        match own_budget(owner, occurrence, wall, web_requests) {
+        match own_budget(owner, occurrence, wall, web_requests, thinks) {
             Ok(Decision::Unmetered) => {}
             Ok(Decision::Granted(reservation)) => charge.policy = Some(Box::new(reservation)),
             Ok(Decision::Waiting(reason)) => {
@@ -417,7 +504,7 @@ fn begin_current(
     let mut attempted = false;
     let mut advance = dispatch(owner, session, id, binding, deadline, &mut attempted);
     match &mut advance {
-        Ok(Advance::Fetch(_, _, slot)) => *slot = charge,
+        Ok(Advance::Fetch(_, _, slot) | Advance::Think(_, _, slot)) => *slot = charge,
         // Waiting or cancelled. This pass claimed no attempt.
         Ok(Advance::Done(None)) => charge.release(),
         // Refused before the claim, or an earlier result was recorded. Nothing ran.
@@ -428,8 +515,12 @@ fn begin_current(
     advance
 }
 
-/// Whether the owner's policy allows this network or setup check now.
+/// Whether the owner's policy allows this network check, setup check or wake
+/// now.
 fn allows_check(policy: &EffectivePolicy, row: &Entry, notes: &Notebook) -> bool {
+    if row.plan.thinks() {
+        return wake::allowed(policy, row, notes);
+    }
     let Action::Research {
         url,
         term,
@@ -467,13 +558,19 @@ fn own_budget(
     occurrence: ContentDigest,
     wall: Duration,
     web_requests: u64,
+    thinks: bool,
 ) -> Result<Decision, HostError> {
-    let demand = Demand {
+    let mut demand = Demand {
         wall_seconds: Bound::Known(whole_seconds(wall)),
         web_requests: Bound::Known(web_requests),
         wakes: Bound::Known(1),
         ..Demand::default()
     };
+    if thinks {
+        demand.model_calls = Bound::Known(1);
+        demand.tokens = Bound::Known(wake::TOKENS);
+        demand.cost_micro_usd = Bound::Unknown;
+    }
     Budget::of(
         owner.target.remote_dir(),
         owner.dir,
@@ -489,17 +586,19 @@ fn shared_budget(
     owner: &Owner<'_>,
     occurrence: ContentDigest,
     wall: Duration,
+    thinks: bool,
 ) -> Result<CheckBudget, HostError> {
     let profile = harw_home::profile_dir(owner.home, owner.target.profile_name())
         .map_err(|_| unavailable())?;
-    reserve_check(
-        owner.target.remote_dir(),
-        &owner.record.instance,
-        &JobStore::new(&profile),
-        occurrence,
-        wall,
-    )
-    .map_err(HostError::Storage)
+    let remote = owner.target.remote_dir();
+    let instance = &owner.record.instance;
+    let jobs = JobStore::new(&profile);
+    let answer = if thinks {
+        reserve_wake(remote, instance, &jobs, occurrence, wall, wake::TOKENS)
+    } else {
+        reserve_check(remote, instance, &jobs, occurrence, wall)
+    };
+    answer.map_err(HostError::Storage)
 }
 
 /// `attempted` stays false only if this pass certainly claimed no job.
@@ -512,8 +611,21 @@ fn dispatch(
     attempted: &mut bool,
 ) -> Result<Advance, HostError> {
     let row = authorized(owner, session, binding, id)?;
+    // Collected before the claim, so an error here uses no attempt.
+    let gathered = if row.plan.thinks() {
+        Some(wake::gather(owner, session, id)?)
+    } else {
+        None
+    };
     match jobs::begin(owner, row, attempted)? {
         Step::Waiting => Ok(Advance::Done(None)),
+        Step::Think(attempt) => match gathered.ok_or_else(unavailable)? {
+            wake::Gathered::Ask(material) => Ok(Advance::Think(attempt, material, Charge::wake())),
+            wake::Gathered::Done(result) => {
+                let receipt = jobs::complete(owner, row, &attempt, Observation::Wake(result))?;
+                record(owner, session, id, receipt, deadline).map(|run| Advance::Done(Some(run)))
+            }
+        },
         Step::Fetch(attempt, request) => Ok(Advance::Fetch(attempt, request, Charge::new(1))),
         Step::Cancelled => {
             let row = session
@@ -584,6 +696,7 @@ fn checked_kind(action: &Action) -> Option<AssistantNoticeKind> {
     match action {
         Action::Research { .. } => Some(AssistantNoticeKind::Research),
         Action::SetupHealth { .. } => Some(AssistantNoticeKind::Watch),
+        Action::Briefing { .. } | Action::Reflect { .. } => Some(AssistantNoticeKind::Briefing),
         Action::Reminder | Action::PersonaAnniversary { .. } => None,
     }
 }
@@ -614,7 +727,37 @@ fn deliver(
         return Ok(held);
     }
     owner.require_live(deadline)?;
-    if row.plan.recurrence.is_some() && matches!(row.plan.action, Action::Reminder) {
+    let sources = match &pending(row)?.observation {
+        Observation::Wake(result) => Some((result.message.is_some(), result.sources.clone())),
+        _ => None,
+    };
+    if let Some((readable, sources)) = sources {
+        // No notice shows what the owner has withdrawn in the meantime.
+        if !readable || !wake::stands(owner, &session.state, &sources)? {
+            let row = session
+                .state
+                .agenda
+                .find_mut(id)
+                .ok_or(HostError::NotFound)?;
+            let run = pending(row)?;
+            run.inbox = Notification::Suppressed;
+            if let Observation::Wake(result) = &mut run.observation {
+                result.forget();
+            }
+            let result = run.clone();
+            row.release_source();
+            session.save(deadline)?;
+            return Ok(result);
+        }
+    }
+    let row = session
+        .state
+        .agenda
+        .find_mut(id)
+        .ok_or(HostError::NotFound)?;
+    if row.plan.recurrence.is_some()
+        && (matches!(row.plan.action, Action::Reminder) || row.plan.thinks())
+    {
         let run = pending(row)?;
         let until = run
             .completed_at
@@ -662,6 +805,11 @@ fn deliver(
                 id.as_str()
             )
         }
+        // Rendered once with the result, so a retry repeats the same bytes.
+        Action::Briefing { .. } | Action::Reflect { .. } => match &run.observation {
+            Observation::Wake(result) => result.message.clone().ok_or(HostError::Revoked)?,
+            _ => return Err(HostError::Revoked),
+        },
         _ => return Err(HostError::Revoked),
     };
     if let Some(kind) = checked_kind(&row.plan.action) {
@@ -721,7 +869,7 @@ pub(super) fn invalidate(
 }
 
 impl Expiry<'_> {
-    /// Count or remove settled research and setup checks with their evidence.
+    /// Count or remove settled research, setup checks and wakes with their evidence.
     /// Their number of runs drives the recurrence of an active schedule, so
     /// its evidence stays until it ends. Reminders and anniversaries stay.
     pub(crate) fn research(&self, apply: bool) -> Result<u32, HostError> {
@@ -759,7 +907,7 @@ impl Expiry<'_> {
 /// result is over age.
 fn expired_check(row: &Entry, before: Timestamp, now: Timestamp) -> bool {
     let ended = match &row.plan.action {
-        Action::Research { .. } => true,
+        Action::Research { .. } | Action::Briefing { .. } | Action::Reflect { .. } => true,
         Action::SetupHealth { .. } => now >= row.plan.expires_at,
         Action::Reminder | Action::PersonaAnniversary { .. } => false,
     };
@@ -779,7 +927,7 @@ fn expired_check(row: &Entry, before: Timestamp, now: Timestamp) -> bool {
 #[cfg(test)]
 mod tests {
     use harw_knowledge::workbench::assistant::{AssistantScope, NoteRef};
-    use harw_ops::workbench::agenda::{Observation, Plan};
+    use harw_ops::workbench::agenda::{Plan, Question};
     use harw_protocol::uia::AssistantPolicyStatus;
     use harw_session_host::uia_catalog::PersonalUiaPolicy;
 
@@ -829,6 +977,18 @@ mod tests {
             max_runs: 1,
             notify_changes: true,
         }
+    }
+
+    fn wakes() -> [Action; 2] {
+        let processor = ContentDigest::of(b"route");
+        [
+            Action::Briefing { processor },
+            Action::Reflect {
+                about: Question::Note {},
+                memories: Vec::new(),
+                processor,
+            },
+        ]
     }
 
     /// Ended at `expires_at`, with one published result.
@@ -882,6 +1042,20 @@ mod tests {
     }
 
     #[test]
+    fn only_a_wake_without_a_request_costs_nothing() {
+        let spent = |charge: &Charge| {
+            let used = charge.usage();
+            (used.model_calls, used.tokens, used.cost_micro_usd)
+        };
+        let mut wake = Charge::wake();
+        assert_eq!(spent(&wake), (Some(0), Some(0), Some(0)));
+        // Sent without a reported use, so the reservation counts.
+        (wake.model_calls, wake.tokens) = (Some(1), None);
+        assert_eq!(spent(&wake), (Some(1), None, None));
+        assert_eq!(spent(&Charge::new(1)), (None, None, None));
+    }
+
+    #[test]
     fn a_check_follows_the_mode_the_switch_and_its_labels() -> TestResult {
         let policy = |change: fn(&mut PersonalUiaPolicy)| {
             let mut policy = PersonalUiaPolicy {
@@ -919,6 +1093,17 @@ mod tests {
             policy.settings.sources = Some(vec!["example.org".into()]);
         });
         assert_eq!(allowed(&elsewhere), [false, false, true]);
+
+        // A reflection follows the topic list, a briefing names no topic.
+        let [briefing, reflect] = wakes();
+        let (briefing, reflect) = (ended(briefing, now, now)?, ended(reflect, now, now)?);
+        let allowed = |policy: &EffectivePolicy| {
+            [&briefing, &reflect].map(|row| allows_check(policy, row, &notes))
+        };
+        assert_eq!(allowed(&policy(|_| {})), [true; 2]);
+        assert_eq!(allowed(&policy(|policy| policy.paused = true)), [false; 2]);
+        assert_eq!(allowed(&off), [false; 2]);
+        assert_eq!(allowed(&garden), [true, false]);
         Ok(())
     }
 
@@ -931,6 +1116,9 @@ mod tests {
         let done = ended(research(None), old, old)?;
         assert!(expired(&done));
         assert!(expired(&ended(setup(), old, old)?));
+        for action in wakes() {
+            assert!(expired(&ended(action, Timestamp::MAX, old)?));
+        }
         assert!(!expired(&ended(setup(), Timestamp::MAX, old)?));
         assert!(!expired(&ended(Action::Reminder, old, old)?));
         assert!(!expired(&ended(research(None), old, ago(24)?)?));
@@ -972,6 +1160,9 @@ mod tests {
             quiet_from: jiff::civil::Time::midnight(),
             quiet_until: jiff::civil::Time::midnight(),
         };
+        for action in wakes() {
+            assert_eq!(checked_kind(&action), Some(AssistantNoticeKind::Briefing));
+        }
         assert_eq!(checked_kind(&research), Some(AssistantNoticeKind::Research));
         assert_eq!(checked_kind(&setup), Some(AssistantNoticeKind::Watch));
         assert_eq!(checked_kind(&Action::Reminder), None);

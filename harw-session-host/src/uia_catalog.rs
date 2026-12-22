@@ -168,6 +168,34 @@ pub struct PersonalUiaCatalog {
     custody_guard: std::sync::OnceLock<Box<ProfileRouteGuard>>,
 }
 
+impl PersonalUiaRecord {
+    /// The same instance on the next revision of its own definition. The
+    /// lifecycle, session, coordinator, route and policy stay as they are.
+    ///
+    /// # Errors
+    /// Refuses another definition ID, unchanged content, an exhausted revision
+    /// and an instance that is neither active nor paused.
+    pub fn definition_successor(&self, definition: &DefinitionRef) -> Result<Self, HostError> {
+        if !matches!(
+            self.lifecycle.state,
+            PersonalUiaState::Active | PersonalUiaState::Paused
+        ) || definition.id != self.definition.id
+            || definition.digest == self.definition.digest
+            || self.definition.revision.checked_add(1) != Some(definition.revision)
+        {
+            return Err(HostError::Revoked);
+        }
+        Ok(Self {
+            definition: definition.clone(),
+            config_revision: self
+                .config_revision
+                .checked_add(1)
+                .ok_or(HostError::Revoked)?,
+            ..self.clone()
+        })
+    }
+}
+
 type ProfileRouteGuard = dyn Fn(&PersonalUiaRecord) -> bool + Send + Sync;
 
 impl PersonalUiaCatalog {
@@ -486,6 +514,45 @@ impl PersonalUiaCatalog {
         self.write_entry(&name, &bytes)
     }
 
+    /// Move exactly `expected` to the next revision of its own definition. A
+    /// paused instance stays paused.
+    ///
+    /// `prepare` runs under the exclusive catalog lock, before publication. It
+    /// receives the record that is published next and must not re-enter this
+    /// catalog. If it fails, the current record stays.
+    ///
+    /// # Errors
+    /// Refuses a busy catalog, a different snapshot, missing custody and any
+    /// change that [`PersonalUiaRecord::definition_successor`] refuses. If
+    /// synchronization fails after replacement, read the exact key and
+    /// reconcile before retrying.
+    pub fn replace_definition(
+        &self,
+        expected: &PersonalUiaRecord,
+        definition: &DefinitionRef,
+        prepare: impl FnOnce(&PersonalUiaRecord) -> Result<(), HostError>,
+    ) -> Result<PersonalUiaRecord, HostError> {
+        let next = expected.definition_successor(definition)?;
+        Self::validate_record(&next).map_err(|()| HostError::Revoked)?;
+        let name = Self::record_name(&expected.instance)?;
+        let bytes = Self::encode(&CatalogEntry {
+            version: VERSION,
+            record: next.clone(),
+        })?;
+        let _lock = self.lock(true)?;
+        if self
+            .read_entry(&expected.instance, Path::new(&name))?
+            .as_ref()
+            != Some(expected)
+            || !self.mounted_custody_current(expected)
+        {
+            return Err(HostError::Revoked);
+        }
+        prepare(&next)?;
+        self.write_entry(&name, &bytes)?;
+        Ok(next)
+    }
+
     fn encode(entry: &impl Serialize) -> Result<Vec<u8>, HostError> {
         Self::encode_within(entry, MAX_RECORD_BYTES)
     }
@@ -695,6 +762,96 @@ mod tests {
             config_revision: first,
             model_route: None,
         })
+    }
+
+    #[test]
+    fn a_definition_change_keeps_everything_else_and_prepares_first()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()?;
+        let catalog = PersonalUiaCatalog::open(directory.path())?;
+        let active = test_record()?;
+        catalog.compare_and_set(None, &active)?;
+        let following = |record: &PersonalUiaRecord, content: &[u8]| {
+            Some(DefinitionRef {
+                id: record.definition.id.clone(),
+                revision: record.definition.revision.checked_add(1)?,
+                digest: ContentDigest::of(content),
+            })
+        };
+        let second = following(&active, b"alice 2").ok_or("revision overflow")?;
+
+        // A failed preparation leaves the old record.
+        assert!(
+            catalog
+                .replace_definition(&active, &second, |_| Err(HostError::Revoked))
+                .is_err()
+        );
+        assert!(catalog.read(&active.instance)?.as_ref() == Some(&active));
+
+        let mut visible = None;
+        let moved = catalog.replace_definition(&active, &second, |next| {
+            visible = catalog.read(&next.instance)?;
+            Ok(())
+        })?;
+        assert!(visible.as_ref() == Some(&active));
+        assert!(
+            moved
+                == PersonalUiaRecord {
+                    definition: second.clone(),
+                    config_revision: active
+                        .config_revision
+                        .checked_add(1)
+                        .ok_or("revision overflow")?,
+                    ..active.clone()
+                }
+        );
+        assert!(catalog.read(&active.instance)?.as_ref() == Some(&moved));
+
+        // A paused assistant moves too and stays paused.
+        let paused =
+            catalog.change_lifecycle(&moved, LifecycleChange::Pause, NonZeroU64::MIN, None)?;
+        let third = following(&paused, b"alice 3").ok_or("revision overflow")?;
+        // Nobody can publish from a snapshot that is no longer current.
+        assert!(
+            catalog
+                .replace_definition(&moved, &third, |_| Ok(()))
+                .is_err()
+        );
+        let next = catalog.replace_definition(&paused, &third, |_| Ok(()))?;
+        assert!(next.lifecycle == paused.lifecycle && !next.is_active());
+
+        let fourth = following(&next, b"alice 4").ok_or("revision overflow")?;
+        for refused in [
+            DefinitionRef {
+                id: "bob".into(),
+                ..fourth.clone()
+            },
+            DefinitionRef {
+                digest: next.definition.digest,
+                ..fourth.clone()
+            },
+            DefinitionRef {
+                revision: next.definition.revision,
+                ..fourth.clone()
+            },
+        ] {
+            assert!(
+                catalog
+                    .replace_definition(&next, &refused, |_| Ok(()))
+                    .is_err()
+            );
+        }
+        let retired =
+            catalog.change_lifecycle(&next, LifecycleChange::Retire, NonZeroU64::MIN, None)?;
+        assert!(
+            catalog
+                .replace_definition(&retired, &fourth, |_| Ok(()))
+                .is_err()
+        );
+        assert!(catalog.read(&active.instance)?.as_ref() == Some(&retired));
+        Ok(())
     }
 
     #[test]

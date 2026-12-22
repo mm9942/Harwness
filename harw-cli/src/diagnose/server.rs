@@ -12,7 +12,7 @@ use std::{
     fs::File,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, MutexGuard, TryLockError, Weak},
     time::{Duration, Instant},
 };
 
@@ -76,7 +76,8 @@ impl Record {
     /// policy file must never let this same revision move to another launch.
     fn retire(&mut self, now: Instant) {
         self.route = 0;
-        self.projection = Projection::new(now, self.grant.budget());
+        self.projection = Projection::new(now, self.grant.budget())
+            .named(self.grant.runtime_epoch, self.grant.revision);
         self.sampling = false;
         self.publisher = Publisher::default();
     }
@@ -128,7 +129,24 @@ impl Record {
     }
 }
 
+/// Every holder is short. The wait is bounded, because a delivery check
+/// holds membership locks which a query may need.
+fn wait<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    for _ in 0..25 {
+        match mutex.try_lock() {
+            Ok(value) => return Some(value),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+            Err(TryLockError::Poisoned(_)) => return None,
+        }
+    }
+    None
+}
+
 impl Core {
+    fn records(&self) -> Option<MutexGuard<'_, HashMap<DeviceId, Record>>> {
+        wait(&self.records)
+    }
+
     fn authorized(&self, viewer: &Member) -> Option<Grant> {
         let pinned = self.dir.metadata().ok()?;
         let current = open_private(&self.remote).ok()?.metadata().ok()?;
@@ -163,7 +181,7 @@ impl Core {
         self.host
             .endpoint_session_sample(viewer, &grant.session, false)?;
         let now = Instant::now();
-        let mut records = self.records.try_lock().ok()?;
+        let mut records = self.records()?;
         records.retain(|_, record| now < record.deadline);
         if let Some(record) = records.get_mut(&viewer.device)
             && record.grant.revision == grant.revision
@@ -187,7 +205,8 @@ impl Core {
         let record = Record {
             route: route_epoch,
             deadline: now + grant.remaining()?,
-            projection: Projection::new(now, grant.budget()),
+            projection: Projection::new(now, grant.budget())
+                .named(grant.runtime_epoch, grant.revision),
             grant: grant.clone(),
             sampling: false,
             stopped: 0,
@@ -214,7 +233,7 @@ impl Core {
         }
         let target = self.descriptor(viewer, route_epoch, true)?.0.target;
         let grant = self.authorized(viewer)?;
-        let mut records = self.records.try_lock().ok()?;
+        let mut records = self.records()?;
         let record = records.get_mut(&viewer.device)?;
         let now = Instant::now();
         if !grant.context
@@ -253,10 +272,9 @@ impl Core {
         }
         let grant = self.authorized(viewer).ok_or(PortError::NotFound)?;
         let terms = grant.terms.as_ref().ok_or(PortError::NotFound)?;
-        let mut records = self
-            .records
-            .try_lock()
-            .map_err(|_| PortError::Busy("diagnostics".into()))?;
+        let Some(mut records) = self.records() else {
+            return Ok(DiagnosticResult::Busy);
+        };
         let record = records.get_mut(&viewer.device).ok_or(PortError::NotFound)?;
         let now = Instant::now();
         let descriptor = record.descriptor(now).ok_or(PortError::NotFound)?;
@@ -277,8 +295,9 @@ impl Core {
             .host
             .endpoint_session_sample(viewer, &grant.session, record.projection.tracing())
             .ok_or(PortError::NotFound)?;
-        // Reads the job store, so only for an actual inspection.
-        if matches!(&operation, Op::InspectV2 { .. }) {
+        // Reads the job store, so only for an actual inspection. A bundle
+        // contains one.
+        if matches!(&operation, Op::InspectV2 { .. } | Op::BundlePreview { .. }) {
             let (workers, jobs) = self
                 .host
                 .endpoint_session_work(viewer, &grant.session)
@@ -418,5 +437,52 @@ impl ServerDiagnostics for Server {
                 .await
                 .map_err(|_| PortError::NotFound)?
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn a_held_lock_is_waited_for_only_briefly() {
+        let mutex = Mutex::new(7);
+        let held = mutex.try_lock();
+        assert!(held.is_ok() && wait(&mutex).is_none());
+        drop(held);
+        assert_eq!(wait(&mutex).as_deref(), Some(&7));
+    }
+
+    #[test]
+    fn a_short_holder_does_not_hide_the_records() -> Result<(), mpsc::RecvError> {
+        let mutex = Mutex::new(7);
+        std::thread::scope(|scope| {
+            let (taken, ready) = mpsc::channel();
+            let (go, started) = mpsc::channel();
+            let source = &mutex;
+            scope.spawn(move || {
+                let _held = source.lock();
+                let _ = taken.send(());
+                let _ = started.recv();
+                std::thread::sleep(Duration::from_millis(2));
+            });
+            ready.recv()?;
+            let _ = go.send(());
+            assert_eq!(wait(&mutex).as_deref(), Some(&7));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn records_of_a_failed_holder_are_not_used() {
+        let mutex = Arc::new(Mutex::new(7));
+        let broken = Arc::clone(&mutex);
+        let holder = std::thread::spawn(move || {
+            let _held = broken.lock();
+            std::panic::resume_unwind(Box::new("holder"));
+        });
+        assert!(holder.join().is_err());
+        assert!(wait(&mutex).is_none());
     }
 }

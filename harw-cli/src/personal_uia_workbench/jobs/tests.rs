@@ -88,6 +88,7 @@ fn crash_at_job_ack_or_publication_replays_the_same_sealed_result() -> TestResul
         },
         started_at: now,
         previous_wall: SignedDuration::ZERO,
+        tokens: 0,
     };
     let body = "Version 2 at the new location";
     let measured = harw_ops::workbench::agenda::measure(

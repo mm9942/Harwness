@@ -548,6 +548,19 @@ const AGENT: &[HintEntry] = &[
         "commands.subcommand.agent.budget",
         "Show budget and lease",
     ),
+    // Befristete Weitergaberechte laufender Orchestratoren (PR 180).
+    HintEntry::new(
+        "grants",
+        "",
+        "commands.subcommand.agent.grants",
+        "Show temporary rights and open requests",
+    ),
+    HintEntry::new(
+        "revoke",
+        "<right-or-request-id> [reason]",
+        "commands.subcommand.agent.revoke",
+        "Take back a temporary right or refuse a request",
+    ),
     // Runde 5, Teil I: TUI-lokal abgefangen (vor der Operation `/agent`).
     HintEntry::new(
         "stream",
@@ -1094,7 +1107,7 @@ pub const HINT_TABLE: &[CommandHelp] = &[
     },
     CommandHelp {
         name: "agent",
-        usage: "/agent [list|defs [query]|stop <agent-id>|budget [agent-id]|stream <orchestrators|all|none>|bg|cancel <agent-id>]",
+        usage: "/agent [list|defs [query]|stop <agent-id>|budget [agent-id]|grants|revoke <right-or-request-id> [reason]|stream <orchestrators|all|none>|bg|cancel <agent-id>]",
         usage_key: None,
         hints: AGENT,
     },

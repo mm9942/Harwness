@@ -55,5 +55,8 @@ pub use error::OciError;
 pub use executor::OciExecutor;
 #[cfg(unix)]
 pub use gc::{AttemptView, GcPolicy, GcReport, Listed, Reason, Removal, plan_gc};
+/// The container types an [`OciConfig`] is built from.
+#[cfg(unix)]
+pub use harw_container_model::{EngineKind, ImageDigest};
 #[cfg(unix)]
 pub use pool::{PoolKey, Slot, WarmPool};

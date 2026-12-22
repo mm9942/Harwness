@@ -1,7 +1,8 @@
 //! Owner policy of a personal instance: what its background work may do, how
 //! much it may use each day and how long its records stay. A policy only
 //! narrows. Every grant, enrollment, approval, ticket and claim check stays
-//! where it is, and foreground conversation is not metered here.
+//! where it is, and a reply is only asked about the daily limits before it
+//! starts.
 //!
 //! Without a stored policy nothing here reads further, waits, locks or creates
 //! a file. An unreadable policy stops background work, but never conversation,
@@ -64,10 +65,7 @@ pub(crate) struct EffectivePolicy {
 }
 
 /// The locking requirement of [`PersonalUiaCatalog::policy`] applies.
-pub(crate) fn current(
-    catalog: &PersonalUiaCatalog,
-    record: &PersonalUiaRecord,
-) -> EffectivePolicy {
+pub(crate) fn current(catalog: &PersonalUiaCatalog, record: &PersonalUiaRecord) -> EffectivePolicy {
     match catalog.policy(record) {
         Ok(policy) if policy.revision == 0 => EffectivePolicy {
             status: AssistantPolicyStatus::Default,

@@ -13,13 +13,15 @@
 //! `harw-core` (`run_turn_durable`, `resume_after_approval`), assembled per
 //! session by a [`bridge::CoreSessionFactory`] that the gateway composition
 //! supplies. `children` carries the approvals and finished results of child
-//! agents to the host. File ownership (see `W00-ws-integration-map.md`):
+//! agents to the host; `handoffs` finds results in the job ledger that no core
+//! delivered, also after a host restart. File ownership (see `W00-ws-integration-map.md`):
 //! [`bridge`] is S03's.
 
 #![forbid(unsafe_code)]
 
 pub mod bridge;
 mod children;
+mod handoffs;
 mod retry;
 
 pub use bridge::{

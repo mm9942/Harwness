@@ -925,6 +925,8 @@ pub enum MobileDodEvidenceSource {
     DefenseReceipt,
     TriageVerdict,
     OperatorAnswer,
+    PreservedSnapshot,
+    IsolatedAnalysis,
 }
 
 /// How the owner wants a case explained. None of these names an answer.
@@ -1109,6 +1111,8 @@ impl From<dod::incident::EvidenceSource> for MobileDodEvidenceSource {
             Wire::DefenseReceipt => Self::DefenseReceipt,
             Wire::TriageVerdict => Self::TriageVerdict,
             Wire::OperatorAnswer => Self::OperatorAnswer,
+            Wire::PreservedSnapshot => Self::PreservedSnapshot,
+            Wire::IsolatedAnalysis => Self::IsolatedAnalysis,
         }
     }
 }

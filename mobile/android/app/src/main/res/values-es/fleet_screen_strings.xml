@@ -113,6 +113,10 @@
     <string name="fleet_screen_qr_scan_heading">Escanear código de vinculación</string>
     <string name="fleet_screen_qr_scan_hint">Apunta la cámara al código QR de tu servidor harw.</string>
     <string name="fleet_screen_qr_invalid">Código de vinculación no válido: %1$s</string>
+    <string name="fleet_screen_qr_reason_enrollment">Este código pertenece a un teléfono nuevo, no a un servidor.</string>
+    <string name="fleet_screen_qr_reason_unknown">Este código no es de un servidor Harw o requiere una versión más reciente de la app.</string>
+    <string name="fleet_screen_qr_reason_server">Los datos del servidor en el código no son válidos.</string>
+    <string name="fleet_screen_qr_reason_damaged">El código está dañado o incompleto.</string>
     <string name="fleet_screen_qr_step_scan">1 Escanear</string>
     <string name="fleet_screen_qr_step_confirm">2 Confirmar</string>
     <string name="fleet_screen_qr_step_import">3 Importar</string>

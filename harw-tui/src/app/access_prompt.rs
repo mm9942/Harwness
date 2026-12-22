@@ -105,6 +105,8 @@ struct Asking {
     stage: Stage,
     note: Option<Note>,
     panel: Option<Rc<Panel>>,
+    /// Wakes the chat when the time for the request is over.
+    closing: Option<Job<()>>,
 }
 
 /// What an approval would give.
@@ -248,9 +250,9 @@ async fn call(source: &dyn AccessSource, command: Command) -> Result<Reply, Port
 async fn get(source: &dyn AccessSource, id: RequestId) -> Result<Row, PortError> {
     match call(source, Command::Get { id }).await? {
         Reply::Row { row, .. } => Ok(row),
-        Reply::Page(_) | Reply::Reviewed { .. } => Err(PortError::Protocol(
-            "unexpected device access reply".into(),
-        )),
+        Reply::Page(_) | Reply::Reviewed { .. } => {
+            Err(PortError::Protocol("unexpected device access reply".into()))
+        }
     }
 }
 
@@ -343,12 +345,14 @@ async fn review(source: Arc<dyn AccessSource>, row: Row, choice: Choice) -> Revi
             }
         }
         Err(PortError::Denied(_)) => ReviewEnd::Denied,
-        Err(PortError::Busy(_) | PortError::NotFound) => match get(&*source, row.id.clone()).await {
-            Ok(now) if now == row => ReviewEnd::Unchecked,
-            Ok(now) => ReviewEnd::Changed(now),
-            Err(PortError::NotFound) => ReviewEnd::Gone,
-            Err(_) => ReviewEnd::Unchecked,
-        },
+        Err(PortError::Busy(_) | PortError::NotFound) => {
+            match get(&*source, row.id.clone()).await {
+                Ok(now) if now == row => ReviewEnd::Unchecked,
+                Ok(now) => ReviewEnd::Changed(now),
+                Err(PortError::NotFound) => ReviewEnd::Gone,
+                Err(_) => ReviewEnd::Unchecked,
+            }
+        }
         Ok(_) | Err(_) => ReviewEnd::Unchecked,
     }
 }
@@ -641,6 +645,7 @@ impl Asking {
             stage: Stage::Ask,
             note,
             panel: None,
+            closing: None,
         }
     }
 
@@ -944,14 +949,13 @@ impl Asking {
                 "device_access.keys_ask",
                 "↑↓ select · Enter choose · Ctrl+↑↓ scroll · Esc later",
             ),
-            Stage::Duration { .. }
-            | Stage::Rights
-            | Stage::Reviewing
-            | Stage::Confirm(_) => tr_for(
-                language,
-                "device_access.keys_step",
-                "↑↓ select · Enter choose · Ctrl+↑↓ scroll · Esc back",
-            ),
+            Stage::Duration { .. } | Stage::Rights | Stage::Reviewing | Stage::Confirm(_) => {
+                tr_for(
+                    language,
+                    "device_access.keys_step",
+                    "↑↓ select · Enter choose · Ctrl+↑↓ scroll · Esc back",
+                )
+            }
         };
         let dialog = ChoiceDialog::new(title, Some(self.question(language).to_owned()), options)
             .with_details(self.details(language))
@@ -1124,9 +1128,7 @@ fn role_text(language: UiLanguage, role: Option<PermissionTier>) -> &'static str
     let (key, english) = match role {
         None => ("device_access.role_none", "none"),
         Some(PermissionTier::Observer) => ("device_access.role_observer", "Observer (reads only)"),
-        Some(PermissionTier::Operator) => {
-            ("device_access.role_operator", "Operator (normal use)")
-        }
+        Some(PermissionTier::Operator) => ("device_access.role_operator", "Operator (normal use)"),
         Some(PermissionTier::Maintainer) => (
             "device_access.role_maintainer",
             "Maintainer (also changes settings)",
@@ -1455,7 +1457,11 @@ impl AccessPrompt {
     /// After every completed frame.
     pub(super) fn did_draw(&self) {
         let visible = self.is_open();
-        if let Some(panel) = self.asking.as_ref().and_then(|asking| asking.panel.as_ref()) {
+        if let Some(panel) = self
+            .asking
+            .as_ref()
+            .and_then(|asking| asking.panel.as_ref())
+        {
             let shown = (panel.drawn.replace(false) && visible)
                 .then(|| panel.shown.get().unwrap_or_else(Instant::now));
             panel.shown.set(shown);
@@ -1464,7 +1470,11 @@ impl AccessPrompt {
 
     /// The text moved: it has to be readable again first.
     pub(super) fn resized(&self) {
-        if let Some(panel) = self.asking.as_ref().and_then(|asking| asking.panel.as_ref()) {
+        if let Some(panel) = self
+            .asking
+            .as_ref()
+            .and_then(|asking| asking.panel.as_ref())
+        {
             panel.shown.set(None);
         }
     }
@@ -1621,21 +1631,13 @@ impl AccessPrompt {
     /// Which request of how many the current question is about.
     fn position(&self) -> (usize, usize) {
         let asked = self.asking.as_ref().map(|asking| &asking.row.id);
-        let others = self
-            .waiting()
-            .filter(|row| Some(&row.id) != asked)
-            .count();
+        let others = self.waiting().filter(|row| Some(&row.id) != asked).count();
         (self.answered + 1, self.answered + 1 + others)
     }
 
-    /// Puts the current question on the screen, or the next one.
+    /// Puts the current question on the screen, or the next one. A question
+    /// whose time is over leaves the screen.
     fn show(&mut self, app: &mut ChatApp) -> bool {
-        if self.is_open()
-            || app.session_ui.overlay.is_some()
-            || matches!(self.act, Some(Act::Decide { .. }))
-        {
-            return false;
-        }
         let mut redraw = false;
         if let Some(asking) = &self.asking
             && asking.row.closes_unix <= unix_now()
@@ -1644,6 +1646,12 @@ impl AccessPrompt {
             self.drop_question(app);
             say_lapsed(app, &name);
             redraw = true;
+        }
+        if self.is_open()
+            || app.session_ui.overlay.is_some()
+            || matches!(self.act, Some(Act::Decide { .. }))
+        {
+            return redraw;
         }
         if self.asking.is_none() {
             let next = self.waiting().next().cloned();
@@ -1657,6 +1665,15 @@ impl AccessPrompt {
         let (dialog, picks) = asking.dialog(app.language, current, total);
         let panel = Panel::new(dialog, picks, matches!(asking.stage, Stage::Confirm(_)));
         asking.panel = Some(Rc::clone(&panel));
+        if asking.closing.is_none() {
+            let left = asking.row.closes_unix.saturating_sub(unix_now());
+            let left = Duration::from_secs(u64::try_from(left).unwrap_or(0));
+            asking.closing = Some(Job::spawn(
+                self.waker.clone(),
+                true,
+                tokio::time::sleep(left),
+            ));
+        }
         app.open_overlay_view(Box::new(panel));
         app.viewport.full_redraw.set(true);
         true
@@ -1944,7 +1961,7 @@ fn say_unread(app: &mut ChatApp, name: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::{MutexGuard, PoisonError};
 
     use harw_protocol::device_access::{DecidedBy, Decision, Page, Subject};
@@ -2141,6 +2158,13 @@ mod tests {
         })
     }
 
+    /// A server with one open request.
+    pub(in crate::app) fn one_request(owner: bool) -> TestResult<Arc<dyn AccessSource>> {
+        let host = Host::new(vec![row('a', Kind::Renewal)?]);
+        host.desk().owner = owner;
+        Ok(host)
+    }
+
     /// One prompt over a fake host.
     struct Rig {
         app: ChatApp,
@@ -2316,8 +2340,11 @@ mod tests {
         assert!(!rig.prompt.is_open());
         assert!(rig.said("the approval is recorded"));
         // The gateway finished it.
-        rig.host.desk().row(&row('a', Kind::Renewal)?.id).map_err(ctx("row"))?.state =
-            State::Applied;
+        rig.host
+            .desk()
+            .row(&row('a', Kind::Renewal)?.id)
+            .map_err(ctx("row"))?
+            .state = State::Applied;
         rig.next_check().await;
         assert!(rig.said("approved and in effect"));
         assert_eq!(rig.host.decisions(), 1);
@@ -2337,6 +2364,12 @@ mod tests {
         assert!(!rig.prompt.is_open());
         rig.host.desk().rows[0].revision = NonZeroU64::MIN.saturating_add(1);
         rig.next_check().await;
+        assert!(rig.draw()?.contains("Phone a"));
+        // Another server never inherits what was put off here.
+        rig.press(KeyCode::Esc).await?;
+        assert!(!rig.prompt.is_open());
+        rig.prompt.mount(&mut rig.app, Some(one_request(true)?));
+        rig.turn(true).await;
         assert!(rig.draw()?.contains("Phone a"));
         // The next start of the TUI asks for both again.
         rig.prompt.step_aside(&mut rig.app);
@@ -2372,6 +2405,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_question_on_the_screen_closes_when_its_time_is_over() -> TestResult {
+        let mut rig = Rig::new(vec![row('a', Kind::Renewal)?, row('b', Kind::Renewal)?])?;
+        rig.turn(true).await;
+        assert!(rig.draw()?.contains("Phone a"));
+        let asking = rig.prompt.asking.as_mut().ok_or_else(missing("question"))?;
+        assert!(asking.closing.is_some());
+        asking.row.closes_unix = unix_now();
+        // No new check is needed for this.
+        assert!(rig.prompt.poll(&mut rig.app, true));
+        assert!(rig.said("Phone a: the time for this request is over"));
+        assert!(rig.draw()?.contains("Phone b"));
+        assert_eq!(rig.host.reviews() + rig.host.decisions(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_lost_reply_only_reads_the_state() -> TestResult {
         for (answer, told) in [
             (Answer::LoseReply, "the request is refused"),
@@ -2394,7 +2443,11 @@ mod tests {
                 assert!(rig.prompt.is_open());
             }
             assert_eq!(rig.host.decisions(), 1);
-            assert!(rig.host.sent(|command| matches!(command, Command::Get { .. })) > 0);
+            assert!(
+                rig.host
+                    .sent(|command| matches!(command, Command::Get { .. }))
+                    > 0
+            );
         }
         Ok(())
     }
@@ -2406,10 +2459,7 @@ mod tests {
         rig.turn(true).await;
         rig.press(KeyCode::Char('2')).await?;
         assert_eq!(rig.host.reviews(), 2);
-        assert!(
-            rig.draw()?
-                .contains("May answer approval questions: yes")
-        );
+        assert!(rig.draw()?.contains("May answer approval questions: yes"));
         Ok(())
     }
 
@@ -2473,10 +2523,7 @@ mod tests {
         // Without a role there is nothing to approve.
         let mut bare = row('c', Kind::Access)?;
         bare.current_role = None;
-        assert_eq!(
-            picks(&Asking::new(bare, None)),
-            [Pick::Later, Pick::Refuse]
-        );
+        assert_eq!(picks(&Asking::new(bare, None)), [Pick::Later, Pick::Refuse]);
         Ok(())
     }
 

@@ -197,6 +197,33 @@ internal class PersonalUiaAccess(
         return null
     }
 
+    fun followsApproval(request: uniffi.harw_mobile_ffi.MobileWorkApprovalRequest) = current() && visit.followsApproval(request)
+
+    fun approvalRequest(review: uniffi.harw_mobile_ffi.MobileWorkApprovalsReview, index: UInt): uniffi.harw_mobile_ffi.MobileWorkApprovalRequest? =
+        if (current()) visit.approvalRequest(review, index) else null
+
+    /** Null after the call leaves the outcome of an answer unknown. */
+    suspend fun approvals(
+        entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileWorkApprovalsCommand,
+        review: uniffi.harw_mobile_ffi.MobileWorkApprovalsReview?,
+    ): uniffi.harw_mobile_ffi.MobileWorkApprovalsPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.approvals(command, review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        reply.request?.close()
+        return null
+    }
+
+    suspend fun approvalState(entry: PersonalUiaEntry, request: uniffi.harw_mobile_ffi.MobileWorkApprovalRequest): uniffi.harw_mobile_ffi.MobileWorkApprovalsPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.approvalState(request)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        reply.request?.let { if (it !== request) it.close() }
+        return null
+    }
+
     /** Null after the call leaves the outcome of a change unknown. */
     suspend fun provisioning(
         entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileProvisioningCommand,
@@ -252,6 +279,30 @@ internal class PersonalUiaAccess(
     ): uniffi.harw_mobile_ffi.MobilePersonaPage? {
         if (!matchesSelection(entry)) return null
         val reply = visit.personaEditor(command, review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
+    /** Null after the call leaves the outcome of a change unknown. */
+    suspend fun chatSettings(
+        entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileChatSettingsCommand,
+        review: uniffi.harw_mobile_ffi.MobileChatSettingsReview?,
+    ): uniffi.harw_mobile_ffi.MobileChatSettingsPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.chatSettings(command, review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
+    /** Null after the call leaves the outcome of a change unknown. */
+    suspend fun learningControl(
+        entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileLearningCommand,
+        review: uniffi.harw_mobile_ffi.MobileLearningReview?,
+    ): uniffi.harw_mobile_ffi.MobileLearningPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.learningControl(command, review)
         if (matchesSelection(entry)) return reply
         reply.review?.close()
         return null

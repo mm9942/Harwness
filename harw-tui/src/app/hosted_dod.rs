@@ -505,6 +505,7 @@ impl HostedDod {
             KeyCode::Char('a') if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
                 self.tab = Tab::Assignments;
                 self.selected = 0;
+                self.evidence_scroll.take();
                 self.guide.clear_draw();
                 self.row_action.invalidate();
             }

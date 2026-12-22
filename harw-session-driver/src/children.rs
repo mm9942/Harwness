@@ -32,6 +32,7 @@ use tokio::sync::{Notify, oneshot};
 
 use crate::DriverBridgeError;
 use crate::bridge::{LiveForwarder, LiveSink, approval_summary, wire_value};
+use crate::handoffs::Carried;
 
 fn bound_sink(cell: &LiveSink) -> Option<Arc<dyn EventSink>> {
     cell.lock().ok()?.clone()
@@ -43,7 +44,7 @@ fn bound_sink(cell: &LiveSink) -> Option<Arc<dyn EventSink>> {
 pub(crate) struct ChildLink {
     /// Sink of the most recent leg.
     pub(crate) sink: LiveSink,
-    /// Wakes the watcher for results that arrived before the first sink.
+    /// Wakes the watcher: a sink was bound, or carried results were added.
     bound: Notify,
     /// Ids of waiting results the host already knows about.
     reported: Mutex<HashSet<String>>,
@@ -54,7 +55,19 @@ impl ChildLink {
         if let Ok(mut cell) = self.sink.lock() {
             *cell = Some(sink);
         }
+        self.wake();
+    }
+
+    /// Look at the waiting results again.
+    pub(crate) fn wake(&self) {
         self.bound.notify_one();
+    }
+
+    /// Announce what still waits once more, to the watcher of the next core.
+    pub(crate) fn forget_reported(&self) {
+        if let Ok(mut reported) = self.reported.lock() {
+            reported.clear();
+        }
     }
 
     /// Announce every waiting result once. Without a sink nothing counts as
@@ -99,11 +112,13 @@ pub(crate) fn pending_results(
         .collect()
 }
 
-/// Report new results for `session` until the task is aborted. It keeps only
-/// the two mailboxes alive, never the spawner or the runtime.
+/// Report new results for `session` until the task is aborted: those in the
+/// mailboxes and the carried ones, as one list. It keeps only these tables
+/// alive, never the spawner or the runtime.
 pub(crate) async fn watch_results(
     background: Arc<BackgroundChildren>,
     comms: Arc<ChildComms>,
+    carried: Arc<Carried>,
     session: SessionId,
     link: Arc<ChildLink>,
 ) {
@@ -124,7 +139,9 @@ pub(crate) async fn watch_results(
         if woken {
             continue;
         }
-        link.report(&pending_results(&background, &comms, &session));
+        let mut waiting = pending_results(&background, &comms, &session);
+        waiting.extend(carried.waking(&session));
+        link.report(&waiting);
         tokio::select! {
             () = &mut finished => {}
             () = &mut messages => {}
@@ -550,6 +567,7 @@ mod tests {
         let watcher = tokio::spawn(watch_results(
             Arc::clone(&background),
             Arc::clone(&comms),
+            Arc::default(),
             root.clone(),
             Arc::clone(&link),
         ));

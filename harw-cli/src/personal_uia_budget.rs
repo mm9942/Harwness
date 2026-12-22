@@ -734,6 +734,30 @@ pub(crate) fn reserve_check(
     occurrence: ContentDigest,
     wall: Duration,
 ) -> Result<CheckBudget, String> {
+    // A check never calls a model.
+    reserve_due(remote_dir, instance, jobs, occurrence, wall, 0)
+}
+
+/// As [`reserve_check`] for one wake, with the upper bound of its model call.
+pub(crate) fn reserve_wake(
+    remote_dir: &Path,
+    instance: &AssistantInstanceKey,
+    jobs: &JobStore,
+    occurrence: ContentDigest,
+    wall: Duration,
+    tokens: u64,
+) -> Result<CheckBudget, String> {
+    reserve_due(remote_dir, instance, jobs, occurrence, wall, tokens)
+}
+
+fn reserve_due(
+    remote_dir: &Path,
+    instance: &AssistantInstanceKey,
+    jobs: &JobStore,
+    occurrence: ContentDigest,
+    wall: Duration,
+    tokens: u64,
+) -> Result<CheckBudget, String> {
     let Some(Pool { store, owner }) = Pool::configured(remote_dir, instance)? else {
         return Ok(CheckBudget::Unmetered);
     };
@@ -742,8 +766,7 @@ pub(crate) fn reserve_check(
         work: WorkId::from_str(format!("{CHECK}{occurrence}")),
         attempt: 1,
         class: BudgetClass::Background,
-        // A check never calls a model.
-        tokens: Some(0),
+        tokens: Some(tokens),
         wall_secs: Some(seconds(wall)),
         prior_tokens: 0,
     };
@@ -818,6 +841,17 @@ impl Permit {
         let used = MeasuredUse {
             tokens: Some(0),
             cost_micro_usd: None,
+            wall_secs: Some(seconds(self.started.elapsed())),
+        };
+        self.close(BudgetEvidence::Ended(used));
+    }
+
+    /// Charge a wake once. `None` is unknown use and keeps the reserved
+    /// amount. Zero tokens mean that nothing was sent, so nothing was spent.
+    pub(crate) fn settle_wake(self, tokens: Option<u64>) {
+        let used = MeasuredUse {
+            tokens,
+            cost_micro_usd: (tokens == Some(0)).then_some(0),
             wall_secs: Some(seconds(self.started.elapsed())),
         };
         self.close(BudgetEvidence::Ended(used));
@@ -965,7 +999,18 @@ fn reconcile_abandoned(
 ) -> Result<(), BudgetError> {
     for lease in store.abandoned(owner, own)? {
         let evidence = if is_check(&lease.request.work) {
-            check_runtime(remote_dir, scope, &lease).and_then(|runtime| ended_check(&runtime))
+            check_runtime(remote_dir, scope, &lease)
+                .and_then(|runtime| ended_check(&runtime))
+                .map(|evidence| match evidence {
+                    // A lost wake may have reached the model.
+                    BudgetEvidence::Ended(used) if lease.request.tokens != Some(0) => {
+                        BudgetEvidence::Ended(MeasuredUse {
+                            tokens: None,
+                            ..used
+                        })
+                    }
+                    other => other,
+                })
         } else {
             judge(jobs, &lease, None).or_else(|| {
                 private_stores(remote_dir, scope)

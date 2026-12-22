@@ -11,7 +11,7 @@ use super::super::{RejectedChange, research};
 use harw_knowledge::workbench::assistant::{Author, NoteRef, Notebook};
 use harw_ops::workbench::agenda::{
     Action as Task, Binding, Delta, Entry, MAX_ACTIVE, MAX_OCCURRENCES, MAX_REMINDER_BYTES,
-    MAX_WEB_PER_DAY, Plan, Recurrence, RecurrenceEnd, RecurrenceRule, Status,
+    MAX_WEB_PER_DAY, Plan, Question, Recurrence, RecurrenceEnd, RecurrenceRule, Status,
 };
 use harw_protocol::uia::{
     ASSISTANT_AUTOMATION_PAGE as PAGE, ASSISTANT_DOMAIN_REVIEW_SECS,
@@ -41,7 +41,8 @@ use super::{
 type Projection = (AssistantAutomationReply, Box<dyn AssistantNotebookWitness>);
 
 const DAY_SECS: u32 = 86_400;
-/// Checks of one research schedule, as in the calendar engine.
+/// Checks of one research schedule and model calls of one recurring wake, as
+/// in the calendar engine.
 const MAX_CHECKS: usize = 64;
 /// Interval of a one-run probe. It never reaches a stored plan.
 const PROBE_SECS: u32 = 300;
@@ -306,7 +307,7 @@ fn course(
     let (left, total) = if let Some(rule) = &plan.recurrence {
         let dates = nominal(rule, anchor, completed)?;
         let total = completed.checked_add(dates.len())?;
-        if total > MAX_OCCURRENCES || (plan.research() && total > MAX_CHECKS) {
+        if total > MAX_OCCURRENCES || ((plan.research() || plan.thinks()) && total > MAX_CHECKS) {
             return None;
         }
         // A delayed or snoozed run keeps a nominal date that has passed.
@@ -486,7 +487,8 @@ fn resumed(
         (Task::Reminder | Task::Research { .. }, Some(end)) if end > now && end <= limit => {
             plan.expires_at = end;
         }
-        // The approval of a local check or an anniversary has its own end.
+        // The approval of a local check, an anniversary or a wake has its own
+        // end.
         (_, Some(_)) => return None,
         (_, None) => {}
     }
@@ -600,6 +602,14 @@ fn row(
             notify_changes,
             ..
         } => (Kind::Research, source_turn.is_none(), Some(*notify_changes)),
+        // Its approval names the model and the data, so only the owner's own
+        // command can change it.
+        Task::Briefing { .. } => (Kind::Briefing, false, None),
+        Task::Reflect {
+            about: Question::Goal { .. },
+            ..
+        } => (Kind::GoalRevisit, false, None),
+        Task::Reflect { .. } => (Kind::Reflect, false, None),
     };
     let (url, term) = match &plan.action {
         Task::Research { url, term, .. } => (Some(url.clone()), Some(term.clone())),
@@ -1118,13 +1128,9 @@ impl Source {
                 checked_at,
                 expires_at,
             )?,
-            Action::Runs { schedule, after } => runs::page(
-                &session.state,
-                scope,
-                &binding,
-                schedule,
-                after.as_ref(),
-            )?,
+            Action::Runs { schedule, after } => {
+                runs::page(&session.state, scope, &binding, schedule, after.as_ref())?
+            }
             Action::SaveResult { .. } if !access.save_results => return Err(HostError::Revoked),
             Action::SaveResult { schedule, run } => runs::save(
                 &mut session.state,
@@ -1764,6 +1770,79 @@ mod tests {
         assert!(!case.shown("one")?.can_resume);
         assert!(case.protected(&resume("one", 1, None)));
         assert!(case.protected(&resume("one", 1, Some(at("2027-03-05T00:00:00Z")?))));
+        Ok(())
+    }
+
+    #[test]
+    fn a_wake_is_listed_and_resumed_but_never_changed() -> TestResult {
+        let processor = ContentDigest::of(b"route");
+        let reflect = |about| Task::Reflect {
+            about,
+            memories: Vec::new(),
+            processor,
+        };
+        for (action, kind) in [
+            (Task::Briefing { processor }, Kind::Briefing),
+            (reflect(Question::Note {}), Kind::Reflect),
+            (
+                reflect(Question::Goal {
+                    watch: work("goal")?,
+                    created: 1,
+                }),
+                Kind::GoalRevisit,
+            ),
+        ] {
+            let mut case = Case::new()?;
+            let plan = Plan {
+                id: work("think")?,
+                source: case
+                    .state
+                    .notes
+                    .get(&work("trip")?)
+                    .and_then(|note| note.source())
+                    .ok_or("source")?,
+                action,
+                due_at: at("2027-03-02T08:00:00Z")?,
+                timezone: "UTC".into(),
+                expires_at: at("2027-03-20T00:00:00Z")?,
+                recurrence: Some(Recurrence {
+                    rule: RecurrenceRule::Daily {},
+                    wall_time: jiff::civil::time(8, 0, 0, 0),
+                    timezone: "UTC".into(),
+                    end: RecurrenceEnd::Count { runs: 6 },
+                    jitter_seconds: 0,
+                }),
+                quiet_hours: None,
+            };
+            let approval = standing_approval(case.scope, &case.binding, &plan)?;
+            case.state.agenda.register(
+                plan,
+                &case.state.notes,
+                case.binding.clone(),
+                approval,
+                case.now,
+                case.limit,
+            )?;
+            let shown = case.shown("think")?;
+            assert_eq!(shown.kind, kind);
+            assert!(shown.notify_changes.is_none() && shown.url.is_none());
+            assert!(!shown.can_edit && !shown.can_resume);
+            assert!(case.protected(&edit("think", 1, KEEP)));
+
+            case.entry("think")?.status = Status::Paused;
+            case.access = RESEARCH;
+            assert!(!case.shown("think")?.can_resume);
+            case.access = REMINDERS;
+            assert!(case.shown("think")?.can_resume);
+            // A new end would be a new approval.
+            let end = at("2027-03-25T00:00:00Z")?;
+            assert!(case.protected(&resume("think", 1, Some(end))));
+            case.now = at("2027-03-04T09:00:00Z")?;
+            case.accept(&resume("think", 1, None))?;
+            let entry = case.entry("think")?;
+            assert_eq!(entry.status, Status::Scheduled);
+            assert_eq!(entry.approval, approval);
+        }
         Ok(())
     }
 

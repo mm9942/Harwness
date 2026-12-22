@@ -17,7 +17,7 @@
 //! transfer, a part and a change by their ids.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -999,10 +999,8 @@ fn failed(mark: u8) -> Option<FailReason> {
 }
 
 /// `None` as soon as one of the values is not known.
-fn sum(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
-    values
-        .into_iter()
-        .try_fold(0_u64, |sum, value| sum.checked_add(value?))
+fn sum(mut values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
+    values.try_fold(0_u64, |sum, value| sum.checked_add(value?))
 }
 
 fn planned_size(file: &PlanFile) -> Option<u64> {
@@ -1056,18 +1054,23 @@ impl Job {
             .map(|mark| FileNow {
                 mark,
                 task: Task::default(),
-                done: None,
+                // Without a record nothing was loaded yet.
+                done: Some(0),
                 total: None,
             })
             .collect();
         job.marks = Some(Arc::new(Mutex::new(marks)));
         job.open(stored.plan);
         for file in store.file_indexes(&job.id).unwrap_or_default() {
-            if let (Some(now), Ok(progress)) = (
-                job.files.get_mut(file),
-                store.file_progress(&job.id, file),
-            ) {
-                now.done = progress.done;
+            let Some(now) = job.files.get_mut(file) else {
+                continue;
+            };
+            now.done = None;
+            if let Ok(progress) = store.file_progress(&job.id, file) {
+                now.done = match progress.phase {
+                    Phase::Staging | Phase::Ready => Some(0),
+                    Phase::Moving | Phase::Saving => progress.done,
+                };
                 now.total = progress.size.or(now.total);
             }
         }
@@ -1080,8 +1083,6 @@ impl Job {
             Ok(plan) => {
                 for (now, file) in self.files.iter_mut().zip(&plan.files) {
                     now.total = now.total.or(planned_size(file));
-                    // Without a record nothing was loaded yet.
-                    now.done = now.done.or(Some(0));
                 }
                 self.plan = Plan::Open(Arc::new(plan));
             }
@@ -1104,9 +1105,14 @@ impl Job {
         self.maker.is_held() || self.files.iter().any(|file| file.task.is_held())
     }
 
+    fn has_open_folder(&self) -> bool {
+        self.folders
+            .iter()
+            .any(|mark| matches!(*mark, state::OPEN | state::SENT))
+    }
+
     fn has_open(&self) -> bool {
-        self.folders.contains(&state::OPEN)
-            || self.files.iter().any(|file| file.mark == state::OPEN)
+        self.has_open_folder() || self.files.iter().any(|file| file.mark == state::OPEN)
     }
 
     /// Whether the runner still has something to do here.
@@ -1114,7 +1120,7 @@ impl Job {
         if self.flag != Flag::Active || !matches!(self.plan, Plan::Open(_)) {
             return false;
         }
-        if self.folders.contains(&state::OPEN) {
+        if self.has_open_folder() {
             return !self.maker.locked;
         }
         self.files
@@ -1130,6 +1136,7 @@ impl Job {
     /// State of something that is not over yet.
     fn open_state(&self, task: &Task) -> TransferState {
         match (self.flag, &self.plan) {
+            (_, Plan::Broken(reason)) => TransferState::Failed(*reason),
             (Flag::Paused | Flag::Cancelled, _) => TransferState::Paused,
             (Flag::Active, Plan::Locked) => TransferState::WaitingUnlock,
             (Flag::Active, _) => task.state(),
@@ -1139,10 +1146,7 @@ impl Job {
     fn file_state(&self, file: &FileNow) -> TransferState {
         match file.mark {
             state::DONE | state::SKIPPED => TransferState::Done,
-            mark => failed(mark).map_or_else(
-                || self.open_state(&file.task),
-                TransferState::Failed,
-            ),
+            mark => failed(mark).map_or_else(|| self.open_state(&file.task), TransferState::Failed),
         }
     }
 
@@ -1150,10 +1154,7 @@ impl Job {
         if let Plan::Broken(reason) = self.plan {
             return TransferState::Failed(reason);
         }
-        let maker = self
-            .folders
-            .contains(&state::OPEN)
-            .then(|| self.open_state(&self.maker));
+        let maker = self.has_open_folder().then(|| self.open_state(&self.maker));
         let folders = self.folders.iter().copied().filter_map(failed);
         self.files
             .iter()
@@ -1196,8 +1197,12 @@ impl Job {
             files_done: count(|mark| mark == state::DONE),
             files_skipped: skipped,
             files_failed: count(|mark| failed(mark).is_some()),
-            folders_failed: readable
-                .then(|| self.folders.iter().filter(|mark| failed(**mark).is_some()).count()),
+            folders_failed: readable.then(|| {
+                self.folders
+                    .iter()
+                    .filter(|mark| failed(**mark).is_some())
+                    .count()
+            }),
         }
     }
 
@@ -1249,14 +1254,18 @@ struct Inner {
     files: Arc<dyn LocalFiles>,
     memory_bytes: usize,
     memory: Arc<Semaphore>,
-    /// In the order of creation.
+    /// In the order of creation. Beside another process that runs them: as they
+    /// were last read.
     jobs: Mutex<Vec<Job>>,
     pools: Mutex<HashMap<String, Arc<HostPool>>>,
     revision: watch::Sender<u64>,
     pace: Mutex<Pace>,
     running: AtomicBool,
-    /// Plans that were locked are to be tried again.
+    /// Plans that could not be opened are to be tried again.
     recheck: AtomicBool,
+    /// Counts calls of [`Self::refresh`], so that work which found the keys
+    /// locked just before an unlock is not left waiting.
+    refreshes: AtomicU64,
     /// For the runner.
     wake: Arc<Notify>,
     /// Ends the pauses of single files.
@@ -1331,8 +1340,12 @@ impl Inner {
 
     /// Clear all pauses and look again at what was locked.
     fn refresh(&self) {
-        for job in lock(&self.jobs).iter_mut() {
-            job.tasks().for_each(|task| task.locked = false);
+        {
+            let mut jobs = lock(&self.jobs);
+            self.refreshes.fetch_add(1, Ordering::AcqRel);
+            for job in jobs.iter_mut() {
+                job.tasks().for_each(|task| task.locked = false);
+            }
         }
         for pool in lock(&self.pools).values() {
             pool.clear();
@@ -1369,7 +1382,7 @@ impl Inner {
                 continue;
             };
             let (plan, marks) = (Arc::clone(plan), Arc::clone(marks));
-            let units: Vec<Option<usize>> = if job.folders.contains(&state::OPEN) {
+            let units: Vec<Option<usize>> = if job.has_open_folder() {
                 vec![None]
             } else {
                 (0..job.files.len()).map(Some).collect()
@@ -1385,7 +1398,9 @@ impl Inner {
                     break;
                 }
                 let id = Arc::clone(&job.id);
-                let Some(task) = job.task(unit).filter(|task| !task.locked && !task.is_held())
+                let Some(task) = job
+                    .task(unit)
+                    .filter(|task| !task.locked && !task.is_held())
                 else {
                     continue;
                 };
@@ -1399,6 +1414,7 @@ impl Inner {
                     plan: Arc::clone(&plan),
                     marks: Arc::clone(&marks),
                     file: unit,
+                    refreshes: self.refreshes.load(Ordering::Acquire),
                     lease: Arc::clone(&lease),
                 };
                 task.lease = Arc::downgrade(&lease);
@@ -1429,8 +1445,10 @@ impl Inner {
         for job in lock(&self.jobs).iter_mut() {
             if is_it(&job.maker) {
                 job.maker.halt();
-                for folder in job.folders.iter_mut().filter(|mark| **mark == state::OPEN) {
-                    *folder = failed;
+                for folder in &mut job.folders {
+                    if matches!(*folder, state::OPEN | state::SENT) {
+                        *folder = failed;
+                    }
                 }
             }
             for file in job.files.iter_mut().filter(|file| is_it(&file.task)) {
@@ -1441,21 +1459,37 @@ impl Inner {
         self.changed();
     }
 
-    /// Try the plans again that could not be opened while the keys were locked.
+    /// Try the plans again that could not be opened for a reason that may have
+    /// passed: the keys were locked, or reading or unwrapping failed.
     fn open_locked(&self) {
-        let locked: Vec<Arc<str>> = lock(&self.jobs)
+        let closed: Vec<(Arc<str>, bool)> = lock(&self.jobs)
             .iter()
-            .filter(|job| matches!(job.plan, Plan::Locked))
-            .map(|job| Arc::clone(&job.id))
+            .filter(|job| match job.plan {
+                Plan::Open(_) => false,
+                Plan::Locked => true,
+                Plan::Broken(reason) => reason.can_resume(),
+            })
+            .map(|job| (Arc::clone(&job.id), job.marks.is_some()))
             .collect();
-        for id in locked {
-            let plan = self.store.load_plan(&id);
-            self.update(&id, |job| job.open(plan));
+        for (id, has_marks) in closed {
+            if has_marks {
+                let plan = self.store.load_plan(&id);
+                self.update(&id, |job| job.open(plan));
+            } else {
+                // Not even its files are known yet.
+                let read = Job::load(&self.store, self.store.load_job(&id));
+                self.update(&id, |job| {
+                    if job.flag != Flag::Cancelled {
+                        *job = read;
+                    }
+                });
+            }
             self.changed();
         }
     }
 
-    /// Remove what was cancelled or is too old.
+    /// Remove what was cancelled or is too old. What cannot be removed now stops
+    /// no transfer and is tried again at the next run.
     fn clean_up(&self) -> Result<(), EngineError> {
         let cancelled: Vec<_> = lock(&self.jobs)
             .iter()
@@ -1463,15 +1497,20 @@ impl Inner {
             .map(|job| Cancelled::new(job, false))
             .collect();
         for job in cancelled {
-            job.abandon(self)?;
-            self.forget(&job.id);
+            if job.abandon(self).is_ok() {
+                self.forget(&job.id);
+            }
         }
         let busy = lock(&self.jobs)
             .iter()
             .filter(|job| job.is_held())
             .map(|job| job.id.to_string())
             .collect();
-        for id in self.store.expire(SystemTime::now(), &busy)? {
+        for id in self
+            .store
+            .expire(SystemTime::now(), &busy)
+            .unwrap_or_default()
+        {
             self.forget(&id);
         }
         Ok(())
@@ -1489,9 +1528,11 @@ async fn on_disk<T: Send + 'static>(
     work: impl FnOnce(&Inner) -> Result<T, EngineError> + Send + 'static,
 ) -> Result<T, EngineError> {
     let inner = Arc::clone(inner);
-    spawn_blocking(move || work(&inner)).await.unwrap_or(Err(
-        EngineError::Store(StoreError::Io(std::io::ErrorKind::Other)),
-    ))
+    spawn_blocking(move || work(&inner))
+        .await
+        .unwrap_or(Err(EngineError::Store(StoreError::Io(
+            std::io::ErrorKind::Other,
+        ))))
 }
 
 /// A request to forget a transfer on a host.
@@ -1530,7 +1571,10 @@ impl Cancelled {
         let mut withdrawals = Vec::new();
         let mut may_exist = false;
         for file in inner.store.file_indexes(&self.id)? {
-            let phase = inner.store.file_progress(&self.id, file).map(|now| now.phase);
+            let phase = inner
+                .store
+                .file_progress(&self.id, file)
+                .map(|now| now.phase);
             let record = inner.store.load_file(&self.id, file).ok().flatten();
             let planned = self.plan.as_ref().and_then(|plan| plan.files.get(file));
             let (Some(plan), Some(record), Some(planned)) = (&self.plan, record, planned) else {
@@ -1608,19 +1652,13 @@ fn valid_place(value: &str) -> bool {
 }
 
 /// Two files of one job must not write to the same place.
-fn all_different<'a, T: Eq + std::hash::Hash>(values: impl Iterator<Item = &'a T>) -> bool
-where
-    T: 'a,
-{
+fn all_different<T: Eq + std::hash::Hash>(mut values: impl Iterator<Item = T>) -> bool {
     let mut seen = HashSet::new();
-    values.into_iter().all(|value| seen.insert(value))
+    values.all(|value| seen.insert(value))
 }
 
 fn different_targets<'a>(targets: impl Iterator<Item = &'a FileOrigin>) -> bool {
-    let mut seen = HashSet::new();
-    targets
-        .into_iter()
-        .all(|target| seen.insert((&target.export, &target.path)))
+    all_different(targets.map(|target| (&target.export, &target.path)))
 }
 
 fn remote_folders(folders: Vec<FileOrigin>) -> Result<Vec<PlanFolder>, EngineError> {
@@ -1650,12 +1688,7 @@ impl TransferEngine {
         if units == 0 {
             return Err(EngineError::Invalid);
         }
-        let jobs = if store.is_writer() {
-            load_jobs(&store)?
-        } else {
-            // Another process changes them, so they are read again each time.
-            Vec::new()
-        };
+        let jobs = load_jobs(&store)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 store,
@@ -1669,6 +1702,7 @@ impl TransferEngine {
                 pace: Mutex::default(),
                 running: AtomicBool::new(false),
                 recheck: AtomicBool::new(false),
+                refreshes: AtomicU64::new(0),
                 wake: Arc::default(),
                 nudge: Notify::new(),
             }),
@@ -1698,21 +1732,36 @@ impl TransferEngine {
             .map(|place| PlanFolder::Local { place })
             .collect();
         let files = new.files.into_iter().map(PlanFile::Download).collect();
-        self.enqueue(TransferKind::Download, new.host, None, new.name, folders, files)
-            .await
+        self.enqueue(
+            TransferKind::Download,
+            new.host,
+            None,
+            new.name,
+            folders,
+            files,
+        )
+        .await
     }
 
     pub async fn enqueue_upload(&self, new: NewUpload) -> Result<String, EngineError> {
-        let valid = new.files.iter().all(|file| {
-            valid_place(&file.place) && file.target.is_valid() && file.rule.is_valid()
-        }) && different_targets(new.files.iter().map(|file| &file.target));
+        let valid =
+            new.files.iter().all(|file| {
+                valid_place(&file.place) && file.target.is_valid() && file.rule.is_valid()
+            }) && different_targets(new.files.iter().map(|file| &file.target));
         if !valid {
             return Err(EngineError::Invalid);
         }
         let folders = remote_folders(new.folders)?;
         let files = new.files.into_iter().map(PlanFile::Upload).collect();
-        self.enqueue(TransferKind::Upload, new.host, None, new.name, folders, files)
-            .await
+        self.enqueue(
+            TransferKind::Upload,
+            new.host,
+            None,
+            new.name,
+            folders,
+            files,
+        )
+        .await
     }
 
     /// Copy from one host to another. This device only passes sealed parts on.
@@ -1820,17 +1869,42 @@ impl TransferEngine {
     /// [can resume](FailReason::can_resume).
     pub async fn resume(&self, id: &str) -> Result<(), EngineError> {
         self.writer()?;
+        let unread = self.inner.update(id, |job| {
+            job.flag != Flag::Cancelled
+                && job.marks.is_none()
+                && matches!(job.plan, Plan::Broken(reason) if reason.can_resume())
+        });
+        if unread.ok_or(EngineError::Unknown)? {
+            // There is nothing to store. The runner reads the job again.
+            self.inner.refresh();
+            return Ok(());
+        }
         let resumable = |mark: u8| failed(mark).is_some_and(FailReason::can_resume);
         let (marks, again, waits) = self
             .inner
             .update(id, |job| {
                 let marks = job.marks.clone()?;
+                if matches!(job.plan, Plan::Broken(reason) if !reason.can_resume()) {
+                    return None;
+                }
+                let first = job.position(0);
                 let folders = (1..).zip(job.folders.iter().copied());
                 let files = (job.position(0)..).zip(job.files.iter().map(|file| file.mark));
                 let mut again: Vec<_> = folders
                     .chain(files)
                     .filter(|(_, mark)| resumable(*mark))
-                    .map(|(position, _)| (position, state::OPEN))
+                    .map(|(position, mark)| {
+                        // Missing write permission is reported for a folder only
+                        // if it is certain that nothing was created. Any other
+                        // reason may have followed a lost answer.
+                        let certain = failed(mark) == Some(FailReason::NotWritable);
+                        let open = if position < first && !certain {
+                            state::SENT
+                        } else {
+                            state::OPEN
+                        };
+                        (position, open)
+                    })
                     .collect();
                 if job.flag == Flag::Paused {
                     again.push((0, state::ACTIVE));
@@ -1847,17 +1921,17 @@ impl TransferEngine {
         on_disk(&self.inner, move |_| Ok(lock(&marks).set(&stored)?)).await?;
         self.inner.update(id, |job| {
             let first = job.position(0);
-            for (position, _) in again {
+            for (position, open) in again {
                 if position == 0 {
                     if job.flag == Flag::Paused {
                         job.flag = Flag::Active;
                     }
                 } else if let Some(file) = position.checked_sub(first) {
                     if let Some(file) = job.files.get_mut(file) {
-                        file.mark = state::OPEN;
+                        file.mark = open;
                     }
                 } else if let Some(folder) = job.folders.get_mut(position - 1) {
-                    *folder = state::OPEN;
+                    *folder = open;
                 }
             }
         });
@@ -1871,7 +1945,9 @@ impl TransferEngine {
         self.writer()?;
         let inner = &self.inner;
         let marks = inner
-            .update(id, |job| (job.flag != Flag::Cancelled).then(|| job.marks.clone()))
+            .update(id, |job| {
+                (job.flag != Flag::Cancelled).then(|| job.marks.clone())
+            })
             .flatten()
             .ok_or(EngineError::Unknown)?;
         if let Some(marks) = marks {
@@ -1901,6 +1977,7 @@ impl TransferEngine {
             }
             sleep(Duration::from_millis(20)).await;
         };
+        let unknown = state::FAILED + FailReason::OutcomeUnknown.code();
         let (job, finished) = inner
             .update(id, |job| {
                 let finished = halted.iter().any(|file| {
@@ -1908,7 +1985,9 @@ impl TransferEngine {
                         .get(*file)
                         .is_some_and(|file| file.mark == state::DONE)
                 });
-                (Cancelled::new(job, held), finished)
+                // The records of these files are gone, so nobody can be asked.
+                let unknown = job.files.iter().any(|file| file.mark == unknown);
+                (Cancelled::new(job, held), finished || unknown)
             })
             .ok_or(EngineError::Unknown)?;
         let (withdrawals, saved) = on_disk(inner, move |inner| job.abandon(inner)).await?;
@@ -1995,39 +2074,38 @@ impl TransferEngine {
         Ok(())
     }
 
+    /// Beside another process that runs the jobs they are read again each time.
+    /// If that fails, the last known ones stay: an unreadable store is not an
+    /// empty one.
+    fn seen<T>(&self, show: impl FnOnce(&[Job]) -> T) -> T {
+        if !self.inner.store.is_writer()
+            && let Ok(jobs) = load_jobs(&self.inner.store)
+        {
+            *lock(&self.inner.jobs) = jobs;
+        }
+        show(&lock(&self.inner.jobs))
+    }
+
     /// All jobs in the order in which they were started. Beside another process
     /// that runs them this reads the disk and blocks.
     #[must_use]
     pub fn list(&self) -> Vec<TransferView> {
-        let views = |jobs: &[Job]| {
+        self.seen(|jobs| {
             jobs.iter()
                 .filter(|job| job.flag != Flag::Cancelled)
                 .map(Job::view)
                 .collect()
-        };
-        if self.inner.store.is_writer() {
-            views(&lock(&self.inner.jobs))
-        } else {
-            views(&load_jobs(&self.inner.store).unwrap_or_default())
-        }
+        })
     }
 
     /// The files of one job. Blocks like [`Self::list`].
     #[must_use]
     pub fn files(&self, id: &str) -> Option<Vec<FileView>> {
-        if self.inner.store.is_writer() {
-            return self
-                .inner
-                .update(id, |job| {
-                    (job.flag != Flag::Cancelled).then(|| job.file_views())
-                })
-                .flatten();
-        }
-        load_jobs(&self.inner.store)
-            .unwrap_or_default()
-            .iter()
-            .find(|job| *job.id == *id && job.flag != Flag::Cancelled)
-            .map(Job::file_views)
+        self.seen(|jobs| {
+            jobs.iter()
+                .find(|job| *job.id == *id && job.flag != Flag::Cancelled)
+                .map(Job::file_views)
+        })
     }
 
     /// A number that changes with the list: at once for states, at most every
@@ -2092,6 +2170,8 @@ enum Role {
 /// Why one attempt brought no answer to use.
 enum Miss {
     Again,
+    /// Like [`Self::Again`], but the request may have had its effect.
+    Lost,
     Stop(Stop),
 }
 
@@ -2131,11 +2211,24 @@ struct Work {
     marks: Arc<Mutex<Marks>>,
     /// `None`: the folders.
     file: Option<usize>,
+    /// [`Inner::refreshes`] when the work began.
+    refreshes: u64,
     lease: Arc<Lease>,
 }
 
 fn joined<T>(end: Result<Result<T, Stop>, JoinError>) -> Result<T, Stop> {
     end.unwrap_or(Err(Stop::Fail(FailReason::Protocol)))
+}
+
+/// An upload or copy whose stored state is of no use any more is given up
+/// without asking the target host, which may have published the file already.
+fn cannot_ask(phase: Phase, stop: Stop) -> Stop {
+    match stop {
+        Stop::Fail(reason) if phase == Phase::Saving && !reason.can_resume() => {
+            Stop::Fail(FailReason::OutcomeUnknown)
+        }
+        stop => stop,
+    }
 }
 
 /// A record with new ids and a new key.
@@ -2315,7 +2408,8 @@ impl Work {
 
     fn wait_for_unlock(&self) {
         self.show(|task| {
-            task.locked = true;
+            // Otherwise it was unlocked meanwhile and starts again at once.
+            task.locked = self.inner.refreshes.load(Ordering::Acquire) == self.refreshes;
             task.stage = Stage::Idle;
             true
         });
@@ -2325,13 +2419,16 @@ impl Work {
 
     async fn run_folders(&self) {
         for (number, folder) in self.plan.folders.iter().enumerate() {
-            let open = self.inner.update(&self.job, |job| {
-                job.folders.get(number) == Some(&state::OPEN)
-            });
-            if open != Some(true) {
-                continue;
-            }
-            let value = match self.make_folder(folder).await {
+            let mark = self
+                .inner
+                .update(&self.job, |job| job.folders.get(number).copied())
+                .flatten();
+            let asked = match mark {
+                Some(state::OPEN) => false,
+                Some(state::SENT) => true,
+                _ => continue,
+            };
+            let value = match self.make_folder(number, folder, asked).await {
                 Ok(()) | Err(Stop::Exists) => state::DONE,
                 Err(Stop::Fail(reason)) => state::FAILED + reason.code(),
                 Err(Stop::Reload) => state::FAILED + FailReason::Protocol.code(),
@@ -2350,12 +2447,18 @@ impl Work {
         self.stage(Stage::Idle);
     }
 
-    async fn make_folder(&self, folder: &PlanFolder) -> Result<(), Stop> {
+    /// `asked`: an earlier run may have sent the request already.
+    async fn make_folder(
+        &self,
+        number: usize,
+        folder: &PlanFolder,
+        mut asked: bool,
+    ) -> Result<(), Stop> {
         let (change_id, target) = match folder {
             PlanFolder::Local { place } => {
                 let place = place.clone();
                 return self
-                    .blocking(move |work| work.inner.files.folder(&place).map_err(Stop::sink))
+                    .blocking(move |work| work.inner.files.folder(&place).map_err(Stop::source))
                     .await;
             }
             PlanFolder::Remote { change_id, target } => (change_id, target),
@@ -2366,14 +2469,23 @@ impl Work {
             expected: Expected::Absent,
             op: ChangeOp::CreateFolder,
         });
+        if !asked {
+            // Stored before the host hears of it.
+            self.blocking(move |work| work.mark(1 + number, state::SENT))
+                .await?;
+        }
         let mut reloads = 0;
         loop {
-            match self.ask_ready(Role::Target, &request).await {
+            match self.ask_ready(Role::Target, &request, &mut asked).await {
                 Ok(HostReply::Changed { result }) if result.change_id == *change_id => {
                     return Ok(());
                 }
                 Ok(_) => return Err(Stop::Fail(FailReason::Protocol)),
                 Err(Stop::Reload) => self.rest(&mut reloads).await,
+                // The host checks rights before it looks for an earlier result.
+                Err(Stop::Fail(FailReason::NotShared | FailReason::NotWritable)) if asked => {
+                    return Err(Stop::Fail(FailReason::OutcomeUnknown));
+                }
                 Err(stop) => return Err(stop),
             }
         }
@@ -2382,7 +2494,10 @@ impl Work {
     // One file
 
     async fn run_file(&self, file: usize) {
-        let end = match self.blocking(|work| Ok(work.inner.store.touch(&work.job)?)).await {
+        let end = match self
+            .blocking(|work| Ok(work.inner.store.touch(&work.job)?))
+            .await
+        {
             Ok(()) => match self.plan.files.get(file) {
                 Some(PlanFile::Download(file)) => self.download(file).await,
                 Some(PlanFile::Upload(file)) => self.upload(file).await,
@@ -2420,8 +2535,17 @@ impl Work {
     }
 
     async fn load(&self, file: usize) -> Result<Option<FileRecord>, Stop> {
-        self.blocking(move |work| Ok(work.inner.store.load_file(&work.job, file)?))
-            .await
+        self.blocking(move |work| {
+            let store = &work.inner.store;
+            store.load_file(&work.job, file).map_err(|error| {
+                let local = matches!(work.plan.files.get(file), Some(PlanFile::Download(_)));
+                match store.file_progress(&work.job, file) {
+                    Ok(now) if !local => cannot_ask(now.phase, error.into()),
+                    _ => error.into(),
+                }
+            })
+        })
+        .await
     }
 
     async fn store_record(&self, record: &FileRecord) -> Result<(), Stop> {
@@ -2454,8 +2578,10 @@ impl Work {
     }
 
     async fn memory(&self, part_size: u32) -> Result<OwnedSemaphorePermit, Stop> {
-        let units = u32::try_from(index(part_size).div_ceil(MEMORY_UNIT))
-            .map_err(|_| Stop::Fail(FailReason::Protocol))?;
+        // An earlier run may have had more memory. A part that is larger than
+        // all of it then goes alone.
+        let units = index(part_size).min(self.inner.memory_bytes) / MEMORY_UNIT;
+        let units = u32::try_from(units).map_err(|_| Stop::Fail(FailReason::Protocol))?;
         // Never closed.
         Arc::clone(&self.inner.memory)
             .acquire_many_owned(units)
@@ -2514,11 +2640,13 @@ impl Work {
                 lane.lost(Loss::Busy);
                 return Miss::Again;
             }
-            HostError::Offline
-            | HostError::Unanswered
-            | HostError::Refused(HostRefusal::Unavailable) => {
+            HostError::Offline => {
                 lane.lost(Loss::Network);
                 return Miss::Again;
+            }
+            HostError::Unanswered | HostError::Refused(HostRefusal::Unavailable) => {
+                lane.lost(Loss::Network);
+                return Miss::Lost;
             }
             HostError::LaneRefused => {
                 lane.lost(Loss::Lane);
@@ -2567,8 +2695,15 @@ impl Work {
     }
 
     /// Ask until there is an answer. Only for requests that the host knows by
-    /// their id, so that a repetition has no second effect.
-    async fn ask(&self, role: Role, request: &HostRequest) -> Result<HostReply, Stop> {
+    /// their id, so that a repetition has no second effect. `asked` is set as
+    /// soon as the request may have had its effect. A refusal for missing rights
+    /// then does not tell whether it had.
+    async fn ask(
+        &self,
+        role: Role,
+        request: &HostRequest,
+        asked: &mut bool,
+    ) -> Result<HostReply, Stop> {
         let pool = self.pool(role);
         loop {
             pool.ready(self).await;
@@ -2578,17 +2713,24 @@ impl Work {
             match self.attempt(role, lane, request.clone(), 0).await {
                 Ok(reply) => return Ok(reply),
                 Err(Miss::Again) => {}
+                Err(Miss::Lost) => *asked = true,
                 Err(Miss::Stop(stop)) => return Err(stop),
             }
         }
     }
 
     /// Like [`Self::ask`], and waits while the host still computes.
-    async fn ask_ready(&self, role: Role, request: &HostRequest) -> Result<HostReply, Stop> {
+    async fn ask_ready(
+        &self,
+        role: Role,
+        request: &HostRequest,
+        asked: &mut bool,
+    ) -> Result<HostReply, Stop> {
         let (mut pause, longest) = POLL;
         loop {
-            match self.ask(role, request).await? {
+            match self.ask(role, request, asked).await? {
                 HostReply::Pending { .. } => {
+                    *asked = true;
                     sleep(pause).await;
                     pause = (pause * 2).min(longest);
                 }
@@ -2616,7 +2758,7 @@ impl Work {
             key: TransferKey::new(secret.key),
         };
         let HostReply::DownloadReady { manifest } =
-            self.ask_ready(Role::Source, &request).await?
+            self.ask_ready(Role::Source, &request, &mut false).await?
         else {
             return Err(Stop::Fail(FailReason::Protocol));
         };
@@ -2627,7 +2769,10 @@ impl Work {
             return Err(Stop::Fail(FailReason::Protocol));
         }
         if manifest.revision != secret.revision
-            || record.size.or(size).is_some_and(|size| size != manifest.size)
+            || record
+                .size
+                .or(size)
+                .is_some_and(|size| size != manifest.size)
         {
             return Err(Stop::Fail(FailReason::SourceChanged));
         }
@@ -2640,7 +2785,7 @@ impl Work {
         let request = HostRequest::FinishDownload {
             transfer_id: record.secret.transfer_id.clone(),
         };
-        match self.ask_ready(Role::Source, &request).await? {
+        match self.ask_ready(Role::Source, &request, &mut false).await? {
             HostReply::DownloadDone { revision, .. } if revision != record.secret.revision => {
                 Err(Stop::Fail(FailReason::SourceChanged))
             }
@@ -2661,8 +2806,9 @@ impl Work {
             },
         };
         let mut reloads = 0;
+        let mut loaded_again = false;
         while record.phase != Phase::Saving {
-            match self.collect(file, &mut record).await {
+            match self.collect(file, &mut record, &mut loaded_again).await {
                 Err(Stop::Reload) => {
                     self.stage(Stage::Running);
                     self.rest(&mut reloads).await;
@@ -2696,8 +2842,14 @@ impl Work {
     }
 
     /// Load and check all parts. Afterwards the record is in
-    /// [`Phase::Saving`].
-    async fn collect(&self, file: &DownloadFile, record: &mut FileRecord) -> Result<(), Stop> {
+    /// [`Phase::Saving`]. `loaded_again`: parts that no longer opened from the
+    /// disk were already replaced once.
+    async fn collect(
+        &self,
+        file: &DownloadFile,
+        record: &mut FileRecord,
+        loaded_again: &mut bool,
+    ) -> Result<(), Stop> {
         let size = self.begin_source(&file.origin, file.size, record).await?;
         let first = record.phase == Phase::Ready;
         record.size = Some(size);
@@ -2727,7 +2879,6 @@ impl Work {
         };
         self.set_progress(parts.done_bytes(), size);
         let seal = Arc::new(part_seal(&file.origin, record)?);
-        let mut loaded_again = false;
         loop {
             self.stage(Stage::Running);
             self.receive(record, &seal, &parts).await?;
@@ -2740,9 +2891,9 @@ impl Work {
             match self.check(record, &seal, &parts).await? {
                 Some(found) if found == digest => break,
                 Some(_) => return Err(Stop::Fail(FailReason::Integrity)),
-                None if loaded_again => return Err(Stop::Fail(FailReason::Damaged)),
+                None if *loaded_again => return Err(Stop::Fail(FailReason::Damaged)),
                 None => {
-                    loaded_again = true;
+                    *loaded_again = true;
                     self.set_progress(parts.done_bytes(), size);
                 }
             }
@@ -2756,9 +2907,7 @@ impl Work {
     fn check_space(&self, size: u64, part_size: u32) -> Result<(), Stop> {
         let parts = part_count(size, part_size).ok_or(Stop::Fail(FailReason::TooLarge))?;
         match self.inner.store.free_space() {
-            Some(free) if free < sealed_bytes(size, parts) => {
-                Err(Stop::Fail(FailReason::NoSpace))
-            }
+            Some(free) if free < sealed_bytes(size, parts) => Err(Stop::Fail(FailReason::NoSpace)),
             _ => Ok(()),
         }
     }
@@ -2864,7 +3013,7 @@ impl Work {
                     forged = true;
                 }
                 Ok(_) => return Err(Stop::Fail(FailReason::Protocol)),
-                Err(Miss::Again) => {}
+                Err(Miss::Again | Miss::Lost) => {}
                 Err(Miss::Stop(stop)) => return Err(stop),
             }
         }
@@ -2922,13 +3071,10 @@ impl Work {
             let number = work.file.unwrap_or_default();
             let mut sink = work.inner.files.sink(&place, rule).map_err(Stop::sink)?;
             if !sink.holds(size, &digest).map_err(Stop::sink)? {
-                let parts = work.inner.store.open_parts(
-                    &work.job,
-                    number,
-                    size,
-                    record.part_size,
-                    true,
-                )?;
+                let parts =
+                    work.inner
+                        .store
+                        .open_parts(&work.job, number, size, record.part_size, true)?;
                 if let Err(stop) = work.fill(sink.as_mut(), &seal, &parts) {
                     sink.discard();
                     return Err(stop);
@@ -3008,6 +3154,7 @@ impl Work {
         Ok(End::Done)
     }
 
+    /// The parts of an upload or copy.
     async fn open_parts(&self, record: &FileRecord, data: bool) -> Result<Parts, Stop> {
         let (size, part_size) = (known_size(record)?, record.part_size);
         self.blocking(move |work| {
@@ -3018,6 +3165,7 @@ impl Work {
                 .open_parts(&work.job, file, size, part_size, data)?)
         })
         .await
+        .map_err(|stop| cannot_ask(record.phase, stop))
     }
 
     /// Read the source once, sealing it into the store and computing its digest
@@ -3037,13 +3185,8 @@ impl Work {
                 return Err(changed);
             }
             work.check_space(file.size, part_size)?;
-            let mut record = new_record(
-                work,
-                Phase::Staging,
-                Some(file.size),
-                part_size,
-                new_id()?,
-            )?;
+            let mut record =
+                new_record(work, Phase::Staging, Some(file.size), part_size, new_id()?)?;
             record.secret.change_id = Some(new_id()?);
             store.create_file(&work.job, number, &record)?;
             let parts = store.create_parts(&work.job, number, file.size, part_size, true)?;
@@ -3055,9 +3198,7 @@ impl Work {
                     return Err(Stop::Halted);
                 }
                 let len = part_len(file.size, part_size, part).map_or(0, index);
-                let clear = buf
-                    .get_mut(..len)
-                    .ok_or(Stop::Fail(FailReason::Protocol))?;
+                let clear = buf.get_mut(..len).ok_or(Stop::Fail(FailReason::Protocol))?;
                 read_full(source.as_mut(), clear)?;
                 hasher.update(clear);
                 parts.put(part, &seal.seal_part(part, clear)?)?;
@@ -3105,7 +3246,7 @@ impl Work {
                 key: TransferKey::new(secret.key),
             };
             let accepted = record.phase != Phase::Ready;
-            match self.ask(Role::Target, &request).await {
+            match self.ask(Role::Target, &request, &mut false).await {
                 Ok(HostReply::Upload { missing, next }) => {
                     self.accept(record).await?;
                     let missing = self.all_missing(record, parts, missing, next).await?;
@@ -3128,6 +3269,11 @@ impl Work {
                     record.secret.target = Some(next.ok_or(Stop::Exists)?);
                     // Stored before the host hears of it.
                     self.store_record(record).await?;
+                }
+                // The host may have published the file already. It checks rights
+                // before it looks for that result.
+                Err(Stop::Fail(FailReason::NotShared)) if record.phase == Phase::Saving => {
+                    return Err(Stop::Fail(FailReason::OutcomeUnknown));
                 }
                 Err(stop) => return Err(stop),
             }
@@ -3152,7 +3298,7 @@ impl Work {
     ) -> Result<Vec<u32>, Stop> {
         let protocol = Stop::Fail(FailReason::Protocol);
         let mut missing = Vec::new();
-        let mut asked = None;
+        let mut asked: Option<u32> = None;
         let mut free_from = 0;
         loop {
             for range in &ranges {
@@ -3177,7 +3323,9 @@ impl Work {
                 transfer_id: upload_id(record).to_owned(),
                 from,
             };
-            match self.ask(Role::Target, &request).await? {
+            // The host has just said that parts are missing, so nothing was
+            // published, and every refusal here is certain.
+            match self.ask(Role::Target, &request, &mut false).await? {
                 HostReply::Upload {
                     missing,
                     next: following,
@@ -3259,7 +3407,7 @@ impl Work {
                     let bytes = match self.attempt(Role::Source, lane, request, 0).await {
                         Ok(HostReply::Part { index, bytes }) if index == part => bytes,
                         Ok(_) => return Err(protocol),
-                        Err(Miss::Again) => continue,
+                        Err(Miss::Again | Miss::Lost) => continue,
                         Err(Miss::Stop(stop)) => return Err(stop),
                     };
                     let Some(lane) = target.take_connected().await else {
@@ -3279,7 +3427,7 @@ impl Work {
             match answer {
                 Ok(HostReply::PartStored { index }) if index == part => return Ok(()),
                 Ok(_) => return Err(protocol),
-                Err(Miss::Again) => {}
+                Err(Miss::Again | Miss::Lost) => {}
                 Err(Miss::Stop(stop)) => return Err(stop),
             }
         }
@@ -3293,7 +3441,9 @@ impl Work {
             .secret
             .digest
             .ok_or(Stop::Fail(FailReason::Damaged))?;
-        if record.phase != Phase::Saving {
+        // An earlier attempt may have come this far.
+        let mut asked = record.phase == Phase::Saving;
+        if !asked {
             // From here on the file may exist on the target.
             record.phase = Phase::Saving;
             self.store_record(record).await?;
@@ -3302,9 +3452,13 @@ impl Work {
             transfer_id: upload_id(record).to_owned(),
             digest,
         };
-        match self.ask_ready(Role::Target, &request).await? {
-            HostReply::Changed { result } => check_result(record, &result),
-            _ => Err(Stop::Fail(FailReason::Protocol)),
+        match self.ask_ready(Role::Target, &request, &mut asked).await {
+            Ok(HostReply::Changed { result }) => check_result(record, &result),
+            Ok(_) => Err(Stop::Fail(FailReason::Protocol)),
+            Err(Stop::Fail(FailReason::NotShared)) if asked => {
+                Err(Stop::Fail(FailReason::OutcomeUnknown))
+            }
+            Err(stop) => Err(stop),
         }
     }
 
@@ -3426,5 +3580,1459 @@ fn check_result(record: &FileRecord, result: &ChangeResult) -> Result<(), Stop> 
     match (secret.digest, result.digest) {
         (Some(own), Some(stated)) if own != stated => Err(Stop::Fail(FailReason::Integrity)),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
+
+    use tokio::task::{JoinHandle, yield_now};
+
+    use super::*;
+    use crate::client::CarrierError;
+    use crate::client::tests::{Answer, FakeCarrier, TestResult};
+    use crate::store::tests::TestWrap;
+
+    const PART: usize = 64 * 1024;
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    // The person's files
+
+    #[derive(Default)]
+    struct Disk {
+        files: Mutex<BTreeMap<String, Vec<u8>>>,
+        unfinished: Mutex<BTreeMap<String, Vec<u8>>>,
+        folders: Mutex<Vec<String>>,
+        /// While set, writing to a sink does not go on.
+        gate: AtomicBool,
+        entered: AtomicBool,
+        write_error: Mutex<Option<LocalError>>,
+        /// Reported once although the file was published.
+        finish_error: Mutex<Option<LocalError>>,
+        published: AtomicUsize,
+    }
+
+    impl Disk {
+        fn has(&self, place: &str) -> bool {
+            lock(&self.files).contains_key(place)
+        }
+
+        fn get(&self, place: &str) -> Option<Vec<u8>> {
+            lock(&self.files).get(place).cloned()
+        }
+
+        fn put(&self, place: &str, content: &[u8]) {
+            lock(&self.files).insert(place.into(), content.to_vec());
+        }
+    }
+
+    struct Local(Arc<Disk>);
+
+    struct MemorySource {
+        content: Vec<u8>,
+        at: usize,
+    }
+
+    struct MemorySink {
+        disk: Arc<Disk>,
+        place: String,
+        rule: LocalRule,
+    }
+
+    impl LocalFiles for Local {
+        fn check(&self, place: &str, rule: LocalRule, _: Option<u64>) -> Result<(), LocalError> {
+            match rule {
+                LocalRule::NewOnly | LocalRule::Skip if self.0.has(place) => {
+                    Err(LocalError::Exists)
+                }
+                _ => Ok(()),
+            }
+        }
+
+        fn folder(&self, place: &str) -> Result<(), LocalError> {
+            lock(&self.0.folders).push(place.into());
+            Ok(())
+        }
+
+        fn source(&self, place: &str) -> Result<Box<dyn Source>, LocalError> {
+            let content = self.0.get(place).ok_or(LocalError::Gone)?;
+            Ok(Box::new(MemorySource { content, at: 0 }))
+        }
+
+        fn sink(&self, place: &str, rule: LocalRule) -> Result<Box<dyn Sink>, LocalError> {
+            Ok(Box::new(MemorySink {
+                disk: Arc::clone(&self.0),
+                place: place.into(),
+                rule,
+            }))
+        }
+    }
+
+    impl Source for MemorySource {
+        fn size(&mut self) -> Result<u64, LocalError> {
+            Ok(self.content.len() as u64)
+        }
+
+        /// Never more than a few bytes at once.
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, LocalError> {
+            let left = self.content.get(self.at..).unwrap_or_default();
+            let len = left.len().min(buf.len()).min(10_000);
+            buf[..len].copy_from_slice(&left[..len]);
+            self.at += len;
+            Ok(len)
+        }
+    }
+
+    impl Sink for MemorySink {
+        fn holds(&mut self, size: u64, digest: &[u8; 32]) -> Result<bool, LocalError> {
+            Ok(self.disk.get(&self.place).is_some_and(|content| {
+                content.len() as u64 == size && blake3::hash(&content).as_bytes() == digest
+            }))
+        }
+
+        fn restart(&mut self) -> Result<(), LocalError> {
+            lock(&self.disk.unfinished).insert(self.place.clone(), Vec::new());
+            Ok(())
+        }
+
+        fn write(&mut self, bytes: &[u8]) -> Result<(), LocalError> {
+            self.disk.entered.store(true, Ordering::SeqCst);
+            while self.disk.gate.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if let Some(error) = *lock(&self.disk.write_error) {
+                return Err(error);
+            }
+            lock(&self.disk.unfinished)
+                .get_mut(&self.place)
+                .ok_or(LocalError::Failed)?
+                .extend_from_slice(bytes);
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<(), LocalError> {
+            let place = match (self.disk.has(&self.place), self.rule) {
+                (true, LocalRule::NewOnly | LocalRule::Skip) => return Err(LocalError::Exists),
+                (true, LocalRule::KeepBoth) => format!("{} (2)", self.place),
+                _ => self.place.clone(),
+            };
+            let content = lock(&self.disk.unfinished)
+                .remove(&self.place)
+                .ok_or(LocalError::Failed)?;
+            self.disk.put(&place, &content);
+            self.disk.published.fetch_add(1, Ordering::SeqCst);
+            match lock(&self.disk.finish_error).take() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+
+        fn discard(&mut self) {
+            lock(&self.disk.unfinished).remove(&self.place);
+        }
+    }
+
+    // Hosts
+
+    struct Upload {
+        binding: [u8; 32],
+        size: u64,
+        total: u32,
+        target: FileOrigin,
+        change_id: String,
+        seal: PartSeal,
+        parts: BTreeMap<u32, Vec<u8>>,
+        result: Option<ChangeResult>,
+    }
+
+    #[derive(Default)]
+    struct HostNow {
+        /// Path to revision and content.
+        files: BTreeMap<String, (String, Vec<u8>)>,
+        folders: BTreeMap<String, String>,
+        downloads: HashMap<String, (TransferManifest, PartSeal)>,
+        uploads: HashMap<String, Upload>,
+        written: usize,
+    }
+
+    /// What happens to a request instead of a normal answer.
+    enum Twist {
+        Instead(Box<Answer>),
+        /// The host acts, but its answer is lost.
+        LoseAnswer,
+        /// The host restarts before it looks at the request.
+        Forget,
+        /// The normal answer takes this long.
+        Slow(Duration),
+    }
+
+    fn lose() -> Twist {
+        Twist::Instead(Box::new(Answer::Lost))
+    }
+
+    /// Lane, request, and its number beginning with one.
+    type Twister = dyn Fn(Lane, &HostRequest, usize) -> Option<Twist> + Send + Sync;
+
+    #[derive(Default)]
+    struct Host {
+        now: Mutex<HostNow>,
+        log: Mutex<Vec<(Lane, Instant, HostRequest)>>,
+        twist: Mutex<Option<Box<Twister>>>,
+        wrong_digest: AtomicBool,
+    }
+
+    impl Host {
+        fn answer(&self, lane: Lane, request: HostRequest) -> Answer {
+            let number = {
+                let mut log = lock(&self.log);
+                log.push((lane, Instant::now(), request.clone()));
+                log.len()
+            };
+            let twist = lock(&self.twist)
+                .as_ref()
+                .and_then(|twist| twist(lane, &request, number));
+            match twist {
+                None => {}
+                Some(Twist::Instead(answer)) => return *answer,
+                Some(Twist::LoseAnswer) => {
+                    self.act(request);
+                    return Answer::Lost;
+                }
+                Some(Twist::Forget) => lock(&self.now).downloads.clear(),
+                Some(Twist::Slow(time)) => return Answer::Late(time, self.act(request)),
+            }
+            Answer::Reply(self.act(request))
+        }
+
+        fn act(&self, request: HostRequest) -> HostReply {
+            self.try_act(request).unwrap_or_else(HostReply::from)
+        }
+
+        fn try_act(&self, request: HostRequest) -> Result<HostReply, HostRefusal> {
+            let odd = HostRefusal::Unsupported;
+            let mut now = lock(&self.now);
+            let now = &mut *now;
+            match request {
+                HostRequest::BeginDownload {
+                    transfer_id,
+                    origin,
+                    revision,
+                    part_size,
+                    key,
+                } => {
+                    let (present, content) =
+                        now.files.get(&origin.path).ok_or(HostRefusal::NotShared)?;
+                    if *present != revision {
+                        return Err(HostRefusal::Changed);
+                    }
+                    let size = content.len() as u64;
+                    let manifest = TransferManifest {
+                        transfer_id: transfer_id.clone(),
+                        origin,
+                        revision,
+                        size,
+                        part_size,
+                        parts: part_count(size, part_size).ok_or(odd)?,
+                    };
+                    let binding = PartBinding::from_manifest(&manifest).map_err(|_| odd)?;
+                    let key = ContentKey::from_transfer_key(&key);
+                    let seal = PartSeal::new(&key, &binding, size, part_size).map_err(|_| odd)?;
+                    now.downloads.insert(transfer_id, (manifest.clone(), seal));
+                    Ok(HostReply::DownloadReady { manifest })
+                }
+                HostRequest::Part {
+                    transfer_id,
+                    index: part,
+                } => {
+                    let (manifest, seal) =
+                        now.downloads.get(&transfer_id).ok_or(HostRefusal::Reload)?;
+                    let (_, content) = now.files.get(&manifest.origin.path).ok_or(odd)?;
+                    let clear = content
+                        .chunks(index(manifest.part_size))
+                        .nth(index(part))
+                        .ok_or(odd)?;
+                    Ok(HostReply::Part {
+                        index: part,
+                        bytes: seal.seal_part(part, clear).map_err(|_| odd)?,
+                    })
+                }
+                HostRequest::FinishDownload { transfer_id } => {
+                    let (manifest, _) =
+                        now.downloads.get(&transfer_id).ok_or(HostRefusal::Reload)?;
+                    let (_, content) = now.files.get(&manifest.origin.path).ok_or(odd)?;
+                    let mut digest = *blake3::hash(content).as_bytes();
+                    if self.wrong_digest.load(Ordering::SeqCst) {
+                        digest[0] ^= 1;
+                    }
+                    Ok(HostReply::DownloadDone {
+                        revision: manifest.revision.clone(),
+                        digest,
+                    })
+                }
+                HostRequest::BeginUpload {
+                    transfer_id,
+                    binding,
+                    size,
+                    part_size,
+                    parts,
+                    target,
+                    expected,
+                    change_id,
+                    key,
+                } => {
+                    if let Some(upload) = now.uploads.get(&transfer_id) {
+                        if upload.binding != binding
+                            || upload.target != target
+                            || upload.change_id != change_id
+                        {
+                            return Err(HostRefusal::Conflict);
+                        }
+                        return Ok(upload.present(0));
+                    }
+                    match (expected, now.files.get(&target.path)) {
+                        (Expected::Absent, Some(_)) => return Err(HostRefusal::Exists),
+                        (Expected::Revision { revision, .. }, present)
+                            if present.is_none_or(|(present, _)| *present != revision) =>
+                        {
+                            return Err(HostRefusal::Changed);
+                        }
+                        _ => {}
+                    }
+                    let key = ContentKey::from_transfer_key(&key);
+                    let sealed_for = PartBinding::from_bytes(binding);
+                    let upload = Upload {
+                        binding,
+                        size,
+                        total: parts,
+                        target,
+                        change_id,
+                        seal: PartSeal::new(&key, &sealed_for, size, part_size).map_err(|_| odd)?,
+                        parts: BTreeMap::new(),
+                        result: None,
+                    };
+                    let reply = upload.present(0);
+                    now.uploads.insert(transfer_id, upload);
+                    Ok(reply)
+                }
+                HostRequest::UploadStatus { transfer_id, from } => Ok(now
+                    .uploads
+                    .get(&transfer_id)
+                    .ok_or(HostRefusal::Reload)?
+                    .present(from)),
+                HostRequest::PutPart {
+                    transfer_id,
+                    index: part,
+                    bytes,
+                } => {
+                    let upload = now
+                        .uploads
+                        .get_mut(&transfer_id)
+                        .ok_or(HostRefusal::Reload)?;
+                    let clear = upload.seal.open_part(part, &bytes).map_err(|_| odd)?;
+                    upload.parts.insert(part, clear.to_vec());
+                    Ok(HostReply::PartStored { index: part })
+                }
+                HostRequest::FinishUpload {
+                    transfer_id,
+                    digest,
+                } => {
+                    let upload = now
+                        .uploads
+                        .get_mut(&transfer_id)
+                        .ok_or(HostRefusal::Reload)?;
+                    if let Some(result) = &upload.result {
+                        return Ok(HostReply::Changed {
+                            result: result.clone(),
+                        });
+                    }
+                    let content: Vec<u8> = upload.parts.values().flatten().copied().collect();
+                    if content.len() as u64 != upload.size
+                        || *blake3::hash(&content).as_bytes() != digest
+                    {
+                        return Err(odd);
+                    }
+                    now.written += 1;
+                    let result = ChangeResult {
+                        change_id: upload.change_id.clone(),
+                        origin: Some(upload.target.clone()),
+                        revision: Some(format!("w-{}", now.written)),
+                        digest: Some(digest),
+                        trash_id: None,
+                    };
+                    upload.result = Some(result.clone());
+                    now.files.insert(
+                        upload.target.path.clone(),
+                        (format!("w-{}", now.written), content),
+                    );
+                    Ok(HostReply::Changed { result })
+                }
+                HostRequest::CancelTransfer { transfer_id } => {
+                    now.downloads.remove(&transfer_id);
+                    match now.uploads.remove(&transfer_id) {
+                        Some(Upload {
+                            result: Some(result),
+                            ..
+                        }) => Ok(HostReply::Changed { result }),
+                        _ => Ok(HostReply::Cancelled),
+                    }
+                }
+                HostRequest::Change(change) => {
+                    let known = now
+                        .folders
+                        .entry(change.origin.path.clone())
+                        .or_insert_with(|| change.change_id.clone());
+                    if *known != change.change_id {
+                        return Err(HostRefusal::Exists);
+                    }
+                    Ok(HostReply::Changed {
+                        result: ChangeResult {
+                            change_id: change.change_id,
+                            origin: Some(change.origin),
+                            revision: None,
+                            digest: None,
+                            trash_id: None,
+                        },
+                    })
+                }
+                _ => Err(odd),
+            }
+        }
+
+        fn put(&self, path: &str, content: &[u8]) {
+            lock(&self.now)
+                .files
+                .insert(path.into(), ("r-1".into(), content.to_vec()));
+        }
+
+        fn get(&self, path: &str) -> Option<Vec<u8>> {
+            lock(&self.now)
+                .files
+                .get(path)
+                .map(|(_, content)| content.clone())
+        }
+
+        fn twist(
+            &self,
+            twist: impl Fn(Lane, &HostRequest, usize) -> Option<Twist> + Send + Sync + 'static,
+        ) {
+            *lock(&self.twist) = Some(Box::new(twist));
+        }
+
+        fn count(&self, wanted: fn(&HostRequest) -> bool) -> usize {
+            lock(&self.log)
+                .iter()
+                .filter(|(_, _, request)| wanted(request))
+                .count()
+        }
+    }
+
+    impl Upload {
+        /// At most two ranges at once, so that the list has several pages.
+        fn present(&self, from: u32) -> HostReply {
+            if let Some(result) = &self.result {
+                return HostReply::Changed {
+                    result: result.clone(),
+                };
+            }
+            let mut missing = (from..self.total).filter(|part| !self.parts.contains_key(part));
+            let ranges = missing
+                .by_ref()
+                .take(2)
+                .map(|first| PartRange { first, count: 1 })
+                .collect();
+            HostReply::Upload {
+                missing: ranges,
+                next: missing.next(),
+            }
+        }
+    }
+
+    struct Known(HashMap<String, Arc<HostClient>>);
+
+    impl Hosts for Known {
+        fn client(&self, host: &str) -> Option<Arc<HostClient>> {
+            self.0.get(host).cloned()
+        }
+    }
+
+    // Everything together
+
+    struct Setup {
+        dir: tempfile::TempDir,
+        wrap: Arc<TestWrap>,
+        disk: Arc<Disk>,
+        a: Arc<Host>,
+        b: Arc<Host>,
+        /// Connections to `a`.
+        carrier: Arc<FakeCarrier>,
+        known: Arc<Known>,
+    }
+
+    impl Setup {
+        fn new() -> TestResult<Self> {
+            let carrier = |seed: u8, host: &Arc<Host>| {
+                let host = Arc::clone(host);
+                FakeCarrier::new(seed, move |lane, request| host.answer(lane, request))
+            };
+            let (a, b) = (Arc::<Host>::default(), Arc::<Host>::default());
+            let (to_a, to_b) = (carrier(1, &a)?, carrier(10, &b)?);
+            let known = HashMap::from([
+                ("a".to_owned(), to_a.client()?),
+                ("b".to_owned(), to_b.client()?),
+            ]);
+            Ok(Self {
+                dir: tempfile::tempdir()?,
+                wrap: Arc::default(),
+                disk: Arc::default(),
+                a,
+                b,
+                carrier: to_a,
+                known: Arc::new(Known(known)),
+            })
+        }
+
+        fn engine(&self) -> TestResult<Arc<TransferEngine>> {
+            self.engine_with(MIB as usize)
+        }
+
+        fn engine_with(&self, memory_bytes: usize) -> TestResult<Arc<TransferEngine>> {
+            let wrap: Arc<TestWrap> = Arc::clone(&self.wrap);
+            let store = TransferStore::open(&self.dir.path().join("transfers"), wrap)?;
+            let known: Arc<Known> = Arc::clone(&self.known);
+            Ok(Arc::new(TransferEngine::new(
+                Arc::new(store),
+                known,
+                Arc::new(Local(Arc::clone(&self.disk))),
+                EngineOptions { memory_bytes },
+            )?))
+        }
+    }
+
+    fn origin(path: &str) -> FileOrigin {
+        FileOrigin {
+            export: "home".into(),
+            path: path.into(),
+        }
+    }
+
+    fn content(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|at| u8::try_from(at % 251).unwrap_or_default())
+            .collect()
+    }
+
+    fn download(paths: &[&str], rule: LocalRule) -> NewDownload {
+        NewDownload {
+            host: "a".into(),
+            name: "job".into(),
+            folders: Vec::new(),
+            files: paths
+                .iter()
+                .map(|path| DownloadFile {
+                    origin: origin(path),
+                    revision: "r-1".into(),
+                    size: None,
+                    place: format!("local/{path}"),
+                    rule,
+                })
+                .collect(),
+        }
+    }
+
+    fn upload(size: usize, rule: TargetRule) -> NewUpload {
+        NewUpload {
+            host: "a".into(),
+            name: "job".into(),
+            folders: Vec::new(),
+            files: vec![UploadFile {
+                place: "local/report.pdf".into(),
+                size: size as u64,
+                target: origin("docs/report.pdf"),
+                rule,
+            }],
+        }
+    }
+
+    fn copy() -> NewCopy {
+        NewCopy {
+            from: "a".into(),
+            to: "b".into(),
+            name: "job".into(),
+            folders: Vec::new(),
+            files: vec![CopyFile {
+                origin: origin("hidden-source"),
+                revision: "r-1".into(),
+                size: None,
+                target: origin("target"),
+                rule: TargetRule::NewOnly,
+            }],
+        }
+    }
+
+    fn view(engine: &TransferEngine, id: &str) -> TestResult<TransferView> {
+        let view = engine.list().into_iter().find(|view| view.id == id);
+        Ok(view.ok_or("the job is not in the list")?)
+    }
+
+    /// Run until nothing goes on by itself. The time is not real.
+    async fn finish(engine: &TransferEngine, id: &str) -> TestResult<TransferView> {
+        timeout(DAY, engine.run()).await??;
+        view(engine, id)
+    }
+
+    fn start(engine: &Arc<TransferEngine>) -> JoinHandle<Result<(), EngineError>> {
+        let engine = Arc::clone(engine);
+        tokio::spawn(async move { engine.run().await })
+    }
+
+    /// Wait while time passes.
+    async fn until(mut wanted: impl FnMut() -> bool) -> TestResult {
+        for _ in 0..100_000 {
+            if wanted() {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        Err("it did not happen".into())
+    }
+
+    /// Wait for blocking work, during which no time passes.
+    async fn soon(mut wanted: impl FnMut() -> bool) -> TestResult {
+        for _ in 0..50_000 {
+            if wanted() {
+                return Ok(());
+            }
+            yield_now().await;
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        Err("it did not happen".into())
+    }
+
+    /// Drop the running engine as if the process had been killed.
+    async fn kill(run: JoinHandle<Result<(), EngineError>>) {
+        run.abort();
+        let _ = run.await;
+    }
+
+    /// Wait until nothing uses the store any more.
+    async fn close(engine: Arc<TransferEngine>) -> TestResult {
+        let store = Arc::downgrade(&engine.inner.store);
+        drop(engine);
+        soon(|| store.strong_count() == 0).await
+    }
+
+    fn is_part(request: &HostRequest) -> bool {
+        matches!(request, HostRequest::Part { .. })
+    }
+
+    #[test]
+    fn reasons_keep_their_codes() {
+        for (code, reason) in (0..).zip(FailReason::ALL) {
+            assert_eq!(reason.code(), code);
+            assert_eq!(FailReason::from_code(code), Some(reason));
+        }
+        assert_eq!(FailReason::from_code(22), None);
+    }
+
+    #[test]
+    fn part_size_follows_size_speed_and_memory() {
+        let kib = 1024;
+        assert_eq!(choose_part_size(None, None, 1 << 20), 64 * kib);
+        assert_eq!(choose_part_size(Some(64 * MIB), None, 1 << 20), 128 * kib);
+        assert_eq!(choose_part_size(Some(MIB), Some(MIB), 1 << 20), 64 * kib);
+        assert_eq!(choose_part_size(None, Some(MIB), 1 << 20), 512 * kib);
+        assert_eq!(choose_part_size(None, Some(64 * 1024), 1 << 20), 256 * kib);
+        assert_eq!(choose_part_size(None, Some(1), 1 << 20), 64 * kib);
+        assert_eq!(choose_part_size(None, Some(MIB), 200 * 1024), 128 * kib);
+    }
+
+    #[test]
+    fn further_names_stay_valid() {
+        assert_eq!(numbered("a/b.txt", 2).as_deref(), Some("a/b (2).txt"));
+        assert_eq!(numbered("name", 3).as_deref(), Some("name (3)"));
+        assert_eq!(numbered(".hidden", 2).as_deref(), Some(".hidden (2)"));
+        let long = format!("{}.txt", "\u{e4}".repeat(125));
+        let cut = numbered(&long, 99).unwrap_or_default();
+        assert!(cut.len() <= MAX_COMPONENT_BYTES);
+        assert!(cut.ends_with(" (99).txt"));
+        let first = next_target(&origin("a.b"), None);
+        assert!(first == Some(origin("a (2).b")));
+        assert!(next_target(&origin("a.b"), first.as_ref()) == Some(origin("a (3).b")));
+        assert!(next_target(&origin("a.b"), Some(&origin("a (99).b"))).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_loss_counts_once() -> TestResult {
+        let pool = Arc::new(HostPool::default());
+        let first = pool.take().ok_or("no lane")?;
+        assert!(
+            pool.take().is_none(),
+            "an unproven lane carries one request"
+        );
+        first.answered(1, Instant::now());
+        drop(first);
+        let (one, two) = (pool.take().ok_or("no lane")?, pool.take().ok_or("no lane")?);
+        assert_eq!((one.number, two.number), (0, 0));
+        one.lost(Loss::Network);
+        two.lost(Loss::Network);
+        {
+            let now = lock(&pool.now);
+            assert_eq!((now.lanes[0].misses, now.lanes[0].window), (1, 1));
+            assert!(!now.lanes[0].works);
+        }
+        assert!(pool.take().is_none());
+        pool.clear();
+        assert!(pool.take().is_none(), "both requests still occupy the lane");
+        drop((one, two));
+        assert!(pool.take().is_some());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_folder_is_downloaded() -> TestResult {
+        let setup = Setup::new()?;
+        for (path, len) in [("empty", 0), ("small", 5), ("large", 3 * PART + 1)] {
+            setup.a.put(path, &content(len));
+        }
+        let engine = setup.engine()?;
+        let mut new = download(&["empty", "small", "missing", "large"], LocalRule::NewOnly);
+        new.folders = vec!["local".into()];
+        let id = engine.enqueue_download(new).await?;
+        assert_eq!(view(&engine, &id)?.bytes_total, None, "unknown, not zero");
+        let view = finish(&engine, &id).await?;
+        assert_eq!(view.state, TransferState::Failed(FailReason::NotShared));
+        assert_eq!((view.files_done, view.files_failed), (Some(3), Some(1)));
+        assert_eq!(*lock(&setup.disk.folders), ["local"]);
+        assert_eq!(setup.disk.get("local/empty"), Some(Vec::new()));
+        assert_eq!(setup.disk.get("local/small"), Some(content(5)));
+        assert_eq!(setup.disk.get("local/large"), Some(content(3 * PART + 1)));
+        assert_eq!(setup.a.count(is_part), 5);
+        assert!(
+            lock(&setup.a.log)
+                .iter()
+                .all(|(lane, _, _)| *lane != Lane::Browse)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn any_single_loss_is_survived() -> TestResult {
+        let bytes = content(2 * PART + 7);
+        for kind in [
+            TransferKind::Download,
+            TransferKind::Upload,
+            TransferKind::Copy,
+        ] {
+            for acts in [false, true] {
+                for lost in 1.. {
+                    let setup = Setup::new()?;
+                    let host = if kind == TransferKind::Copy && lost % 2 == 0 {
+                        &setup.b
+                    } else {
+                        &setup.a
+                    };
+                    host.twist(move |_, _, number| {
+                        (number == lost).then_some(if acts { Twist::LoseAnswer } else { lose() })
+                    });
+                    let engine = setup.engine()?;
+                    let id = match kind {
+                        TransferKind::Download => {
+                            setup.a.put("file", &bytes);
+                            engine
+                                .enqueue_download(download(&["file"], LocalRule::NewOnly))
+                                .await?
+                        }
+                        TransferKind::Upload => {
+                            setup.disk.put("local/report.pdf", &bytes);
+                            engine
+                                .enqueue_upload(upload(bytes.len(), TargetRule::NewOnly))
+                                .await?
+                        }
+                        TransferKind::Copy => {
+                            setup.a.put("hidden-source", &bytes);
+                            engine.enqueue_copy(copy()).await?
+                        }
+                    };
+                    let view = finish(&engine, &id).await?;
+                    assert_eq!(view.state, TransferState::Done, "{kind:?} {acts} {lost}");
+                    assert_eq!(view.bytes_done, Some(bytes.len() as u64));
+                    let (result, written) = match kind {
+                        TransferKind::Download => (setup.disk.get("local/file"), 1),
+                        TransferKind::Upload => {
+                            (setup.a.get("docs/report.pdf"), lock(&setup.a.now).written)
+                        }
+                        TransferKind::Copy => (setup.b.get("target"), lock(&setup.b.now).written),
+                    };
+                    assert!(result == Some(bytes.clone()), "{kind:?} {acts} {lost}");
+                    assert_eq!(written, 1);
+                    if lock(&host.log).len() < lost {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stored_parts_are_not_loaded_again() -> TestResult {
+        let setup = Setup::new()?;
+        setup.a.put("file", &content(8 * PART));
+        setup.a.twist(|_, request, _| match request {
+            HostRequest::Part { index: 4.., .. } => Some(lose()),
+            _ => None,
+        });
+        let engine = setup.engine()?;
+        let id = engine
+            .enqueue_download(download(&["file"], LocalRule::NewOnly))
+            .await?;
+        let run = start(&engine);
+        until(|| view(&engine, &id).is_ok_and(|view| view.bytes_done == Some(4 * PART as u64)))
+            .await?;
+        kill(run).await;
+        close(engine).await?;
+
+        lock(&setup.a.log).clear();
+        *lock(&setup.a.twist) = None;
+        let engine = setup.engine()?;
+        assert_eq!(view(&engine, &id)?.bytes_done, Some(4 * PART as u64));
+        assert_eq!(view(&engine, &id)?.state, TransferState::Queued);
+        assert_eq!(finish(&engine, &id).await?.state, TransferState::Done);
+        assert_eq!(setup.a.count(is_part), 4);
+        assert_eq!(setup.disk.get("local/file"), Some(content(8 * PART)));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saving_begins_again_without_network() -> TestResult {
+        let setup = Setup::new()?;
+        setup.a.put("file", &content(2 * PART));
+        setup.disk.gate.store(true, Ordering::SeqCst);
+        let engine = setup.engine()?;
+        let id = engine
+            .enqueue_download(download(&["file"], LocalRule::NewOnly))
+            .await?;
+        let run = start(&engine);
+        soon(|| setup.disk.entered.load(Ordering::SeqCst)).await?;
+        assert_eq!(view(&engine, &id)?.state, TransferState::Saving);
+        kill(run).await;
+        setup.disk.gate.store(false, Ordering::SeqCst);
+        close(engine).await?;
+        assert!(!setup.disk.has("local/file"));
+        assert!(lock(&setup.disk.unfinished).is_empty());
+
+        setup.carrier.offline.store(true, Ordering::SeqCst);
+        // The file is published, but the engine does not learn of it.
+        *lock(&setup.disk.finish_error) = Some(LocalError::Locked);
+        let engine = setup.engine()?;
+        assert_eq!(
+            finish(&engine, &id).await?.state,
+            TransferState::WaitingUnlock
+        );
+        assert_eq!(finish(&engine, &id).await?.state, TransferState::Done);
+        assert_eq!(setup.disk.published.load(Ordering::SeqCst), 1);
+        assert_eq!(setup.disk.get("local/file"), Some(content(2 * PART)));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restarted_host_is_asked_with_the_same_id() -> TestResult {
+        let setup = Setup::new()?;
+        setup.a.put("file", &content(3 * PART));
+        let (moving, finishing) = (AtomicBool::new(true), AtomicBool::new(true));
+        setup.a.twist(move |_, request, _| {
+            let once = match request {
+                HostRequest::Part { index: 1, .. } => &moving,
+                HostRequest::FinishDownload { .. } => &finishing,
+                _ => return None,
+            };
+            once.swap(false, Ordering::SeqCst).then_some(Twist::Forget)
+        });
+        let engine = setup.engine()?;
+        let id = engine
+            .enqueue_download(download(&["file"], LocalRule::NewOnly))
+            .await?;
+        assert_eq!(finish(&engine, &id).await?.state, TransferState::Done);
+        let begun: Vec<_> = lock(&setup.a.log)
+            .iter()
+            .filter_map(|(_, _, request)| match request {
+                HostRequest::BeginDownload {
+                    transfer_id, key, ..
+                } => Some((transfer_id.clone(), key.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(begun.len(), 3);
+        assert!(begun.windows(2).all(|two| two[0] == two[1]));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wrong_content_never_reaches_its_place() -> TestResult {
+        let setup = Setup::new()?;
+        setup.a.put("file", &content(PART));
+        setup.a.wrong_digest.store(true, Ordering::SeqCst);
+        let engine = setup.engine()?;
+        let id = engine
+            .enqueue_download(download(&["file"], LocalRule::NewOnly))
+            .await?;
+        let reason = FailReason::Integrity;
+        assert_eq!(
+            finish(&engine, &id).await?.state,
+            TransferState::Failed(reason)
+        );
+        assert_eq!(engine.resume(&id).await, Err(EngineError::NotPossible));
+
+        let mut other = download(&["file"], LocalRule::NewOnly);
+        other.files[0].revision = "r-0".into();
+        let id = engine.enqueue_download(other).await?;
+        let reason = FailReason::SourceChanged;
+        assert_eq!(
+            finish(&engine, &id).await?.state,
+            TransferState::Failed(reason)
+        );
+
+        // A part that was changed on its way is asked for once more.
+        setup.a.twist(|_, request, _| match request {
+            HostRequest::Part { index: part, .. } => {
+                let forged = HostReply::Part {
+                    index: *part,
+                    bytes: vec![0; PART + 40],
+                };
+                Some(Twist::Instead(Box::new(Answer::Reply(forged))))
+            }
+            _ => None,
+        });
+        lock(&setup.a.log).clear();
+        let id = engine
+            .enqueue_download(download(&["file"], LocalRule::NewOnly))
+            .await?;
+        let reason = FailReason::Integrity;
+        assert_eq!(
+            finish(&engine, &id).await?.state,
+            TransferState::Failed(reason)
+        );
+        assert_eq!(setup.a.count(is_part), 2);
+        assert!(lock(&setup.disk.files).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_and_refused_lanes_stop_nobody() -> TestResult {
+        let setup = Setup::new()?;
+        setup.a.put("file", &content(40 * PART));
+        *lock(&setup.carrier.refuse) = Some((Lane::Transfer(2), CarrierError::LaneRefused));
+        setup.a.twist(|lane, _, _| {
+            Some(Twist::Slow(match lane {
+                Lane::Transfer(1) => Duration::from_secs(5),
+                _ => Duration::from_millis(100),
+            }))
+        });
+        let engine = setup.engine_with(4 * PART)?;
+        let id = engine
+            .enqueue_download(download(&["file"], LocalRule::NewOnly))
+            .await?;
+        assert_eq!(finish(&engine, &id).await?.state, TransferState::Done);
+        let log = lock(&setup.a.log);
+        let slow = log
+            .iter()
+            .filter(|(lane, _, _)| *lane == Lane::Transfer(1))
+            .count();
+        assert!(slow < 14, "{slow} of 40 parts took the slow lane");
+        assert!(log.iter().all(|(lane, _, _)| *lane != Lane::Transfer(2)));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn memory_limits_the_parts_under_way() -> TestResult {
+        let setup = Setup::new()?;
+        setup.a.put("one", &content(10 * PART));
+        setup.a.put("two", &content(10 * PART));
+        let time = Duration::from_secs(1);
+        setup
+            .a
+            .twist(move |_, request, _| is_part(request).then_some(Twist::Slow(time)));
+        let engine = setup.engine_with(2 * PART)?;
+        let id = engine
+            .enqueue_download(download(&["one", "two"], LocalRule::NewOnly))
+            .await?;
+        assert_eq!(finish(&engine, &id).await?.state, TransferState::Done);
+        let begun: Vec<Instant> = lock(&setup.a.log)
+            .iter()
+            .filter(|(_, _, request)| is_part(request))
+            .map(|(_, at, _)| *at)
+            .collect();
+        assert_eq!(begun.len(), 20);
+        for at in &begun {
+            let under_way = begun
+                .iter()
+                .filter(|other| *other <= at && *at < **other + time)
+                .count();
+            assert!(under_way <= 2);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_disk_keeps_the_parts() -> TestResult {
+        let setup = Setup::new()?;
+        setup.a.put("file", &content(2 * PART));
+        *lock(&setup.disk.write_error) = Some(LocalError::NoSpace);
+        let engine = setup.engine()?;
+        let id = engine
+            .enqueue_download(download(&["file"], LocalRule::NewOnly))
+            .await?;
+        let reason = FailReason::NoSpace;
+        assert_eq!(
+            finish(&engine, &id).await?.state,
+            TransferState::Failed(reason)
+        );
+        assert!(lock(&setup.disk.unfinished).is_empty());
+        *lock(&setup.disk.write_error) = None;
+        lock(&setup.a.log).clear();
+        engine.resume(&id).await?;
+        assert_eq!(finish(&engine, &id).await?.state, TransferState::Done);
+        assert!(lock(&setup.a.log).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saving_can_be_paused_and_cancelled() -> TestResult {
+        let setup = Setup::new()?;
+        setup.a.put("file", &content(3 * PART));
+        let engine = setup.engine()?;
+        let id = engine
+            .enqueue_download(download(&["file"], LocalRule::NewOnly))
+            .await?;
+
+        setup.disk.gate.store(true, Ordering::SeqCst);
+        let run = start(&engine);
+        soon(|| setup.disk.entered.load(Ordering::SeqCst)).await?;
+        assert_eq!(engine.run().await, Err(EngineError::AlreadyRunning));
+        engine.pause(&id).await?;
+        setup.disk.gate.store(false, Ordering::SeqCst);
+        run.await??;
+        soon(|| lock(&setup.disk.unfinished).is_empty()).await?;
+        assert_eq!(view(&engine, &id)?.state, TransferState::Paused);
+        assert!(!setup.disk.has("local/file"));
+
+        engine.resume(&id).await?;
+        setup.disk.entered.store(false, Ordering::SeqCst);
+        setup.disk.gate.store(true, Ordering::SeqCst);
+        let run = start(&engine);
+        soon(|| setup.disk.entered.load(Ordering::SeqCst)).await?;
+        let (end, hidden) = tokio::join!(engine.cancel(&id), async {
+            let hidden = soon(|| engine.list().is_empty()).await;
+            setup.disk.gate.store(false, Ordering::SeqCst);
+            hidden
+        });
+        hidden?;
+        assert_eq!(end?, CancelEnd::Cancelled);
+        run.await??;
+        assert!(lock(&setup.disk.files).is_empty());
+        assert!(lock(&setup.disk.unfinished).is_empty());
+        assert!(engine.inner.store.job_ids()?.is_empty());
+        assert_eq!(engine.cancel(&id).await, Err(EngineError::Unknown));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_finish_may_have_worked() -> TestResult {
+        let setup = Setup::new()?;
+        let bytes = content(PART);
+        setup.disk.put("local/report.pdf", &bytes);
+        setup.a.twist(|_, request, _| match request {
+            HostRequest::FinishUpload { .. } | HostRequest::CancelTransfer { .. } => {
+                Some(Twist::LoseAnswer)
+            }
+            _ => None,
+        });
+        let engine = setup.engine()?;
+        let id = engine
+            .enqueue_upload(upload(bytes.len(), TargetRule::NewOnly))
+            .await?;
+        let run = start(&engine);
+        until(|| setup.a.get("docs/report.pdf").is_some()).await?;
+        assert_eq!(engine.cancel(&id).await?, CancelEnd::MayExist);
+        run.await??;
+        assert!(engine.list().is_empty());
+        Ok(())
+    }
+
+    fn revoked() -> Twist {
+        Twist::Instead(Box::new(Answer::Reply(HostRefusal::Revoked.into())))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_withdrawn_right_does_not_undo_a_finish() -> TestResult {
+        for (acts, reason, end) in [
+            (true, FailReason::OutcomeUnknown, CancelEnd::MayExist),
+            (false, FailReason::NotShared, CancelEnd::Cancelled),
+        ] {
+            let setup = Setup::new()?;
+            let bytes = content(PART);
+            setup.disk.put("local/report.pdf", &bytes);
+            let finishing = AtomicBool::new(false);
+            setup.a.twist(move |_, request, _| {
+                if finishing.load(Ordering::SeqCst) {
+                    return Some(revoked());
+                }
+                if !matches!(request, HostRequest::FinishUpload { .. }) {
+                    return None;
+                }
+                finishing.store(true, Ordering::SeqCst);
+                Some(if acts { Twist::LoseAnswer } else { revoked() })
+            });
+            let engine = setup.engine()?;
+            let id = engine
+                .enqueue_upload(upload(bytes.len(), TargetRule::NewOnly))
+                .await?;
+            assert_eq!(
+                finish(&engine, &id).await?.state,
+                TransferState::Failed(reason)
+            );
+            assert_eq!(setup.a.get("docs/report.pdf").is_some(), acts);
+            assert_eq!(engine.cancel(&id).await?, end);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_damage_does_not_undo_a_finish() -> TestResult {
+        // An upload needs its sealed parts, a copy only its marks.
+        for (copies, damaged) in [(false, "data"), (false, "file"), (true, "parts")] {
+            for finishing in [true, false] {
+                let setup = Setup::new()?;
+                let bytes = content(PART);
+                setup.disk.put("local/report.pdf", &bytes);
+                setup.a.put("hidden-source", &bytes);
+                let (host, path) = if copies {
+                    (&setup.b, "target")
+                } else {
+                    (&setup.a, "docs/report.pdf")
+                };
+                host.twist(move |_, request, _| match request {
+                    HostRequest::PutPart { .. } if !finishing => Some(lose()),
+                    HostRequest::FinishUpload { .. } => Some(Twist::LoseAnswer),
+                    _ => None,
+                });
+                let engine = setup.engine()?;
+                let id = if copies {
+                    engine.enqueue_copy(copy()).await?
+                } else {
+                    let new = upload(bytes.len(), TargetRule::NewOnly);
+                    engine.enqueue_upload(new).await?
+                };
+                let run = start(&engine);
+                until(|| {
+                    host.count(|request| {
+                        matches!(
+                            request,
+                            HostRequest::PutPart { .. } | HostRequest::FinishUpload { .. }
+                        )
+                    }) > usize::from(finishing)
+                })
+                .await?;
+                kill(run).await;
+                close(engine).await?;
+                assert_eq!(host.get(path).is_some(), finishing);
+
+                let stored = setup.dir.path().join(format!("transfers/j-{id}/f-0"));
+                if damaged == "file" {
+                    // The header stays readable, the wrapped part does not.
+                    let mut record = std::fs::read(stored.join(damaged))?;
+                    record.pop();
+                    std::fs::write(stored.join(damaged), record)?;
+                } else {
+                    std::fs::remove_file(stored.join(damaged))?;
+                }
+                let engine = setup.engine()?;
+                let (reason, end) = if finishing {
+                    (FailReason::OutcomeUnknown, CancelEnd::MayExist)
+                } else {
+                    (FailReason::Damaged, CancelEnd::Cancelled)
+                };
+                assert_eq!(
+                    finish(&engine, &id).await?.state,
+                    TransferState::Failed(reason)
+                );
+                assert_eq!(engine.cancel(&id).await?, end);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_folder_is_not_reported_as_refused() -> TestResult {
+        for restarted in [false, true] {
+            let setup = Setup::new()?;
+            let sent = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&sent);
+            setup.a.twist(move |_, _, _| {
+                Some(if seen.swap(true, Ordering::SeqCst) {
+                    revoked()
+                } else {
+                    Twist::LoseAnswer
+                })
+            });
+            let mut new = upload(0, TargetRule::NewOnly);
+            new.files.clear();
+            new.folders = vec![origin("docs")];
+            let mut engine = setup.engine()?;
+            let id = engine.enqueue_upload(new).await?;
+            if restarted {
+                let run = start(&engine);
+                until(|| sent.load(Ordering::SeqCst)).await?;
+                kill(run).await;
+                close(engine).await?;
+                engine = setup.engine()?;
+            }
+            let view = finish(&engine, &id).await?;
+            let reason = FailReason::OutcomeUnknown;
+            assert_eq!(view.state, TransferState::Failed(reason));
+            assert_eq!(view.folders_failed, Some(1));
+            assert!(lock(&setup.a.now).folders.contains_key("docs"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_tells_the_target_nothing_about_the_source() -> TestResult {
+        let setup = Setup::new()?;
+        lock(&setup.a.now).files.insert(
+            "hidden-source".into(),
+            ("hidden-revision".into(), content(3 * PART + 9)),
+        );
+        let engine = setup.engine()?;
+        let mut new = copy();
+        new.files[0].revision = "hidden-revision".into();
+        let id = engine.enqueue_copy(new).await?;
+        assert_eq!(finish(&engine, &id).await?.state, TransferState::Done);
+        assert_eq!(setup.b.get("target"), Some(content(3 * PART + 9)));
+        let source_id = lock(&setup.a.log)
+            .iter()
+            .find_map(|(_, _, request)| match request {
+                HostRequest::BeginDownload { transfer_id, .. } => Some(transfer_id.clone()),
+                _ => None,
+            })
+            .ok_or("no download")?;
+        for (_, _, request) in lock(&setup.b.log).iter() {
+            let bytes = request.clone().encode().map_err(|_| "invalid request")?;
+            for secret in ["hidden-source", "hidden-revision", source_id.as_str()] {
+                assert!(
+                    !bytes
+                        .windows(secret.len())
+                        .any(|part| part == secret.as_bytes())
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_ends_when_the_target_is_withdrawn() -> TestResult {
+        let setup = Setup::new()?;
+        setup.a.put("hidden-source", &content(4 * PART));
+        setup.b.twist(|_, request, _| match request {
+            HostRequest::PutPart { index: 2, .. } => {
+                let refused = Answer::Reply(HostRefusal::Revoked.into());
+                Some(Twist::Instead(Box::new(refused)))
+            }
+            _ => None,
+        });
+        let engine = setup.engine()?;
+        let id = engine.enqueue_copy(copy()).await?;
+        let reason = FailReason::NotShared;
+        assert_eq!(
+            finish(&engine, &id).await?.state,
+            TransferState::Failed(reason)
+        );
+        assert_eq!(setup.b.get("target"), None);
+        assert_eq!(engine.resume(&id).await, Err(EngineError::NotPossible));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rules_decide_about_taken_names() -> TestResult {
+        let setup = Setup::new()?;
+        let bytes = content(100);
+        setup.disk.put("local/report.pdf", &bytes);
+        for path in ["docs/report.pdf", "docs/report (2).pdf", "file"] {
+            setup.a.put(path, b"old");
+        }
+        let replace = |revision: &str| TargetRule::Replace {
+            revision: revision.into(),
+            digest: None,
+        };
+        let failed = TransferState::Failed;
+        let engine = setup.engine()?;
+        for (rule, state, skipped) in [
+            (TargetRule::NewOnly, failed(FailReason::Exists), 0),
+            (TargetRule::Skip, TransferState::Done, 1),
+            (TargetRule::KeepBoth, TransferState::Done, 0),
+            (replace("r-0"), failed(FailReason::TargetChanged), 0),
+        ] {
+            let id = engine.enqueue_upload(upload(100, rule)).await?;
+            let view = finish(&engine, &id).await?;
+            assert_eq!((view.state, view.files_skipped), (state, Some(skipped)));
+            assert_eq!(setup.a.get("docs/report.pdf"), Some(b"old".to_vec()));
+        }
+        assert_eq!(setup.a.get("docs/report (2).pdf"), Some(b"old".to_vec()));
+        assert_eq!(setup.a.get("docs/report (3).pdf"), Some(bytes.clone()));
+        let id = engine.enqueue_upload(upload(100, replace("r-1"))).await?;
+        assert_eq!(finish(&engine, &id).await?.state, TransferState::Done);
+        assert_eq!(setup.a.get("docs/report.pdf"), Some(bytes.clone()));
+
+        setup.disk.put("local/file", &bytes);
+        let (new, old) = (bytes.as_slice(), b"old".as_slice());
+        for (rule, state, now) in [
+            (LocalRule::NewOnly, failed(FailReason::Exists), new),
+            (LocalRule::Skip, TransferState::Done, new),
+            (LocalRule::KeepBoth, TransferState::Done, new),
+            (LocalRule::Replace, TransferState::Done, old),
+        ] {
+            let id = engine.enqueue_download(download(&["file"], rule)).await?;
+            assert_eq!(finish(&engine, &id).await?.state, state);
+            assert_eq!(setup.disk.get("local/file").as_deref(), Some(now));
+        }
+        assert_eq!(setup.disk.get("local/file (2)"), Some(b"old".to_vec()));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_source_can_be_replaced() -> TestResult {
+        let setup = Setup::new()?;
+        let engine = setup.engine()?;
+        let mut new = upload(0, TargetRule::NewOnly);
+        new.folders = vec![origin("docs")];
+        let id = engine.enqueue_upload(new).await?;
+        let reason = FailReason::PlaceGone;
+        assert_eq!(
+            finish(&engine, &id).await?.state,
+            TransferState::Failed(reason)
+        );
+        setup.disk.put("elsewhere", b"");
+        engine.change_place(&id, 0, "elsewhere".into()).await?;
+        assert_eq!(finish(&engine, &id).await?.state, TransferState::Done);
+        assert_eq!(setup.a.get("docs/report.pdf"), Some(Vec::new()));
+        assert!(lock(&setup.a.now).folders.contains_key("docs"));
+
+        setup.disk.put("local/report.pdf", b"longer than stated");
+        let id = engine
+            .enqueue_upload(upload(3, TargetRule::NewOnly))
+            .await?;
+        let reason = FailReason::SourceChanged;
+        assert_eq!(
+            finish(&engine, &id).await?.state,
+            TransferState::Failed(reason)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn returning_network_wakes_at_once() -> TestResult {
+        let setup = Setup::new()?;
+        setup.a.put("file", &content(PART));
+        setup.carrier.offline.store(true, Ordering::SeqCst);
+        let engine = setup.engine()?;
+        let id = engine
+            .enqueue_download(download(&["file"], LocalRule::NewOnly))
+            .await?;
+        let run = start(&engine);
+        sleep(Duration::from_secs(1000)).await;
+        assert_eq!(view(&engine, &id)?.state, TransferState::WaitingNetwork);
+        setup.carrier.offline.store(false, Ordering::SeqCst);
+        let begun = Instant::now();
+        engine.network_available();
+        run.await??;
+        assert!(begun.elapsed() < Duration::from_secs(1));
+        assert_eq!(view(&engine, &id)?.state, TransferState::Done);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn locked_keys_only_delay() -> TestResult {
+        let setup = Setup::new()?;
+        setup.a.put("file", &content(PART));
+        let engine = setup.engine()?;
+        let id = engine
+            .enqueue_download(download(&["file"], LocalRule::NewOnly))
+            .await?;
+        drop(engine);
+
+        *lock(&setup.wrap.0) = Some(WrapError::Locked);
+        let engine = setup.engine()?;
+        let locked = finish(&engine, &id).await?;
+        assert_eq!(locked.state, TransferState::WaitingUnlock);
+        assert_eq!((locked.name, locked.bytes_total), (None, None));
+
+        // A second engine beside the first one only looks.
+        let other = setup.engine()?;
+        assert_eq!(view(&other, &id)?.state, TransferState::WaitingUnlock);
+        assert_eq!(other.pause(&id).await, Err(EngineError::ReadOnly));
+        assert_eq!(other.run().await, Err(EngineError::ReadOnly));
+
+        *lock(&setup.wrap.0) = None;
+        let done = finish(&engine, &id).await?;
+        assert_eq!(done.state, TransferState::Done);
+        assert_eq!(done.name.as_deref(), Some("job"));
+        assert_eq!(view(&other, &id)?.state, TransferState::Done);
+        // Unreadable is not the same as empty.
+        let dir = setup.dir.path();
+        std::fs::rename(dir.join("transfers"), dir.join("elsewhere"))?;
+        assert_eq!(view(&other, &id)?.state, TransferState::Done);
+        assert!(other.files(&id).is_some());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_plan_that_failed_to_open_is_tried_again() -> TestResult {
+        let setup = Setup::new()?;
+        setup.a.put("file", &content(PART));
+        let engine = setup.engine()?;
+        let id = engine
+            .enqueue_download(download(&["file"], LocalRule::NewOnly))
+            .await?;
+        drop(engine);
+        let states = |engine: &TransferEngine| -> Option<Vec<TransferState>> {
+            let files = engine.files(&id)?;
+            Some(files.iter().map(|file| file.state).collect())
+        };
+
+        *lock(&setup.wrap.0) = Some(WrapError::Lost);
+        let engine = setup.engine()?;
+        let lost = TransferState::Failed(FailReason::KeyLost);
+        assert_eq!(view(&engine, &id)?.state, lost);
+        assert_eq!(states(&engine), Some(vec![lost]));
+        assert_eq!(engine.resume(&id).await, Err(EngineError::NotPossible));
+        drop(engine);
+
+        *lock(&setup.wrap.0) = Some(WrapError::Failed);
+        let engine = setup.engine()?;
+        let failed = TransferState::Failed(FailReason::LocalFile);
+        assert_eq!(finish(&engine, &id).await?.state, failed);
+        assert_eq!(states(&engine), Some(vec![failed]));
+        *lock(&setup.wrap.0) = None;
+        engine.resume(&id).await?;
+        assert_eq!(finish(&engine, &id).await?.state, TransferState::Done);
+
+        // Nothing of the job could be read at the start.
+        let id = engine
+            .enqueue_download(download(&["file"], LocalRule::KeepBoth))
+            .await?;
+        close(engine).await?;
+        let record = setup.dir.path().join(format!("transfers/j-{id}/job"));
+        let aside = record.with_file_name("aside");
+        std::fs::rename(&record, &aside)?;
+        std::fs::create_dir(&record)?;
+        let engine = setup.engine()?;
+        std::fs::remove_dir(&record)?;
+        std::fs::rename(&aside, &record)?;
+        assert_eq!(view(&engine, &id)?.state, failed);
+        engine.resume(&id).await?;
+        assert_eq!(finish(&engine, &id).await?.state, TransferState::Done);
+        Ok(())
     }
 }

@@ -8,9 +8,10 @@ pub(crate) use conversation::{may_remember, require_remembered};
 mod episodes;
 mod event;
 mod ingest;
-mod lessons;
+pub(crate) mod lessons;
 mod model;
 pub(crate) mod remote;
+mod sharing;
 mod state;
 
 use std::{

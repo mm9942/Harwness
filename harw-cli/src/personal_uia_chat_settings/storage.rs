@@ -20,7 +20,7 @@ use harw_protocol::uia::{
 };
 use harw_session_host::HostError;
 use harw_types::ContentDigest;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
 
 use super::unavailable;
@@ -34,6 +34,8 @@ const MAX_CIPHERTEXT: u64 = 128 * 1024;
 const MAX_PLAINTEXT: usize = 16 * 1024;
 /// Enough for every request which one device can still repeat.
 const MAX_MARKS: usize = 32;
+/// Each one needs a revocation which was interrupted and never repeated.
+const MAX_WITHDRAWALS: usize = 8;
 /// Together about 100 ms. The holder writes one small file.
 const LOCK_TRIES: u32 = 5;
 const LOCK_POLL: Duration = Duration::from_millis(25);
@@ -60,10 +62,27 @@ pub(crate) struct Settings {
     pub(super) restriction: Option<AssistantTurnRestriction>,
     pub(super) worker: AssistantChatRoute,
     pub(super) reflection: AssistantChatRoute,
-    /// A confirmed revocation which may have ended only its disclosure. The
-    /// same request finishes it, also after a restart.
-    pub(super) withdrawal: Option<Mark>,
+    /// Confirmed revocations which may have ended only their disclosure. The
+    /// same request finishes its own one, also after a restart and after
+    /// other changes.
+    #[serde(alias = "withdrawal", deserialize_with = "withdrawals")]
+    pub(super) withdrawals: Vec<Mark>,
     pub(super) marks: Vec<Mark>,
+}
+
+/// Earlier builds stored at most one revocation, under the name `withdrawal`.
+/// Such a file must stay readable, because an unreadable one refuses replies.
+fn withdrawals<'de, D: Deserializer<'de>>(stored: D) -> Result<Vec<Mark>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        All(Vec<Mark>),
+        One(Option<Mark>),
+    }
+    Ok(match Stored::deserialize(stored)? {
+        Stored::All(marks) => marks,
+        Stored::One(mark) => mark.into_iter().collect(),
+    })
 }
 
 impl Default for Settings {
@@ -75,7 +94,7 @@ impl Default for Settings {
             restriction: None,
             worker: AssistantChatRoute::FollowAssistant {},
             reflection: AssistantChatRoute::FollowAssistant {},
-            withdrawal: None,
+            withdrawals: Vec::new(),
             marks: Vec::new(),
         }
     }
@@ -100,14 +119,18 @@ impl Settings {
         };
         // Only an unfinished withdrawal is stored before the first revision.
         self.version == VERSION
-            && (self.revision > 0 || self.withdrawal.is_some())
+            && (self.revision > 0 || !self.withdrawals.is_empty())
             && self.default_purpose.is_none_or(supported)
             && route(&self.worker)
             && route(&self.reflection)
-            && self
-                .withdrawal
-                .as_ref()
-                .is_none_or(|mark| self.revision.checked_add(1) == Some(mark.revision))
+            && self.withdrawals.len() <= MAX_WITHDRAWALS
+            && self.withdrawals.iter().enumerate().all(|(i, mark)| {
+                (1..=self.revision.saturating_add(1)).contains(&mark.revision)
+                    && self.committed(mark.id).is_none()
+                    && !self.withdrawals[..i]
+                        .iter()
+                        .any(|other| other.id == mark.id)
+            })
             && self.marks.len() <= MAX_MARKS
             && self.marks.iter().enumerate().all(|(i, mark)| {
                 (1..=self.revision).contains(&mark.revision)
@@ -119,10 +142,25 @@ impl Settings {
         self.marks.iter().find(|mark| mark.id == id)
     }
 
-    /// The successor of these settings, with the oldest marks dropped.
+    pub(super) fn interrupted(&self, id: ContentDigest) -> Option<&Mark> {
+        self.withdrawals.iter().find(|mark| mark.id == id)
+    }
+
+    /// The same settings with a revocation which is about to happen. Only the
+    /// oldest unfinished one is dropped, because a revocation must not wait.
+    pub(super) fn begin_withdrawal(mut self, mark: Mark) -> Self {
+        self.withdrawals.push(mark);
+        let surplus = self.withdrawals.len().saturating_sub(MAX_WITHDRAWALS);
+        self.withdrawals.drain(..surplus);
+        self
+    }
+
+    /// The successor of these settings, with the oldest marks dropped. The
+    /// late end of an interrupted revocation keeps a newer revision, and
+    /// unfinished revocations of other requests stay.
     pub(super) fn commit(mut self, mark: Mark) -> Self {
-        self.revision = mark.revision;
-        self.withdrawal = None;
+        self.revision = self.revision.max(mark.revision);
+        self.withdrawals.retain(|pending| pending.id != mark.id);
         self.marks.push(mark);
         let surplus = self.marks.len().saturating_sub(MAX_MARKS);
         self.marks.drain(..surplus);
@@ -271,10 +309,7 @@ pub(super) fn read(instance: &File, key: &AssistantInstanceKey) -> Result<Settin
         return Err(unavailable());
     }
     let settings: Settings = serde_json::from_slice(&clear).map_err(|_| unavailable())?;
-    settings
-        .valid()
-        .then_some(settings)
-        .ok_or_else(unavailable)
+    settings.valid().then_some(settings).ok_or_else(unavailable)
 }
 
 fn require_private(instance: &File) -> Result<(), HostError> {

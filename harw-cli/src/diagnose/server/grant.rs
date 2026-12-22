@@ -309,10 +309,7 @@ pub(crate) async fn allow(
 ) -> Result<(), String> {
     let context = terms.is_none();
     let capture = terms.as_ref().is_some_and(|terms| terms.rights.capture);
-    // No operation exports anything yet, so this right is never granted.
-    if terms
-        .as_ref()
-        .is_some_and(|terms| !terms.valid() || terms.rights.export)
+    if terms.as_ref().is_some_and(|terms| !terms.valid())
         || context && !harw_protocol::endpoint::context::valid_session(&session)
     {
         return Err(DISABLED.into());
@@ -465,7 +462,7 @@ pub(crate) async fn allow(
 mod tests {
     use super::super::watch::{Publisher, Scope, stop_request};
     use super::*;
-    use harw_protocol::endpoint::CapturePurpose;
+    use harw_protocol::endpoint::{CapturePurpose, DiagnosticDestination};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -564,6 +561,36 @@ mod tests {
         let mut context = grant;
         context.context = true;
         assert!(!readable(&context)?);
+        Ok(())
+    }
+
+    #[test]
+    fn an_export_right_is_kept_only_with_its_destination() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let directory = File::open(root.path())?;
+        let (member, mut grant) = fixture()?;
+        let preview = DiagnosticOperation::BundlePreview {
+            captures: Vec::new(),
+            destination: DiagnosticDestination::File,
+            retention_secs: 30,
+        };
+        let read = |grant: &Grant| -> TestResult<Option<Grant>> {
+            let _held = publish(&directory, grant)?;
+            Ok(Grant::read(&directory, &member))
+        };
+        let older = read(&grant)?.ok_or("older")?;
+        assert!(older.terms.is_some_and(|terms| !terms.allows(&preview)));
+
+        let mut terms = GrantTerms::legacy(false);
+        terms.rights.export = true;
+        grant.terms = Some(terms.clone());
+        assert!(read(&grant)?.is_none());
+        terms.destinations.push(DiagnosticDestination::File);
+        grant.terms = Some(terms.clone());
+        let stored = read(&grant)?.ok_or("export")?;
+        assert!(stored.covers(&preview));
+        assert_eq!(stored.terms.as_ref(), Some(&terms));
+        assert!(terms.allows(&preview));
         Ok(())
     }
 

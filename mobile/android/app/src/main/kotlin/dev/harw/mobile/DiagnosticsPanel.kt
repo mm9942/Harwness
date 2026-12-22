@@ -158,6 +158,7 @@ internal val Domain.diagnosticLabel: Int
         Domain.CHAT -> R.string.harw_diagnostics_domain_chat
         Domain.STREAM -> R.string.harw_diagnostics_domain_stream
         Domain.ONION -> R.string.harw_diagnostics_domain_onion
+        Domain.UI -> R.string.harw_diagnostics_domain_ui
     }
 
 private val BaseLevel.diagnosticLabel: Int

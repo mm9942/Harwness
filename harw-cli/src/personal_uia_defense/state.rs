@@ -265,9 +265,15 @@ pub(super) fn required(action: &Action) -> Result<Option<Duty>> {
         Action::Observe(_) => Ok(None),
         Action::Orient(_) => Ok(Some(Duty::Orient)),
         Action::Recommend(_) => Ok(Some(Duty::Recommend)),
-        Action::Recover(_) => Ok(Some(Duty::Recover)),
+        Action::Recover(_) | Action::Recovery { .. } => Ok(Some(Duty::Recover)),
         Action::Analyze { .. } => Ok(Some(Duty::Analyze)),
         Action::Learn { .. } | Action::Preferences { .. } => Ok(Some(Duty::Learn)),
+        Action::Evidence {
+            action:
+                crate::cli::DodEvidenceAction::Collect { .. }
+                | crate::cli::DodEvidenceAction::Examine { .. }
+                | crate::cli::DodEvidenceAction::Export { .. },
+        } => Ok(Some(Duty::Custody)),
         _ => Err(HostError::Revoked),
     }
 }
@@ -444,6 +450,14 @@ impl State {
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or(HostError::Revoked)
+    }
+
+    /// The same state one revision later. The new revision uses up the
+    /// confirmation of a command which changes nothing else here.
+    pub fn advanced(&self) -> Result<Self> {
+        let mut next = self.clone();
+        next.revision = self.next_revision()?.get();
+        Ok(next)
     }
 
     pub fn current(&self, principal: &Principal) -> Result<&Assignment> {

@@ -12,7 +12,11 @@ use std::{
 use harw_core::{ModelError, ModelFuture, ModelProvider, ModelRequest};
 use harw_job_runtime::{JobClaim, LeaseToken, StoredJob};
 use harw_job_store::{RecordStore, StoreError};
-use harw_plan_bridge::{LeaseHold, LeaseLivenessGuard};
+use harw_plan_bridge::{
+    CYCLE_RECORD_SCHEMA, CycleStore, LeaseHold, LeaseLivenessGuard, OBSERVATION_SCHEMA,
+    RunObservationV1,
+};
+use harw_protocol::uia::AssistantCycleResult;
 use harw_provider_http::ExactRequestAdmission;
 use harw_session_host::{
     HostError,
@@ -57,6 +61,9 @@ pub(super) struct Binding {
 }
 
 impl Binding {
+    /// `worker` is another approved model of the menu for this work. None
+    /// keeps the route of the assistant.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(
         home: &Path,
         target: &Target,
@@ -65,9 +72,13 @@ impl Binding {
         receipt: ContentDigest,
         workspace_digest: String,
         workspace_directory: (u64, u64),
+        worker: Option<PersonalUiaModelRoute>,
     ) -> Result<Self, HostError> {
-        let route = record.model_route.clone().ok_or(HostError::Revoked)?;
-        let (_, destination) = approved_config(home, target, &route)?;
+        let route = match worker {
+            Some(route) => route,
+            None => record.model_route.clone().ok_or(HostError::Revoked)?,
+        };
+        let (_, destination) = worker_config(home, target, &route)?;
         let member = target.member();
         let grant = target.current_send_grant()?;
         Ok(Self {
@@ -119,7 +130,7 @@ impl Binding {
         home: &Path,
         target: &Target,
     ) -> Result<harw_config::ResolvedConfig, HostError> {
-        let (config, destination) = approved_config(home, target, &self.route)?;
+        let (config, destination) = worker_config(home, target, &self.route)?;
         if destination != self.destination {
             return Err(HostError::Revoked);
         }
@@ -189,6 +200,11 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
+    /// The route which was frozen with the approval.
+    pub(super) fn route(&self) -> &PersonalUiaModelRoute {
+        &self.binding.route
+    }
+
     pub(super) fn matches(&self, schedule: &TriggerSchedule, binding: &Binding) -> bool {
         &self.schedule == schedule && &self.binding == binding
     }
@@ -227,7 +243,11 @@ impl Prepared {
     }
 
     pub(super) fn is_for_trigger(&self, trigger: &WorkId) -> bool {
-        &self.schedule.key.trigger == trigger
+        self.trigger() == trigger
+    }
+
+    pub(super) fn trigger(&self) -> &WorkId {
+        &self.schedule.key.trigger
     }
 
     pub(super) async fn target(&self, home: &Path) -> Result<Target, HostError> {
@@ -693,6 +713,60 @@ pub(crate) fn workbench_status(
         .ok_or(HostError::NotFound)
 }
 
+/// The trigger of one retained cycle. None means that no launch binding is
+/// kept. A damaged one is an error and never reads as absent.
+pub(crate) fn cycle_trigger(jobs: &JobStore, work: &WorkId) -> Result<Option<WorkId>, HostError> {
+    let Some(store) =
+        RecordStore::<()>::open_existing_ambient(jobs.root()).map_err(as_host_error)?
+    else {
+        return Ok(None);
+    };
+    if store
+        .read_sidecar(SIDECARS, work.as_str())
+        .map_err(as_host_error)?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(Prepared::read(jobs, work)?.trigger().clone()))
+}
+
+/// Typed observations of exactly this verified attempt. They hold no text of a
+/// model, an executor or the owner. Nothing is acknowledged or removed.
+pub(crate) fn finished_observations(
+    jobs: &JobStore,
+    work: &WorkId,
+    result: AssistantCycleResult,
+) -> Result<Vec<RunObservationV1>, HostError> {
+    let cycle = CycleStore::open_existing_in_job_root(jobs.root())
+        .map_err(as_host_error)?
+        .ok_or(HostError::Revoked)?
+        .load(work.as_str())
+        .map_err(as_host_error)?;
+    let epoch = result.attempt_epoch.get();
+    let fence = cycle.checkpoint.fence;
+    if cycle.schema_version != CYCLE_RECORD_SCHEMA
+        || cycle.work_id != *work
+        || cycle.in_flight.is_some()
+        || fence.epoch != epoch
+        || fence.sequence != result.sequence.get()
+    {
+        return Err(HostError::Revoked);
+    }
+    Ok(cycle
+        .outbox
+        .pending()
+        .iter()
+        .map(|entry| &entry.payload)
+        .filter(|observation| {
+            observation.schema_version == OBSERVATION_SCHEMA
+                && observation.event_id.cycle_id == cycle.cycle_id
+                && observation.epoch == epoch
+        })
+        .cloned()
+        .collect())
+}
+
 fn directory_identity(path: &Path) -> Result<(u64, u64), HostError> {
     let directory = std::fs::File::from(harw_fsutil::open_dir_nofollow(path)?);
     harw_fsutil::ensure_owned_directory(&directory)?;
@@ -713,6 +787,32 @@ fn same_coordinator(
         && record.coordinator_node == binding.instance.coordinator.node
         && record.coordinator_key == binding.instance.coordinator.key_fingerprint
         && digest(record)? == binding.catalog_record)
+}
+
+/// The assistant's own route, or another model from the approved menu at its
+/// confirmed destination.
+fn worker_config(
+    home: &Path,
+    target: &Target,
+    route: &PersonalUiaModelRoute,
+) -> Result<(harw_config::ResolvedConfig, ContentDigest), HostError> {
+    let record = target.record();
+    if record.model_route.as_ref() == Some(route) {
+        return approved_config(home, target, route);
+    }
+    let policy = record.profile_policy.as_ref().ok_or(HostError::Revoked)?;
+    let profile_name = target.profile_name();
+    if harw_home::active_profile_name(home) != profile_name
+        || !crate::personal_uia_model::authorizes_follow(target.remote_dir(), record)
+    {
+        return Err(HostError::Revoked);
+    }
+    let profile = harw_home::profile_dir(home, profile_name).map_err(as_host_error)?;
+    let config = harw_config::discover_config(&[home.to_path_buf(), profile])
+        .map_err(|_| HostError::Revoked)?;
+    let selected = crate::personal_uia_model::approved_choice(&config, policy, route)
+        .map_err(|_| HostError::Revoked)?;
+    Ok((config, selected.destination))
 }
 
 /// Also used when reviewing the return of a job receipt to a followed
@@ -926,6 +1026,118 @@ mod tests {
             Prepared::read(&jobs, &work)?.binding.source()?,
             schedule.source
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_launch_binding_is_not_an_absent_one() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let jobs = JobStore::new(root.path());
+        let (_, binding, schedule) = fixture()?;
+        let work = schedule.occurrence_id().ok_or("test occurrence")?;
+        assert_eq!(cycle_trigger(&jobs, &work)?, None);
+        assert!(!jobs.root().exists());
+        binding.persist(&jobs, &schedule, &work)?;
+        assert_eq!(
+            cycle_trigger(&jobs, &work)?.as_ref(),
+            Some(&schedule.key.trigger)
+        );
+
+        let damaged = WorkId::from_str("damaged");
+        assert_eq!(cycle_trigger(&jobs, &damaged)?, None);
+        RecordStore::<()>::create_ambient(jobs.root())?.write_sidecar_checked(
+            SIDECARS,
+            damaged.as_str(),
+            b"{}",
+            || Ok::<(), StoreError>(()),
+        )?;
+        assert!(cycle_trigger(&jobs, &damaged).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_observations_of_the_verified_attempt_are_read() -> TestResult {
+        use harw_plan_bridge::{
+            CYCLE_STORE_DIR, CauseCode, CycleAdmission, CycleCheckpoint, CycleLimits,
+            CycleProposal, CycleRecord, CycleTargets, DeliveryState, IntentBinding,
+            ObservationCategory, OutboxEntry, build_observation,
+        };
+
+        let root = tempfile::tempdir()?;
+        let jobs = JobStore::new(root.path());
+        let work = WorkId::from_str("cycle-1");
+        let result = |epoch, sequence| -> TestResult<AssistantCycleResult> {
+            Ok(AssistantCycleResult {
+                attempt_epoch: NonZeroU64::new(epoch).ok_or("test epoch")?,
+                sequence: NonZeroU64::new(sequence).ok_or("test sequence")?,
+                verified_criteria: std::num::NonZeroU32::MIN,
+                requires_owner_acceptance: true,
+            })
+        };
+        assert!(finished_observations(&jobs, &work, result(1, 3)?).is_err());
+
+        let admission = CycleAdmission::new(
+            IntentBinding {
+                id: "intent-cycle-1".to_owned(),
+                revision: 1,
+                digest: ContentDigest::of(b"intent"),
+                predecessor: None,
+                acceptance: std::collections::BTreeSet::from(["done".to_owned()]),
+            },
+            CycleLimits {
+                max_transitions: 8,
+                max_chain_depth: 1,
+                max_spawn_depth: 1,
+                max_parallel_segments: 2,
+                max_stall_transitions: 3,
+            },
+            CycleTargets::default(),
+        )
+        .map_err(|_| "test admission")?;
+        let sandbox =
+            crate::runtime_jobs::job_sandbox(crate::runtime_jobs::JobEntry::Prompt, root.path())?;
+        let initial = CycleCheckpoint::initial(&admission, sandbox.authority(), 1);
+        let mut cycle = CycleRecord::new(work.as_str(), work.clone(), initial)?;
+        cycle.checkpoint.fence.sequence = 3;
+        for (index, epoch) in [(0, 1), (1, 2)] {
+            let mut payload = build_observation(
+                work.as_str(),
+                cycle.checkpoint.fence,
+                index,
+                &cycle.checkpoint,
+                &CycleProposal::Complete {},
+                ObservationCategory::VerificationFailed,
+                CauseCode::VerificationUnmet,
+                &[],
+            );
+            payload.epoch = epoch;
+            cycle.outbox.append(
+                1,
+                1,
+                OutboxEntry {
+                    key: payload.event_id.dedupe_key(),
+                    epoch: 1,
+                    sequence: 3,
+                    payload,
+                    state: DeliveryState::Pending,
+                    materialization: None,
+                },
+            )?;
+        }
+        RecordStore::<CycleRecord>::create_ambient(&jobs.root().join(CYCLE_STORE_DIR))?
+            .create(&cycle)?;
+
+        for _ in 0..2 {
+            let observed = finished_observations(&jobs, &work, result(1, 3)?)?;
+            assert_eq!(observed.len(), 1);
+            assert_eq!(observed[0].event_id.index, 0);
+        }
+        for (epoch, sequence) in [(1, 2), (1, 4), (2, 3)] {
+            assert_eq!(
+                finished_observations(&jobs, &work, result(epoch, sequence)?),
+                Err(HostError::Revoked)
+            );
+        }
         Ok(())
     }
 

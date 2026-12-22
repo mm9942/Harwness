@@ -442,7 +442,8 @@ impl EnrollState {
     /// Nimmt eine Anfrage an, wenn Nonce und Signatur stimmen. Das Nonce ist
     /// danach in jedem Fall verbraucht. Ein neu signierter Versuch mit
     /// identischer Geräteidentität und Bezeichnung behält die ausstehende
-    /// Anfrage-ID und deren ursprüngliche Frist.
+    /// Anfrage-ID und deren ursprüngliche Frist. Mit `resume` gilt der Versuch
+    /// nur dieser offenen Anfrage und legt nie eine neue an.
     pub(crate) fn submit(
         &mut self,
         nonce_hex: &str,
@@ -451,6 +452,7 @@ impl EnrollState {
         label: &str,
         signature_hex: &str,
         ip: &str,
+        resume: Option<&str>,
     ) -> Result<Submission, SubmitError> {
         self.prune();
         let nonce: [u8; 32] = unhex(nonce_hex)
@@ -483,10 +485,16 @@ impl EnrollState {
         self.pending
             .retain(|pending| !pending.remaining().is_zero());
         if let Some(pending) = self.pending.iter().find(|p| p.node_id == node_id) {
-            if pending.public_key != public_key || pending.label != label {
+            if pending.public_key != public_key
+                || pending.label != label
+                || resume.is_some_and(|id| id != pending.id)
+            {
                 return Err(Rejected.into());
             }
             return Ok(Submission::from_pending(pending, true));
+        }
+        if resume.is_some() {
+            return Err(Rejected.into());
         }
         if self.pending.len() >= MAX_PENDING
             || self.pending.iter().filter(|p| p.ip == ip).count() >= MAX_PENDING_PER_IP

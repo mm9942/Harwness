@@ -74,7 +74,7 @@ python3 -B scripts/provision-owner-profile.py --dod-handoff --manifest "$owner_m
 
 Only then continue with [Activate and verify](#activate-and-verify), which starts the daemon for the first time. A daemon that already has its own state is refused with `installed DoD owner already has its own state`, and that state is never replaced. A staged answer is refused, as is a source that cannot be bound to the installed Sentinel export.
 
-The source stays in place. Its `state.v1` is unchanged and a `handed-over.v1` mark is added, so a gateway that knows the mark refuses to claim the source again. A profile file rollback keeps the mark, but a restored gateway executable from before the handoff support does not check it. The handoff always records a coverage gap. Attempts in flight are closed as failed and never run again. Verdict records are not moved.
+The source stays in place. Its `state.v1` is unchanged and a `handed-over.v1` mark is added, so a gateway that knows the mark refuses to claim the source again. A profile file rollback keeps the mark, but a restored gateway executable from before the handoff support does not check it. The handoff always records a coverage gap. Attempts in flight are closed as failed and never run again. Verdict records are not moved. The report history (`history.v1`) is not moved either; the installed owner fills its own from the retained Sentinel export.
 
 If a confirmed run is interrupted or reports an unknown outcome, run the same command again before starting either service. Once either owner has gone on, the rerun can be refused and the source then stays unmarked.
 

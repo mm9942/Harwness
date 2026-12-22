@@ -2,12 +2,7 @@ package dev.harw.mobile
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.res.stringResource
 import uniffi.harw_mobile_ffi.MobileDodSensor
 import uniffi.harw_mobile_ffi.MobileDodSensorDetail
@@ -70,31 +65,44 @@ internal fun dodSensorDetailRows(detail: MobileDodSensorDetail): List<DodDetailR
 internal fun dodSensorHistory(detail: MobileDodSensorDetail): List<MobileDodSensorTransition>? =
     detail.history?.asReversed()
 
+/** Everything the card says in plain words, as the server reported it. */
 @Composable
 internal fun DodSensorDetail(sensor: MobileDodSensor) {
-    val detail = sensor.detail
-    if (detail == null) {
-        Text(stringResource(R.string.dod_detail_missing), style = MaterialTheme.typography.bodySmall)
-        return
+    DodTechnicalDetails("sensor:" + sensor.id) {
+        DodDetailText(DodDetailRow(R.string.dod_sensors_id, sensor.id))
+        DodDetailText(DodDetailRow(R.string.dod_sensors_raw_state, sensor.state))
+        sensor.reason?.takeUnless(String::isBlank)?.let { DodDetailText(DodDetailRow(R.string.dod_sensors_raw_reason, it)) }
+        Text(
+            stringResource(R.string.dod_status_readings, dodValue(sensor.readings), dodValue(sensor.errors)),
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            stringResource(R.string.dod_status_last_reading, dodTime(sensor.lastOkUnix)),
+            style = MaterialTheme.typography.bodySmall,
+        )
+        val detail = sensor.detail
+        if (detail == null) {
+            Text(stringResource(R.string.dod_detail_missing), style = MaterialTheme.typography.bodySmall)
+        } else {
+            dodSensorDetailRows(detail).forEach { DodDetailText(it) }
+            DodSensorHistory(dodSensorHistory(detail))
+        }
     }
-    var expanded by remember(sensor.id) { mutableStateOf(false) }
-    TextButton(onClick = { expanded = !expanded }) {
-        Text(stringResource(if (expanded) R.string.dod_detail_hide else R.string.dod_detail_show, sensor.id))
-    }
-    if (!expanded) return
-    dodSensorDetailRows(detail).forEach { DodDetailText(it) }
-    val history = dodSensorHistory(detail)
+}
+
+@Composable
+private fun DodSensorHistory(history: List<MobileDodSensorTransition>?) {
     if (history.isNullOrEmpty()) {
         val label = if (history == null) R.string.dod_detail_history_unknown else R.string.dod_detail_history_empty
         Text(stringResource(label), style = MaterialTheme.typography.bodySmall)
-        return
-    }
-    Text(stringResource(R.string.dod_detail_history), style = MaterialTheme.typography.titleSmall)
-    history.forEach { row ->
-        Text(
-            stringResource(R.string.dod_status_sensor_age, dodTime(row.atUnix), dodStatus(row.state)),
-            style = MaterialTheme.typography.bodySmall,
-        )
-        row.reason?.takeUnless { row.state == "not_present" }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+    } else {
+        Text(stringResource(R.string.dod_detail_history), style = MaterialTheme.typography.titleSmall)
+        history.forEach { row ->
+            Text(
+                stringResource(R.string.dod_status_sensor_age, dodTime(row.atUnix), dodStatus(row.state)),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            row.reason?.takeUnless { row.state == "not_present" }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        }
     }
 }

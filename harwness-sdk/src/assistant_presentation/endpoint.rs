@@ -8,11 +8,12 @@ use std::{
 };
 
 use harw_protocol::endpoint::{
-    CaptureAlias, CapturePurpose, CaptureState, CorrelationId, DiagnosticEventV2, DiagnosticStage,
-    EndpointDescriptorV2, EndpointKind, EndpointRequest, EndpointResponse, LastProgress, Observed,
-    StandingRow,
+    CaptureAlias, CapturePurpose, CaptureState, CorrelationId, DiagnosticBundle,
+    DiagnosticDestination, DiagnosticEventV2, DiagnosticStage, EndpointDescriptorV2, EndpointKind,
+    EndpointRequest, EndpointResponse, LastProgress, Observed, StandingRow,
 };
 use harw_session_remote::{ConnectCancellation, EndpointConnection};
+use harw_types::ContentDigest;
 
 use super::AssistantPresentationClient;
 use crate::{
@@ -326,6 +327,49 @@ impl EndpointVisit {
             }
         }
         Ok(())
+    }
+
+    /// Freeze one bundle at the source and read all of it. Show it completely
+    /// before anything is saved. The source keeps it for `retention_secs`, and
+    /// another preview replaces it. Without captures it covers every event
+    /// which can be read now. Never repeated here.
+    ///
+    /// # Errors
+    /// Refuses a row without the export right, an unknown capture and a
+    /// retention beyond the grant.
+    pub async fn preview_bundle(
+        &self,
+        endpoint: &EndpointDescriptorV2,
+        captures: Vec<u64>,
+        retention_secs: u16,
+    ) -> crate::Result<(ContentDigest, DiagnosticBundle)> {
+        let operation = DiagnosticOperation::BundlePreview {
+            captures,
+            destination: DiagnosticDestination::File,
+            retention_secs,
+        };
+        match self.query_v2(endpoint, operation).await? {
+            DiagnosticResult::Bundle { digest, bundle } => Ok((digest, *bundle)),
+            other => Err(refused(&other)),
+        }
+    }
+
+    /// Read exactly the reviewed bundle with this digest. Save it only if it
+    /// equals what was shown. Never repeated here.
+    ///
+    /// # Errors
+    /// `NotFound` means that the source does not keep this bundle any more, or
+    /// that the grant has ended. It never answers with a newer one.
+    pub async fn export_bundle(
+        &self,
+        endpoint: &EndpointDescriptorV2,
+        digest: ContentDigest,
+    ) -> crate::Result<DiagnosticBundle> {
+        let operation = DiagnosticOperation::BundleExport { digest };
+        match self.query_v2(endpoint, operation).await? {
+            DiagnosticResult::Bundle { bundle, .. } => Ok(*bundle),
+            other => Err(refused(&other)),
+        }
     }
 
     /// Ask an enrolled endpoint on the same account to review this viewer.

@@ -1,4 +1,5 @@
-//! `/agent` — Child-Agent-Management (list/stop/budget gegen `ManagedAgentSpawner`).
+//! `/agent` — Child-Agent-Management (list/stop/budget/grants/revoke gegen
+//! `ManagedAgentSpawner`).
 //!
 //! # Verantwortungsbereich
 //! Implementiert die `agent`-Operation gemäß Harwness Plan v2.
@@ -8,7 +9,7 @@
 //!
 //! # Schlüsseltypen
 //! - [`AgentArgs`] — deserialisierbare Eingabe-Argumente mit typisierten Feldern
-//!   für Action (`list`, `stop`, `budget`), optionalem Ziel-Agent-ID und
+//!   für Action (`list`, `stop`, `budget`, `grants`, `revoke`), optionalem Ziel-Agent-ID und
 //!   optionalem Wert (z. B. Budget-Grenze).
 //! - `AgentOperation` — vom `#[operation]`-Makro erzeugter Implementations-Struct.
 //!
@@ -29,6 +30,13 @@
 //! samt Live-Verbrauch aus `ChildRecord::live` sowie eine Aggregation je Rolle.
 //! Eine Budget-*Anpassung* (`/agent budget <id> <wert>`) bietet der Controller
 //! nicht an; sie bleibt fail-closed [`OpError::NotAvailable`].
+//!
+//! `grants` zeigt die befristeten Weitergaberechte, die diese Sitzung
+//! Orchestratoren unter sich gegeben hat, und deren offene Bitten; `revoke`
+//! nimmt ein solches Recht zurück oder lehnt eine Bitte ab. Beide sehen nur
+//! den eigenen Baum: eine fremde, eine beendete und eine unbekannte Kennung
+//! ergeben dieselbe [`OpError::NotAvailable`]-Meldung. Einen Befehl zum Geben
+//! gibt es nicht: das tut die Assistentin mit `agent.grant`, nach Rückfrage.
 //!
 //! `use` braucht keinen Spawner: `/agent use <name>` prüft den Namen gegen
 //! die eingebauten Rollen (`harw_registry_defaults::role_names::ALL`) und die
@@ -67,12 +75,16 @@ use harw_operations::{OpContext, OpError, OpOutput};
 ///
 /// # Felder
 /// - `action` (`Option<String>`): Token 0 — Sub-Kommando. Gültige Werte:
-///   `"list"` (Standard), `"stop"`, `"budget"`, `"use"`. `None` wird intern als `"list"` behandelt.
+///   `"list"` (Standard), `"stop"`, `"budget"`, `"grants"`, `"revoke"`, `"use"`.
+///   `None` wird intern als `"list"` behandelt.
 /// - `target` (`Option<String>`): Token 1 — Ziel-Agent-ID (z. B. `"abc-42"`),
-///   bei `use` der Agentenname oder `--clear`.
-///   Relevant für `stop`, `budget` und `use`; bei `list` ignoriert.
+///   bei `use` der Agentenname oder `--clear`, bei `revoke` die Kennung eines
+///   befristeten Rechts oder einer offenen Bitte.
+///   Relevant für `stop`, `budget`, `revoke` und `use`; bei `list` und `grants` ignoriert.
 /// - `value` (`Option<String>`): Token 2 — dritter Parameter (z. B. Budget-Grenze).
-///   Relevant für `budget`; bei `list` und `stop` ignoriert.
+///   Relevant für `budget`; bei `list`, `stop` und `grants` ignoriert.
+/// - `rest` (`Option<String>`): alle Token ab Token 1; bei `revoke` ist alles nach
+///   der Kennung die Begründung für den Orchestrator.
 ///
 /// # Verfügbarkeit
 /// Die Sub-Kommandos werden gegen den in [`OpContext`] registrierten
@@ -92,7 +104,8 @@ use harw_operations::{OpContext, OpError, OpOutput};
 /// ```
 #[derive(Default, serde::Deserialize, harw_macros::FromRawArgs)]
 pub struct AgentArgs {
-    /// Sub-Kommando: `"list"` (Standard), `"stop"`, `"budget"`, `"use"`. Token 0.
+    /// Sub-Kommando: `"list"` (Standard), `"stop"`, `"budget"`, `"grants"`,
+    /// `"revoke"`, `"use"`. Token 0.
     #[serde(default)]
     #[raw(first)]
     pub action: Option<String>,
@@ -120,7 +133,9 @@ pub struct AgentArgs {
 /// `stop` akzeptiert einen Knoten aus deren Teilbaum und lässt die rekursive
 /// Abbruchwirkung beim Controller. `budget` zeigt Limits, Budget-Deckel und
 /// Live-Verbrauch für den gesamten Teilbaum oder — mit `target` — für genau
-/// einen besessenen Knoten. Fehlt der Dienst, bleibt die Operation
+/// einen besessenen Knoten. `grants` zeigt befristete Rechte und offene
+/// Bitten dieses Baums, `revoke` beendet eines davon. Fehlt der Dienst, bleibt
+/// die Operation
 /// fail-closed mit [`OpError::NotAvailable`]. `use` wählt ohne Spawner die
 /// Wurzel-Agentendefinition für künftige Sitzungen (siehe [`agent_use`]).
 ///
@@ -139,9 +154,11 @@ pub struct AgentArgs {
 ///
 /// # Fehler
 /// - [`OpError::InvalidArguments`]: `json_args` nicht deserialisierbar (Makro),
-///   unbekannte Action, `stop` ohne Ziel oder ein Ziel ohne aktiven Record.
+///   unbekannte Action, `stop` oder `revoke` ohne Ziel oder ein Ziel ohne
+///   aktiven Record.
 /// - [`OpError::NotAvailable`]: kein Spawner registriert, Ziel außerhalb des
-///   eigenen Teilbaums oder eine angefragte Budget-Anpassung (`value`).
+///   eigenen Teilbaums, eine angefragte Budget-Anpassung (`value`) oder bei
+///   `revoke` eine Kennung, zu der es hier nichts Offenes gibt.
 ///
 /// # Nebenläufigkeit
 /// Die Operation selbst ist zustandslos; der Spawner nimmt nur kurz seine
@@ -153,7 +170,7 @@ pub struct AgentArgs {
 /// ```
 #[operation(
     name = "agent",
-    summary = "Child-Agent-Management: list/stop/budget gegen den registrierten ManagedAgentSpawner; use wählt den Wurzel-Agenten ab der nächsten Sitzung.",
+    summary = "Child-Agent-Management: list/stop/budget gegen den registrierten ManagedAgentSpawner; grants/revoke zeigen und beenden befristete Rechte; use wählt den Wurzel-Agenten ab der nächsten Sitzung.",
     domain = "agents",
     permission = "operator",
     command(path = "/agent", visibility = "channel_parity", busy = "immediate")
@@ -269,10 +286,142 @@ async fn agent(ctx: &OpContext, args: AgentArgs) -> Result<OpOutput, OpError> {
                 jiff::Timestamp::now(),
             )))
         }
+        "grants" => {
+            use harw_extension_api::AgentSpawner as _;
+
+            Ok(OpOutput::from(format_grants(
+                &spawner.grant_view(ctx.session_id()),
+            )))
+        }
+        "revoke" => {
+            let Some(target) = args.target.as_deref().filter(|id| !id.trim().is_empty()) else {
+                return Err(OpError::InvalidArguments(
+                    "action 'revoke' requires the id of a temporary right or of an open request"
+                        .to_owned(),
+                ));
+            };
+            let explanation = args
+                .rest
+                .as_deref()
+                .and_then(|rest| rest.strip_prefix(target))
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+            // Die Meldung des Controllers nennt die Kennung nicht und ist für
+            // fremde, beendete und unbekannte gleich.
+            let ended = spawner
+                .revoke_grant(ctx.session_id(), target.trim(), explanation)
+                .map_err(|error| OpError::NotAvailable(error.message))?;
+            Ok(OpOutput::from(format!(
+                "Beendet. Abgebrochene Worker: {}.",
+                ended.cancelled.len()
+            )))
+        }
         unknown => Err(OpError::InvalidArguments(format!(
             "unknown /agent action '{unknown}'"
         ))),
     }
+}
+
+/// Höchstlänge eines gezeigten Namens. Ein Zielname in einer Bitte kann von
+/// einem Modell stammen.
+const GRANT_NAME_MAX_CHARS: usize = 128;
+
+/// Die Ausgabe von `/agent grants`: geltende Rechte und offene Bitten.
+///
+/// # Beschreibung
+/// Eine fehlende Grenze heißt „bis der Lauf endet“ und wird nie als 0
+/// gezeigt; Restzeit wird auf volle Minuten aufgerundet. Entschiedene Bitten
+/// fehlen.
+fn format_grants(view: &harw_extension_api::GrantView) -> String {
+    let shown = |name: &str| harw_untrusted_text::escape_line(name, GRANT_NAME_MAX_CHARS);
+    let names = |list: &std::collections::BTreeSet<String>| {
+        list.iter()
+            .map(|name| shown(name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let permissions = |list: &std::collections::BTreeSet<harw_authority::Permission>| {
+        list.iter()
+            .map(|permission| format!("{permission:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let requests: Vec<_> = view
+        .requests
+        .iter()
+        .filter(|request| request.state == harw_extension_api::RightRequestState::Open)
+        .collect();
+    if view.rights.is_empty() && requests.is_empty() {
+        return "Keine befristeten Rechte und keine offenen Bitten.".to_owned();
+    }
+    let mut lines = Vec::new();
+    // Leere Listen fallen weg, außer sie bedeuten etwas.
+    let push = |lines: &mut Vec<String>, label: &str, value: String| {
+        if !value.is_empty() {
+            lines.push(format!("  {label}: {value}"));
+        }
+    };
+    if !view.rights.is_empty() {
+        lines.push(format!("{} befristete(s) Recht(e):", view.rights.len()));
+    }
+    for right in &view.rights {
+        lines.push(format!(
+            "- {} für {} ({}){}",
+            right.id,
+            shown(&right.receiver_role),
+            right.receiver,
+            if right.in_transit {
+                ", nur durchgereicht"
+            } else {
+                ""
+            }
+        ));
+        let workers = if right.workers.is_empty() {
+            "jeder, den er starten darf".to_owned()
+        } else {
+            names(&right.workers)
+        };
+        push(&mut lines, "Worker", workers);
+        push(&mut lines, "neu erlaubte Worker", names(&right.targets));
+        push(&mut lines, "Werkzeuge", names(&right.tools));
+        push(&mut lines, "Rechte", permissions(&right.permissions));
+        push(&mut lines, "Hosts", names(&right.hosts));
+        let starts = right.uses_left.map_or_else(
+            || "beliebig viele, bis der Lauf endet".to_owned(),
+            |uses| uses.to_string(),
+        );
+        push(&mut lines, "übrige Starts", starts);
+        let time = right.seconds_left.map_or_else(
+            || "bis der Lauf endet".to_owned(),
+            |seconds| format!("{} min", seconds.div_ceil(60)),
+        );
+        push(&mut lines, "übrige Zeit", time);
+    }
+    if !requests.is_empty() {
+        lines.push(format!("{} offene Bitte(n):", requests.len()));
+    }
+    for request in requests {
+        lines.push(format!(
+            "- {} von {} ({}), {}",
+            request.id,
+            shown(&request.role),
+            request.session,
+            if request.asked {
+                "erbeten"
+            } else {
+                "nur vermerkt"
+            }
+        ));
+        push(&mut lines, "Ziel", shown(&request.missing.target));
+        push(&mut lines, "Werkzeuge", names(&request.missing.tools));
+        push(
+            &mut lines,
+            "Rechte",
+            permissions(&request.missing.permissions),
+        );
+    }
+    lines.push("Beenden oder ablehnen: /agent revoke <id> [Begründung]".to_owned());
+    lines.join("\n")
 }
 
 /// Die Token eines Compiler-Befehls: Action plus alle weiteren Token.
@@ -895,7 +1044,7 @@ mod tests {
     use crate::test_support::{TestError, TestResult, ctx};
     use crate::testutil::toks;
     use harw_authority::{PermissionSet, SandboxSpec, WorkspaceRegistration, WorkspaceRegistry};
-    use harw_operations::{FromRawArgs, OpContext, OpError, context::ServiceMap};
+    use harw_operations::{FromRawArgs, OpContext, OpError, OpOutput, context::ServiceMap};
     use harw_registry_defaults::role_names::{ROOT_ORCHESTRATOR, UIA_WORKER};
     use harw_types::{SessionId, TenantId, TurnId, WorkspaceId};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1183,6 +1332,143 @@ mod tests {
                 tool_calls,
             },
         }
+    }
+
+    async fn run_with_spawner(tokens: &[&str]) -> TestResult<Result<OpOutput, OpError>> {
+        let args = AgentArgs::from_raw_args(&toks(tokens)).map_err(ctx("agent arguments"))?;
+        let (ctx, root) = context_with_spawner()?;
+        let result = super::agent(&ctx, args).await;
+        std::fs::remove_dir_all(root).map_err(crate::test_support::ctx("remove test workspace"))?;
+        Ok(result)
+    }
+
+    fn right(uses_left: Option<u32>, seconds_left: Option<u64>) -> harw_extension_api::GrantSummary {
+        harw_extension_api::GrantSummary {
+            id: "right-1".to_owned(),
+            receiver: SessionId::from_str("run-1"),
+            receiver_role: "research-orchestrator".to_owned(),
+            tools: ["shell.exec".to_owned()].into(),
+            permissions: [harw_authority::Permission::ExecuteProcess].into(),
+            hosts: std::collections::BTreeSet::new(),
+            targets: ["executor".to_owned()].into(),
+            workers: ["executor".to_owned()].into(),
+            uses_left,
+            seconds_left,
+            in_transit: false,
+        }
+    }
+
+    fn request(
+        target: &str,
+        state: harw_extension_api::RightRequestState,
+    ) -> harw_extension_api::RightRequest {
+        harw_extension_api::RightRequest {
+            id: "request-1".to_owned(),
+            session: SessionId::from_str("run-2"),
+            role: "coding-orchestrator".to_owned(),
+            call_id: None,
+            child: None,
+            missing: harw_extension_api::MissingRights {
+                target: target.to_owned(),
+                target_not_granted: true,
+                ..harw_extension_api::MissingRights::default()
+            },
+            asked: true,
+            state,
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_grants_without_entries_says_so() -> TestResult {
+        match run_with_spawner(&["grants"]).await? {
+            Ok(output) => {
+                assert_eq!(
+                    output.text,
+                    "Keine befristeten Rechte und keine offenen Bitten."
+                );
+                Ok(())
+            }
+            other => Err(TestError::Unexpected(format!("{other:?}"))),
+        }
+    }
+
+    #[test]
+    fn format_grants_shows_limits_and_never_zero_for_an_unlimited_right() {
+        let view = |right| harw_extension_api::GrantView {
+            rights: vec![right],
+            requests: Vec::new(),
+        };
+        let limited = super::format_grants(&view(right(Some(1), Some(61))));
+        assert!(limited.contains("- right-1 für research-orchestrator (run-1)"));
+        assert!(limited.contains("  Worker: executor"));
+        assert!(limited.contains("  neu erlaubte Worker: executor"));
+        assert!(limited.contains("  Werkzeuge: shell.exec"));
+        assert!(limited.contains("  Rechte: ExecuteProcess"));
+        assert!(limited.contains("  übrige Starts: 1\n"));
+        assert!(limited.contains("  übrige Zeit: 2 min\n"));
+        assert!(!limited.contains("Hosts"));
+
+        let mut everywhere = right(None, None);
+        everywhere.workers.clear();
+        let unlimited = super::format_grants(&view(everywhere));
+        assert!(unlimited.contains("  Worker: jeder, den er starten darf"));
+        assert!(unlimited.contains("  übrige Starts: beliebig viele, bis der Lauf endet"));
+        assert!(unlimited.contains("  übrige Zeit: bis der Lauf endet"));
+        assert!(!unlimited.contains('0'), "{unlimited}");
+    }
+
+    #[test]
+    fn format_grants_keeps_a_hostile_target_on_one_line_and_drops_decided_requests() {
+        use harw_extension_api::RightRequestState;
+
+        let view = harw_extension_api::GrantView {
+            rights: Vec::new(),
+            requests: vec![
+                request("executor\n- right-9 für alle", RightRequestState::Open),
+                request("decided", RightRequestState::Refused),
+            ],
+        };
+        let text = super::format_grants(&view);
+        assert!(text.contains("1 offene Bitte(n):"));
+        assert!(text.contains("- request-1 von coding-orchestrator (run-2), erbeten"));
+        assert!(
+            !text.lines().any(|line| line.starts_with("- right-9")),
+            "{text}"
+        );
+        assert!(!text.contains("decided"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn agent_revoke_needs_an_id() -> TestResult {
+        let result = run_with_spawner(&["revoke"]).await?;
+        assert!(matches!(result, Err(OpError::InvalidArguments(_))));
+        Ok(())
+    }
+
+    /// Eine fremde Kennung sieht aus wie eine unbekannte.
+    #[tokio::test]
+    async fn agent_revoke_of_an_unknown_id_does_not_echo_it() -> TestResult {
+        match run_with_spawner(&["revoke", "foreign-right", "not", "needed"]).await? {
+            Err(OpError::NotAvailable(message)) => {
+                assert!(!message.contains("foreign-right"), "{message}");
+                assert!(!message.contains("needed"), "{message}");
+                Ok(())
+            }
+            other => Err(TestError::Unexpected(format!("{other:?}"))),
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_grants_and_revoke_without_a_spawner_are_not_available() -> TestResult {
+        for tokens in [&["grants"][..], &["revoke", "right-1"]] {
+            let args = AgentArgs::from_raw_args(&toks(tokens)).map_err(ctx("agent arguments"))?;
+            let (ctx, root) = test_context()?;
+            let result = super::agent(&ctx, args).await;
+            std::fs::remove_dir_all(root)
+                .map_err(crate::test_support::ctx("remove test workspace"))?;
+            assert!(matches!(result, Err(OpError::NotAvailable(_))));
+        }
+        Ok(())
     }
 
     #[test]

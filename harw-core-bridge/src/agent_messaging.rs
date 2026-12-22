@@ -5,6 +5,7 @@
 //! ```text
 //! agent.message  { child_id, text, message_id? } // Eltern → eigenes Kind
 //! parent.message { text, kind?: info|question }  // Kind → direkter Elternteil
+//! parent.message { text, kind: right_request, request_id } // Orchestrator → Wurzel
 //! ```
 //!
 //! - `agent.message` legt den Text in das Postfach des Kindes; das Kind
@@ -19,14 +20,20 @@
 //!   (höchstens einmal je 30 s); `{kind: "question"}` wartet bis zu 10 min
 //!   auf die Antwort und liefert sonst „keine Antwort – arbeite mit einer
 //!   begründeten Annahme weiter".
+//! - `parent.message {kind: "right_request"}` bittet die **Wurzel** (die
+//!   Hauptassistentin) um ein fehlendes Weitergaberecht, nicht den direkten
+//!   Elternteil: nur sie kann ein befristetes Recht geben. Kehrt sofort
+//!   zurück; den Ausgang meldet die Laufzeit an einer späteren Runden-Grenze.
 //! - [`journal_status_fields`]/[`journal_status_line`] hängen das
 //!   Aktivitätsjournal an `agent.status` (Schritte, letzte Einträge,
 //!   aktueller Schritt, geänderte Dateien).
 //!
 //! # Sicherheit
 //! Beide Werkzeuge transportieren nur Text zwischen direkt verbundenen
-//! Sitzungen und verleihen keine Rechte. Die aufrufende Sitzung kommt aus
-//! dem Ausführungskontext (`OpContext::session_id`), nie aus
+//! Sitzungen (eine Rechte-Bitte an die eigene Wurzel) und verleihen keine
+//! Rechte. Auch der Text einer Bitte gewährt nichts: erbeten ist allein, was
+//! im Vermerk der Laufzeit hinter `request_id` steht. Die aufrufende Sitzung
+//! kommt aus dem Ausführungskontext (`OpContext::session_id`), nie aus
 //! Modell-Argumenten; die Eltern-Kind-Bindung prüft der Spawner. Fremde,
 //! unbekannte und nicht fortsetzbare Kinder bekommen dieselbe Ablehnung.
 //! Runde 9, E3: ein eigenes, beendetes Kind erreicht diese Operation gar
@@ -44,8 +51,8 @@
 use std::sync::OnceLock;
 
 use harw_core::child_comms::{
-    AGENT_MESSAGE_TOOL, ChildJournal, MessageReceipt, PARENT_MESSAGE_TOOL,
-    PARENT_QUESTION_TIMEOUT, ParentMessageKind,
+    AGENT_MESSAGE_TOOL, ChildJournal, MessageReceipt, PARENT_MESSAGE_TOOL, PARENT_QUESTION_TIMEOUT,
+    ParentMessageKind,
 };
 use harw_operations::context::OpContext;
 use harw_operations::error::OpError;
@@ -142,18 +149,22 @@ impl AgentMessageRequest {
 pub struct ParentMessageRequest {
     /// Der Text.
     pub text: String,
-    /// `info` (Vorgabe) oder `question`.
+    /// `info` (Vorgabe), `question` oder `right_request`.
     pub kind: ParentMessageKind,
+    /// Die Kennung des Laufzeit-Vermerks über das fehlende Recht; nur bei
+    /// `right_request`, dort Pflicht.
+    pub request_id: Option<String>,
 }
 
 impl ParentMessageRequest {
     /// Parst die Modell-Argumente.
     ///
     /// # Errors
-    /// [`OpError::InvalidArguments`] bei fehlendem Text, unbekanntem `kind`
-    /// oder unbekannten Feldern.
+    /// [`OpError::InvalidArguments`] bei fehlendem Text, unbekanntem `kind`,
+    /// unbekannten Feldern oder einer `request_id`, die fehlt oder nicht zum
+    /// `kind` gehört.
     pub fn parse(args: &Value) -> Result<Self, OpError> {
-        let object = closed_object(PARENT_MESSAGE_TOOL, args, &["text", "kind"])?;
+        let object = closed_object(PARENT_MESSAGE_TOOL, args, &["text", "kind", "request_id"])?;
         let kind = match object.get("kind") {
             None | Some(Value::Null) => ParentMessageKind::Info,
             Some(Value::String(kind)) => {
@@ -163,13 +174,26 @@ impl ParentMessageRequest {
             }
             Some(_) => {
                 return Err(OpError::InvalidArguments(format!(
-                    "{PARENT_MESSAGE_TOOL}: `kind` must be \"info\" or \"question\""
+                    "{PARENT_MESSAGE_TOOL}: `kind` must be \"info\", \"question\" or \
+                     \"right_request\""
+                )));
+            }
+        };
+        let request_id = match (kind, object.get("request_id")) {
+            (ParentMessageKind::RightRequest, _) => {
+                Some(required_str(PARENT_MESSAGE_TOOL, object, "request_id")?.to_owned())
+            }
+            (_, None | Some(Value::Null)) => None,
+            (_, Some(_)) => {
+                return Err(OpError::InvalidArguments(format!(
+                    "{PARENT_MESSAGE_TOOL}: `request_id` gehört nur zu `right_request`"
                 )));
             }
         };
         Ok(Self {
             text: required_str(PARENT_MESSAGE_TOOL, object, "text")?.to_owned(),
             kind,
+            request_id,
         })
     }
 }
@@ -268,11 +292,13 @@ fn message_reply(
     }
 }
 
-/// Führt `parent.message` aus.
+/// Führt `parent.message` aus. Nur `question` wartet.
 ///
 /// # Errors
-/// [`OpError::NotAvailable`] ohne Spawner, wenn die Sitzung keinen
-/// Elternteil hat, bei zu langem Text, Rate-Limit oder schon offener Frage.
+/// - [`OpError::NotAvailable`] ohne Spawner, wenn die Sitzung keinen
+///   Elternteil hat, bei zu langem Text, Rate-Limit, schon offener Frage oder
+///   einer `request_id`, hinter der kein eigener offener Vermerk steht.
+/// - [`OpError::InvalidArguments`] für `right_request` ohne `request_id`.
 pub async fn parent_message(
     ctx: &OpContext,
     request: &ParentMessageRequest,
@@ -306,6 +332,26 @@ pub async fn parent_message(
             Ok(OpOutput {
                 text,
                 data: Some(json!({ "kind": "question", "answered": answered })),
+            })
+        }
+        ParentMessageKind::RightRequest => {
+            let request_id = request.request_id.as_deref().ok_or_else(|| {
+                OpError::InvalidArguments(format!(
+                    "{PARENT_MESSAGE_TOOL}: `request_id` is required"
+                ))
+            })?;
+            spawner
+                .post_right_request(ctx.session_id(), request_id, &request.text)
+                .map_err(unavailable)?;
+            Ok(OpOutput {
+                text: "Bitte an die Hauptassistentin gesendet. Noch ist nichts gewährt; arbeite \
+                       an anderem weiter, der Ausgang kommt von selbst."
+                    .to_owned(),
+                data: Some(json!({
+                    "kind": "right_request",
+                    "request_id": request_id,
+                    "delivered": true,
+                })),
             })
         }
     }
@@ -421,7 +467,8 @@ pub fn journal_only_line(journal: &ChildJournal) -> String {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AgentMessageOperation;
 
-/// Die Operation `parent.message` (Kind → direkter Elternteil).
+/// Die Operation `parent.message` (Kind → direkter Elternteil, eine
+/// Rechte-Bitte → Wurzel).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ParentMessageOperation;
 
@@ -457,13 +504,24 @@ const PARENT_MESSAGE_ARGS_SCHEMA: ArgsSchemaFn = || {
         vec![
             (
                 "text",
-                string_schema("Nachricht an den direkten Elternteil (höchstens 4 KiB)."),
+                string_schema(
+                    "Nachricht an den direkten Elternteil (höchstens 4 KiB); mit right_request \
+                     geht sie an die Wurzel.",
+                ),
             ),
             (
                 "kind",
                 string_schema(
-                    "\"info\" (Vorgabe; Zwischenstand, höchstens einmal je 30 s) oder \
-                     \"question\" (wartet bis zu 10 min auf eine Antwort).",
+                    "\"info\" (Vorgabe; Zwischenstand, höchstens einmal je 30 s), \
+                     \"question\" (wartet bis zu 10 min auf eine Antwort) oder \
+                     \"right_request\" (bittet die Wurzel um ein fehlendes Recht, wartet nicht).",
+                ),
+            ),
+            (
+                "request_id",
+                string_schema(
+                    "Nur bei right_request, dann Pflicht: die Kennung aus `missing_rights` oder \
+                     aus dem Rechte-Block.",
                 ),
             ),
         ],
@@ -510,8 +568,9 @@ impl Operation for ParentMessageOperation {
         static META: OnceLock<OperationMeta> = OnceLock::new();
         META.get_or_init(|| OperationMeta {
             name: PARENT_MESSAGE_TOOL,
-            summary: "Meldet dem direkten Elternteil einen Zwischenstand (info) oder stellt \
-                      eine Frage (question) und wartet mit Zeitlimit auf die Antwort.",
+            summary: "Meldet dem direkten Elternteil einen Zwischenstand (info), stellt eine \
+                      Frage (question) und wartet mit Zeitlimit auf die Antwort, oder bittet \
+                      die Wurzel um ein fehlendes Recht (right_request), ohne zu warten.",
             domain: OperationDomain::Agents,
             permission: PermissionTier::Observer,
             surfaces: vec![Surface::ModelTool {
@@ -543,19 +602,29 @@ impl Operation for ParentMessageOperation {
 mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
 
+    use harw_agent_dsl::roles::AgentRoleId;
     use harw_authority::{
         Permission, PermissionSet, SandboxSpec, WorkspaceRegistration, WorkspaceRegistry,
     };
+    use harw_catalog::AgentSuggestions;
     use harw_core::child_comms::{MessageReceipt, MessageState};
-    use harw_core::child_controller::ManagedAgentSpawner;
+    use harw_core::child_controller::{ChildRegistryFactory, ManagedAgentSpawner};
     use harw_core::{
-        ChildLimits, InMemoryStateStore, MessageDelivery, SessionManager, StateStore,
+        ChildLimits, EchoModelProvider, InMemoryStateStore, MessageDelivery, ModelProvider,
+        SessionActivation, SessionManager, SpawnContext, StateStore,
+    };
+    use harw_extension_api::{
+        AgentSpawnError, AgentSpawner, ExtensionRegistry, ExtensionRegistryBuilder, MissingRights,
+        RightRequestState, SpawnInput,
     };
     use harw_operations::context::{OpContext, ServiceMap};
     use harw_operations::error::OpError;
     use harw_operations::operation::{ApprovalPolicy, OpInput, Operation, Surface};
-    use harw_types::{SessionId, TenantId, TurnId, WorkspaceId};
+    use harw_types::{
+        AgentRole, ApprovalActor, SessionId, TenantId, ToolCallId, TurnId, WorkspaceId,
+    };
     use serde_json::json;
 
     use super::{
@@ -632,10 +701,8 @@ mod tests {
         .map_err(ctx("null gilt als keine ID"))?;
         assert_eq!(null.message_id, None);
         assert!(
-            AgentMessageRequest::parse(
-                &json!({ "child_id": "c", "text": "x", "message_id": 1 })
-            )
-            .is_err()
+            AgentMessageRequest::parse(&json!({ "child_id": "c", "text": "x", "message_id": 1 }))
+                .is_err()
         );
         assert!(AgentMessageRequest::parse(&json!({ "child_id": "c" })).is_err());
         assert!(
@@ -645,10 +712,36 @@ mod tests {
         let info = ParentMessageRequest::parse(&json!({ "text": "Stand" }))
             .map_err(ctx("info ist Vorgabe"))?;
         assert_eq!(info.kind, harw_core::ParentMessageKind::Info);
+        assert_eq!(info.request_id, None);
         let question = ParentMessageRequest::parse(&json!({ "text": "A?", "kind": "question" }))
             .map_err(ctx("Frage"))?;
         assert_eq!(question.kind, harw_core::ParentMessageKind::Question);
         assert!(ParentMessageRequest::parse(&json!({ "text": "x", "kind": "order" })).is_err());
+
+        // `request_id` gehört genau zu `right_request`.
+        let asked = ParentMessageRequest::parse(
+            &json!({ "text": "Bitte", "kind": "right_request", "request_id": " r-1 " }),
+        )
+        .map_err(ctx("Rechte-Bitte"))?;
+        assert_eq!(asked.kind, harw_core::ParentMessageKind::RightRequest);
+        assert_eq!(asked.request_id.as_deref(), Some("r-1"));
+        assert!(
+            ParentMessageRequest::parse(&json!({ "text": "Bitte", "kind": "right_request" }))
+                .is_err()
+        );
+        for id in [json!(null), json!(""), json!("  "), json!(7)] {
+            let request = json!({ "text": "Bitte", "kind": "right_request", "request_id": id });
+            assert!(ParentMessageRequest::parse(&request).is_err(), "{request}");
+        }
+        for kind in ["info", "question"] {
+            for id in [json!("r-1"), json!(7)] {
+                let request = json!({ "text": "x", "kind": kind, "request_id": id });
+                assert!(ParentMessageRequest::parse(&request).is_err(), "{request}");
+            }
+            let null = json!({ "text": "x", "kind": kind, "request_id": null });
+            let parsed = ParentMessageRequest::parse(&null).map_err(ctx("null gilt als keine"))?;
+            assert_eq!(parsed.request_id, None);
+        }
         Ok(())
     }
 
@@ -754,6 +847,160 @@ mod tests {
             matches!(result, Err(OpError::NotAvailable(_))),
             "{result:?}"
         );
+        // Die Wurzel gibt Rechte; bitten kann sie niemanden.
+        let asked = ParentMessageOperation
+            .run(&runtime, right_request("r-1"))
+            .await;
+        assert!(matches!(asked, Err(OpError::NotAvailable(_))), "{asked:?}");
+        let _ = std::fs::remove_dir_all(tmp);
+        Ok(())
+    }
+
+    fn right_request(id: &str) -> OpInput {
+        OpInput::model_tool(json!({
+            "text": "Ich brauche den Worker für den Beleg.",
+            "kind": "right_request",
+            "request_id": id,
+        }))
+    }
+
+    /// Definition eines Orchestrators ohne Werkzeuge; der Test lässt ihn nie
+    /// laufen.
+    struct IdleRole;
+
+    impl ChildRegistryFactory for IdleRole {
+        fn build_registry(
+            &self,
+            _role: &str,
+            _input: &SpawnInput,
+            _suggestions: Option<&AgentSuggestions>,
+        ) -> Result<ExtensionRegistry, AgentSpawnError> {
+            Ok(ExtensionRegistryBuilder::default().build())
+        }
+
+        fn model_for(&self, _role: &str) -> Result<Arc<dyn ModelProvider>, AgentSpawnError> {
+            Ok(Arc::new(EchoModelProvider::new("fertig")))
+        }
+    }
+
+    /// Kein Werkzeug hat eine bekannte Rechteklasse; ein fehlendes Ziel
+    /// braucht keine.
+    fn no_permission(_tool: &str) -> Option<Permission> {
+        None
+    }
+
+    /// Die Bitte geht sofort an die Wurzel und lässt den Vermerk offen; eine
+    /// unbekannte Kennung wird abgewiesen.
+    #[tokio::test]
+    async fn test_right_request_reaches_the_root_without_waiting() -> TestResult {
+        let (runtime, _idle, tmp, _root_events) = runtime_ctx(SessionId::new())?;
+        let sandbox = runtime.sandbox().clone();
+        let root = SessionId::new();
+        let (events, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let spawner = ManagedAgentSpawner::new(
+            Arc::new(Mutex::new(SessionManager::new(events))),
+            ChildLimits::conservative(),
+        )
+        .with_role(
+            "root-orchestrator",
+            AgentRole::Agent {
+                name: "root-orchestrator".to_owned(),
+            },
+            AgentRoleId::RootOrchestrator,
+            Arc::new(IdleRole),
+        )
+        .with_grant_policy(no_permission, Vec::<String>::new())
+        .with_external_root_parent(
+            root.clone(),
+            SpawnContext {
+                sandbox: sandbox.clone(),
+                suggestions: None,
+                capability_snapshot: None,
+                approval_actor: Some(ApprovalActor::Operator {
+                    id: "right-request-test-operator".to_owned(),
+                }),
+                organizational_role: AgentRoleId::UserInterface,
+                allowed_child_orchestrators: Vec::new(),
+                trace: None,
+                ceiling: None,
+            },
+            None,
+            SessionActivation::default(),
+        )
+        .map_err(ctx("die Wurzel registriert sich"))?;
+        let spawner = Arc::new(spawner);
+        let child = AgentSpawner::spawn_child(
+            spawner.as_ref(),
+            "root-orchestrator",
+            SpawnInput {
+                parent_session_id: root.clone(),
+                handoff_call_id: ToolCallId::new(),
+                instructions: Some("Erkunde".to_owned()),
+                context: serde_json::Value::Null,
+                ceiling: None,
+            },
+            sandbox.clone(),
+            None,
+        )
+        .await
+        .map_err(|error| TestError::Unexpected(error.message))?;
+        let id = AgentSpawner::record_missing_rights(
+            spawner.as_ref(),
+            &child,
+            None,
+            MissingRights {
+                target: "geheim".to_owned(),
+                target_not_granted: true,
+                ..MissingRights::default()
+            },
+        )
+        .ok_or(TestError::Missing("Vermerk des fehlenden Rechts"))?;
+
+        let mut services = ServiceMap::new();
+        <OpContext as OpContextCoreExt>::register_agent_tool_services(
+            &mut services,
+            Arc::clone(&spawner),
+            Arc::new(InMemoryStateStore::new()),
+        );
+        let orchestrator = OpContext::new(child.clone(), TurnId::new(), sandbox, services);
+        let unknown = ParentMessageOperation
+            .run(&orchestrator, right_request("gibt-es-nicht"))
+            .await;
+        assert!(
+            matches!(unknown, Err(OpError::NotAvailable(_))),
+            "{unknown:?}"
+        );
+
+        // Schon der erste Poll liefert das Ergebnis: nichts wartet auf die
+        // Antwort.
+        let mut run = ParentMessageOperation.run(&orchestrator, right_request(&id));
+        let polled = run
+            .as_mut()
+            .poll(&mut Context::from_waker(std::task::Waker::noop()));
+        let Poll::Ready(output) = polled else {
+            return Err(TestError::Unexpected("die Bitte wartet".to_owned()));
+        };
+        let output = output.map_err(ctx("die Bitte geht raus"))?;
+        assert_eq!(
+            output.data,
+            Some(json!({ "kind": "right_request", "request_id": id, "delivered": true }))
+        );
+        assert!(output.text.contains("nichts gewährt"), "{}", output.text);
+
+        let view = AgentSpawner::grant_view(spawner.as_ref(), &child);
+        assert!(view.rights.is_empty(), "{view:?}");
+        match view.requests.as_slice() {
+            [request] => {
+                assert_eq!(request.id, id);
+                assert!(request.asked);
+                assert_eq!(request.state, RightRequestState::Open);
+            }
+            other => {
+                return Err(TestError::Unexpected(format!(
+                    "genau ein Vermerk erwartet: {other:?}"
+                )));
+            }
+        }
         let _ = std::fs::remove_dir_all(tmp);
         Ok(())
     }
