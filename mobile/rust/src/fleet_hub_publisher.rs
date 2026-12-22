@@ -13,8 +13,8 @@ use harw_cloud_gateway::fleet::{
 };
 use harw_node_transport::NodeVerifier;
 use harw_onion::{
-    OnionError, OnionLocator, OnionServerConfig, ProtectedOnionPublisher,
-    rotation::LocatorGeneration,
+    AcceptLimits, OnionError, OnionLocator, OnionServerConfig, ProtectedOnionNetwork,
+    ProtectedOnionPublisher, rotation::LocatorGeneration,
 };
 
 use crate::{
@@ -25,14 +25,16 @@ use crate::{
 mod local_identity;
 pub(crate) mod network;
 pub(crate) mod owner;
+mod rotation;
 
 pub use local_identity::{MobileFleetHubCandidate, MobileFleetLocalIdentityError};
 pub use owner::{
-    MobileFleetHubOrigin, MobileFleetHubOwner, MobileFleetHubOwnerError, MobileFleetHubPhase,
-    MobileFleetHubReview, MobileFleetHubReviewKind, MobileFleetHubSavedReceipts,
-    MobileFleetHubStart, MobileFleetHubStatus, MobileFleetHubWorker, MobileFleetWorkerProof,
-    validate_fleet_hub_origin, validate_fleet_worker_session_profile,
+    MobileFleetHubAddress, MobileFleetHubAddressPhase, MobileFleetHubOrigin, MobileFleetHubOwner,
+    MobileFleetHubOwnerError, MobileFleetHubPhase, MobileFleetHubReview, MobileFleetHubReviewKind,
+    MobileFleetHubSavedReceipts, MobileFleetHubStart, MobileFleetHubStatus, MobileFleetHubWorker,
+    MobileFleetWorkerProof, validate_fleet_hub_origin, validate_fleet_worker_session_profile,
 };
+pub use rotation::MobileFleetHubAddressKey;
 
 /// The app's fixed role identity and its saved Onion service. This does not
 /// create a grant, prepare the fleet journal, publish keys or start Arti.
@@ -80,6 +82,18 @@ impl BoundAndroidFleetPublisher {
             config,
             locator_generation,
         })
+    }
+
+    /// Publish one retained generation of this Hub's signed address chain. The
+    /// paired binding stays the identity of the role. Two generations can run
+    /// together, so each one gets half of the accept limits from the start.
+    fn on_route(mut self, route: rotation::Route) -> Self {
+        self.config = local_identity::service_config(&route.directory);
+        self.config.virtual_port = route.locator.port();
+        self.config.expected_locator = Some(route.locator);
+        self.config.limits = shared_limits(self.config.limits);
+        self.locator_generation = route.generation;
+        self
     }
 
     /// Compose the existing Fleet Hub with the role's protected transport.
@@ -137,13 +151,13 @@ impl BoundAndroidFleetPublisher {
         predecessor: HubBinding,
         phone: harw_node_transport::LocalNode,
         predecessor_identity: harw_node_transport::NodeIdentity,
+        network: ProtectedOnionNetwork,
     ) -> Result<(ProtectedOnionPublisher, ProtectedFleetOwnerClient), AndroidFleetPublisherError>
     {
         self.check_pin()?;
         if store.local() != &self.binding {
             return Err(MobileFleetHubCustodyError::PinMismatch.into());
         }
-        let network = trust.original_network();
         let select = trust.clone();
         let phone_identity = phone.identity.clone();
         let verifier = Arc::new(move || select.pinned_verifier(&phone_identity));
@@ -173,6 +187,14 @@ impl BoundAndroidFleetPublisher {
     }
 }
 
+fn shared_limits(limits: AcceptLimits) -> AcceptLimits {
+    AcceptLimits {
+        max_circuits: limits.max_circuits / 2,
+        max_streams: limits.max_streams / 2,
+        ..limits
+    }
+}
+
 fn stored_pin(
     custody: &MobileFleetHubCustody,
 ) -> Result<MobileFleetHubKeyPin, MobileFleetHubCustodyError> {
@@ -195,8 +217,8 @@ fn role_service_root(no_backup_root: &Path) -> Result<PathBuf, OnionError> {
     {
         return Err(OnionError::Identity("invalid Android role storage root"));
     }
-    let role = no_backup_root.join("fleet-hub-role-v1");
-    let onion = role.join("onion");
+    let role = no_backup_root.join(local_identity::ROLE);
+    let onion = role.join(local_identity::GENESIS);
     let state = onion.join("state");
     // The role's directories are already provisioned with its isolated
     // service; launch does not create missing identity state or follow links.
@@ -226,6 +248,19 @@ mod tests {
     use std::{fs, os::unix::fs::symlink};
 
     use super::*;
+
+    #[test]
+    fn only_a_hub_with_an_address_key_shares_its_accept_limits() {
+        let usual = local_identity::service_config(Path::new("/role/onion")).limits;
+        assert_eq!(usual, AcceptLimits::default());
+        assert_eq!((usual.max_circuits, usual.max_streams), (64, 64));
+        let shared = shared_limits(usual);
+        assert_eq!((shared.max_circuits, shared.max_streams), (32, 32));
+        assert_eq!(
+            shared.max_streams_per_circuit,
+            usual.max_streams_per_circuit
+        );
+    }
 
     #[test]
     fn publisher_requires_existing_isolated_role_state_without_a_chat_fallback()

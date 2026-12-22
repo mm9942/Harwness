@@ -1120,6 +1120,7 @@ impl RuleCycle {
 // Acht Eingänge eines Zyklus, keiner davon ableitbar; die Ausgabewege sind
 // bereits in `ReportOutputs` gebündelt.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn report_findings(
     sink: &dyn TelemetrySink,
     evidence: &SecurityEvidence,
@@ -3586,10 +3587,7 @@ mod tests {
             .collect();
         assert_eq!(
             origins,
-            vec![
-                (Some(1000), vec![0], false),
-                (Some(1001), vec![1], false)
-            ]
+            vec![(Some(1000), vec![0], false), (Some(1001), vec![1], false)]
         );
         Ok(())
     }

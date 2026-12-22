@@ -402,23 +402,23 @@ pub(crate) fn resolve_part(
     })
 }
 
-/// Ob ein Job dieses Teils eine Runtime montieren kann.
+/// Ob ein Job dieses Teils eine Runtime montieren kann: seine Identität gehört
+/// zu einem Profil. [`part_owner`] liefert nur Identitäten des aktiven.
 ///
 /// Muss dieselbe Regel haben wie [`with_part_principal`].
 pub(crate) fn part_can_assemble(memory: &PartMemory) -> bool {
-    matches!(memory.principal, UiaPrincipal::ProfileRoot { .. })
+    memory.principal.profile().is_some()
 }
 
-// Gibt der Montage die Identität des Teils. Sie löst jeden Job-Einstieg im
-// Namen des Profils auf; für jede andere Identität fände sie einen anderen Teil
-// und würde still dessen Speicher nehmen. Bis sie eine Identität annimmt, ist
-// das ein Fehler.
+// Gibt der Montage die Identität des Teils. Ohne sie löste sie den Job im Namen
+// des Profils auf, fände für eine Assistentin einen anderen Teil und nähme still
+// dessen Speicher.
 fn with_part_principal(
     builder: RuntimeAssemblyBuilder,
     memory: &PartMemory,
 ) -> Result<RuntimeAssemblyBuilder, String> {
     if part_can_assemble(memory) {
-        Ok(builder)
+        Ok(builder.memory_principal(memory.principal.clone()))
     } else {
         Err(PART_UNAVAILABLE.to_owned())
     }
@@ -800,6 +800,7 @@ mod tests {
             UiaPrincipal::LocalDefinition { .. }
         ));
         assert_eq!(memory.context.memory.part(), chat.context().memory.part());
+        assert!(part_can_assemble(&memory));
         Ok(())
     }
 
@@ -888,22 +889,29 @@ mod tests {
         Ok(())
     }
 
-    /// Solange die Montage nur für das Profil auflöst, liefe ein Job einer
-    /// Assistentin sonst im Teil des Profils.
     #[test]
-    fn a_job_of_an_assistants_part_is_refused() -> TestResult {
+    fn a_job_of_an_assistants_part_runs_in_exactly_that_part() -> TestResult {
         let world = World::new()?;
         let garden = world.isolated("garden")?;
+        let (profile, _) = profile_part(&world, &garden)?;
         let chat = world.memory(&garden)?;
         let jobs = ledger_of(chat.context())?;
-        assert!(!part_can_assemble(&part_of(&world, &garden, &jobs)?));
 
-        let error = refusal(job_assembly(prompt_inputs(
-            &world, &garden, &jobs, "chat-job",
-        )))?;
+        let assembly = job_assembly(prompt_inputs(&world, &garden, &jobs, "chat-job"))
+            .map_err(TestError::Unexpected)?;
 
-        assert_eq!(error, PART_UNAVAILABLE);
-        assert!(!error.contains(&part_name(&chat)?));
+        let used = assembly
+            .job_store()
+            .ok_or(TestError::Missing("job store"))?;
+        assert_eq!(used.root(), jobs.root());
+        let bound = session_part(&world.sessions()?, &SessionId::from_str("chat-job"))
+            .map_err(ctx("session route"))?
+            .ok_or(TestError::Missing("bound session"))?;
+        assert_eq!(bound.as_str(), part_name(&chat)?);
+        assert_ne!(
+            Some(bound.as_str()),
+            profile.memory.part().map(PartId::as_str)
+        );
         Ok(())
     }
 }

@@ -3423,6 +3423,7 @@ dependencies = [
  "harw-config",
  "harw-core",
  "harw-extension-api",
+ "harw-home",
  "harw-operations",
  "harw-ops",
  "harw-protocol",

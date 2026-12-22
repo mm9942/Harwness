@@ -127,9 +127,9 @@ pub(crate) enum Action {
     PlanStatus(AttachmentRef, Cursor, std::sync::Weak<()>),
     Commands(AttachmentRef),
     Command(AttachmentRef, String),
-    /// Read or change settings. The line as typed goes to a host that serves
-    /// them only as a command.
-    Settings(AttachmentRef, SettingsRequest, String),
+    /// Read or change settings; `None` is a line this client cannot read. The
+    /// line as typed goes to a host that serves them only as a command.
+    Settings(AttachmentRef, Option<SettingsRequest>, String),
     /// Confirm or cancel the parked change with this ID, at most once.
     StepUpConfirm(AttachmentRef, String),
     StepUpCancel(AttachmentRef, String),
@@ -1941,9 +1941,13 @@ impl RemoteSessionOps {
         &mut self,
         port: Arc<dyn SessionPort>,
         reference: AttachmentRef,
-        request: SettingsRequest,
+        request: Option<SettingsRequest>,
     ) -> Result<(), PortError> {
         let caps = self.current(&reference)?.caps;
+        let Some(request) = request else {
+            self.control(ControlNote::SettingsUsage).await;
+            return Ok(());
+        };
         let (action, key, value) = match request {
             SettingsRequest::Show(key) => {
                 let keys = key.map(|key| vec![key]);
@@ -2305,9 +2309,8 @@ fn usable(challenge: &StepUpChallenge, expected: Option<(&str, &str)>) -> bool {
         && hex(&challenge.hash, 64)
         && !challenge.text.trim().is_empty()
         && challenge.expires_at > jiff::Timestamp::now()
-        && expected.is_none_or(|(action, target)| {
-            challenge.action == action && challenge.target == target
-        })
+        && expected
+            .is_none_or(|(action, target)| challenge.action == action && challenge.target == target)
 }
 
 fn allowed_command(entry: &CommandEntry, raw: &str) -> bool {
@@ -2825,10 +2828,7 @@ mod renewal_tests {
                 )),
             )
         }
-        fn stepup_confirm(
-            &self,
-            params: StepUpConfirmParams,
-        ) -> PortFuture<'_, CommandRunResult> {
+        fn stepup_confirm(&self, params: StepUpConfirmParams) -> PortFuture<'_, CommandRunResult> {
             let result = if self.loses_confirm {
                 Err(PortError::Transport("reply lost".into()))
             } else {
@@ -3782,7 +3782,10 @@ mod renewal_tests {
         };
         let long = items((1..=513).map(|durable| asked(durable, "x")).collect());
         assert_eq!(fork_rows(&long, None), Err(SessionNote::ForkTooLong));
-        assert_eq!(fork_rows(&long[..512], None).map(|rows| rows.len()), Ok(512));
+        assert_eq!(
+            fork_rows(&long[..512], None).map(|rows| rows.len()),
+            Ok(512)
+        );
         let twice = items(vec![asked(1, "x"), answered(1, "y")]);
         assert_eq!(fork_rows(&twice, None), Err(SessionNote::ForkUnverified));
         let mut linked = items(vec![asked(1, "x")]);
@@ -4000,7 +4003,7 @@ mod renewal_tests {
                 value: "dark".into(),
             };
             let line = "/settings set tui.theme dark".to_owned();
-            let action = Action::Settings(self.reference.clone(), request, line);
+            let action = Action::Settings(self.reference.clone(), Some(request), line);
             self.ops.on_action(action).await;
             self.drain()
         }
@@ -4187,6 +4190,34 @@ mod renewal_tests {
         assert!(controls(&rig.set_theme().await).is_empty());
         assert_eq!(calls(&port)?, ["command_run /settings set tui.theme dark"]);
         assert_eq!(rig.receipts.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_host_without_the_feature_gets_an_unreadable_settings_line() -> TestResult {
+        let line = "/settings tui.theme";
+        for (features, sent, notes) in [
+            (
+                Vec::new(),
+                vec!["command_run /settings tui.theme"],
+                Vec::new(),
+            ),
+            (
+                vec![features::STEPUP.to_owned()],
+                Vec::new(),
+                vec![&ControlNote::SettingsUsage],
+            ),
+        ] {
+            let port = Arc::new(Port {
+                features,
+                ..confirming()?
+            });
+            let mut rig = rig(&port).await?;
+            let action = Action::Settings(rig.reference.clone(), None, line.to_owned());
+            rig.ops.on_action(action).await;
+            assert_eq!(controls(&rig.drain()), notes);
+            assert_eq!(calls(&port)?, sent);
+        }
         Ok(())
     }
 }

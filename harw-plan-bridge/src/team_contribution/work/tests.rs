@@ -1,5 +1,9 @@
 //! Model work against the real job store, with restarts between the steps.
-use std::{cell::Cell, fs, path::PathBuf};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use harw_plan::{PlanId, RevisionId, TaskId};
 use harw_protocol::uia::{
@@ -23,7 +27,7 @@ struct Authority {
     issuer: TeamPeer,
     recipient: TeamPeer,
     /// Refuses new work, as a paused assistant does.
-    paused: Cell<bool>,
+    paused: AtomicBool,
 }
 
 impl Clock for Authority {
@@ -49,7 +53,7 @@ impl TeamAuthority for Authority {
         request: &ContributionRequest,
         operation: impl FnOnce(&dyn Clock) -> TeamResult<T>,
     ) -> TeamResult<T> {
-        if self.paused.get() {
+        if self.paused.load(Ordering::Relaxed) {
             return Err(TeamError::Denied);
         }
         self.with_running_peer(request, operation)
@@ -141,7 +145,7 @@ impl Fixture {
             authority: Authority {
                 issuer: grant.issuer.clone(),
                 recipient: grant.recipient.clone(),
-                paused: Cell::new(false),
+                paused: AtomicBool::new(false),
             },
             request: request(&grant)?,
             grant,
@@ -174,10 +178,9 @@ impl Fixture {
     }
 
     fn begin(&self) -> TeamResult<Option<StartedWork>> {
-        self.open()?
-            .begin_work(&self.authority, &self.request, || {
-                Ok(ContentDigest::of(b"destination"))
-            })
+        self.open()?.begin_work(&self.authority, &self.request, || {
+            Ok(ContentDigest::of(b"destination"))
+        })
     }
 
     fn started(&self) -> TestResult<StartedWork> {
@@ -420,20 +423,17 @@ fn a_finished_result_is_listed_with_its_measured_use() -> TestResult {
     assert!(running.running && running.receipt.status == ContributionStatus::Pending);
     assert_eq!((running.tokens, running.wall_secs), (None, None));
     // A pause stops new work, not the attempt that is already running.
-    fixture.authority.paused.set(true);
+    fixture.authority.paused.store(true, Ordering::Relaxed);
     assert!(fixture.open()?.renew_work(&started)?);
-    fixture.open()?.with_running_work(
-        &fixture.authority,
-        &fixture.request,
-        &started,
-        || Ok(()),
-    )?;
+    fixture
+        .open()?
+        .with_running_work(&fixture.authority, &fixture.request, &started, || Ok(()))?;
     let receipt = fixture.finish(&started, Some(result()), Some(40))?;
     assert!(matches!(
         receipt.status,
         ContributionStatus::Verified { .. }
     ));
-    fixture.authority.paused.set(false);
+    fixture.authority.paused.store(false, Ordering::Relaxed);
 
     let row = fixture.row()?;
     assert!(row.output.as_deref() == Some(&result()));
@@ -588,7 +588,11 @@ fn the_team_limit_counts_open_and_unknown_work() -> TestResult {
     let store = fixture.open()?;
     let root = fixture.root();
     let early = end.checked_sub(SignedDuration::from_secs(1))?;
-    for small in [limit(199, 120, end), limit(200, 119, end), limit(200, 120, early)] {
+    for small in [
+        limit(199, 120, end),
+        limit(200, 119, end),
+        limit(200, 120, early),
+    ] {
         assert!(matches!(
             store.submit_work(&fixture.authority, &root, &fixture.request, Some(&small)),
             Err(TeamError::Budget)

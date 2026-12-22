@@ -1,4 +1,5 @@
 use harw_dod_client::FindingsCursor;
+use harw_types::dod_audit::{DefenseAction, DefenseOutcome};
 use harw_types::{FindingId, HostId, ImpactSeverity, NodeId};
 use time::Duration;
 

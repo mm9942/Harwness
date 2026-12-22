@@ -9,7 +9,7 @@ use super::MessageSource;
 use crate::{personal_uia_grant::Target, personal_uia_provision::open_private};
 
 /// The limit of the transcript writer, which stops growth beyond it.
-const MAX_TRANSCRIPT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TRANSCRIPT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Require exactly one durable owner message with this ID and text.
 pub(super) fn verify(

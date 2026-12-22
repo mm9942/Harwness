@@ -8241,7 +8241,13 @@ fn selectable(
         task_kinds: owned(task_kinds),
         keywords: owned(keywords),
         origin: TargetOrigin::BuiltIn,
-        ..catalog_entry(name, role, true, false, "Erledigt Aufträge seines Bereichs.")
+        ..catalog_entry(
+            name,
+            role,
+            true,
+            false,
+            "Erledigt Aufträge seines Bereichs.",
+        )
     }
 }
 
@@ -8786,12 +8792,10 @@ async fn an_approved_delegation_carries_the_same_selection() -> TestResult {
         assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
         let result = single_result(&session)?;
         if blocked {
-            assert!(
-                refused(&spawner, result)?.starts_with(
-                    "Ziel coding-orchestrator ist gerade ungeeignet: shell.exec cannot be \
+            assert!(refused(&spawner, result)?.starts_with(
+                "Ziel coding-orchestrator ist gerade ungeeignet: shell.exec cannot be \
                      passed on"
-                )
-            );
+            ));
             continue;
         }
         let (role, input, record) = started(&spawner, &id, &result)?;
@@ -9467,12 +9471,14 @@ async fn refused_images_store_one_notice_and_do_not_block_the_next_message() -> 
     };
     // The context error may be tried once more after an emergency compaction.
     for script in [vec![refusal()], vec![too_long(), too_long()]] {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let (turn_tx, mut turn_rx) = mpsc::unbounded_channel();
         let registry = ExtensionRegistryBuilder::default()
             .tool_provider(StubToolProvider::with_names(&["lookup"]))
             .build();
         let mut session = AgentSession::new(AgentRole::Assistant, None, registry, tx)
-            .with_activation(SessionActivation::new(ToolProfile::Full));
+            .with_activation(SessionActivation::new(ToolProfile::Full))
+            .with_turn_event_sink(turn_tx);
         let store = crate::state_store::InMemoryStateStore::new();
         let single_attempt = script.len() == 1;
         let refusing = ImageRefusalModel::new(script);
@@ -9497,7 +9503,7 @@ async fn refused_images_store_one_notice_and_do_not_block_the_next_message() -> 
             crate::session::SessionState::Idle
         ));
         // The live event keeps the provider's reason, the transcript does not.
-        assert!(drain_turn_events(&mut rx).iter().any(|event| matches!(
+        assert!(drain_turn_events(&mut turn_rx).iter().any(|event| matches!(
             event,
             TurnEvent::TurnFailed { reason, .. } if reason.contains(PROVIDER_REASON)
         )));
@@ -11085,8 +11091,7 @@ fn large_target_lists_render_offers_without_hiding_delegate_names() -> TestResul
         .iter()
         .map(|name| DelegationTargetInfo::named(name.clone()))
         .collect();
-    let ToolSpec::Function(function) =
-        agents_delegate_tool_spec(&infos.iter().collect::<Vec<_>>());
+    let ToolSpec::Function(function) = agents_delegate_tool_spec(&infos.iter().collect::<Vec<_>>());
     let enum_values = function
         .parameters
         .properties

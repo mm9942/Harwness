@@ -1,6 +1,7 @@
 //! Ephemeral reverse visits on the authenticated Client plane. This relay
 //! has no direct listener, background poller, transcript or diagnostic sink.
-//! A phone reviews one live invitation and originates every exchange.
+//! A phone reviews one live invitation and originates every exchange. Only a
+//! standing grant, which the phone keeps itself, is offered without one.
 use std::{
     sync::{
         Arc, Mutex, OnceLock, Weak,
@@ -16,7 +17,7 @@ use harw_protocol::{
         DiagnosticDomain, DiagnosticOperation, DiagnosticResult, DiagnosticRights,
         DiagnosticViewer, EndpointDelivery, EndpointDescriptor, EndpointDescriptorV2,
         EndpointFeature, EndpointKind, EndpointPresence, EndpointRef, EndpointRequest,
-        EndpointResponse, GrantTerms, INVITATION_SECS, MAX_ENDPOINTS, context,
+        EndpointResponse, GrantTerms, INVITATION_SECS, MAX_ENDPOINTS, StandingEnd, context,
     },
 };
 use harw_session_host::{HostConnection, membership::VerifiedUserMembership as Member};
@@ -28,6 +29,9 @@ use harw_types::NodeId;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{ClientStreamScope, identity::IdentityMapper};
+
+mod standing;
+use standing::{Standing, owners, standing_viewer};
 
 /// A separately mounted, explicitly authorized local server source.
 /// Implementations must read the local grant on every descriptor lookup,
@@ -92,6 +96,7 @@ struct Registry {
     invites: Vec<Invitation>,
     grants: Vec<Arc<Grant>>,
     shadows: Vec<Arc<Shadow>>,
+    standing: Vec<Standing>,
 }
 
 #[derive(Clone)]
@@ -108,12 +113,15 @@ struct Grant {
     viewer: Member,
     target: Member,
     owner: Weak<Carrier>,
-    expires: Instant,
+    /// The standing grant whose lease this is. `None` for a timed share.
+    standing: Option<u64>,
     queue: mpsc::Sender<Pending>,
     meter: Mutex<Meter>,
 }
 
 struct Meter {
+    /// Fixed for a timed share. Each poll renews the lease of a standing one.
+    expires: Instant,
     heartbeat: Instant,
     window: Instant,
     queries: u8,
@@ -121,6 +129,9 @@ struct Meter {
     started: bool,
     /// Suspended or revoked by the owner. This grant never returns.
     ended: bool,
+    /// Given up by its viewer. No viewer sees or queries it, and it lives
+    /// only until the phone has taken the end.
+    withheld: bool,
     /// The owner can withdraw explicitly, so a mere loss leaves a status.
     /// Closing the visit is the only revocation of an older owner.
     tracked: bool,
@@ -135,6 +146,7 @@ struct Shadow {
     viewer: Member,
     target: Member,
     expires: Instant,
+    standing: Option<u64>,
     presence: EndpointPresence,
     seen_ms: u64,
 }
@@ -221,6 +233,26 @@ struct Published {
     leases: Vec<ViewerLease>,
     withdrawing: Option<DiagnosticOperation>,
     sequence: u64,
+}
+
+impl Published {
+    /// Access is over at once. The phone gets the reason, and no viewer is
+    /// needed to deliver it.
+    fn end_standing(
+        &mut self,
+        id: u64,
+        reason: StandingEnd,
+        proof: &mut DeliveryProof,
+    ) -> Result<EndpointResponse, PortError> {
+        self.in_flight = None;
+        self.grant
+            .meter
+            .lock()
+            .map_err(|_| PortError::Revoked)?
+            .ended = true;
+        *proof = DeliveryProof::default();
+        Ok(EndpointResponse::StandingEnded { id, reason })
+    }
 }
 
 struct Carrier {
@@ -468,7 +500,11 @@ impl Registry {
         let seen_ms = {
             let mut meter = grant.meter.lock().map_err(|_| PortError::Revoked)?;
             meter.ended = true;
-            wall_ms().or(meter.seen_ms)
+            if meter.withheld {
+                None
+            } else {
+                wall_ms().or(meter.seen_ms)
+            }
         };
         if let Some(seen_ms) = seen_ms {
             self.remember(grant.shadow(EndpointPresence::Suspended, seen_ms));
@@ -487,6 +523,7 @@ impl Registry {
         });
         self.shadows
             .retain(|shadow| shadow.target != *owner || shadow.descriptor.target != *target);
+        self.confirm(owner, target);
     }
 }
 
@@ -527,12 +564,32 @@ impl Shadow {
 
 impl Grant {
     fn live(&self, now: Instant) -> bool {
-        self.expires > now
-            && !self.queue.is_closed()
+        !self.queue.is_closed()
             && self.owner.upgrade().is_some_and(|source| source.live())
             && self.meter.lock().is_ok_and(|meter| {
-                !meter.ended && now.saturating_duration_since(meter.heartbeat) < HEARTBEAT
+                meter.expires > now
+                    && !meter.ended
+                    && now.saturating_duration_since(meter.heartbeat) < HEARTBEAT
             })
+    }
+
+    /// Without a readable meter the share is over.
+    fn expires(&self) -> Instant {
+        self.meter
+            .lock()
+            .map_or_else(|_| Instant::now(), |meter| meter.expires)
+    }
+
+    /// Whether its viewer gave this share up. An error is no such proof.
+    fn given_up(&self) -> Result<bool, PortError> {
+        self.meter
+            .lock()
+            .map(|meter| meter.withheld)
+            .map_err(|_| PortError::Revoked)
+    }
+
+    fn withheld(&self) -> bool {
+        self.given_up().unwrap_or(true)
     }
 
     fn started(&self) -> bool {
@@ -546,12 +603,14 @@ impl Grant {
             || self.meter.lock().is_ok_and(|meter| meter.tracked)
     }
 
+    /// The caller must not hold the meter.
     fn shadow(&self, presence: EndpointPresence, seen_ms: u64) -> Shadow {
         Shadow {
             descriptor: self.descriptor.clone(),
             viewer: self.viewer.clone(),
             target: self.target.clone(),
-            expires: self.expires,
+            expires: self.expires(),
+            standing: self.standing,
             presence,
             seen_ms,
         }
@@ -561,7 +620,7 @@ impl Grant {
     fn lost(&self, now: Instant) -> Option<Shadow> {
         let seen_ms = {
             let meter = self.meter.lock().ok()?;
-            if !meter.tracked || meter.ended || now >= self.expires {
+            if !meter.tracked || meter.ended || meter.withheld || now >= meter.expires {
                 return None;
             }
             meter.seen_ms?
@@ -599,19 +658,28 @@ impl Grant {
         )
     }
 
+    /// Reads the membership registry, so never call it under the relay's own
+    /// registry lock.
     fn visible(&self, viewer: &Member, carrier: &Carrier) -> Option<EndpointDescriptor> {
-        let now = Instant::now();
         if self.viewer != *viewer
-            || !self.live(now)
+            || !self.live(Instant::now())
+            || self.withheld()
             || !self
                 .owner
                 .upgrade()
                 .is_some_and(|owner| owner.same_route(carrier))
             || !carrier.connection.endpoint_member_current(&self.target)
+            || (self.standing.is_some()
+                && !carrier
+                    .connection
+                    .endpoint_user_members()
+                    .is_some_and(|rows| owners(&rows, self)))
         {
             return None;
         }
-        remaining(&self.descriptor, self.expires, now)
+        // Read the clock last. A renewed lease never exceeds its limit then.
+        let expires = self.expires();
+        remaining(&self.descriptor, expires, Instant::now())
     }
 
     fn admit_query(&self, now: Instant) -> bool {
@@ -623,14 +691,17 @@ impl Grant {
 }
 
 impl Meter {
-    /// The offer itself is a verified exchange with the owner.
+    /// The offer itself is a verified exchange with the owner. The share is
+    /// over unless the caller sets a deadline.
     fn new(now: Instant, tracked: bool) -> Self {
         Self {
+            expires: now,
             heartbeat: now,
             window: now,
             queries: 0,
             started: false,
             ended: false,
+            withheld: false,
             tracked,
             seen_ms: wall_ms(),
         }
@@ -689,6 +760,9 @@ enum Source {
 #[derive(Default)]
 struct DeliveryProof {
     grants: Vec<Arc<Grant>>,
+    /// A share which its viewer gave up. Only its phone is still answered, so
+    /// the viewer is no peer here.
+    closing: Option<Arc<Grant>>,
     shadows: Vec<Arc<Shadow>>,
     peers: Vec<Member>,
     invitation: Option<Invitation>,
@@ -704,12 +778,30 @@ impl DeliveryProof {
 
     fn valid(&self, relay: &Relay, carrier: &Carrier, member: &Member) -> bool {
         let now = Instant::now();
-        if self.grants.iter().any(|grant| !grant.live(now))
+        if self
+            .grants
+            .iter()
+            .any(|grant| !grant.live(now) || grant.withheld())
+            || self.closing.as_ref().is_some_and(|grant| !grant.live(now))
             || self.requester.as_ref().is_some_and(|requester| {
                 !requester
                     .upgrade()
                     .is_some_and(|source| source.same_route(carrier))
             })
+        {
+            return false;
+        }
+        // The guarded write checks the memberships, but not their role.
+        let mut standing = self
+            .grants
+            .iter()
+            .filter(|grant| grant.standing.is_some())
+            .peekable();
+        if standing.peek().is_some()
+            && !carrier
+                .connection
+                .endpoint_user_members()
+                .is_some_and(|rows| standing.all(|grant| owners(&rows, grant)))
         {
             return false;
         }
@@ -921,7 +1013,11 @@ impl Binding {
                     meter.tracked = true;
                     meter.beat(now);
                 }
-                proof.include(&grant, &grant.viewer);
+                if grant.withheld() {
+                    proof.closing = Some(grant);
+                } else {
+                    proof.include(&grant, &grant.viewer);
+                }
             }
             EndpointPresence::Suspended => directory.suspend(index)?,
             _ => return Err(PortError::NotFound),
@@ -982,12 +1078,12 @@ impl Binding {
             viewer: invite.viewer,
             target: member.clone(),
             owner: Arc::downgrade(&self.carrier),
-            expires: now + Duration::from_secs(u64::from(offer.duration_secs)),
+            standing: None,
             queue,
-            meter: Mutex::new(Meter::new(
-                now,
-                offer.v2 || self.tracked.load(Ordering::Acquire),
-            )),
+            meter: Mutex::new(Meter {
+                expires: now + Duration::from_secs(u64::from(offer.duration_secs)),
+                ..Meter::new(now, offer.v2 || self.tracked.load(Ordering::Acquire))
+            }),
         });
         proof.include(&grant, &grant.viewer);
         directory.shadows.retain(|shadow| shadow.target != *member);
@@ -1129,6 +1225,23 @@ impl Binding {
                 let result = self.query(&member, &target, operation, &mut proof).await?;
                 EndpointResponse::Result { target, result }
             }
+            EndpointRequest::StandingPeers => self.standing_peers(&member, &mut proof)?,
+            EndpointRequest::OfferStanding {
+                runtime_epoch,
+                grant_revision,
+                grant,
+            } => self.offer_standing(
+                &member,
+                runtime_epoch,
+                grant_revision,
+                grant,
+                now,
+                &mut proof,
+            )?,
+            EndpointRequest::StandingGrants => self.standing_grants(&member, now, &mut proof)?,
+            EndpointRequest::WithdrawStanding { id } => {
+                self.withdraw_standing(&member, id, now).await?
+            }
         };
         let carrier = Arc::clone(&self.carrier);
         let relay = Arc::clone(&self.relay);
@@ -1152,24 +1265,34 @@ impl Binding {
     ) -> Result<EndpointResponse, PortError> {
         let mut published = self.published.try_lock().map_err(|_| PortError::NotFound)?;
         let local = published.as_mut().ok_or(PortError::NotFound)?;
-        let grant = &local.grant;
+        let grant = Arc::clone(&local.grant);
         let now = Instant::now();
         if grant.target != *member
             || grant.descriptor.target != target
             || !grant.live(now)
-            || !self
-                .carrier
-                .connection
-                .endpoint_member_current(&grant.viewer)
+            || (grant.standing.is_none()
+                && !self
+                    .carrier
+                    .connection
+                    .endpoint_member_current(&grant.viewer))
         {
             return Err(PortError::Revoked);
         }
+        if let Some(id) = grant.standing
+            && let Some(reason) = self.standing_end(&grant, member)?
         {
-            let mut meter = grant.meter.lock().map_err(|_| PortError::Revoked)?;
-            meter.beat(now);
-            meter.started = true;
+            return local.end_standing(id, reason, proof);
         }
-        proof.include(grant, &grant.viewer);
+        let served = grant
+            .meter
+            .lock()
+            .map_err(|_| PortError::Revoked)?
+            .poll(now, grant.standing.is_some());
+        if !served {
+            let id = grant.standing.ok_or(PortError::Revoked)?;
+            return local.end_standing(id, StandingEnd::Withdrawn, proof);
+        }
+        proof.include(&grant, &grant.viewer);
         match (completed, local.in_flight.take(), local.withdrawing.take()) {
             (None, None, None) => {}
             (Some(answer), None, Some(withdrawal))
@@ -1208,7 +1331,14 @@ impl Binding {
                 operation,
             });
         }
-        let Ok(Some(pending)) = tokio::time::timeout(POLL, local.inbox.recv()).await else {
+        let received = tokio::time::timeout(POLL, local.inbox.recv()).await;
+        // Given up during the wait. A queued command must not reach the phone.
+        if let Some(id) = grant.standing
+            && grant.given_up()?
+        {
+            return local.end_standing(id, StandingEnd::Withdrawn, proof);
+        }
+        let Ok(Some(pending)) = received else {
             return Ok(EndpointResponse::Idle { target });
         };
         if pending.reply.is_closed()
@@ -1340,7 +1470,7 @@ mod tests {
     use harw_protocol::endpoint::{CapturePurpose, CaptureState};
     use harw_types::{DeviceId, TenantId};
 
-    fn member(name: &str, key: u8) -> Result<Member, Box<dyn std::error::Error>> {
+    pub(super) fn member(name: &str, key: u8) -> Result<Member, Box<dyn std::error::Error>> {
         Ok(Member {
             tenant: TenantId::try_from_str("tenant")?,
             user_id: "owner".into(),
@@ -1352,7 +1482,7 @@ mod tests {
     }
 
     // Without a carrier the owner counts as gone.
-    fn grant(
+    pub(super) fn grant(
         viewer: &Member,
         target: &Member,
         meter: Meter,
@@ -1375,9 +1505,9 @@ mod tests {
             viewer: viewer.clone(),
             target: target.clone(),
             owner: Weak::new(),
-            expires,
+            standing: None,
             queue: mpsc::channel(MAX_PENDING).0,
-            meter: Mutex::new(meter),
+            meter: Mutex::new(Meter { expires, ..meter }),
         }))
     }
 

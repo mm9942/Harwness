@@ -53,7 +53,11 @@
 //! input [`WorkDriverJobInput`]. `harw-runtime` defines the same literal as
 //! `harw_runtime::job_ledger::WORK_DRIVER_JOB_KIND`; `harw-ops` cannot depend
 //! on `harw-runtime` (the runtime depends on `harw-ops`), so the constant is
-//! mirrored here and pinned by a test. [`WorkDriverJobInput::tenant`] is the
+//! mirrored here and pinned by a test. A session that read the released
+//! memory of an isolated project admits the same job inside a
+//! [`crate::memory_job::RELEASED_SOURCE_JOB_KIND`] envelope; every reader of
+//! this module sees the contained run, and a malformed envelope is no
+//! WorkDriver job. [`WorkDriverJobInput::tenant`] is the
 //! enqueuing caller's tenant scope (H12), stamped from [`OpContext::tenant`];
 //! `enqueue`'s goal lookup goes through
 //! [`harw_plan::tenant_scope::ScopedGoalStore`] with the same scope rule as
@@ -111,6 +115,9 @@ use harw_session_store::{CancelRequest, JobListQuery, JobStore, SessionStoreErro
 use harw_types::{ApprovalActor, ContentDigest, Principal, PrincipalKind, TenantId};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
+
+use crate::memory_job::{effective_job, released_sources_of, wrap_released_source};
+use crate::project_memory::unavailable_text;
 
 pub mod personal;
 
@@ -194,16 +201,22 @@ fn host_owns_launch(ctx: &OpContext, jobs: &JobStore, record: &StoredJob) -> boo
 }
 
 /// Only host-prepared records carry a launch pin. Its presence selects
-/// the stricter claim checks and never grants launch authority.
+/// the stricter claim checks and never grants launch authority. A malformed
+/// released-source envelope counts as pinned, so it never passes as unpinned.
 #[must_use]
 pub fn has_admitted_launch(record: &StoredJob) -> bool {
-    record.input.get(ADMITTED_LAUNCH).is_some()
+    effective_job(record).map_or(true, |(record, _)| {
+        record.input.get(ADMITTED_LAUNCH).is_some()
+    })
 }
 
 /// An additional restriction on a previously admitted launch. A match never
 /// grants access by itself. Older jobs still require the normal sidecar checks.
 #[must_use]
 pub fn admitted_launch_matches(record: &StoredJob, current: Option<ContentDigest>) -> bool {
+    let Ok((record, _)) = effective_job(record) else {
+        return false;
+    };
     let Some(pin) = record.input.get(ADMITTED_LAUNCH) else {
         return true;
     };
@@ -252,6 +265,22 @@ fn admit_driver_job(
         }
         record.input[ADMITTED_LAUNCH] = serde_json::json!(digest);
     }
+    // The pin belongs to the contained run, so it is set before wrapping.
+    if let Some(home) = ctx.service::<Arc<harw_home::ResolvedHomeContext>>()
+        && let Some((reader, sources)) = released_sources_of(home, ctx.session_id().as_str())
+            .map_err(|error| OpError::NotAvailable(unavailable_text(error)))?
+    {
+        // The envelope has no place for a personal origin.
+        if digest.is_some()
+            && !jobs
+                .is_ordinary_profile_job(&record)
+                .is_ok_and(|ordinary| ordinary)
+        {
+            return Err(unavailable());
+        }
+        record = wrap_released_source(record, reader, sources)
+            .map_err(|error| OpError::Execution(format!("work_driver job: {error}")))?;
+    }
     // The final no-clobber write can race another admission or collide with
     // a terminal proposal. Store errors name the ID for both Plan and Goal.
     jobs.admit(&record).map_err(|error| match &error {
@@ -265,10 +294,17 @@ fn admit_driver_job(
     })
 }
 
+// The contained run of a released-source job; any other row stays as it is.
+fn contained_run(record: &StoredJob) -> io::Result<std::borrow::Cow<'_, StoredJob>> {
+    effective_job(record)
+        .map(|(record, _)| record)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 // Strip only the typed host field. The worker's deny_unknown_fields and
 // prerequisite checks continue to apply to every other field.
 fn driver_payload(record: &StoredJob) -> io::Result<serde_json::Value> {
-    let mut payload = record.input.clone();
+    let mut payload = contained_run(record)?.input.clone();
     if let Some(fields) = payload.as_object_mut()
         && let Some(pin) = fields.remove(ADMITTED_LAUNCH)
     {
@@ -679,6 +715,8 @@ impl WorkDriverRunInput {
     /// Returns invalid data for a malformed payload, wrong job kind, or a
     /// plan descriptor whose ownership differs from the admitted job.
     pub fn from_job(record: &StoredJob) -> io::Result<Self> {
+        let contained = contained_run(record)?;
+        let record = contained.as_ref();
         if record.input.get("target").is_none() {
             return WorkDriverJobInput::from_job(record).map(Self::Goal);
         }
@@ -905,6 +943,8 @@ impl WorkDriverJobInput {
     /// [`io::ErrorKind::InvalidData`] for a job of another kind or an input
     /// that does not match the schema.
     pub fn from_job(record: &StoredJob) -> io::Result<Self> {
+        let contained = contained_run(record)?;
+        let record = contained.as_ref();
         if !is_work_driver_job(record) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1114,10 +1154,13 @@ pub fn write_state_sidecar(
         .map_err(io::Error::other)
 }
 
-/// `true` for a job of kind [`WORK_DRIVER_JOB_KIND`].
+/// `true` for a job of kind [`WORK_DRIVER_JOB_KIND`], also inside a valid
+/// released-source envelope.
 #[must_use]
 pub fn is_work_driver_job(record: &StoredJob) -> bool {
-    matches!(&record.job.kind, JobKind::Custom(kind) if kind == WORK_DRIVER_JOB_KIND)
+    effective_job(record).is_ok_and(|(record, _)| {
+        matches!(&record.job.kind, JobKind::Custom(kind) if kind == WORK_DRIVER_JOB_KIND)
+    })
 }
 
 // ── Worker report tool ───────────────────────────────────────────────────────
@@ -2526,7 +2569,11 @@ fn active_work_driver(
             .map_err(|error| OpError::Execution(format!("could not list jobs: {error}")))?;
         for record in &page.jobs {
             let visible = crate::job_tenant::admits_job(ctx, record);
-            if is_work_driver_job(record) && visible && matches(record) {
+            // A malformed envelope runs nothing and blocks nothing.
+            let Ok((run, _)) = effective_job(record) else {
+                continue;
+            };
+            if is_work_driver_job(&run) && visible && matches(&run) {
                 return Ok(Some(record.job.id.clone()));
             }
         }
@@ -5714,5 +5761,196 @@ judge_role = "critic"
             .collect();
         assert_eq!(ready, task_ids(["analysis", "verification"]));
         assert!(work_driver_plan_only_ready_nodes(&plan).is_empty());
+    }
+
+    // -- Released project memory ---------------------------------------------
+
+    use crate::memory_job::released_fixture::Released;
+    use crate::memory_job::{RELEASED_SOURCE_JOB_KIND, is_released_source_kind};
+
+    /// A context of the reading project with the profile ledger, an active
+    /// goal and `principal`. `host` adds the launch filter of a local host.
+    fn reading_context(
+        released: &Released,
+        jobs: &Arc<JobStore>,
+        principal: PrincipalKind,
+        host: bool,
+    ) -> TestResult<OpContext> {
+        let goals: Arc<dyn GoalStore> = Arc::new(InMemoryGoalStore::default());
+        goals
+            .apply(
+                GoalAction::Set {
+                    goal: goal(GoalStatus::Active),
+                },
+                "human:test",
+            )
+            .map_err(ctx("set goal"))?;
+        let sandbox = crate::knowledge_test_support::op_context(ServiceMap::new())?
+            .sandbox()
+            .clone();
+        let mut services = ServiceMap::new();
+        services.insert(released.context()?);
+        services.insert(Arc::clone(jobs));
+        services.insert(goals);
+        services.insert(PlanToolConfig::enabled_defaults());
+        services.insert(Principal::trusted_ingress(
+            principal,
+            "test-operator",
+            IngressSurface::Cli,
+            PermissionTier::Operator,
+        ));
+        services.insert(Arc::new(WorkDriverCaller {
+            role: "work-orchestrator".to_owned(),
+            spec: spec(),
+        }));
+        if host {
+            services.insert(Arc::new(WorkDriverLaunchScope::new(
+                sandbox.workspace().clone(),
+                Arc::new(|_, _| true),
+            )));
+        }
+        Ok(OpContext::new(
+            SessionId::new(),
+            TurnId::new(),
+            sandbox,
+            services,
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_reading_session_starts_a_wrapped_run_that_stays_observable() -> TestResult {
+        let released = Released::new()?;
+        let jobs = released.jobs();
+        let op = reading_context(&released, &jobs, PrincipalKind::Model, false)?;
+        released.read(&released.source.record, op.session_id().as_str())?;
+        let enqueue = serde_json::json!({ "goal_id": GOAL });
+        let output = run_model(&WorkDriverEnqueueOperation, &op, enqueue.clone())
+            .await
+            .map_err(ctx("enqueue"))?;
+        let id = job_id_of(&output)?;
+        let stored = jobs.get(&id).map_err(ctx("job"))?;
+        assert!(is_released_source_kind(&stored.job.kind));
+        assert!(is_work_driver_job(&stored));
+        assert!(!has_admitted_launch(&stored));
+        assert!(admitted_launch_matches(&stored, None));
+        let input = WorkDriverJobInput::from_job(&stored).map_err(ctx("input"))?;
+        assert_eq!(input.goal_id, GOAL);
+        assert!(matches!(
+            WorkDriverRunInput::from_job(&stored),
+            Ok(WorkDriverRunInput::Goal(_))
+        ));
+
+        let again = run_model(&WorkDriverEnqueueOperation, &op, enqueue).await;
+        assert!(matches!(again, Err(OpError::Execution(_))), "{again:?}");
+        let by_id = serde_json::json!({ "job_id": id.as_str() });
+        let status = run_model(&WorkDriverStatusOperation, &op, by_id.clone())
+            .await
+            .map_err(ctx("status"))?;
+        let data = status.data.ok_or(TestError::Missing("status"))?;
+        assert_eq!(data["input"]["goal_id"], GOAL);
+        run_model(&WorkDriverStopOperation, &op, by_id)
+            .await
+            .map_err(ctx("stop"))?;
+        assert_eq!(
+            jobs.get(&id).map_err(ctx("stopped job"))?.job.state,
+            JobState::Cancelled
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_without_released_reads_admits_the_plain_run() -> TestResult {
+        let released = Released::new()?;
+        let jobs = released.jobs();
+        let op = reading_context(&released, &jobs, PrincipalKind::Model, false)?;
+        let record = foreign_active_job("plain-run", "test-tenant", GOAL);
+        admit_driver_job(&op, &jobs, record.clone()).map_err(ctx("admit"))?;
+        assert_eq!(jobs.get(&record.job.id).map_err(ctx("job"))?, record);
+        Ok(())
+    }
+
+    #[test]
+    fn an_ended_release_admits_nothing() -> TestResult {
+        let released = Released::new()?;
+        let jobs = released.jobs();
+        // The reader entry outlives the choice of the source.
+        released.deselect(&released.source.record.id)?;
+        let op = reading_context(&released, &jobs, PrincipalKind::Model, false)?;
+        released.read(&released.source.record, op.session_id().as_str())?;
+        let record = foreign_active_job("ended-run", "test-tenant", GOAL);
+        let refused = admit_driver_job(&op, &jobs, record.clone());
+        assert!(
+            matches!(refused, Err(OpError::NotAvailable(_))),
+            "{refused:?}"
+        );
+        assert!(jobs.get(&record.job.id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_prepared_launch_is_pinned_inside_and_a_personal_one_is_never_wrapped() -> TestResult {
+        for (binding, wrapped) in [(vec![7_u8; 32], true), (vec![7_u8; 64], false)] {
+            let released = Released::new()?;
+            let jobs = released.jobs();
+            let op = reading_context(&released, &jobs, PrincipalKind::Human, true)?;
+            released.read(&released.source.record, op.session_id().as_str())?;
+            let id = proposal_id(op.sandbox().workspace(), GOAL, 1, None)
+                .map_err(ctx("proposal ID"))?;
+            let launches = jobs
+                .root()
+                .join(harw_session_store::job_store::WORK_DRIVER_LAUNCHES);
+            std::fs::create_dir_all(&launches).map_err(ctx("launches"))?;
+            std::fs::write(launches.join(format!("{}.json", id.as_str())), &binding)
+                .map_err(ctx("launch binding"))?;
+
+            let record = foreign_active_job(id.as_str(), "test-tenant", GOAL);
+            let admitted = admit_driver_job(&op, &jobs, record);
+            if wrapped {
+                admitted.map_err(ctx("admit"))?;
+                let stored = jobs.get(&id).map_err(ctx("job"))?;
+                assert!(is_released_source_kind(&stored.job.kind));
+                assert!(stored.input.get(ADMITTED_LAUNCH).is_none());
+                assert!(has_admitted_launch(&stored));
+                assert!(admitted_launch_matches(
+                    &stored,
+                    Some(ContentDigest::of(&binding))
+                ));
+                assert!(!admitted_launch_matches(&stored, None));
+            } else {
+                assert!(
+                    matches!(admitted, Err(OpError::NotAvailable(_))),
+                    "{admitted:?}"
+                );
+                assert!(jobs.get(&id).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_malformed_envelope_is_no_work_driver_job() -> TestResult {
+        let fx = fixture(true, GoalStatus::Active)?;
+        let mut record = foreign_active_job("malformed", "test-tenant", GOAL);
+        record.job.kind = JobKind::Custom(RELEASED_SOURCE_JOB_KIND.to_owned());
+        assert!(!is_work_driver_job(&record));
+        assert!(has_admitted_launch(&record));
+        assert!(!admitted_launch_matches(&record, None));
+        for error in [
+            WorkDriverJobInput::from_job(&record).err(),
+            WorkDriverRunInput::from_job(&record).err(),
+        ] {
+            let error = error.ok_or(TestError::Missing("refused input"))?;
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                error.to_string(),
+                crate::memory_job::JobMemoryError::Malformed.to_string()
+            );
+        }
+        fx.jobs.admit(&record).map_err(ctx("admit"))?;
+        assert_eq!(
+            active_run_for_goal(&fx.ctx, &fx.jobs, GOAL).map_err(ctx("scan"))?,
+            None
+        );
+        Ok(())
     }
 }

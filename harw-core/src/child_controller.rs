@@ -109,6 +109,7 @@
 use crate::ModelProvider;
 use crate::activation::SessionActivation;
 use crate::cancel::{CancelReason, CancelToken};
+use crate::delegation_grants::{GrantBook, GrantPolicy};
 use crate::session::{AgentSession, LiveEmitter, SpawnContext};
 use crate::session_manager::SessionManager;
 use crate::state_store::StateStore;
@@ -1113,6 +1114,14 @@ fn tighten_agent_budget(left: AgentBudget, right: AgentBudget) -> AgentBudget {
         max_tool_calls: tighter(left.max_tool_calls, right.max_tool_calls),
         max_wall_time_ms: tighter(left.max_wall_time_ms, right.max_wall_time_ms),
         reasoning_effort: tighter(left.reasoning_effort, right.reasoning_effort),
+    }
+}
+
+/// Ein Budget, das nur die Laufzeit begrenzt.
+fn wall_time_budget(left: Duration) -> AgentBudget {
+    AgentBudget {
+        max_wall_time_ms: Some(u64::try_from(left.as_millis()).unwrap_or(u64::MAX)),
+        ..AgentBudget::default()
     }
 }
 
@@ -3094,6 +3103,16 @@ pub struct ManagedAgentSpawner {
     /// Wie der Turn-Loop das Ziel einer Übergabe gewählt hat, bis zu deren
     /// Admission ([`AgentSpawner::note_selection`]). Blatt-Sperre, gedeckelt.
     selection_notes: Mutex<VecDeque<delegation_rights::SelectionNote>>,
+    /// Befristete Weitergaberechte laufender Orchestratoren und die Vermerke
+    /// über fehlende Rechte ([`crate::delegation_grants`]). Blatt-Sperre, nur
+    /// im Speicher.
+    grants: GrantBook,
+    /// Was ein befristetes Recht enthalten darf ([`Self::with_grant_policy`]).
+    /// `None` = fail-closed: es gibt keine befristeten Rechte.
+    grant_policy: Option<GrantPolicy>,
+    /// Die Werkzeuge der Wurzel ([`Self::set_root_tools`]). Solange sie
+    /// fehlen, hält die Wurzel für befristete Rechte selbst keines.
+    root_tools: OnceLock<BTreeSet<String>>,
 }
 
 /// Ein archivierter, ungekürzter Antworttext eines abgeschlossenen
@@ -3660,6 +3679,11 @@ impl ManagedAgentSpawner {
         if let Ok(mut sinks) = self.progress_sinks.lock() {
             sinks.remove(child.as_str());
         }
+        // Befristete Rechte: als Empfänger verliert es alles, als Worker, der
+        // nie lief, gibt es seinen Start zurück.
+        let now = Instant::now();
+        self.grants.run_ended(child, now);
+        self.grants.worker_gone(child, now);
     }
 
     /// Registriert den Live-Kanal, über den dieses Kind gedrosselte
@@ -3856,6 +3880,9 @@ impl ManagedAgentSpawner {
             approval_mode: None,
             internal_child_transcripts: false,
             selection_notes: Mutex::new(VecDeque::new()),
+            grants: GrantBook::default(),
+            grant_policy: None,
+            root_tools: OnceLock::new(),
         }
     }
 
@@ -3904,6 +3931,49 @@ impl ManagedAgentSpawner {
     ) -> Self {
         self.approval_mode = Some(mode);
         self
+    }
+
+    /// Allows temporary rights in this tree and says what they may contain.
+    ///
+    /// # Description
+    /// A temporary right lets a running orchestrator pass on a little more for
+    /// a while ([`crate::delegation_grants`]). Without this call none can be
+    /// given and no missing right is recorded.
+    ///
+    /// # Arguments
+    /// - `tool_permission`: the permission a tool needs; `None` for an unknown
+    ///   tool, which can then not be granted.
+    /// - `never_grantable`: further tools no temporary right may contain, such
+    ///   as commits, definition writes, gateway changes and root commands.
+    ///   Detached work and the grant tools themselves are always excluded.
+    ///
+    /// # Returns
+    /// The spawner with temporary rights enabled.
+    #[must_use]
+    pub fn with_grant_policy(
+        mut self,
+        tool_permission: fn(&str) -> Option<harw_authority::Permission>,
+        never_grantable: impl IntoIterator<Item = String>,
+    ) -> Self {
+        self.grant_policy = Some(GrantPolicy::new(tool_permission, never_grantable));
+        self
+    }
+
+    /// States which tools the root of this tree has, once its registry is
+    /// built. Until then no tool counts as held by the root itself.
+    ///
+    /// # Arguments
+    /// - `names`: the names of all registered tools of the root.
+    ///
+    /// # Errors
+    /// They were stated before; the first statement stays.
+    pub fn set_root_tools(
+        &self,
+        names: impl IntoIterator<Item = String>,
+    ) -> Result<(), AgentSpawnError> {
+        self.root_tools
+            .set(names.into_iter().collect())
+            .map_err(|_| Self::reject("the tools of the root were already stated"))
     }
 
     /// The wired [`crate::child_backend::ChildBackend`], if any (see
@@ -4953,6 +5023,19 @@ impl ManagedAgentSpawner {
                 status = status.as_str(),
                 "child_status.lock_poisoned",
             ),
+        }
+        if status.is_terminal() {
+            self.grants.run_ended(child, Instant::now());
+        }
+    }
+
+    /// Lehnt einen Lauf ab, dessen befristetes Recht vorbei ist oder
+    /// zurückgenommen wurde. Ein Kind ohne solches Recht läuft immer.
+    fn check_grant_in_force(&self, child: &SessionId) -> Result<(), AgentSpawnError> {
+        if self.grants.worker_may_run(child, Instant::now()) {
+            Ok(())
+        } else {
+            Err(Self::reject("the temporary right of this agent has ended"))
         }
     }
 
@@ -6019,6 +6102,8 @@ impl ManagedAgentSpawner {
         {
             record.status = ChildStatus::Cancelled;
         }
+        // Ein abgebrochener Orchestrator gibt nichts mehr weiter.
+        self.grants.run_ended(child, Instant::now());
         true
     }
 
@@ -6530,6 +6615,14 @@ impl ManagedAgentSpawner {
                 let cap = baseline_tool_calls.saturating_add(left);
                 budget.max_tool_calls = Some(budget.max_tool_calls.map_or(cap, |own| own.min(cap)));
             }
+        }
+        // Ein Worker mit befristetem Recht läuft nie über dessen Ende hinaus,
+        // auch nicht mit einem Budget des Aufrufers.
+        if let Some(end) = self.grants.worker_end(child) {
+            budget = tighten_agent_budget(
+                budget,
+                wall_time_budget(end.saturating_duration_since(Instant::now())),
+            );
         }
         let control_tokens = control.usage().fresh_tokens();
         // Angerechnet, aber weder in der eigenen Session noch im Zähler des
@@ -7110,19 +7203,25 @@ impl ManagedAgentSpawner {
                 // Runde 9, E3: die Wartezeit auf eine Antwort des Elternteils
                 // (`parent.message {kind: "question"}`) ruht im Zeitbudget —
                 // ein fragendes Kind bleibt am Leben, bis die Frage
-                // beantwortet, abgebrochen oder abgelaufen ist.
+                // beantwortet, abgebrochen oder abgelaufen ist. Das Ende eines
+                // befristeten Rechts verschiebt sie nicht.
                 let limit = Duration::from_millis(limit_ms);
+                let grant_end = self.grants.worker_end(child);
                 let timed = loop {
                     let waited = self.comms.question_wait(child);
                     let remaining = limit
                         .saturating_add(waited)
                         .saturating_sub(started.elapsed())
+                        .min(grant_end.map_or(Duration::MAX, |end| {
+                            end.saturating_duration_since(Instant::now())
+                        }))
                         .max(QUESTION_BUDGET_RECHECK);
                     match tokio::time::timeout(remaining, turn.as_mut()).await {
                         Ok(outcome) => break Ok(outcome),
                         Err(elapsed) => {
-                            if self.comms.has_pending_question(child)
-                                || self.comms.question_wait(child) > waited
+                            if grant_end.is_none_or(|end| Instant::now() < end)
+                                && (self.comms.has_pending_question(child)
+                                    || self.comms.question_wait(child) > waited)
                             {
                                 continue;
                             }
@@ -7682,7 +7781,9 @@ impl ManagedAgentSpawner {
         // Erst `Running` markieren (unter `active`), dann die Session entnehmen:
         // `release_in_memory` liest den Status in derselben Reihenfolge und setzt
         // nur dann einen Freigabe-Tombstone, wenn ein Lauf die Session halten kann.
+        self.check_grant_in_force(child)?;
         let previous_status = self.mark_running(child)?;
+        self.grants.worker_running(child);
         if let (Some(root), Some(record)) = (self.root_for(child), self.child_record(child)) {
             self.observe_orchestration(root, &record, None, AgentOrchestrationStatus::Running);
         }
@@ -7948,7 +8049,9 @@ impl ManagedAgentSpawner {
             }
             return Err(Self::cancelled_error(child, token.reason()));
         }
+        self.check_grant_in_force(child)?;
         self.mark_running(child)?;
+        self.grants.worker_running(child);
         if let (Some(root), Some(snapshot)) = (self.root_for(child), self.child_record(child)) {
             self.observe_orchestration(root, &snapshot, None, AgentOrchestrationStatus::Running);
         }
@@ -8011,7 +8114,8 @@ impl ManagedAgentSpawner {
     ///   Eltern-Schnitt und Modus), zusätzlich geschnitten mit der
     ///   Eltern-Aktivierung, gegen die die Admission das Kind geschnitten hat
     ///   (Basis bei Live-Modus, sonst die aktuelle; siehe
-    ///   [`Self::parent_rights_ceiling`]).
+    ///   [`Self::parent_rights_ceiling`]), samt den befristeten Rechten, mit
+    ///   denen genau dieses Kind gestartet ist und die noch gelten.
     /// - `write`/`shell`/`network_open`: die Rechte der aktuellen
     ///   Kind-Sandbox (`WriteWorkspace`, `ExecuteProcess`, `NetworkAccess`
     ///   aus [`harw_authority::Permission`]), die auch die Eltern-Sandbox
@@ -8056,7 +8160,7 @@ impl ManagedAgentSpawner {
             return ChildBackendRights::default();
         };
         let Some((parent_activation, parent_sandbox)) =
-            self.parent_rights_ceiling(&manager, parent)
+            self.child_rights_ceiling(&manager, child, parent)
         else {
             return ChildBackendRights::default();
         };
@@ -8109,10 +8213,20 @@ impl ManagedAgentSpawner {
         manager: &SessionManager,
         parent: &SessionId,
     ) -> Option<(SessionActivation, SandboxSpec)> {
-        let follows_live_mode = self.live_mode.current().is_some();
+        self.parent_rights(manager, parent, self.live_mode.current().is_some())
+    }
+
+    /// Wie [`Self::parent_rights_ceiling`]; `base` wählt den Stand ohne
+    /// Modus-Schnitt.
+    fn parent_rights(
+        &self,
+        manager: &SessionManager,
+        parent: &SessionId,
+        base: bool,
+    ) -> Option<(SessionActivation, SandboxSpec)> {
         if let Ok(session) = manager.get(parent) {
             let sandbox = session.spawn_context().map(|context| &context.sandbox)?;
-            return Some(if follows_live_mode {
+            return Some(if base {
                 (
                     session.delegable_base(),
                     session.base_sandbox().unwrap_or(sandbox).clone(),
@@ -8123,7 +8237,7 @@ impl ManagedAgentSpawner {
         }
         if let Some(view) = self.checked_out_parent(parent) {
             let sandbox = view.spawn_context.map(|context| context.sandbox)?;
-            return Some(if follows_live_mode {
+            return Some(if base {
                 (view.delegable_base, view.base_sandbox.unwrap_or(sandbox))
             } else {
                 (view.delegable, sandbox)
@@ -9451,6 +9565,8 @@ impl ManagedAgentSpawner {
     /// (angefragt oder geerbt, [`Self::lineage_in_plan_mode`]) in delegierbare
     /// und zurückgehaltene Ziele. Ein freigegebenes Ziel, das gerade nicht
     /// starten kann, steht mit Grund in `unsuitable` statt in `targets`.
+    /// Befristete Rechte des Aufrufers ([`crate::delegation_grants`]) zählen
+    /// mit, ohne verbraucht zu werden.
     ///
     /// # Errors
     /// - [`harw_extension_api::DelegationUnavailable::NoSpawnContext`]:
@@ -9529,6 +9645,7 @@ impl ManagedAgentSpawner {
             .ok_or_else(|| {
                 no_context("delegation caller has no trusted sandbox context".to_owned())
             })?;
+        let grant_scope = self.grant_scope(&manager, &caller);
         drop(manager);
         let active = self
             .active
@@ -9560,6 +9677,30 @@ impl ManagedAgentSpawner {
             if !self.target_granted(&caller, target.role, &target.name) {
                 continue;
             }
+            // Was befristete Rechte diesem Ziel bringen, nur gelesen; die
+            // Admission rechnet dasselbe und nimmt den Start.
+            let permanent = self.permanently_granted(&caller, target.role, &target.name);
+            let added = grant_scope
+                .as_ref()
+                .and_then(|scope| {
+                    self.start_facts(
+                        scope,
+                        &caller,
+                        &delegation_rights::HandOff {
+                            target: &target.name,
+                            target_role: target.role,
+                            permanent,
+                            delegable: &delegable,
+                            sandbox: &sandbox,
+                            unchanged: true,
+                        },
+                    )
+                })
+                .and_then(|facts| self.grants.preview(&facts, Instant::now()));
+            if !permanent && !added.as_ref().is_some_and(|rights| rights.opens_target) {
+                continue;
+            }
+            let widened = added.as_ref().map(|rights| rights.delegable(&delegable));
             let info = self.delegation_target_info(&target.name, target.role);
             if !crate::delegation_visibility::delegable_in_mode(plan_mode, info.read_only) {
                 result.withheld_by_plan_mode.push(info);
@@ -9570,8 +9711,15 @@ impl ManagedAgentSpawner {
                 &caller,
                 target.role,
                 &target.name,
-                &delegable,
-                sandbox.permissions(),
+                &delegation_rights::TargetRights {
+                    delegable: widened.as_ref().unwrap_or(&delegable),
+                    permissions: added
+                        .as_ref()
+                        .and_then(|rights| rights.sandbox.as_ref())
+                        .unwrap_or(&sandbox)
+                        .permissions(),
+                    blocked: added.as_ref().and_then(|rights| rights.blocked.as_deref()),
+                },
             ) {
                 Some(unsuitable) => result.unsuitable.push(unsuitable),
                 None => result.targets.push(info),
@@ -9774,10 +9922,27 @@ impl ManagedAgentSpawner {
         recovery: Option<&ChildRecoveryView>,
         selection: Option<&harw_extension_api::SelectionRecord>,
     ) -> Result<SessionId, AdmitRejection> {
-        let definition = self
-            .roles
-            .get(role_name)
-            .ok_or_else(|| Self::reject(format!("child role '{role_name}' is not registered")))?;
+        let Some(definition) = self.roles.get(role_name) else {
+            // Mit befristeten Rechten darf ein Kind einen unbekannten Namen
+            // nicht von einem verborgenen unterscheiden können: gleicher Text,
+            // gleicher Vermerk.
+            if self.grant_policy.is_some()
+                && recovery.is_none()
+                && self.child_record(&input.parent_session_id).is_some()
+            {
+                self.record_hidden_target(
+                    &input.parent_session_id,
+                    &input.handoff_call_id,
+                    role_name,
+                );
+                return Err(AdmitRejection::Other(Self::reject(
+                    "no delegation capability is available for this request",
+                )));
+            }
+            return Err(AdmitRejection::Other(Self::reject(format!(
+                "child role '{role_name}' is not registered"
+            ))));
+        };
 
         // Addendum D: aus dem rohen Spawn-Kontext gelesen, bevor `input`
         // weiter unten feldweise in den `ChildRecord` verschoben wird.
@@ -9943,6 +10108,9 @@ impl ManagedAgentSpawner {
         // der Basis des Elternteils (Kind ⊆ Eltern-Basis), und die Werkzeuge
         // des Kindes begrenzt weiter seine eigene Rolle (Registry-Profil,
         // Agent-IR) — ein lesendes Kind bekommt dadurch kein Schreibwerkzeug.
+        // Aus demselben Grund weitet ein befristetes Recht nur eine
+        // unverändert durchgereichte Sandbox.
+        let sandbox_unchanged = sandbox == parent_context.sandbox;
         let (sandbox, parent_sandbox_ceiling) = if let Some(recovery) = recovery {
             if !recovery
                 .authority
@@ -9957,7 +10125,7 @@ impl ManagedAgentSpawner {
             (parent.restrict(recovery.authority.request()), parent)
         } else {
             match parent_base_sandbox {
-                Some(base) if sandbox == parent_context.sandbox => (base.clone(), base),
+                Some(base) if sandbox_unchanged => (base.clone(), base),
                 _ => (sandbox, parent_context.sandbox.clone()),
             }
         };
@@ -9976,7 +10144,46 @@ impl ManagedAgentSpawner {
             parent_context.organizational_role,
             &parent_context.allowed_child_orchestrators,
         );
-        if !self.target_granted(&caller, definition.organizational_role, role_name) {
+        // Befristete Rechte des Elternteils: erst was dauerhaft gilt, dann ein
+        // Start aus dem Buch, falls er etwas beiträgt. Bis zu `keep` unten
+        // gibt jede Ablehnung den Start von selbst zurück. Eine
+        // Wiederherstellung nimmt nie einen: ihr früheres Recht ist vorbei.
+        let permanent =
+            self.permanently_granted(&caller, definition.organizational_role, role_name);
+        let grant_scope = if recovery.is_none() {
+            self.grant_scope(&manager, &caller)
+        } else {
+            None
+        };
+        let mut reservation = grant_scope
+            .as_ref()
+            .and_then(|scope| {
+                self.start_facts(
+                    scope,
+                    &caller,
+                    &delegation_rights::HandOff {
+                        target: role_name,
+                        target_role: definition.organizational_role,
+                        permanent,
+                        delegable: &parent_activation,
+                        sandbox: &sandbox,
+                        unchanged: sandbox_unchanged,
+                    },
+                )
+            })
+            .and_then(|facts| self.grants.reserve(&facts, Instant::now()));
+        if !permanent
+            && !reservation
+                .as_ref()
+                .is_some_and(|reservation| reservation.rights().opens_target)
+        {
+            if recovery.is_none() {
+                self.record_hidden_target(
+                    &input.parent_session_id,
+                    &input.handoff_call_id,
+                    role_name,
+                );
+            }
             // Admission errors cross the model-facing spawn boundary. Do not
             // turn any check into an agent-catalog oracle by naming the
             // caller, target category, registered definition, or which of
@@ -9986,6 +10193,29 @@ impl ManagedAgentSpawner {
                 "no delegation capability is available for this request",
             )));
         }
+        // Ab hier gilt für dieses eine Kind, was der Elternteil samt den
+        // genutzten befristeten Rechten weitergeben darf. Seine eigene Sitzung
+        // bleibt unberührt.
+        let granted_tools = reservation
+            .as_ref()
+            .map(|reservation| reservation.rights().tools.clone())
+            .unwrap_or_default();
+        let parent_activation = match &reservation {
+            Some(reservation) => reservation.rights().delegable(&parent_activation),
+            None => parent_activation,
+        };
+        let (sandbox, parent_sandbox_ceiling) = match reservation
+            .as_ref()
+            .and_then(|reservation| reservation.rights().sandbox.clone())
+        {
+            Some(widened) => (widened.clone(), widened),
+            None => (sandbox, parent_sandbox_ceiling),
+        };
+        let need_base = if recovery.is_none() {
+            self.need_base(&manager, &input.parent_session_id)
+        } else {
+            None
+        };
         // Plan R9, E1: im Plan-Modus (eigener oder geerbter) nur lesende
         // Ziele — dieselbe Regel wie die Sichtbarkeit
         // (`delegation_visibility::delegable_in_mode`). Ohne Katalog kennt der
@@ -10124,6 +10354,14 @@ impl ManagedAgentSpawner {
         } else {
             self.cap_admitted_budget(&active, &input.parent_session_id, child_budget)?
         };
+        // Ein Kind mit befristetem Recht läuft höchstens bis zu dessen Ende.
+        let child_budget = match reservation
+            .as_ref()
+            .and_then(|reservation| reservation.time_left(Instant::now()))
+        {
+            Some(left) => tighten_agent_budget(child_budget, wall_time_budget(left)),
+            None => child_budget,
+        };
 
         sandbox
             .ensure_child_of(&parent_sandbox_ceiling)
@@ -10204,9 +10442,16 @@ impl ManagedAgentSpawner {
         // nicht. Der Grund darf genannt werden, das Ziel ist hier bereits
         // freigegeben. Die Zielliste zeigt dasselbe Ziel mit demselben Grund
         // in `unsuitable`.
-        if let Some(reason) =
-            self.missing_requirement(role_name, &parent_activation, sandbox.permissions())
+        if let Some(reason) = reservation
+            .as_ref()
+            .and_then(|reservation| reservation.rights().blocked.clone())
+            .or_else(|| {
+                self.missing_requirement(role_name, &parent_activation, sandbox.permissions())
+            })
         {
+            if let Some(base) = &need_base {
+                self.record_missing_requirements(base, &input.handoff_call_id, role_name);
+            }
             return Err(AdmitRejection::Other(Self::reject(format!(
                 "child role '{role_name}' cannot start: {reason}"
             ))));
@@ -10238,6 +10483,7 @@ impl ManagedAgentSpawner {
                 .flat_map(|provider| provider.tools())
                 .map(|spec| spec.name().to_string())
                 .chain(parent_session.pass_on_tools().iter().cloned())
+                .chain(granted_tools.iter().cloned())
                 .filter(|name| {
                     parent_activation.is_tool_enabled(&harw_tools::ToolName::new(name.as_str()))
                 })
@@ -10250,6 +10496,7 @@ impl ManagedAgentSpawner {
                     view.tool_names
                         .iter()
                         .chain(&view.pass_on_tools)
+                        .chain(&granted_tools)
                         .filter(|name| {
                             parent_activation
                                 .is_tool_enabled(&harw_tools::ToolName::new(name.as_str()))
@@ -10414,7 +10661,7 @@ impl ManagedAgentSpawner {
         // weitergebbar sein: die Fabrik kann sie weggelassen haben. Verluste
         // ohne diese Bedingung verhindern den Start nicht, werden aber
         // gemeldet.
-        let lost_tools: Option<String> = {
+        let lost_tools: BTreeSet<String> = {
             let child_session = manager.get(&child).map_err(|error| {
                 Self::reject(format!(
                     "child session {child} disappeared before the tool check: {error}"
@@ -10426,9 +10673,9 @@ impl ManagedAgentSpawner {
                     "child role '{role_name}' cannot start: {tool} is not available to it"
                 ))));
             }
-            executable_ir.and_then(|ir| {
-                delegation_rights::tools_not_passed_on(child_session, ir, &parent_activation)
-            })
+            executable_ir
+                .map(|ir| delegation_rights::lost_tools(child_session, ir, &parent_activation))
+                .unwrap_or_default()
         };
         // Modell, Provider und Effort hängen auch von der Stelle im Baum ab;
         // `ChildRecord::model_request` stellt später dieselbe Anfrage.
@@ -10465,7 +10712,7 @@ impl ManagedAgentSpawner {
         // Auto-Compact-Block unten. Davor stehen nicht weitergegebene
         // Werkzeuge und die Auswahl des Agenten.
         let mut admission_warnings: Vec<String> = Vec::new();
-        admission_warnings.extend(lost_tools);
+        admission_warnings.extend(delegation_rights::tools_not_passed_on(&lost_tools));
         admission_warnings.extend(selection.map(harw_extension_api::SelectionRecord::summary));
         let task_max_bytes: Option<usize>;
         // Addendum D: Auto-Compact-Policy des Kindes nach organisatorischer
@@ -10822,6 +11069,16 @@ impl ManagedAgentSpawner {
             consumed: ChildUsage::default(),
             charged_to_parent: ChildUsage::default(),
         };
+        // Unmittelbar vor der dauerhaften Lease: ist ein genutztes Recht
+        // inzwischen vorbei oder zurückgenommen, startet das Kind nicht.
+        if let Some(reservation) = &mut reservation
+            && !reservation.attach(&child, Instant::now())
+        {
+            let _ = manager.remove(&child);
+            return Err(AdmitRejection::Other(Self::reject(
+                "the temporary right for this agent has ended",
+            )));
+        }
         if let Some(lease_store) = &self.lease_store {
             let durable = record.durable_lease();
             let persisted = match recovery {
@@ -10863,6 +11120,10 @@ impl ManagedAgentSpawner {
                 .child()
         };
         cancellations.insert(child.as_str().to_owned(), child_cancel);
+        // Ab hier scheitert die Admission nicht mehr: der Start zählt.
+        if let Some(reservation) = reservation {
+            reservation.keep();
+        }
         // Runde 5, Teil M: Aktivitätsjournal ab der Admission (Auftrag,
         // Start beim Journal des Elternteils). Der Comms-Lock ist ein Blatt.
         self.comms.open_journal(
@@ -10908,6 +11169,16 @@ impl ManagedAgentSpawner {
         drop(cancellations);
         drop(active);
         drop(manager);
+        if let Some(base) = &need_base {
+            self.record_missing(
+                base,
+                &event_record.handoff_call_id,
+                Some(&child),
+                role_name,
+                lost_tools,
+                BTreeSet::new(),
+            );
+        }
         self.observe_orchestration(
             root_session_id,
             &event_record,
@@ -11003,6 +11274,38 @@ impl AgentSpawner for ManagedAgentSpawner {
         self.keep_selection_note(parent, handoff_call_id, record);
     }
 
+    fn review_grant(
+        &self,
+        caller: &SessionId,
+        call_id: &ToolCallId,
+        arguments: &serde_json::Value,
+    ) -> Result<String, String> {
+        self.prepare_grant(caller, call_id, arguments)
+    }
+
+    fn note_grant_answer(
+        &self,
+        caller: &SessionId,
+        call_id: &ToolCallId,
+        answer: harw_extension_api::GrantAnswer,
+    ) {
+        self.grants
+            .note_answer(caller, call_id, answer, Instant::now());
+    }
+
+    fn record_missing_rights(
+        &self,
+        session: &SessionId,
+        call_id: Option<&ToolCallId>,
+        missing: harw_extension_api::MissingRights,
+    ) -> Option<String> {
+        self.record_need(session, call_id, missing)
+    }
+
+    fn grant_view(&self, session: &SessionId) -> harw_extension_api::GrantView {
+        self.grant_view_of(session)
+    }
+
     // Runde 5, Teil K.
     fn child_runs_in_background(&self, child: &SessionId) -> bool {
         self.background.is_detached(child)
@@ -11094,6 +11397,10 @@ mod tests {
     // Freigabe und Eignung eines Ziels, weitergebbare Rechte, Stelle im Baum
     // und Auswahl-Datensatz (`child_controller/tests/delegation_rights.rs`).
     mod delegation_rights;
+
+    // Befristete Weitergaberechte eines laufenden Orchestrators
+    // (`child_controller/tests/temporary_grants.rs`).
+    mod temporary_grants;
 
     // ── cap_child_return_text (Vertrag CHILD_RETURN_MAX_BYTES) ─────────────
 

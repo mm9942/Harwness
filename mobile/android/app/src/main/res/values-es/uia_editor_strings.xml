@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_editor_export">Exportar</string>
+    <string name="uia_editor_import">Importar desde un archivo</string>
+    <string name="uia_editor_export_title">Exportar este agente de interfaz</string>
+    <string name="uia_editor_export_note">El archivo contiene el nombre y la persona. Nunca contiene chats, recuerdos, claves, dispositivos, modelos ni permisos. Los saltos de línea de la autodescripción se convierten en espacios.</string>
+    <string name="uia_editor_export_omitted">No incluido en el archivo</string>
+    <string name="uia_editor_export_save">Elegir dónde guardar</string>
+    <string name="uia_editor_export_saved">El archivo se ha guardado.</string>
+    <string name="uia_editor_import_title">Importar un agente de interfaz</string>
+    <string name="uia_editor_import_note">Esto crea un nuevo agente de interfaz que no está activo. Recibe las herramientas estándar de este dispositivo y las propuestas de aprendizaje están desactivadas.</string>
+    <string name="uia_editor_import_values">Se incorpora</string>
+    <string name="uia_editor_import_omitted">No se incorpora</string>
+    <string name="uia_editor_import_confirm">Crear agente de interfaz</string>
+    <string name="uia_editor_digest">Suma de comprobación: %1$s</string>
+    <string name="uia_editor_changes">Cambios</string>
+    <string name="uia_editor_no_changes">Sin cambios.</string>
+    <string name="uia_editor_full_text">Texto completo</string>
+    <string name="uia_editor_not_stated">Estándar o sin indicar</string>
+    <string name="uia_editor_on">Activado</string>
+    <string name="uia_editor_off">Desactivado</string>
+    <string name="uia_editor_before">Antes: %1$s</string>
+    <string name="uia_editor_after">Después: %1$s</string>
+    <string name="uia_editor_close">Cerrar</string>
+    <string name="uia_editor_field_name">Nombre</string>
+    <string name="uia_editor_field_identity">Autodescripción</string>
+    <string name="uia_editor_field_personality">Texto de personalidad</string>
+    <string name="uia_editor_field_user_name">Cómo dirigirse a ti</string>
+    <string name="uia_editor_field_context">Contexto sobre ti</string>
+    <string name="uia_editor_field_reflection">Reglas de aprendizaje por campo</string>
+    <string name="uia_editor_field_by_language">Formas de tratamiento por idioma</string>
+    <string name="uia_editor_field_initiative">Iniciativa</string>
+    <string name="uia_editor_field_working_style">Forma de trabajar</string>
+    <string name="uia_editor_field_anniversary">Deseo para el aniversario</string>
+    <string name="uia_editor_error_unavailable">La exportación y la importación no están disponibles en esta versión de la aplicación.</string>
+    <string name="uia_editor_error_not_exportable">Este agente de interfaz no se puede exportar porque su definición no se creó con este formulario o hereda datos de la persona.</string>
+    <string name="uia_editor_error_missing">Este agente de interfaz ya no existe o no es único.</string>
+    <string name="uia_editor_error_too_large">El archivo es demasiado grande.</string>
+    <string name="uia_editor_error_unsupported">No es un archivo de persona compatible o contiene entradas desconocidas. No se ha importado nada.</string>
+    <string name="uia_editor_error_invalid">La persona contiene valores que no se pueden usar aquí. No se ha cambiado nada.</string>
+    <string name="uia_editor_error_name">Introduce un nombre de 60 caracteres como máximo.</string>
+    <string name="uia_editor_error_changed">El contenido ha cambiado mientras tanto. Empieza de nuevo.</string>
+    <string name="uia_editor_error_storage">No se ha podido leer o guardar el archivo o el agente de interfaz, o ya hay demasiados agentes de interfaz.</string>
+</resources>

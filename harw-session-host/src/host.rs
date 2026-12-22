@@ -2165,6 +2165,12 @@ impl EventSink for SlotSink {
         work_audit::bind(self, input)
     }
 
+    fn provider_requested(&self, class: Option<harw_protocol::endpoint::ProviderClass>) {
+        if let Ok(mut state) = self.slot.lock() {
+            state.ring.provider_requested(class);
+        }
+    }
+
     fn emit(&self, event: DriverEvent) {
         // A shared session's live job channel is for child agents only.
         // Durable jobs need the overview's origin check. This non-blocking

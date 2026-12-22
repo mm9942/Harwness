@@ -77,6 +77,9 @@ pub(super) struct Entry {
     #[serde(default)]
     pub awaiting_receipt: Option<Action>,
     pub receipt: Option<Receipt>,
+    /// When the last request or receipt was recorded here. None in older entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_at: Option<jiff::Timestamp>,
 }
 
 impl Entry {
@@ -268,10 +271,10 @@ impl Entry {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Ledger {
+pub(super) struct Ledger {
     version: u8,
     owner: AssistantScope,
-    entries: Vec<Entry>,
+    pub entries: Vec<Entry>,
 }
 
 #[derive(Default)]
@@ -333,7 +336,7 @@ impl Ledger {
     }
 
     /// The accepted request that this step of an ancestry names.
-    fn parent(&self, step: &PeerAncestor) -> Option<&Entry> {
+    pub fn parent(&self, step: &PeerAncestor) -> Option<&Entry> {
         self.entries
             .iter()
             .find(|row| row.side == Side::Recipient && row.ticket.operation == step.operation)
@@ -423,10 +426,15 @@ fn owner_key(owner: &AssistantScope) -> TeamResult<String> {
     Ok(ContentDigest::of(&scope).to_string())
 }
 
+/// The directory of one owner's ledger and jobs. It is not created here.
+pub(super) fn owner_root(base: &Path, owner: &AssistantScope) -> TeamResult<PathBuf> {
+    Ok(base.join(ROOT).join(owner_key(owner)?))
+}
+
 /// Read the ledger without its locks and without creating a file. A save in
 /// progress leaves a mismatch with the checkpoint and is refused. As in
 /// [`Journal::at`], a ledger exists only once one of the two files does.
-fn stored(base: &Path, owner: &AssistantScope) -> TeamResult<Option<Ledger>> {
+pub(super) fn stored(base: &Path, owner: &AssistantScope) -> TeamResult<Option<Ledger>> {
     let key = owner_key(owner)?;
     let read = |path: PathBuf, kind: &str, id: &str| -> TeamResult<Option<Vec<u8>>> {
         match open_private(&path) {
@@ -804,6 +812,7 @@ impl Journal {
             execution_requested: false,
             awaiting_receipt: None,
             receipt: None,
+            changed_at: None,
         });
         self.ledger.validate()?;
         if self.entry(index)?.grant.work().is_some()
@@ -900,6 +909,7 @@ impl Journal {
             Action::Cancel if row.grant.allow_origin_cancel => row.cancel_requested = true,
             _ => return Err(TeamError::Denied),
         }
+        row.changed_at = Some(jiff::Timestamp::now());
         row.awaiting_receipt = Some(action);
         self.save(current)
     }
@@ -966,6 +976,7 @@ impl Journal {
             if settled {
                 entry.awaiting_receipt = None;
             }
+            entry.changed_at = Some(jiff::Timestamp::now());
             entry.receipt = Some(receipt);
             self.save(current)?;
         }

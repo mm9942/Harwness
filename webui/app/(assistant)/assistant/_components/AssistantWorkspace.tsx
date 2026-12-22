@@ -17,10 +17,18 @@ import { IncidentEvidence } from "./Evidence";
 import { DiagnosticPanel } from "./DiagnosticPanel";
 import { Preferences, Tasks } from "./Details";
 import { isDomain, SlotHeaders, SlotMessages, SlotSections, slotTabs, type Domain } from "./slots";
+import { LiveReply } from "./slots/Live";
 import { useAssistant, type Notice, type Run, type State } from "./useAssistant";
 import "./assistant.css";
 
-const notices: Record<Notice, string> = {
+// Certain ends of a send without a saved reply.
+type Unsent = "stopped" | "withdrawn_message" | "queue_full" | "failed";
+
+const notices: Record<Notice | Unsent, string> = {
+  stopped: "Die Antwort wurde gestoppt. Laufende Aufträge laufen weiter.",
+  withdrawn_message: "Die Nachricht wurde vor dem Start zurückgezogen.",
+  queue_full: "Die Warteschlange ist voll. Die Nachricht wurde nicht angenommen.",
+  failed: "Es wurde keine Antwort gespeichert. Prüfe den Verlauf.",
   idle: "Für diese Ansicht liegt keine autorisierte UIA-Auswahl vor.",
   signed_out: "Du bist abgemeldet. Die Ansicht wurde geleert.",
   cleanup_failed: "Du bist abgemeldet. Das verbundene Gerät konnte die Löschung der Prüfbelege nicht bestätigen.",
@@ -59,6 +67,8 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
   // A withdrawn function never leaves its view open.
   const tab: Tab = isDomain(chosen) && !tabs.some(({ domain }) => domain === chosen) ? "chat" : chosen;
   const [recover, setRecover] = useState(false);
+  const [sent, setSent] = useState<string>();
+  const [opening, setOpening] = useState(false);
   function discardReview() {
     dismissNotebook();
     dismissManagement();
@@ -83,7 +93,7 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
   const caps = view.capabilities;
   const history = state.history;
   const index = new Map(history?.messages.map(m => [m.id, m]));
-  const disabled = !!busy;
+  const disabled = !!busy || opening;
   const image = avatar(view);
   const observing = busy === "assigned_incidents" || busy === "original_question" || busy === "setup" || busy === "notebook" || busy === "manage" || busy === "domain";
   const slotProps = { session, state, busy: disabled, run };
@@ -166,11 +176,18 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
                 return <>{action}{message && <SlotMessages {...slotProps} message={message} />}</>;
               },
             }} />
+          <LiveReply session={session} history={history} expanded={state.expanded} busy={!!busy} run={run}
+            sent={busy === "send" ? sent : undefined} opening={setOpening} />
           {caps.includes("send_message") ? <>
             <ChatComposer pending={busy === "send"} byteLimit={4096}
               draftTool={props => <DocumentDraft key={busy === "send" ? "sending" : "editing"} {...props} />}
               disabled={disabled || view.availability !== "available" || !history || session.pending || state.notice === "refresh"}
-              onSubmit={text => history && void run({ action: "send", text, head: history.head, ...(recover ? { recover: true } : {}) })} />
+              onSubmit={text => {
+                if (!history) return;
+                setSent(text);
+                void run({ action: "send", text, head: history.head, ...(recover ? { recover: true } : {}) })
+                  .finally(() => setSent(undefined));
+              }} />
             {session.permissions_supported && !session.pending && <label className="assistant-recovery">
               <input type="checkbox" checked={recover} disabled={disabled} onChange={event => setRecover(event.currentTarget.checked)} />
               <span>Empfang nach einem Neustart prüfen

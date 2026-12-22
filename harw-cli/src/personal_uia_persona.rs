@@ -39,6 +39,12 @@ pub(crate) fn current(instance: &File, record: &PersonalUiaRecord) -> Result<Sna
     store::current(instance, record)
 }
 
+/// Like [`current`], but never anchors or migrates an older journal. Such a
+/// journal is refused.
+pub(crate) fn peek(instance: &File, record: &PersonalUiaRecord) -> Result<Snapshot, HostError> {
+    Ok(store::peek(instance, record)?.current())
+}
+
 /// Read-only page of the committed history. Restoring still needs its own review.
 pub(crate) fn history(
     target: &Target,
@@ -256,7 +262,12 @@ fn prepare(
                 return Err(HostError::NotFound.into());
             }
             let fields = ledger.fields_at(revision).ok_or(HostError::NotFound)?;
-            (fields, ledger.anniversary_at(revision), Some(revision), None)
+            (
+                fields,
+                ledger.anniversary_at(revision),
+                Some(revision),
+                None,
+            )
         }
     };
     learning::validate_all(base, &fields, now).map_err(|_| Refusal::from(Reason::TooLarge))?;

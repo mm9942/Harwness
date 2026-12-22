@@ -1,10 +1,11 @@
-//! `harw agent …`: Agenten, Skills und Plugins verwalten (`uia-new`, `list`,
-//! `skills`, `plugins`) und der Agenten-Compiler (#22 Welle 2B: `check`,
+//! `harw agent …`: Agenten, Skills und Plugins verwalten (`uia-new`,
+//! `uia-export`, `uia-import`, `list`, `skills`, `plugins`) und der Agenten-Compiler (#22 Welle 2B: `check`,
 //! `build`, `inspect`, `graph`, `explain`, `new`, `fmt`, `diff`, `test`,
 //! `run`, `versions`, `use`, `clean`, `doctor`).
 //!
 //! `uia-new` startet den Einrichtungsdialog für einen weiteren
-//! Benutzeroberflächen-Agenten; `skills` und `plugins` rufen dieselben
+//! Benutzeroberflächen-Agenten; `uia-export` und `uia-import` übertragen
+//! dessen Definition als Datei; `skills` und `plugins` rufen dieselben
 //! Operationen auf wie die Chat-Befehle `/skills` und `/plugins`; `list`
 //! zeigt den Roster wie `/agent defs` samt Snapshot und Build-Zustand. Die
 //! Compiler-Befehle laufen über dieselbe Befehlsschicht wie `/agent …` in der
@@ -54,6 +55,8 @@ pub fn run(g: &GlobalArgs, a: AgentAction) -> Result<(), String> {
             crate::auto_build::on_start(g.home.clone());
             Ok(())
         }
+        AgentAction::UiaExport(args) => crate::uia_bootstrap::run_uia_export(g, &args),
+        AgentAction::UiaImport(args) => crate::uia_bootstrap::run_uia_import(g, &args),
         // Plan R9, Teil C: derselbe Roster wie `/agent defs` in der TUI.
         AgentAction::List { query } => {
             let mut args = vec!["defs".to_owned()];
@@ -300,6 +303,8 @@ pub(crate) fn compiler_command(action: AgentAction) -> Result<AgentCommand, Stri
         #[cfg(all(target_os = "linux", feature = "onion"))]
         AgentAction::Tools { .. } => return Err("kein Compiler-Befehl".to_owned()),
         AgentAction::UiaNew
+        | AgentAction::UiaExport(_)
+        | AgentAction::UiaImport(_)
         | AgentAction::List { .. }
         | AgentAction::Skills { .. }
         | AgentAction::Plugins { .. } => {

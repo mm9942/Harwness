@@ -1864,6 +1864,30 @@ pub(crate) struct Release {
     pub(crate) writable: bool,
 }
 
+/// Every contribution of this owner on this gateway, read without a lock. The
+/// caller has proven the owner's approving device.
+pub(crate) fn contributions(
+    source: &Source,
+    now: Timestamp,
+) -> Result<Vec<TeamContributionRow>, HostError> {
+    let instance = &source.instance;
+    let owner = Owner {
+        home: &source.home,
+        remote_dir: &source.remote,
+        profile: &source.profile,
+        identity: source.identity,
+        scope: &instance.key.scope,
+        node: &instance.coordinator.node,
+        key: &instance.coordinator.key_fingerprint,
+        epoch: instance.coordinator.epoch,
+    };
+    Ok(owner
+        .views(now)?
+        .into_iter()
+        .flat_map(|view| view.contributions)
+        .collect())
+}
+
 /// Read without a lock what names the assistant of this record. Archived teams
 /// and expired releases are included, and nothing is created.
 pub(crate) fn involving(

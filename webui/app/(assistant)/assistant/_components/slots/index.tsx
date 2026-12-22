@@ -66,6 +66,10 @@ function offered(session: Session): { domain: Domain; slot: Slot }[] {
     .map(domain => ({ domain, slot: slots[domain] }));
 }
 
+export function isOffered(session: Session, domain: Domain) {
+  return offered(session).some(slot => slot.domain === domain);
+}
+
 export function slotTabs(session: Session) {
   return offered(session).flatMap(({ domain, slot }) => slot.tab ? [{ domain, ...slot.tab }] : []);
 }

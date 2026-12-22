@@ -3,6 +3,7 @@ import { useState, type JSX } from "react";
 import type { Activity, ActivityKind, Model, Session } from "@/lib/assistant";
 import { SetupEvidence } from "./Evidence";
 import { CodeForm } from "./CodeForm";
+import { isOffered } from "./slots";
 import { saveActivity, type Run, type State } from "./useAssistant";
 
 type Props = { session: Session; state: State; busy: boolean; run: Run };
@@ -60,7 +61,9 @@ export function Preferences({ session, state, busy, run }: Props): JSX.Element {
         <button disabled={busy} onClick={() => void run({ action: "persona" })}>Aktuelle Revision abrufen</button>
         {state.persona && <p>{state.persona.name} · {state.persona.revision === "0" ? "Basisprofil" : "Revision " + state.persona.revision}</p>}
       </> : <p>Für dieses Gerät ist keine Persona-Revision freigegeben.</p>}
-      <p>Persönliche Angaben und Namensänderungen verwaltest du auf dem Eigentümergerät.</p>
+      <p>{isOffered(session, "persona_editor")
+        ? "Name und persönliche Angaben änderst du im Abschnitt „Identität und Persönlichkeit“."
+        : "Persönliche Angaben und Namensänderungen verwaltest du auf dem Eigentümergerät."}</p>
       <h3>Modell und Rechenaufwand</h3>
       {canEdit ? <>
         <button disabled={busy || session.pending} onClick={() => {

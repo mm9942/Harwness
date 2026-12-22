@@ -28,6 +28,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -40,15 +41,18 @@ import uniffi.harw_mobile_ffi.MobileContactPage
 import uniffi.harw_mobile_ffi.MobileContactResult as ContactResult
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as Status
 
-internal val personalUiaContactSlot = PersonalUiaSlot(management = { PersonalUiaContactRules(it) })
+internal val personalUiaContactSlot = PersonalUiaSlot(
+    management = { PersonalUiaContactRules(it) },
+    message = { props, row -> PersonalUiaContactActions(props, row) },
+)
 
 /** One answer with the time before its read. It owns the review of the next step. */
-private class ContactRules(val reply: MobileContactPage, private val started: Long) {
+internal class ContactRules(val reply: MobileContactPage, private val started: Long) {
     fun remaining() = remainingPersonalUiaGrant(started, reply.validForMillis, SystemClock.elapsedRealtime())
     fun close() { reply.review?.close() }
 }
 
-private class ContactWindow {
+internal class ContactWindow {
     var page by mutableStateOf<ContactRules?>(null)
     var running by mutableStateOf<Job?>(null)
     /** A change is on its way. A preview counts too, because only the core tells them apart. */
@@ -61,44 +65,42 @@ private class ContactWindow {
     }
 }
 
-/** No saved state, automatic retry or background refresh. Less contact applies
- * at once. More contact shows its exact effect and needs a second step. */
-@Composable
-private fun PersonalUiaContactRules(props: PersonalUiaSlotProps) {
-    val access = props.access
-    val entry = props.entry
-    val latest by rememberUpdatedState(props)
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val jobs = rememberCoroutineScope()
-    var active by remember(access, entry.slot, entry.reference) { mutableStateOf<ContactWindow?>(null) }
+/** `Inspect`, `Explain` and `Feedback` start without a review of a page before. */
+private fun ContactCommand.needsReview() = this is ContactCommand.Change || this == ContactCommand.Confirm
+
+/** At most one window with at most one request. No saved state, automatic retry
+ * or background refresh. */
+internal class ContactSession(
+    private val access: PersonalUiaAccess,
+    private val entry: PersonalUiaEntry,
+    private val jobs: CoroutineScope,
+    private val latest: () -> PersonalUiaSlotProps,
+) {
+    var active by mutableStateOf<ContactWindow?>(null)
+        private set
+
+    fun open(): ContactWindow? {
+        if (!latest().idle() || !latest().current() || active != null) return null
+        latest().onProtect()
+        return ContactWindow().also { active = it }
+    }
+
     fun close() {
         val window = active ?: return
         active = null
         window.running?.cancel()
         window.drop()
     }
-    DisposableEffect(access, entry.slot, entry.reference, lifecycle) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) {
-                val interrupted = active?.writing == true
-                close()
-                if (interrupted) latest.onRetire(R.string.uia_management_unconfirmed)
-            }
-        }
-        lifecycle.addObserver(observer)
-        onDispose {
-            lifecycle.removeObserver(observer)
-            close()
-        }
-    }
 
     // `expected` is the page the owner acted on. Its review is used at most once.
     fun request(window: ContactWindow, command: ContactCommand, expected: ContactRules?) {
         if (active !== window || window.running != null || window.page !== expected ||
-            !latest.current() || !latest.idle()) return
-        val writing = command != ContactCommand.Inspect
-        if (writing && (!latest.canChange() || expected?.reply?.review == null || expected.remaining() == 0L)) return
-        val review = expected?.reply?.review?.takeIf { writing }
+            !latest().current() || !latest().idle()) return
+        val writing = command != ContactCommand.Inspect && command !is ContactCommand.Explain
+        if (writing && !latest().canChange()) return
+        val reviewed = command.needsReview()
+        if (reviewed && (expected?.reply?.review == null || expected.remaining() == 0L)) return
+        val review = expected?.reply?.review?.takeIf { reviewed }
         window.page = null
         window.status = null
         window.writing = writing
@@ -110,7 +112,7 @@ private fun PersonalUiaContactRules(props: PersonalUiaSlotProps) {
                 val reply = access.contactRules(entry, command, review)
                 pending = reply
                 ensureActive()
-                if (active !== window || !latest.current()) return@launch
+                if (active !== window || !latest().current()) return@launch
                 if (reply == null) {
                     window.status = failure
                     return@launch
@@ -130,7 +132,7 @@ private fun PersonalUiaContactRules(props: PersonalUiaSlotProps) {
                     }
                     Status.REVOKED, Status.REFRESH_REQUIRED -> {
                         close()
-                        latest.onRetire(managementNotice(status, null))
+                        latest().onRetire(managementNotice(status, null))
                     }
                     Status.UNSUPPORTED, Status.DENIED -> window.status = R.string.uia_contact_unsupported
                     else -> window.status = managementNotice(status, null)
@@ -148,16 +150,57 @@ private fun PersonalUiaContactRules(props: PersonalUiaSlotProps) {
         }
         if (job.isActive) window.running = job
     }
+}
 
-    OutlinedButton(enabled = props.idle() && active == null, onClick = {
-        if (latest.idle() && latest.current() && active == null) {
-            latest.onProtect()
-            val window = ContactWindow()
-            active = window
-            request(window, ContactCommand.Inspect, null)
+/** Ends with the composition, another selection or a pause of the app. */
+@Composable
+internal fun rememberContactSession(props: PersonalUiaSlotProps): ContactSession {
+    val access = props.access
+    val entry = props.entry
+    val latest by rememberUpdatedState(props)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val jobs = rememberCoroutineScope()
+    val session = remember(access, entry.slot, entry.reference) { ContactSession(access, entry, jobs) { latest } }
+    DisposableEffect(session, lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                val interrupted = session.active?.writing == true
+                session.close()
+                if (interrupted) latest.onRetire(R.string.uia_management_unconfirmed)
+            }
         }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            session.close()
+        }
+    }
+    return session
+}
+
+/** Less contact applies at once. More contact shows its exact effect and needs
+ * a second step. */
+@Composable
+private fun PersonalUiaContactRules(props: PersonalUiaSlotProps) {
+    val session = rememberContactSession(props)
+    OutlinedButton(enabled = props.idle() && session.active == null, onClick = {
+        session.open()?.let { session.request(it, ContactCommand.Inspect, null) }
     }) { Text(stringResource(R.string.uia_contact_title)) }
-    val window = active ?: return
+    val window = session.active ?: return
+    ContactDialog(props, session, window, R.string.uia_contact_title, ContactCommand.Inspect)
+}
+
+/** `again` reads the same view once more. Without `again` nothing is offered
+ * twice. `ask` stands before the first request of a change. */
+@Composable
+internal fun ContactDialog(
+    props: PersonalUiaSlotProps,
+    session: ContactSession,
+    window: ContactWindow,
+    title: Int,
+    again: ContactCommand?,
+    ask: ContactAsk? = null,
+) {
     if (!props.current()) return
     val page = window.page
     LaunchedEffect(window, page) {
@@ -175,12 +218,12 @@ private fun PersonalUiaContactRules(props: PersonalUiaSlotProps) {
     val review = result as? ContactResult.Review
     val enabled = props.idle() && window.running == null
     val canChange = enabled && page?.reply?.review != null && props.canChange()
+    // Only before the first request, so an unclear answer never offers it again.
+    val question = ask?.takeIf { page == null && window.running == null && window.status == null }
     AlertDialog(
-        onDismissRequest = { if (!window.writing) close() },
+        onDismissRequest = { if (!window.writing) session.close() },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
-        title = {
-            Text(stringResource(if (review == null) R.string.uia_contact_title else R.string.uia_contact_review_title))
-        },
+        title = { Text(stringResource(if (review == null) title else R.string.uia_contact_review_title)) },
         text = {
             Column(
                 Modifier.verticalScroll(rememberScrollState()),
@@ -193,13 +236,19 @@ private fun PersonalUiaContactRules(props: PersonalUiaSlotProps) {
                     return@Column
                 }
                 window.status?.let { Text(stringResource(it)) }
+                question?.let { Text(stringResource(it.effect)) }
                 when (result) {
                     is ContactResult.View -> {
                         ContactFacts(result)
                         if (result.writable) {
                             if (!props.canChange()) Text(stringResource(R.string.uia_management_pending))
-                            ContactChoices(result, canChange) { request(window, ContactCommand.Change(it), page) }
+                            ContactChoices(result, canChange) {
+                                session.request(window, ContactCommand.Change(it), page)
+                            }
                         }
+                    }
+                    is ContactResult.Reason -> ContactReason(result, page?.reply?.review != null, canChange) {
+                        session.request(window, ContactCommand.Change(it), page)
                     }
                     is ContactResult.Review -> Text(contactEffect(result.change))
                     is ContactResult.Applied -> {
@@ -214,23 +263,27 @@ private fun PersonalUiaContactRules(props: PersonalUiaSlotProps) {
                     ContactResult.Protected -> Text(stringResource(R.string.uia_contact_protected))
                     null -> Unit
                 }
-                if (review == null) TextButton(
-                    enabled = enabled, onClick = { request(window, ContactCommand.Inspect, page) },
+                if (review == null && again != null) TextButton(
+                    enabled = enabled, onClick = { session.request(window, again, page) },
                 ) { Text(stringResource(R.string.uia_contact_refresh)) }
             }
         },
         confirmButton = {
             if (review != null) TextButton(
-                enabled = canChange, onClick = { request(window, ContactCommand.Confirm, page) },
+                enabled = canChange, onClick = { session.request(window, ContactCommand.Confirm, page) },
             ) { Text(stringResource(R.string.uia_contact_confirm)) }
+            if (question != null) TextButton(
+                enabled = enabled && props.canChange(),
+                onClick = { session.request(window, question.command, null) },
+            ) { Text(stringResource(title)) }
         },
         dismissButton = {
-            if (review != null) {
-                TextButton(enabled = enabled, onClick = { request(window, ContactCommand.Inspect, page) }) {
+            if (review != null && again != null) {
+                TextButton(enabled = enabled, onClick = { session.request(window, again, page) }) {
                     Text(stringResource(R.string.uia_notes_discard))
                 }
             } else {
-                TextButton(enabled = !window.writing, onClick = ::close) {
+                TextButton(enabled = !window.writing, onClick = session::close) {
                     Text(stringResource(R.string.review_close))
                 }
             }
@@ -283,6 +336,12 @@ private fun ContactChoices(rules: ContactResult.View, enabled: Boolean, onChange
             Text(stringResource(R.string.uia_contact_set_interval, hours.toString()))
         }
     }
+    // The coordinator withholds the names here.
+    rules.unmutable.forEachIndexed { index, topic ->
+        OutlinedButton(enabled = enabled, onClick = { onChange(ContactChange.Unmute(topic)) }) {
+            Text(stringResource(R.string.uia_contact_unmute_numbered, (index + 1).toString()))
+        }
+    }
 }
 
 @Composable
@@ -296,9 +355,10 @@ private fun contactEffect(change: ContactChange): String = when (change) {
         if (change.enabled) R.string.uia_contact_confirm_research else R.string.uia_contact_confirm_research_off,
     )
     is ContactChange.Interval -> stringResource(R.string.uia_contact_confirm_interval, change.hours.toString())
+    is ContactChange.Unmute -> stringResource(R.string.uia_contact_confirm_unmute)
 }
 
-private fun ContactMode.contactLabel() = when (this) {
+internal fun ContactMode.contactLabel() = when (this) {
     ContactMode.OFF -> R.string.uia_contact_mode_off
     ContactMode.FOLLOW_UPS -> R.string.uia_contact_mode_follow_ups
     ContactMode.PERSONAL -> R.string.uia_contact_mode_personal

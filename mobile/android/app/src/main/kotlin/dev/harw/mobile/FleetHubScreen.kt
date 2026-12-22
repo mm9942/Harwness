@@ -40,6 +40,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.text.DateFormat
+import java.util.Date
+import uniffi.harw_mobile_ffi.MobileFleetHubAddress
+import uniffi.harw_mobile_ffi.MobileFleetHubAddressPhase
 import uniffi.harw_mobile_ffi.MobileFleetHubCandidate
 import uniffi.harw_mobile_ffi.MobileFleetHubOrigin
 import uniffi.harw_mobile_ffi.MobileFleetHubPhase
@@ -68,6 +72,14 @@ internal fun fleetHubPhaseResource(phase: MobileFleetHubPhase): Int = when (phas
     MobileFleetHubPhase.FAILED -> R.string.fleet_screen_phase_failed
 }
 
+private fun fleetHubAddressPhaseResource(phase: MobileFleetHubAddressPhase): Int = when (phase) {
+    MobileFleetHubAddressPhase.CURRENT -> R.string.fleet_rotation_phase_current
+    MobileFleetHubAddressPhase.PREPARING -> R.string.fleet_rotation_phase_preparing
+    MobileFleetHubAddressPhase.READY -> R.string.fleet_rotation_phase_ready
+    MobileFleetHubAddressPhase.COMMITTED -> R.string.fleet_rotation_phase_committed
+    MobileFleetHubAddressPhase.DRAINING -> R.string.fleet_rotation_phase_draining
+}
+
 /** The service notification reads the same phase text in the explicit app language. */
 internal fun Context.fleetHubPhaseLabel(phase: MobileFleetHubPhase): String =
     harwDisplayContext().getString(fleetHubPhaseResource(phase))
@@ -92,6 +104,7 @@ internal fun FleetHubScreen(
     var actionError by remember { mutableStateOf<String?>(null) }
     var importing by remember { mutableStateOf<android.net.Uri?>(null) }
     var localReady by remember { mutableStateOf(false) }
+    var settingUpAddressKey by remember { mutableStateOf(false) }
     val chooseOrigin = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) importing = uri
     }
@@ -156,6 +169,22 @@ internal fun FleetHubScreen(
         if (prepare) prepare = false
     }
 
+    LaunchedEffect(settingUpAddressKey) {
+        if (!settingUpAddressKey) return@LaunchedEffect
+        try {
+            val core = app.connection.fleetCore()
+            val key = withContext(Dispatchers.IO) {
+                core.androidFleetHubKeyCustody(app).prepareFleetHubAddressKey(app.noBackupFilesDir.path)
+            }
+            candidate = candidate?.copy(addressKey = key)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            actionError = error.message ?: context.getString(R.string.fleet_rotation_error_key)
+        }
+        settingUpAddressKey = false
+    }
+
     Column(Modifier.fillMaxSize()) {
         HarwHeader(title = stringResource(R.string.fleet_screen_title), onBack = onBack) {}
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -186,12 +215,33 @@ internal fun FleetHubScreen(
                         .put("surrender_key_version", pin.surrenderKeyVersion.toLong())
                         .put("surrender_public_key_hex", held.keys.surrenderPublicKeyHex)
                         .put("device_node", pin.deviceNodeId).put("device_key_blake3", pin.deviceKeyBlake3)
+                    held.addressKey?.let { key ->
+                        payload.put("hub_address_key", JSONObject().put("authority_id", key.authorityId)
+                            .put("version", key.version.toLong()).put("public_key_hex", key.publicKeyHex))
+                    }
                     context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(
                         ClipData.newPlainText(clipLabel, payload.toString()),
                     )
                 }) { Text(stringResource(R.string.fleet_screen_copy_details)) }
             }
             val status = service.status
+            if (held != null) {
+                Text(stringResource(R.string.fleet_rotation_title), style = MaterialTheme.typography.titleMedium)
+                val address = status?.address
+                if (address != null) {
+                    FleetHubAddressCard(address, enabled = !service.busy && !service.stopping,
+                        canPrepare = status?.phase == MobileFleetHubPhase.ACTIVE)
+                } else {
+                    if (held.addressKey != null) Text(stringResource(R.string.fleet_rotation_key_ready))
+                    Text(stringResource(R.string.fleet_rotation_explain_key))
+                    if (held.addressKey == null && !service.serviceRequested) {
+                        Button(onClick = { settingUpAddressKey = true; actionError = null },
+                            enabled = localReady && !settingUpAddressKey && !prepare) {
+                            Text(stringResource(R.string.fleet_rotation_set_up_key))
+                        }
+                    }
+                }
+            }
             val phase = status?.phase ?: service.ended
             phase?.let { Text(stringResource(fleetHubPhaseResource(it))) }
             if (service.stopping && phase != MobileFleetHubPhase.TEARDOWN_UNCONFIRMED) {
@@ -225,7 +275,7 @@ internal fun FleetHubScreen(
                     }
                 }
             } else if (document != null && held != null) {
-                Button(onClick = { document?.let { FleetRoleSession.start(activity, it) } }, enabled = localReady) {
+                Button(onClick = { document?.let { FleetRoleSession.start(activity, it) } }, enabled = localReady && !settingUpAddressKey) {
                     Text(stringResource(if (receipt == null && enrollmentReceipt == null) R.string.fleet_screen_start_candidate
                         else R.string.fleet_screen_start_recovery))
                 }
@@ -264,6 +314,67 @@ internal fun FleetHubScreen(
         }
     }
 }
+
+private enum class FleetAddressAction(val label: Int, val details: Int) {
+    PREPARE(R.string.fleet_rotation_prepare, R.string.fleet_rotation_prepare_details),
+    COMMIT(R.string.fleet_rotation_commit, R.string.fleet_rotation_commit_details),
+    ABORT(R.string.fleet_rotation_abort, R.string.fleet_rotation_abort_details),
+}
+
+/** The signed address of the running hub. Every action needs its own review of the exact change. */
+@Composable
+private fun FleetHubAddressCard(address: MobileFleetHubAddress, enabled: Boolean, canPrepare: Boolean) {
+    var review by remember { mutableStateOf<Pair<FleetAddressAction, String?>?>(null) }
+    val change = address.changeId
+    val ready = address.readyPeers
+    val required = address.requiredPeers
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(stringResource(R.string.fleet_rotation_generation, address.generation.toString()))
+        Text(stringResource(fleetHubAddressPhaseResource(address.phase)))
+        if (address.phase != MobileFleetHubAddressPhase.CURRENT) {
+            Text(if (ready != null && required != null) {
+                stringResource(R.string.fleet_rotation_peers, ready.toString(), required.toString())
+            } else stringResource(R.string.fleet_rotation_peers_unknown))
+        }
+        address.expiresAtMs?.let { Text(stringResource(R.string.fleet_rotation_expires, fleetAddressTime(it))) }
+        address.drainUntilMs?.let { Text(stringResource(R.string.fleet_rotation_drain, fleetAddressTime(it))) }
+        if (change != null) {
+            Button(onClick = { review = FleetAddressAction.COMMIT to change },
+                enabled = enabled && address.phase == MobileFleetHubAddressPhase.READY) {
+                Text(stringResource(R.string.fleet_rotation_commit))
+            }
+            TextButton(onClick = { review = FleetAddressAction.ABORT to change }, enabled = enabled) {
+                Text(stringResource(R.string.fleet_rotation_abort))
+            }
+        } else if (address.phase == MobileFleetHubAddressPhase.CURRENT) {
+            Button(onClick = { review = FleetAddressAction.PREPARE to null }, enabled = enabled && canPrepare) {
+                Text(stringResource(R.string.fleet_rotation_prepare))
+            }
+        }
+    }
+    // A review belongs to the change it was opened for.
+    review?.takeIf { it.second == change }?.let { (action, id) ->
+        val lines = listOfNotNull(
+            stringResource(action.details),
+            stringResource(R.string.fleet_rotation_generation, address.generation.toString()),
+            address.candidateGeneration?.let { stringResource(R.string.fleet_rotation_candidate, it.toString()) },
+            id?.let { stringResource(R.string.fleet_rotation_change_id, it) },
+        )
+        FleetReviewDialog(stringResource(action.label), listOf(lines), stringResource(action.label),
+            onDismiss = { review = null }) {
+            review = null
+            when (action) {
+                FleetAddressAction.PREPARE -> FleetRoleSession.prepareAddressChange()
+                FleetAddressAction.COMMIT -> id?.let(FleetRoleSession::commitAddressChange)
+                FleetAddressAction.ABORT -> id?.let(FleetRoleSession::abortAddressChange)
+            }
+        }
+    }
+}
+
+private fun fleetAddressTime(ms: ULong): String =
+    DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+        .format(Date(ms.coerceAtMost(Long.MAX_VALUE.toULong()).toLong()))
 
 @Composable
 internal fun FleetPublicDetails(lines: List<String>) {

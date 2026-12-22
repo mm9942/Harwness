@@ -813,6 +813,8 @@ pub fn sanitize_scope(raw: Option<&str>) -> Option<&str> {
 /// # Errors
 /// `serde_json::Error`, falls die Serialisierung scheitert (für diese
 /// Feldtypen praktisch unerreichbar, aber nicht als Panik behandelt).
+// The short form without origin; the exporter itself calls `encode_attributed`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn encode_line(
     fields: &LineFields<'_>,
     host: &HostId,

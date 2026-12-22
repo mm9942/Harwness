@@ -59,6 +59,9 @@ pub(in crate::personal_uia_outreach) struct Share {
     pub(super) key: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) contact: Option<ContactAccess>,
+    /// Start of the host that a release until revoked was given at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) epoch: Option<NonZeroU64>,
 }
 
 impl Drop for Share {
@@ -181,6 +184,7 @@ pub(in crate::personal_uia_outreach) fn manage(
                     writable: args.access != Access::Read,
                     can_watch: args.allow_watch, watching: false, key: *key,
                     contact: Some(if manages { ContactAccess::Raise } else { ContactAccess::View }),
+                    epoch: visit.lasting_epoch(),
                 });
                 store.data.advance()?;
                 store.save_guarded(now, grant.expires_at, || visit.current().is_ok())?;

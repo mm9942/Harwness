@@ -123,7 +123,7 @@ impl Observation {
         if let Some(result) = result {
             report.view.rows.push(chat.translated(
                 "personal.job_result",
-                "{count} checks passed · Result {result} · Pending owner review",
+                "{count} checks passed · Result {result} · Your decision: see results",
                 &[
                     ("count", &result.verified_criteria.to_string()),
                     ("result", &result.sequence.to_string()),

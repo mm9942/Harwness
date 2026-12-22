@@ -50,7 +50,7 @@ pub(crate) use grant::{Destination, Endpoint};
 pub(crate) use receiver::Receiver;
 #[cfg(test)]
 pub(crate) use tests::recipient_receipt_fixture;
-pub(crate) use workbench::with_receipts;
+pub(crate) use workbench::{PeerWork, recorded, with_receipts};
 
 use authority::{Owner, with_owner};
 use grant::Grant;

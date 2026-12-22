@@ -589,7 +589,8 @@ fn restrict_mode(_options: &mut std::fs::OpenOptions) {}
 
 fn remove_quietly(path: &Path) {
     if let Err(error) = std::fs::remove_file(path) {
-        tracing::debug!(path = %path.display(), error = %error, "usage marker temp file not removed");
+        // Der Pfad nennt im Speicher eines isolierten Projekts dessen Teil.
+        tracing::debug!(error = %error, "usage marker temp file not removed");
     }
 }
 

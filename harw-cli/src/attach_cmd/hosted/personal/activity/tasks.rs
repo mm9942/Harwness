@@ -190,11 +190,7 @@ impl Chat {
         if !self.enrolled_owner_candidate() {
             return Err(UNAVAILABLE.into());
         }
-        let grant = self
-            .permissions
-            .as_ref()
-            .ok_or(UNAVAILABLE)?
-            .grant_revision;
+        let grant = self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision;
         self.verify().await?;
         let start = Instant::now();
         let call = self.client.work_list(&self.selection, grant, action);
@@ -480,12 +476,8 @@ impl Chat {
                 .as_ref()
                 .map_or_else(|| plan.id.clone(), |title| format!("{title} · {}", plan.id));
             rows.push(match plan.target {
-                AssistantWorkPlanKind::Goal => {
-                    field("uia_work_list.goal", "Linked goal", Some(id))
-                }
-                AssistantWorkPlanKind::Plan => {
-                    field("uia_work_list.plan", "Linked plan", Some(id))
-                }
+                AssistantWorkPlanKind::Goal => field("uia_work_list.goal", "Linked goal", Some(id)),
+                AssistantWorkPlanKind::Plan => field("uia_work_list.plan", "Linked plan", Some(id)),
             });
         }
         if let Some(summary) = &detail.summary {
@@ -494,6 +486,9 @@ impl Chat {
                 "Summary",
                 Some(summary.clone()),
             ));
+        }
+        if let Some(result) = &detail.result {
+            rows.push(text::result(language, result));
         }
         if detail
             .result
@@ -520,6 +515,7 @@ impl Chat {
             )),
             None => {}
         }
+        rows.extend(text::attribution(language, detail.attribution.as_ref()));
         if !detail.history.is_empty() {
             rows.push(self.label("uia_work_list.history", "History").into());
         }
@@ -531,6 +527,14 @@ impl Chat {
             format!("{} · {state}{attempt}", time(step.at))
         }));
         self.work_gaps(report, &detail.gaps);
+        if let Some(parent) = detail
+            .attribution
+            .as_ref()
+            .and_then(|found| found.parent_work.clone())
+        {
+            let label = self.label("uia_work_list.parent_open", "Open the parent work");
+            offer(report, label.into(), Action::Detail { work: parent });
+        }
 
         let enable = !self.follows_work(&row.work);
         let label = if enable {

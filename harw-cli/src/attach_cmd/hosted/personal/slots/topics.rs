@@ -615,18 +615,19 @@ fn command(change: &Change, review: &str) -> String {
             schedule,
             run,
         } => {
-            let mut rest = format!(
-                " --schedule {} --run {}",
-                quoted(schedule),
-                quoted(run.as_str())
-            );
-            if let (Some(hypothesis), Some(stance)) = (hypothesis, stance) {
-                rest.push_str(&format!(
+            let side = match (hypothesis, stance) {
+                (Some(hypothesis), Some(stance)) => format!(
                     " --hypothesis {} --stance {}",
                     quoted(hypothesis),
                     word(stance)
-                ));
-            }
+                ),
+                _ => String::new(),
+            };
+            let rest = format!(
+                " --schedule {} --run {}{side}",
+                quoted(schedule),
+                quoted(run.as_str())
+            );
             ("add-evidence", rest)
         }
         Edit::ReviewHypothesis {
@@ -635,7 +636,7 @@ fn command(change: &Change, review: &str) -> String {
             reason,
         } => (
             "review",
-            // With „=“ a reason may start with a hyphen.
+            // The equals sign allows a reason that starts with a hyphen.
             format!(
                 " --hypothesis {} --status {} --reason={}",
                 quoted(hypothesis),
@@ -1098,11 +1099,9 @@ impl Context<'_> {
                 .push(self.text("uia_topics.no_evidence", "No evidence yet.").into());
         }
         for row in rows {
-            page.text.push(
-                row.url
-                    .clone()
-                    .unwrap_or_else(|| self.text("uia_topics.no_source", "The source is no longer named.").into()),
-            );
+            let unnamed = self.text("uia_topics.no_source", "The source is no longer named.");
+            page.text
+                .push(row.url.as_deref().unwrap_or(unnamed).to_owned());
             page.text.push(self.at(
                 "uia_topics.observed",
                 "  Read: {time}",
@@ -1288,7 +1287,7 @@ impl Context<'_> {
                 .into(),
             );
         }
-        let mut options = vec![OptionRow {
+        let apply = OptionRow {
             label: self.text("uia_topics.save", "Save this change").into(),
             command: Command::Domain(Domain::Topics(Action::Apply {
                 change: Box::new(change.clone()),
@@ -1298,11 +1297,10 @@ impl Context<'_> {
                 review: self.review.to_owned(),
             })),
             confirmation: Some(exact.clone()),
-        }];
-        options.push(self.back(change));
+        };
         Page {
             text: vec![exact],
-            options,
+            options: vec![apply, self.back(change)],
             commands,
         }
     }
@@ -2312,5 +2310,337 @@ impl Chat {
             commands: Vec::new(),
         };
         self.topics_page(json!({ "status": status }), page, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harw_tui::hosted::personal::slots::topics::HypothesisDraft;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[derive(clap::Parser)]
+    struct Shell {
+        #[command(flatten)]
+        arguments: Arguments,
+    }
+
+    const REVIEW: &str = "7.token";
+
+    fn context(writable: bool) -> Context<'static> {
+        Context {
+            language: UiLanguage::English,
+            review: REVIEW,
+            writable,
+        }
+    }
+
+    fn topic(state: &str) -> TestResult<Topic> {
+        Ok(serde_json::from_value(json!({
+            "row": {
+                "id": "topic-1", "revision": 4, "title": "Routes", "state": state,
+                "updated_at": "2026-01-02T00:00:00Z",
+                "questions": 0, "hypotheses": 2, "evidence": 1, "needs_review": true
+            },
+            "objective": "Compare both routes",
+            "hypotheses": [
+                {"id": "h1", "statement": "North is cheaper", "status": "weakened",
+                 "reason": "One source is old", "reviewed_at": "2026-01-01T00:00:00Z",
+                 "supporting": 1, "opposing": 0, "unavailable": 1, "needs_review": true,
+                 "proposal": {"status": "supported", "reason": "A second source agrees",
+                              "proposed_at": "2026-01-02T00:00:00Z"},
+                 "history": [{"status": "open", "at": "2025-12-01T00:00:00Z", "by": "owner"}]},
+                {"id": "h2", "statement": "South is faster", "status": "open",
+                 "supporting": 0, "opposing": 0, "unavailable": 0, "needs_review": false}
+            ]
+        }))?)
+    }
+
+    /// The changes that these rows would preview.
+    fn previews(options: &[OptionRow]) -> Vec<&Change> {
+        options
+            .iter()
+            .filter_map(|row| match &row.command {
+                Command::Domain(Domain::Topics(Action::Preview { change, review, .. }))
+                    if review == REVIEW =>
+                {
+                    Some(&**change)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Splits a shown command like a shell. Its only escape is `\'`.
+    fn parsed(command: &str) -> TestResult<Action> {
+        let (mut words, mut word, mut quoted) = (Vec::new(), String::new(), false);
+        let mut chars = command.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\'' => quoted = !quoted,
+                '\\' if !quoted => word.extend(chars.next()),
+                ' ' if !quoted => words.push(std::mem::take(&mut word)),
+                ch => word.push(ch),
+            }
+        }
+        words.push(word);
+        let shell = <Shell as clap::Parser>::try_parse_from(words)?;
+        Ok(shell.arguments.action()?)
+    }
+
+    #[test]
+    fn a_token_of_another_grant_release_selection_or_function_is_refused() -> Result<(), String> {
+        let (first, second) = (NonZeroU64::MIN, NonZeroU64::MIN.saturating_add(1));
+        let review = token(TOPICS, "binding", "selection", first, first)?;
+        let read = |domain, binding, selection, grant| {
+            reviewed(domain, &review, binding, selection, grant)
+        };
+        assert_eq!(read(TOPICS, "binding", "selection", first)?, first);
+        assert!(read(TOPICS, "binding", "selection", second).is_err());
+        assert!(read(TOPICS, "binding", "other", first).is_err());
+        assert!(read(TOPICS, "other", "selection", first).is_err());
+        // The release of the checks is never that of the topics.
+        assert!(read(CHECKS, "binding", "selection", first).is_err());
+        let digest = review.split_once('.').ok_or("no digest")?.1;
+        let moved = format!("2.{digest}");
+        assert!(reviewed(TOPICS, &moved, "binding", "selection", first).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_fresh_read_reports_a_missing_release() {
+        for kind in [
+            RemoteCallErrorKind::AuthorityRevoked,
+            RemoteCallErrorKind::AuthorityDenied,
+        ] {
+            let error = SdkError::RemoteCall(kind);
+            assert!(matches!(refusal(&error, false), Some(Refusal::NotShared)));
+            assert!(matches!(refusal(&error, true), Some(Refusal::Changed)));
+        }
+        let error = SdkError::RemoteCall(RemoteCallErrorKind::Transport);
+        assert!(refusal(&error, false).is_none());
+        assert!(refusal(&error, true).is_none());
+    }
+
+    #[test]
+    fn a_reading_device_gets_no_change_and_a_closed_topic_only_reopens() -> TestResult {
+        let page = context(false).topic(&topic("active")?);
+        assert!(previews(&page.options).is_empty());
+        assert!(page.options.iter().all(|row| matches!(
+            row.command,
+            Command::Domain(Domain::Topics(Action::Read { .. } | Action::Open))
+        )));
+        assert!(page.text.iter().any(|line| line.contains("only read")));
+        let list = context(false).list(&[topic("active")?.row], None, false);
+        assert!(!list.options.iter().any(|row| matches!(
+            row.command,
+            Command::Domain(Domain::Topics(Action::Form { .. }))
+        )));
+        let closed = context(true).topic(&topic("closed")?);
+        assert!(matches!(
+            previews(&closed.options).as_slice(),
+            [Change {
+                expected: 4,
+                edit: Edit::SetState {
+                    state: TopicState::Active
+                },
+                ..
+            }]
+        ));
+        assert!(!closed.options.iter().any(|row| matches!(
+            row.command,
+            Command::Domain(Domain::Topics(Action::Form { .. } | Action::Checks { .. }))
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn a_proposal_is_shown_apart_from_the_actual_status() -> TestResult {
+        let page = context(true).topic(&topic("active")?);
+        let text = page.text.join("\n");
+        assert!(text.contains("Status: Weakened"));
+        assert!(text.contains("Proposal of the assistant, not decided: Supported"));
+        assert!(text.contains("Open · 2025-12-01T00:00:00Z · You · Initial status"));
+        // Accepting it starts with an empty reason, so nothing is ready yet.
+        let accept = page.options.iter().find_map(|row| match &row.command {
+            Command::Domain(Domain::Topics(Action::Form { form, check, .. })) => match &**form {
+                Form::Review(review) => Some((review, form, *check)),
+                Form::Topic(_) => None,
+            },
+            _ => None,
+        });
+        let (review, form, check) = accept.ok_or("no proposal")?;
+        assert!(review.status == Status::Supported && review.reason.is_empty() && !check);
+        assert!(change(form)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_confirmation_names_removed_hypotheses_and_applies_the_preview() -> TestResult {
+        let topic = topic("active")?;
+        let form = TopicForm::edit(&topic).without(1).ok_or("removable")?;
+        let change = change(&Form::Topic(form.clone()))?.ok_or("complete")?;
+        let context = context(true);
+        let about = context.about(&change, &form.name, &form.original);
+        let until = Timestamp::from_second(5_000)?;
+        let page = context.confirm(&change, about, "approval".into(), until);
+        let row = page.options.first().ok_or("no option")?;
+        let exact = row.confirmation.as_deref().ok_or("no confirmation")?;
+        assert!(exact.contains("Removes these hypotheses from the topic:\n  1. South is faster"));
+        assert!(exact.contains("Compare both routes"));
+        assert!(matches!(
+            &row.command,
+            Command::Domain(Domain::Topics(Action::Apply {
+                change: applied, approval, until: end, review, ..
+            })) if **applied == change && approval == "approval" && *end == until && review == REVIEW
+        ));
+        // Every other row only reads.
+        assert_eq!(
+            page.options
+                .iter()
+                .filter(|row| row.confirmation.is_some())
+                .count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_hypothesis_never_takes_a_known_id() -> TestResult {
+        let mut form = TopicForm::edit(&topic("active")?)
+            .without(1)
+            .ok_or("removable")?;
+        for _ in 0..2 {
+            form.hypotheses.push(HypothesisDraft {
+                id: None,
+                statement: "South is faster".into(),
+            });
+        }
+        let ids = |form: &TopicForm| -> TestResult<Vec<String>> {
+            let change = change(&Form::Topic(form.clone()))?.ok_or("complete")?;
+            let Edit::Save { content } = change.edit else {
+                return Err("other change".into());
+            };
+            Ok(content.hypotheses.into_iter().map(|row| row.id).collect())
+        };
+        let first = ids(&form)?;
+        assert_eq!(first[0], "h1");
+        assert!(first[1] != first[2] && !first.contains(&"h2".to_owned()));
+        assert_eq!(first, ids(&form)?);
+        // Even an equal ID in the loaded topic leads to another one.
+        let taken = hypothesis_id(&form, "topic-1", "South is faster", 1, &[])?;
+        assert_ne!(
+            taken,
+            hypothesis_id(&form, "topic-1", "South is faster", 1, &[taken.clone()])?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_available_measurements_become_evidence() -> TestResult {
+        let run = |work: &str, evidence: &str| {
+            json!({
+                "work": work, "due_at": "2026-01-01T00:00:00Z",
+                "completed_at": "2026-01-01T00:00:02Z",
+                "outcome": {
+                    "kind": "measured", "url": "https://example.org/",
+                    "observed_at": "2026-01-01T00:00:01Z", "change": "baseline",
+                    "digest": "ab".repeat(32), "evidence": evidence
+                }
+            })
+        };
+        let rows: Vec<AssistantRunRow> = serde_json::from_value(json!([
+            run("work:1", "available"),
+            run("work:2", "withdrawn"),
+            {"work": "work:3", "due_at": "2026-01-01T00:00:00Z",
+             "completed_at": "2026-01-01T00:00:02Z", "outcome": {"kind": "delivered"}}
+        ]))?;
+        let topic = topic("active")?;
+        let page = context(true).runs(Some(&topic), "check-1", &rows, None, "3.checks");
+        let used: Vec<_> = page
+            .options
+            .iter()
+            .filter_map(|row| match &row.command {
+                Command::Domain(Domain::Topics(Action::Attach { run, .. })) => Some(run.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(used, ["work:1"]);
+        // An empty filtered page still leads to the next one.
+        let after = WorkId::try_from_str("work:3")?;
+        let page =
+            context(true).runs(Some(&topic), "check-1", &rows[1..], Some(&after), "3.checks");
+        assert!(page.options.iter().any(|row| matches!(
+            &row.command,
+            Command::Domain(Domain::Topics(Action::Runs {
+                after: Some(_),
+                checks: Some(checks),
+                ..
+            })) if checks == "3.checks"
+        )));
+        // Each hypothesis has both sides, and the topic alone is possible.
+        let page = context(true).attach(&topic, "check-1", &after, "https://example.org/");
+        assert_eq!(previews(&page.options).len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn a_shown_command_repeats_exactly_the_previewed_change() -> TestResult {
+        let until = Timestamp::from_second(5_000)?;
+        for edit in [
+            Edit::ReviewHypothesis {
+                hypothesis: "h1".into(),
+                status: Status::Rejected,
+                reason: "-It's; $(not) \"true\"".into(),
+            },
+            Edit::AddEvidence {
+                hypothesis: Some("h1".into()),
+                stance: Some(Stance::Against),
+                schedule: "check-1".into(),
+                run: WorkId::try_from_str("work:1")?,
+            },
+            Edit::SetState {
+                state: TopicState::Paused,
+            },
+        ] {
+            let change = Change {
+                id: "topic-1".into(),
+                expected: 4,
+                edit,
+            };
+            assert!(matches!(
+                parsed(&command(&change, REVIEW))?,
+                Action::Preview { change: shown, about: None, review }
+                    if *shown == change && review == REVIEW
+            ));
+            let page = context(true).confirm(&change, String::new(), "approval".into(), until);
+            assert!(matches!(
+                parsed(&page.commands[0])?,
+                Action::Apply { change: shown, approval, until: end, .. }
+                    if *shown == change && approval == "approval" && end == until
+            ));
+        }
+        for wrong in [
+            "topics state --id topic-1 --expected 4 --state paused --review 7.a --confirm x",
+            "topics add-evidence --id t --expected 4 --schedule s --run w --stance for --review 7.a",
+            "topics save --id topic-1 --review 7.a",
+        ] {
+            assert!(parsed(wrong).is_err(), "{wrong}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_whole_text_comes_from_bounded_json() -> TestResult {
+        let text = json!({"title": "Routes", "objective": "Compare"}).to_string();
+        let first = content(text.as_bytes())?;
+        assert!(first.baseline.is_none() && first.next_review_at.is_none());
+        // The same new text names the same topic.
+        assert_eq!(topic_id(&first)?, topic_id(&content(text.as_bytes())?)?);
+        assert!(content(" ".repeat(CONTENT_BYTES + 1).as_bytes()).is_err());
+        let settled = json!({"title": "Routes", "objective": "x", "status": "open"}).to_string();
+        assert!(content(settled.as_bytes()).is_err());
+        Ok(())
     }
 }

@@ -65,14 +65,14 @@ type Result<T> = std::result::Result<T, MobileFleetLocalIdentityError>;
 use MobileFleetLocalIdentityError as Error;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum IdentityStep {
+enum IdentityStep {
     Provision,
     Finish,
     Current,
     Unavailable,
 }
 
-pub(super) fn identity_step(reserved: bool, ready: bool, has_key: bool) -> IdentityStep {
+fn identity_step(reserved: bool, ready: bool, has_key: bool) -> IdentityStep {
     match (reserved, ready, has_key) {
         (false, false, false) => IdentityStep::Provision,
         (true, false, true) => IdentityStep::Finish,

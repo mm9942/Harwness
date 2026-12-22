@@ -3,6 +3,7 @@
 use crate::i18n::tr_for;
 use harw_config::UiLanguage;
 use harw_protocol::uia::AssistantContactChange;
+use harw_types::ItemId;
 
 /// Typed inputs of this function. The driver checks each one against its
 /// live selection.
@@ -20,6 +21,17 @@ pub enum Action {
         change: AssistantContactChange,
         review: String,
     },
+    /// Starts at a message, not at a view. The driver reads the rules first.
+    Message(MessageWish),
+}
+
+/// What the owner wants about a message that the assistant started. The last
+/// two can only reduce contact, so they apply at once.
+#[derive(Clone)]
+pub enum MessageWish {
+    Why { item: ItemId },
+    Mute { item: ItemId },
+    LessOften,
 }
 
 /// Name in the access menu.

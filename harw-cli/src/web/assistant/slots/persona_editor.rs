@@ -88,6 +88,9 @@ struct Confirm {
     review_until: String,
     request_id: String,
     share_name: bool,
+    /// The fields that the host has previewed. Every summary on the enrolled
+    /// device names them, because an import or a restore does not.
+    fields: Vec<Field>,
     handle: String,
 }
 
@@ -139,13 +142,6 @@ impl Wish {
             Self::ImportToml { .. } | Self::ImportMarkdown { .. } => {
                 "Persönlichkeit: Import".into()
             }
-        }
-    }
-
-    fn fields(&self) -> Vec<Field> {
-        match self {
-            Self::Edit { fields } => fields.iter().map(|row| row.field).collect(),
-            _ => Vec::new(),
         }
     }
 }
@@ -209,8 +205,7 @@ async fn visit(
     access: &BrowserAccess,
     operation: Value,
 ) -> Result<Value> {
-    let operation =
-        serde_json::from_value::<Operation>(operation).map_err(|_| Failure::Invalid)?;
+    let operation = serde_json::from_value::<Operation>(operation).map_err(|_| Failure::Invalid)?;
     let grant = session
         .permissions
         .as_ref()
@@ -296,6 +291,12 @@ async fn visit(
             unmapped_more,
         } => {
             let left = lease(session, &reply, reply.expires_at.min(*review_until), start)?;
+            let mut fields = Vec::new();
+            for row in changes {
+                if !fields.contains(&row.field) {
+                    fields.push(row.field);
+                }
+            }
             let mut confirm = Confirm {
                 expected: reply.persona_revision.to_string(),
                 change: wish.ok_or(Failure::Changed)?,
@@ -304,16 +305,11 @@ async fn visit(
                 // Made once for this review and never again.
                 request_id: token()?,
                 share_name: *name_becomes_visible,
+                fields,
                 handle: String::new(),
             };
             confirm.handle = proof(session, grant, &confirm)?;
-            let mut fields = Vec::new();
-            for row in changes {
-                if !fields.contains(&row.field) {
-                    fields.push(row.field);
-                }
-            }
-            offer(session, home, &confirm, &fields)?;
+            offer(session, home, &confirm)?;
             Ok(json!({
                 "status":"review", "valid_ms":left.as_millis(),
                 "changes":changes.iter().map(difference).collect::<Vec<_>>(),
@@ -464,19 +460,14 @@ fn remaining(until: Timestamp, now: Timestamp) -> Option<Duration> {
         .map(|left| left.min(LEASE))
 }
 
-fn renew(
-    session: &Session,
-    home: &Path,
-    grant: NonZeroU64,
-    confirm: &Confirm,
-) -> Result<Value> {
+fn renew(session: &Session, home: &Path, grant: NonZeroU64, confirm: &Confirm) -> Result<Value> {
     if proof(session, grant, confirm)? != confirm.handle {
         return Err(Failure::Review);
     }
     let Some(left) = remaining(confirm.until()?, Timestamp::now()) else {
         return Ok(json!({"status":"expired"}));
     };
-    offer(session, home, confirm, &confirm.change.fields())?;
+    offer(session, home, confirm)?;
     Ok(json!({"status":"renewed", "valid_ms":left.as_millis(), "confirm":confirm}))
 }
 
@@ -496,13 +487,14 @@ fn seal(scope: &impl Serialize, confirm: &Confirm) -> Result<String> {
         &confirm.review_until,
         &confirm.request_id,
         confirm.share_name,
+        &confirm.fields,
     ))
     .map_err(|_| Failure::Invalid)?;
     Ok(blake3::hash(&Zeroizing::new(bytes)).to_hex().to_string())
 }
 
 /// Show the change on the enrolled device, which gives the code for it.
-fn offer(session: &Session, home: &Path, confirm: &Confirm, fields: &[Field]) -> Result<()> {
+fn offer(session: &Session, home: &Path, confirm: &Confirm) -> Result<()> {
     let label = session.selection.presentation().ok_or(Failure::Changed)?;
     session
         .binding
@@ -510,17 +502,17 @@ fn offer(session: &Session, home: &Path, confirm: &Confirm, fields: &[Field]) ->
             home,
             vec![pairing::Review {
                 id: confirm.handle.clone(),
-                summary: summary(label.instance.key.instance_id.as_str(), confirm, fields),
+                summary: summary(label.instance.key.instance_id.as_str(), confirm),
             }],
         )
         .map_err(|()| Failure::Review)
 }
 
 /// The names of the fields only, never a value.
-fn summary(instance: &str, confirm: &Confirm, fields: &[Field]) -> String {
+fn summary(instance: &str, confirm: &Confirm) -> String {
     let mut text = format!("UIA {instance} · {}", confirm.change.summary());
-    if !fields.is_empty() {
-        let names: Vec<_> = fields.iter().map(|field| field_name(*field)).collect();
+    if !confirm.fields.is_empty() {
+        let names: Vec<_> = confirm.fields.iter().map(|row| field_name(*row)).collect();
         text.push_str(" · ");
         text.push_str(&names.join(", "));
     }
@@ -588,7 +580,7 @@ mod tests {
         json!({
             "expected":"4", "change":name("Mira"), "review":"ab".repeat(32),
             "review_until":UNTIL, "request_id":"request-1", "share_name":true,
-            "handle":"cd".repeat(32),
+            "fields":["name","humor"], "handle":"cd".repeat(32),
         })
     }
 
@@ -693,6 +685,7 @@ mod tests {
             ("review_until", json!("2026-05-01T10:00:01Z")),
             ("request_id", json!("request-2")),
             ("share_name", json!(false)),
+            ("fields", json!(["name"])),
         ] {
             let mut changed = confirm();
             changed[member] = other;
@@ -720,7 +713,10 @@ mod tests {
         assert_eq!(one["share_name"], json!(true));
         let until: Timestamp = UNTIL.parse()?;
         let second = |offset| until.checked_add(jiff::SignedDuration::from_secs(offset));
-        assert_eq!(remaining(until, second(-30)?), Some(Duration::from_secs(30)));
+        assert_eq!(
+            remaining(until, second(-30)?),
+            Some(Duration::from_secs(30))
+        );
         assert_eq!(remaining(until, second(-900)?), Some(LEASE));
         assert_eq!(remaining(until, until), None);
         assert_eq!(remaining(until, second(1)?), None);
@@ -735,13 +731,26 @@ mod tests {
 
     #[test]
     fn the_device_sees_field_names_and_never_values() -> TestResult {
-        let confirm: Confirm = serde_json::from_value(confirm())?;
-        let text = summary("mira-1", &confirm, &confirm.change.fields());
+        let edit: Confirm = serde_json::from_value(confirm())?;
+        let text = summary("mira-1", &edit);
         for part in ["mira-1", "Änderung", "Name, Humor", "für andere sichtbar"] {
             assert!(text.contains(part), "{part}");
         }
-        assert!(text.ends_with(&confirm.handle));
+        assert!(text.ends_with(&edit.handle));
         assert!(!text.contains("Mira"));
+        // What the page returns still names the fields of these changes.
+        for change in [
+            json!({"kind":"restore","revision":"1"}),
+            json!({"kind":"import_toml","text":"humor = \"Mira\""}),
+            json!({"kind":"import_markdown","identity":"Mira","personality":null,"user":null}),
+        ] {
+            let mut other = confirm();
+            other["change"] = change;
+            let other: Confirm = serde_json::from_value(other)?;
+            let text = summary("mira-1", &other);
+            assert!(text.contains("Name, Humor"), "{text}");
+            assert!(!text.contains("Mira"));
+        }
         Ok(())
     }
 

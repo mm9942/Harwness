@@ -72,6 +72,12 @@ enum Answer {
     Lost,
 }
 
+/// The entries that a check without an effect leads back to.
+enum Entries {
+    Draft(Box<Draft>),
+    Import(Box<ImportForm>),
+}
+
 /// Only the refusal of the session itself means a missing function. A refused
 /// call on an open session means a missing right.
 fn missing(error: &SdkError) -> Option<Missing> {
@@ -196,16 +202,20 @@ impl Chat {
                 expected,
                 change,
                 draft,
-            } => self.persona_preview(owner, expected, change, draft).await,
+            } => {
+                self.persona_preview(owner, expected, change, draft.map(Entries::Draft))
+                    .await
+            }
             Action::Apply(ready) => self.persona_apply(*ready).await,
             Action::History { before } => self.persona_history(owner, before).await,
-            Action::Import { form, check: false } => self.persona_import(&form, None),
+            Action::Import { form, check: false } => self.persona_import(&form, Vec::new()),
             Action::Import { form, check: true } => match read_import(self.language, &form) {
                 Ok(change) => {
-                    self.persona_preview(owner, form.expected, change, None)
+                    let expected = form.expected;
+                    self.persona_preview(owner, expected, change, Some(Entries::Import(form)))
                         .await
                 }
-                Err(notice) => self.persona_import(&form, Some(notice)),
+                Err(notice) => self.persona_import(&form, vec![notice]),
             },
             Action::Export { path } => self.persona_export(Path::new(&path)).await,
         }
@@ -223,11 +233,7 @@ impl Chat {
 
     /// One exchange. It is never repeated here.
     async fn persona_call(&self, action: Call) -> Result<Answer, String> {
-        let grant = self
-            .permissions
-            .as_ref()
-            .ok_or(UNAVAILABLE)?
-            .grant_revision;
+        let grant = self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision;
         let writes = action.writes();
         self.verify().await?;
         let start = Instant::now();
@@ -269,11 +275,7 @@ impl Chat {
             instance: row.instance.clone(),
             definition: row.definition.clone(),
             config_revision: row.config_revision,
-            grant_revision: self
-                .permissions
-                .as_ref()
-                .ok_or(UNAVAILABLE)?
-                .grant_revision,
+            grant_revision: self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision,
             action: action.clone(),
         };
         Ok(request.validate().is_ok())
@@ -315,11 +317,12 @@ impl Chat {
     fn persona_back(
         &self,
         status: &str,
-        draft: Option<&Draft>,
+        entries: Option<&Entries>,
         notice: Vec<String>,
     ) -> Result<Report, String> {
-        match draft {
-            Some(draft) => self.persona_draft(draft, notice),
+        match entries {
+            Some(Entries::Draft(draft)) => self.persona_draft(draft, notice),
+            Some(Entries::Import(form)) => self.persona_import(form, notice),
             None => self.persona_notice(status, notice),
         }
     }
@@ -329,7 +332,7 @@ impl Chat {
     async fn persona_missing(
         &mut self,
         missing: Missing,
-        draft: Option<&Draft>,
+        entries: Option<&Entries>,
     ) -> Result<Report, String> {
         self.refresh(None).await?;
         self.require(Capability::ReadConversation)?;
@@ -338,7 +341,7 @@ impl Chat {
                 "uia_persona_editor.no_access",
                 "The server refused this request. The state may have changed, or this device is not an owner device.",
             );
-            return self.persona_back("no_access", draft, vec![notice.into()]);
+            return self.persona_back("no_access", entries, vec![notice.into()]);
         }
         let mut report = self.persona_report("not_offered")?;
         report.view.rows.push(
@@ -389,7 +392,10 @@ impl Chat {
         };
         let language = self.language;
         let mut report = self.persona_report("view")?;
-        report.view.rows.extend(view_rows(language, &reply).ok_or(CHANGED)?);
+        report
+            .view
+            .rows
+            .extend(view_rows(language, &reply).ok_or(CHANGED)?);
         let Outcome::View { fields, .. } = reply.result else {
             return Err(CHANGED.into());
         };
@@ -398,11 +404,7 @@ impl Chat {
             let draft = Draft::new(owner.clone(), expected, fields);
             report.view.options.extend(edit_options(language, &draft));
             report.view.options.push(offer(
-                tr_for(
-                    language,
-                    "uia_persona_editor.import",
-                    "Import from files",
-                ),
+                tr_for(language, "uia_persona_editor.import", "Import from files"),
                 Action::Import {
                     form: Box::new(ImportForm {
                         owner,
@@ -429,7 +431,7 @@ impl Chat {
         owner: String,
         expected: u64,
         change: Change,
-        draft: Option<Box<Draft>>,
+        entries: Option<Entries>,
     ) -> Result<Report, String> {
         let language = self.language;
         let call = Call::Preview {
@@ -442,17 +444,17 @@ impl Chat {
                 "uia_persona_editor.invalid",
                 "Check your input. A value is too long, repeated or not allowed.",
             );
-            return self.persona_back("invalid", draft.as_deref(), vec![notice.into()]);
+            return self.persona_back("invalid", entries.as_ref(), vec![notice.into()]);
         }
         let (reply, start) = match self.persona_call(call).await? {
             Answer::Reply(reply, start) => (*reply, start),
             Answer::Missing(missing) => {
-                return self.persona_missing(missing, draft.as_deref()).await;
+                return self.persona_missing(missing, entries.as_ref()).await;
             }
-            Answer::Lost => return self.persona_unanswered(draft.as_deref()),
+            Answer::Lost => return self.persona_unanswered(entries.as_ref()),
         };
         let Some(rows) = review_rows(language, &reply.result) else {
-            return self.persona_outcome(reply.result, draft).await;
+            return self.persona_outcome(reply.result, entries).await;
         };
         let Outcome::Review {
             review,
@@ -463,15 +465,17 @@ impl Chat {
         else {
             return Err(CHANGED.into());
         };
-        let Ok(until) = projection_deadline(
-            start,
-            reply.checked_at,
-            reply.expires_at.min(*review_until),
-        ) else {
-            return self.persona_back("expired", draft.as_deref(), vec![ended(language)]);
+        let Ok(until) =
+            projection_deadline(start, reply.checked_at, reply.expires_at.min(*review_until))
+        else {
+            return self.persona_back("expired", entries.as_ref(), vec![ended(language)]);
         };
         // Only a review shortens the page. Other pages keep the lease.
         self.valid_until = Some(self.valid_until.map_or(until, |lease| lease.min(until)));
+        let draft = match entries {
+            Some(Entries::Draft(draft)) => Some(draft),
+            Some(Entries::Import(_)) | None => None,
+        };
         let share_name = *name_becomes_visible;
         let label = if share_name {
             tr_for(
@@ -509,20 +513,21 @@ impl Chat {
     }
 
     /// Nothing was sent that could have an effect.
-    fn persona_unanswered(&self, draft: Option<&Draft>) -> Result<Report, String> {
+    fn persona_unanswered(&self, entries: Option<&Entries>) -> Result<Report, String> {
         let notice = self.label(
             "uia_persona_editor.unanswered",
             "The server did not answer. Nothing was changed.",
         );
-        self.persona_back("unavailable", draft, vec![notice.into()])
+        self.persona_back("unavailable", entries, vec![notice.into()])
     }
 
     async fn persona_apply(&mut self, ready: Confirmed) -> Result<Report, String> {
         self.require_grant(ready.grant)?;
         let language = self.language;
         if !open(&ready, Timestamp::now()) {
+            let entries = ready.draft.map(Entries::Draft);
             let mut report =
-                self.persona_back("expired", ready.draft.as_deref(), vec![ended(language)])?;
+                self.persona_back("expired", entries.as_ref(), vec![ended(language)])?;
             report.view.options.push(history_row(language));
             return Ok(report);
         }
@@ -540,7 +545,9 @@ impl Chat {
             replayed,
         } = &reply.result
         else {
-            return self.persona_outcome(reply.result, ready.draft).await;
+            return self
+                .persona_outcome(reply.result, ready.draft.map(Entries::Draft))
+                .await;
         };
         let (key, english) = if *replayed {
             (
@@ -573,11 +580,11 @@ impl Chat {
     async fn persona_outcome(
         &mut self,
         result: Outcome,
-        draft: Option<Box<Draft>>,
+        entries: Option<Entries>,
     ) -> Result<Report, String> {
         let language = self.language;
         let (status, notice) = match result {
-            Outcome::Conflict {} => return self.persona_conflict(draft).await,
+            Outcome::Conflict {} => return self.persona_conflict(entries).await,
             Outcome::Protected {} => ("protected", self.persona_read_only()?),
             Outcome::Unchanged {} => (
                 "unchanged",
@@ -600,12 +607,12 @@ impl Chat {
             }
             _ => return Err(CHANGED.into()),
         };
-        self.persona_back(status, draft.as_deref(), notice)
+        self.persona_back(status, entries.as_ref(), notice)
     }
 
     /// The entries stay and are compared with the current values. Reads once
     /// and sends no change.
-    async fn persona_conflict(&mut self, draft: Option<Box<Draft>>) -> Result<Report, String> {
+    async fn persona_conflict(&mut self, entries: Option<Entries>) -> Result<Report, String> {
         let language = self.language;
         let notice = tr_for(
             language,
@@ -613,21 +620,31 @@ impl Chat {
             "The personality has changed on the server. This change was not saved.",
         )
         .to_owned();
-        let Some(draft) = draft else {
+        let Some(entries) = entries else {
             return self.persona_notice("conflict", vec![notice]);
         };
         let reply = match self.persona_call(Call::Show {}).await {
             Ok(Answer::Reply(reply, _)) => *reply,
             // The next check finds the same conflict and reads again.
-            _ => return self.persona_draft(&draft, vec![notice]),
+            _ => return self.persona_back("conflict", Some(&entries), vec![notice]),
         };
         let Outcome::View { fields, .. } = reply.result else {
-            return self.persona_draft(&draft, vec![notice]);
+            return self.persona_back("conflict", Some(&entries), vec![notice]);
         };
-        let (next, compared) = rebase(language, *draft, reply.persona_revision, fields);
         let mut rows = vec![notice];
-        rows.extend(compared);
-        self.persona_draft(&next, rows)
+        let next = match entries {
+            Entries::Draft(draft) => {
+                let (next, compared) = rebase(language, *draft, reply.persona_revision, fields);
+                rows.extend(compared);
+                Entries::Draft(Box::new(next))
+            }
+            // The files are read and previewed again for the new revision.
+            Entries::Import(mut form) => {
+                form.expected = reply.persona_revision;
+                Entries::Import(form)
+            }
+        };
+        self.persona_back("conflict", Some(&next), rows)
     }
 
     async fn persona_history(
@@ -647,7 +664,7 @@ impl Chat {
         Ok(report)
     }
 
-    fn persona_import(&self, form: &ImportForm, notice: Option<String>) -> Result<Report, String> {
+    fn persona_import(&self, form: &ImportForm, notice: Vec<String>) -> Result<Report, String> {
         let mut report = self.persona_report("import")?;
         report.view.rows.extend(notice);
         import_page(self.language, form).put(&mut report);
@@ -841,9 +858,7 @@ fn name(language: UiLanguage, of: Field, tag: Option<&str>) -> String {
 }
 
 fn known(language: UiLanguage, value: Option<String>) -> String {
-    value.unwrap_or_else(|| {
-        tr_for(language, "uia_persona_editor.unknown", "not known").to_owned()
-    })
+    value.unwrap_or_else(|| tr_for(language, "uia_persona_editor.unknown", "not known").to_owned())
 }
 
 fn revision_text(language: UiLanguage, revision: u64) -> String {
@@ -897,7 +912,10 @@ fn view_rows(language: UiLanguage, reply: &Reply) -> Option<Vec<String>> {
         language,
         "uia_persona_editor.age_now",
         "Age today: {age}",
-        &[("age", &known(language, age_years.map(|age| age.to_string())))],
+        &[(
+            "age",
+            &known(language, age_years.map(|age| age.to_string())),
+        )],
     ));
     rows.push(tr_args_for(
         language,
@@ -947,11 +965,7 @@ fn edit_options(language: UiLanguage, draft: &Draft) -> Vec<OptionRow> {
 
 fn back(language: UiLanguage, draft: &Draft) -> OptionRow {
     offer(
-        tr_for(
-            language,
-            "uia_persona_editor.back",
-            "Back to your entries",
-        ),
+        tr_for(language, "uia_persona_editor.back", "Back to your entries"),
         Action::Draft(Box::new(draft.clone())),
     )
 }
@@ -1002,14 +1016,8 @@ fn draft_page(language: UiLanguage, draft: &Draft) -> Page {
     let mut page = Page::default();
     let current = |of| draft.row(of).and_then(|row| row.value.as_ref());
     if draft.edits.is_empty() {
-        page.rows.push(
-            tr_for(
-                language,
-                "uia_persona_editor.no_entries",
-                "No entries yet.",
-            )
-            .into(),
-        );
+        page.rows
+            .push(tr_for(language, "uia_persona_editor.no_entries", "No entries yet.").into());
     } else {
         page.rows.push(
             tr_for(
@@ -1025,11 +1033,7 @@ fn draft_page(language: UiLanguage, draft: &Draft) -> Page {
             page.rows.push(yours_text(language, &row.edit));
         }
         page.options.push(offer(
-            tr_for(
-                language,
-                "uia_persona_editor.check",
-                "Check this change",
-            ),
+            tr_for(language, "uia_persona_editor.check", "Check this change"),
             Action::Preview {
                 owner: draft.owner.clone(),
                 expected: draft.expected,
@@ -1042,11 +1046,7 @@ fn draft_page(language: UiLanguage, draft: &Draft) -> Page {
     }
     page.options.extend(edit_options(language, draft));
     page.options.push(offer(
-        tr_for(
-            language,
-            "uia_persona_editor.discard",
-            "Discard and reload",
-        ),
+        tr_for(language, "uia_persona_editor.discard", "Discard and reload"),
         Action::Open,
     ));
     page
@@ -1068,10 +1068,7 @@ fn field_page(language: UiLanguage, draft: &Draft, of: Field) -> Page {
         page.rows.push(yours_text(language, edit));
     }
     let set = |label: String, value: Value| {
-        offer(
-            label,
-            Action::Draft(Box::new(draft.clone().set(of, value))),
-        )
+        offer(label, Action::Draft(Box::new(draft.clone().set(of, value))))
     };
     let value = || Target::Value {
         draft: Box::new(draft.clone()),
@@ -1149,11 +1146,7 @@ fn field_page(language: UiLanguage, draft: &Draft, of: Field) -> Page {
     }
     if draft.edit(of).is_some() {
         page.options.push(offer(
-            tr_for(
-                language,
-                "uia_persona_editor.remove",
-                "Remove this entry",
-            ),
+            tr_for(language, "uia_persona_editor.remove", "Remove this entry"),
             Action::Draft(Box::new(draft.clone().keep(of))),
         ));
     }
@@ -1406,11 +1399,7 @@ fn import_page(language: UiLanguage, form: &ImportForm) -> Page {
     ] {
         let path = form.path(of);
         let path = if path.is_empty() {
-            tr_for(
-                language,
-                "uia_persona_editor.import_none",
-                "no file chosen",
-            )
+            tr_for(language, "uia_persona_editor.import_none", "no file chosen")
         } else {
             path
         };
@@ -1441,11 +1430,7 @@ fn import_page(language: UiLanguage, form: &ImportForm) -> Page {
         },
     ));
     page.options.push(offer(
-        tr_for(
-            language,
-            "uia_persona_editor.discard",
-            "Discard and reload",
-        ),
+        tr_for(language, "uia_persona_editor.discard", "Discard and reload"),
         Action::Open,
     ));
     page
@@ -1611,7 +1596,11 @@ mod tests {
         let page = draft_page(LANGUAGE, &next);
         assert!(matches!(
             page.options.first().and_then(action),
-            Some(Action::Preview { expected: 7, draft: Some(_), .. })
+            Some(Action::Preview {
+                expected: 7,
+                draft: Some(_),
+                ..
+            })
         ));
     }
 
@@ -1671,7 +1660,11 @@ mod tests {
         };
         let page = history_page(LANGUAGE, "owner", &reply).ok_or("history")?;
         assert_eq!(restores(&page), [(4, 3)]);
-        assert!(page.rows.iter().any(|row| row.contains("time not recorded")));
+        assert!(
+            page.rows
+                .iter()
+                .any(|row| row.contains("time not recorded"))
+        );
         assert!(page.rows.iter().any(|row| row.contains("was forgotten")));
         reply.writable = false;
         let page = history_page(LANGUAGE, "owner", &reply).ok_or("history")?;
@@ -1685,7 +1678,10 @@ mod tests {
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("persona.toml");
         write_new(&path, b"first")?;
-        assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&path)?.permissions().mode() & 0o777,
+            0o600
+        );
         assert!(write_new(&path, b"second").is_err());
         assert_eq!(std::fs::read(&path)?, b"first");
         let link = folder.path().join("link.toml");

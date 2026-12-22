@@ -94,6 +94,11 @@ pub enum Command {
         review: Option<String>,
         source: Option<ReminderSource>,
     },
+    Automation {
+        action: harw_protocol::uia::AssistantAutomationAction,
+        review: Option<String>,
+        source: Option<ReminderSource>,
+    },
     Outreach {
         action: harw_protocol::uia::AssistantOutreachAction,
         review: Option<String>,

@@ -1,5 +1,6 @@
-//! Grammatik von `harw agent`: Agentin, Skills und Plugins verwalten, und
-//! der Agenten-Compiler (#22 Welle 2B: `check`, `build`, `inspect`, `graph`,
+//! Grammatik von `harw agent`: Agentin, Skills und Plugins verwalten, eine
+//! UIA als Persona-Datei weitergeben (`uia-export`, `uia-import`), und der
+//! Agenten-Compiler (#22 Welle 2B: `check`, `build`, `inspect`, `graph`,
 //! `explain`, `new`, `fmt`, `diff`, `test`, `run`, `versions`, `use`,
 //! `clean`, `doctor`). Jeder Befehl kennt das globale `--json`.
 
@@ -18,6 +19,12 @@ pub enum AgentAction {
     },
     /// Richtet interaktiv eine neue Benutzeroberflächen-Agentin ein.
     UiaNew,
+    /// Gibt Name und Persona einer UIA als TOML-Datei aus, ohne Chats,
+    /// Erinnerungen, Schlüssel, Modelle oder Rechte.
+    UiaExport(UiaExportArgs),
+    /// Zeigt eine exportierte Persona-Datei als Vorschau und legt daraus nach
+    /// Bestätigung eine neue, inaktive UIA an.
+    UiaImport(UiaImportArgs),
     /// Listet die startbaren Agenten (eingebaut und benutzerdefiniert) mit
     /// Rolle, Herkunft und Beschreibung; optional gefiltert.
     List {
@@ -220,6 +227,32 @@ pub enum AgentAction {
         )]
         args: Vec<String>,
     },
+}
+
+/// Argumente von `harw agent uia-export`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct UiaExportArgs {
+    /// Ordnername oder genaue ID der UIA-Definition.
+    #[arg(value_name = "NAME|ID", value_hint = ValueHint::Other)]
+    pub target: String,
+    /// Legt diese private Datei an, statt das TOML auszugeben. Eine
+    /// vorhandene Datei wird nie ersetzt.
+    #[arg(short = 'o', long = "output", value_name = "PFAD", value_hint = ValueHint::FilePath)]
+    pub output: Option<PathBuf>,
+}
+
+/// Argumente von `harw agent uia-import`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct UiaImportArgs {
+    /// Mit `uia-export` oder in der App geschriebene Persona-Datei.
+    #[arg(value_name = "DATEI", value_hint = ValueHint::FilePath)]
+    pub file: PathBuf,
+    /// Name der neuen UIA (Vorgabe: der Name aus der Datei).
+    #[arg(long, value_name = "NAME", value_hint = ValueHint::Other)]
+    pub name: Option<String>,
+    /// Legt genau die Datei mit dieser Prüfsumme aus der Vorschau an.
+    #[arg(long, value_name = "DIGEST", value_hint = ValueHint::Other)]
+    pub confirm: Option<String>,
 }
 
 /// Wählt ein internes Onion-Ziel und die eigene Standalone-Laufzeitfreigabe.

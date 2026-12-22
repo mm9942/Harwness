@@ -35,6 +35,7 @@ pub mod attachments;
 pub mod child_lease_heartbeat;
 pub mod compaction;
 pub mod context_budget;
+pub mod delegation_grants;
 pub mod delegation_visibility;
 // PL-100 Phase 4 (B22, O1): DoD-Taint je Turn.
 pub mod dod_taint;
@@ -108,6 +109,7 @@ pub use context_budget::{
     ContextAssembly, ContextBudget, DEFAULT_BYTES_PER_TOKEN, TokenCalibration,
     estimate_request_bytes, estimate_request_tokens, output_reserve_tokens,
 };
+pub use delegation_grants::GrantRevocation;
 pub use delegation_visibility::{
     DelegationTarget, DelegationTargetKind, visible_delegation_targets,
 };

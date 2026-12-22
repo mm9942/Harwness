@@ -60,6 +60,7 @@ fn store(now: Timestamp) -> TestResult<Outbox> {
             watching: false,
             key: [byte; 32],
             contact: None,
+            epoch: None,
         });
     }
     Ok(store)
@@ -286,6 +287,7 @@ fn released(now: Timestamp) -> TestResult<Outbox> {
         watching: false,
         key: [9; 32],
         contact: Some(ContactAccess::View),
+        epoch: None,
     });
     Ok(store)
 }

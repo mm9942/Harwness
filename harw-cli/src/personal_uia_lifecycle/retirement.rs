@@ -608,6 +608,7 @@ fn exports(target: &Target) -> Result<Vec<Holding>, HostError> {
         }
         kinds.insert(match name.as_str() {
             "transcripts" => "transcripts",
+            "conversation-checkpoint-v1.sealed" => "conversation_checkpoint",
             "personal-notebook.v1" => "notebook",
             "notebook-runtime" => "notebook_receipts",
             "memory-disclosures" => "memory_disclosures",

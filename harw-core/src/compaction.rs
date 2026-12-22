@@ -155,9 +155,11 @@ const SUMMARY_TRUNCATED_NOTE: &str =
 
 /// Deutsche Systeminstruktion für den Zusammenfassungs-Aufruf.
 const SUMMARY_INSTRUCTION: &str = "Fasse den bisherigen Verlauf knapp zusammen: Ziel, getroffene \
-    Entscheidungen, erledigte und offene Punkte, berührte Dateien. Keine Floskeln. Liegt eine \
-    bisherige Zusammenfassung vor, führe sie mit dem neuen Verlauf zu genau einer \
-    aktualisierten Zusammenfassung zusammen, ohne ihre wesentlichen Punkte zu verlieren.";
+    Entscheidungen, offene Zusagen, Korrekturen und Vorgaben des Nutzers, laufende Arbeit, \
+    erledigte und offene Punkte, berührte Dateien. Keine Floskeln. Liegt eine bisherige \
+    Zusammenfassung vor, führe sie mit dem neuen Verlauf zu genau einer aktualisierten \
+    Zusammenfassung zusammen, ohne ihre wesentlichen Punkte zu verlieren. Offene Zusagen, \
+    Korrekturen und laufende Arbeit fallen erst weg, wenn der Verlauf sie erledigt oder ersetzt.";
 
 /// Konfiguration eines Compaction-Laufs von [`compact_session`].
 #[derive(Debug, Clone, PartialEq, Eq)]

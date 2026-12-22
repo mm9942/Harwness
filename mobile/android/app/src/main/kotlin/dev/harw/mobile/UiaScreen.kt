@@ -1,7 +1,10 @@
 package dev.harw.mobile
 
 import android.content.Context
+import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -31,6 +34,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -39,15 +43,20 @@ import androidx.compose.ui.unit.dp
 import java.time.ZoneId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.MobileException
 import uniffi.harw_mobile_ffi.UiaEditException
+import uniffi.harw_mobile_ffi.UiaExport
+import uniffi.harw_mobile_ffi.UiaFieldChange
+import uniffi.harw_mobile_ffi.UiaImportPreview
 import uniffi.harw_mobile_ffi.UiaPersonaProblem
 import uniffi.harw_mobile_ffi.UiaPersonaSetup
 import uniffi.harw_mobile_ffi.UiaProfile
 import uniffi.harw_mobile_ffi.UiaSetup
 import uniffi.harw_mobile_ffi.UiaStore
+import uniffi.harw_mobile_ffi.UiaTransferException
 
 /** Rust exports an empty name for legacy definitions whose display name cannot be used. */
 internal fun UiaProfile.displayName(unnamed: String): String = name.ifEmpty { unnamed }
@@ -58,6 +67,7 @@ private fun uiaFailure(context: Context, error: Exception): String = when (error
     is UiaEditException.Changed -> context.getString(R.string.uia_edit_error_changed)
     is UiaEditException.Invalid -> context.getString(R.string.uia_edit_error_invalid)
     is UiaEditException.Storage -> context.getString(R.string.uia_edit_error_storage)
+    is UiaTransferException -> context.getString(uiaTransferError(error))
     is MobileException.Session -> error.detail
     is MobileException -> error.message ?: context.getString(R.string.uia_edit_failed)
     else -> context.getString(R.string.uia_edit_failed)
@@ -128,13 +138,25 @@ private fun personaProblem(context: Context, problem: UiaPersonaProblem): String
 private fun String.takeCodePoints(limit: Int): String =
     if (codePointCount(0, length) <= limit) this else substring(0, offsetByCodePoints(0, limit))
 
-/** The exact request the dialog confirms. Without [id] it creates a new UIA. */
-private class UiaPreview(val text: String, val setup: UiaSetup, val id: String?, val revision: String)
+/** The exact request the dialog confirms. Without [id] it creates a new UIA and has no [changes]. */
+private class UiaPreview(
+    val text: String,
+    val changes: List<UiaFieldChange>?,
+    val setup: UiaSetup,
+    val id: String?,
+    val revision: String,
+)
+
+/** The exported file as shown, with the UIA it belongs to. */
+private class UiaExportRequest(val id: String, val export: UiaExport)
+
+/** The exact file text that the shown preview belongs to. */
+private class UiaImportRequest(val text: String, val preview: UiaImportPreview)
 
 /**
- * Agenten-Profile (UIA) im Standalone-Modus: vorhandene UIAs bearbeiten oder löschen und neue anlegen
- * (Name, Selbstbeschreibung, Persönlichkeit, Anrede, Kontext, typisierte Persona-Angaben) mit Vorschau. Welche
- * UIA das Gerät nutzt, wählt [LocalAssistantSettingsScreen].
+ * Agenten-Profile (UIA) im Standalone-Modus: vorhandene UIAs bearbeiten, exportieren oder löschen und neue anlegen
+ * (Name, Selbstbeschreibung, Persönlichkeit, Anrede, Kontext, typisierte Persona-Angaben) oder aus einer Datei
+ * importieren, jeweils mit Vorschau. Welche UIA das Gerät nutzt, wählt [LocalAssistantSettingsScreen].
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -151,6 +173,8 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
     var notice by remember { mutableStateOf<String?>(null) }
     var pendingDelete by remember { mutableStateOf<UiaProfile?>(null) }
     var preview by remember { mutableStateOf<UiaPreview?>(null) }
+    var exporting by remember { mutableStateOf<UiaExportRequest?>(null) }
+    var importing by remember { mutableStateOf<UiaImportRequest?>(null) }
 
     var draft by rememberSaveable(stateSaver = UiaSetupSaver) { mutableStateOf(emptyUiaSetup()) }
     // Separate from the draft, so an edit never overwrites a half-written new UIA.
@@ -159,6 +183,11 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
     var editRevision by rememberSaveable { mutableStateOf("") }
     var editStale by rememberSaveable { mutableStateOf(false) }
     var personaEditable by rememberSaveable { mutableStateOf(true) }
+    // The activity can be recreated while a file picker is open.
+    var exportId by rememberSaveable { mutableStateOf<String?>(null) }
+    var exportDigest by rememberSaveable { mutableStateOf("") }
+    var exportUri by rememberSaveable { mutableStateOf<Uri?>(null) }
+    var importUri by rememberSaveable { mutableStateOf<Uri?>(null) }
 
     // Führt einen Store-Aufruf abseits des Main-Threads aus und lädt danach die Liste neu.
     fun run(block: suspend () -> Unit) {
@@ -218,13 +247,55 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
             message = personaProblem(context, problem)
             return@run
         }
-        val text = withContext(Dispatchers.IO) {
-            if (id == null) store.previewUia(setup) else store.previewUiaEdit(id, revision, setup)
+        preview = withContext(Dispatchers.IO) {
+            val changes = id?.let { store.previewUiaChanges(it, revision, setup) }
+            val text = if (id == null) store.previewUia(setup) else store.previewUiaEdit(id, revision, setup)
+            UiaPreview(text, changes, setup, id, revision)
         }
-        preview = UiaPreview(text, setup, id, revision)
+    }
+
+    // [run] drops a call while another one is active. A picker result must wait for its turn instead.
+    suspend fun awaitIdle() {
+        while (busy) snapshotFlow { busy }.first { !it }
+    }
+
+    val exportPicker = rememberLauncherForActivityResult(
+        // With text/plain the picker would append .txt to the name.
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { uri -> if (uri == null) exportId = null else exportUri = uri }
+    val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) importUri = uri
     }
 
     LaunchedEffect(Unit) { run { } }
+    LaunchedEffect(exportUri) {
+        val uri = exportUri ?: return@LaunchedEffect
+        awaitIdle()
+        val id = exportId
+        val digest = exportDigest
+        exportUri = null
+        exportId = null
+        run {
+            withContext(Dispatchers.IO) {
+                // Only the text that was shown is written.
+                val current = store.exportUia(id ?: throw UiaTransferException.Changed())
+                if (current.digest != digest) throw UiaTransferException.Changed()
+                writeUiaFile(context, uri, current.text)
+            }
+            notice = context.getString(R.string.uia_editor_export_saved)
+        }
+    }
+    LaunchedEffect(importUri) {
+        val uri = importUri ?: return@LaunchedEffect
+        awaitIdle()
+        importUri = null
+        run {
+            importing = withContext(Dispatchers.IO) {
+                val text = readUiaFile(context, uri)
+                UiaImportRequest(text, store.previewUiaImport(text))
+            }
+        }
+    }
     BackHandler(enabled = editId != null) { cancelEdit() }
 
     Column(Modifier.fillMaxSize()) {
@@ -291,6 +362,15 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
                                         TextButton(enabled = !busy, onClick = { loadEdit(profile.id) }) {
                                             Text(stringResource(R.string.uia_edit_edit))
                                         }
+                                        TextButton(
+                                            enabled = !busy,
+                                            onClick = {
+                                                run {
+                                                    val export = withContext(Dispatchers.IO) { store.exportUia(profile.id) }
+                                                    exporting = UiaExportRequest(profile.id, export)
+                                                }
+                                            },
+                                        ) { Text(stringResource(R.string.uia_editor_export)) }
                                         TextButton(enabled = !busy, onClick = { pendingDelete = profile }) {
                                             Text(stringResource(R.string.uia_edit_delete))
                                         }
@@ -299,6 +379,18 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
                             }
                         }
                     }
+
+                    OutlinedButton(
+                        enabled = !busy,
+                        onClick = {
+                            try {
+                                importPicker.launch(arrayOf("*/*"))
+                            } catch (_: Exception) {
+                                // No app on this device can choose a file.
+                                message = context.getString(R.string.uia_edit_failed)
+                            }
+                        },
+                    ) { Text(stringResource(R.string.uia_editor_import)) }
 
                     Text(stringResource(R.string.uia_edit_new_title), style = MaterialTheme.typography.titleMedium)
                     UiaSetupFields(draft, personaEditable = true) { draft = it }
@@ -320,6 +412,14 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
             title = { Text(stringResource(R.string.uia_edit_preview_title)) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
+                    request.changes?.let {
+                        UiaChangeRows(it)
+                        Text(
+                            stringResource(R.string.uia_editor_full_text),
+                            style = MaterialTheme.typography.titleSmall,
+                            modifier = Modifier.padding(top = 16.dp, bottom = 4.dp),
+                        )
+                    }
                     Text(request.text, style = MaterialTheme.typography.bodySmall)
                     Text(
                         stringResource(
@@ -361,6 +461,42 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
             dismissButton = {
                 TextButton(onClick = { preview = null }) { Text(stringResource(R.string.uia_edit_preview_close)) }
             },
+        )
+    }
+
+    exporting?.let { request ->
+        UiaExportDialog(
+            export = request.export,
+            busy = busy,
+            onSave = {
+                exporting = null
+                exportId = request.id
+                exportDigest = request.export.digest
+                try {
+                    exportPicker.launch(request.export.fileName)
+                } catch (_: Exception) {
+                    exportId = null
+                    message = context.getString(R.string.uia_edit_failed)
+                }
+            },
+            onClose = { exporting = null },
+        )
+    }
+
+    importing?.let { request ->
+        UiaImportDialog(
+            preview = request.preview,
+            busy = busy,
+            onImport = { name ->
+                importing = null
+                run {
+                    val created = withContext(Dispatchers.IO) {
+                        store.importUia(request.text, request.preview.digest, name)
+                    }
+                    notice = context.getString(R.string.uia_edit_created, created.displayName(unnamed))
+                }
+            },
+            onClose = { importing = null },
         )
     }
 

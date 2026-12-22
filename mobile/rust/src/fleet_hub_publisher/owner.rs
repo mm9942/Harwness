@@ -29,10 +29,12 @@ use crate::{
     MobileCore, MobileFleetHubCandidate, MobileFleetHubCustody, MobileFleetHubKeyPin, ServerProfile,
 };
 
-use super::{AndroidFleetPublisherError, BoundAndroidFleetPublisher, network};
+use super::{AndroidFleetPublisherError, BoundAndroidFleetPublisher, network, rotation};
+pub(super) mod address;
 pub(super) mod authority;
 mod receipt;
 mod worker_selection;
+pub use address::{MobileFleetHubAddress, MobileFleetHubAddressPhase};
 pub use worker_selection::{MobileFleetWorkerProof, validate_fleet_worker_session_profile};
 
 use MobileFleetHubOwnerError as Error;
@@ -223,6 +225,10 @@ pub struct MobileFleetHubStatus {
     pub enrollment_receipt: Option<String>,
     pub enrollment_recorded_revision: Option<u64>,
     pub can_request_candidate_grant: bool,
+    /// The signed address chain. `None` without an address key. `local_onion`
+    /// always names the paired address.
+    #[uniffi(default = None)]
+    pub address: Option<MobileFleetHubAddress>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
@@ -286,6 +292,7 @@ struct Run {
     custody: Arc<MobileFleetHubCustody>,
     pin: MobileFleetHubKeyPin,
     trust: Arc<Trust>,
+    address: Option<Arc<address::Change>>,
     stop: CancellationToken,
     completed: watch::Receiver<Option<MobileFleetHubPhase>>,
     mount: Mutex<Option<Mounted>>,
@@ -299,6 +306,76 @@ struct Run {
 struct Mounted {
     client: Arc<ProtectedFleetOwnerClient>,
     health: watch::Receiver<ProtectedPublisherStatus>,
+}
+
+/// One running publication with the Owner client of its own carrier.
+struct Live {
+    generation: LocatorGeneration,
+    publisher: ProtectedOnionPublisher,
+    client: Arc<ProtectedFleetOwnerClient>,
+    lease: ProtectedOnionNetworkOwner,
+}
+
+impl Live {
+    async fn stop(self) -> std::result::Result<(), OnionError> {
+        let stopped = self.publisher.stop_and_join().await;
+        self.lease.retire();
+        stopped
+    }
+}
+
+/// What every publication of this role is built from.
+struct Launcher {
+    custody: Arc<MobileFleetHubCustody>,
+    local: PeerBinding,
+    surrender: SurrenderVerifier,
+    fleet: String,
+    root: PathBuf,
+    phone: LocalNode,
+}
+
+type Prepared = (BoundAndroidFleetPublisher, HubStore);
+
+impl Launcher {
+    /// Without a route this is the paired address with its usual limits.
+    fn bind(&self, route: Option<rotation::Route>) -> Result<BoundAndroidFleetPublisher> {
+        let bound = BoundAndroidFleetPublisher::bind(
+            self.custody.clone(),
+            &self.local,
+            &self.surrender,
+            &self.root,
+            LocatorGeneration::FIRST,
+        )
+        .map_err(|_| Error::KeysUnavailable)?;
+        Ok(match route {
+            Some(route) => bound.on_route(route),
+            None => bound,
+        })
+    }
+
+    /// Each publication has its own handle of the one existing journal.
+    fn store(&self) -> Result<HubStore> {
+        HubStore::open(&journal_path(&self.root), &self.fleet, &self.local)
+            .map_err(|_| Error::Storage)
+    }
+
+    fn prepare(&self, route: Option<rotation::Route>) -> Result<Prepared> {
+        Ok((self.bind(route)?, self.store()?))
+    }
+}
+
+fn journal_path(root: &Path) -> PathBuf {
+    root.join("fleet-hub-role-v1").join("journal")
+}
+
+/// The one Hub role of this process. The address key is set up only while no
+/// role holds it.
+pub(super) fn role_slot() -> Result<tokio::sync::OwnedSemaphorePermit> {
+    static SLOT: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SLOT.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::Unavailable)
 }
 
 fn runtime() -> Result<&'static Runtime> {
@@ -385,12 +462,7 @@ impl MobileFleetHubOwner {
             return Err(Error::Unavailable);
         }
         let runtime = runtime()?;
-        static SLOT: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-        let slot = SLOT
-            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::Unavailable)?;
+        let slot = role_slot()?;
         let current = custody
             .current_local_fleet_hub(root.to_str().ok_or(Error::Storage)?.into())
             .map_err(|_| Error::KeysUnavailable)?;
@@ -409,20 +481,26 @@ impl MobileFleetHubOwner {
         let (network_owner, network) = network::current()
             .map_err(|_| Error::NetworkChanged)?
             .role_lease();
-        let bound = BoundAndroidFleetPublisher::bind(
-            custody.clone(),
-            &local,
-            &surrender,
-            &root,
-            LocatorGeneration::FIRST,
-        )
-        .map_err(|_| Error::KeysUnavailable)?;
-        let parent = root.join("fleet-hub-role-v1");
-        let store_path = parent.join("journal");
-        let store = open_journal(&store_path, &source, &local)?;
-        let runtime_store = HubStore::open(&store_path, &source.public.fleet, &local)
+        let book = rotation::Address::open(&root, &current, &source.public.fleet, &local)
             .map_err(|_| Error::Storage)?;
-        let receipt = receipt::Journal::open(&parent)?;
+        let route = book
+            .as_ref()
+            .map(rotation::Address::active_route)
+            .transpose()
+            .map_err(|_| Error::Storage)?;
+        let launcher = Launcher {
+            custody: custody.clone(),
+            local: local.clone(),
+            surrender: surrender.clone(),
+            fleet: source.public.fleet.clone(),
+            root,
+            phone: phone.clone(),
+        };
+        let bound = launcher.bind(route)?;
+        let store = open_journal(&journal_path(&launcher.root), &source, &local)?;
+        let prepared = (bound, launcher.store()?);
+        let address = book.map(address::Change::new);
+        let receipt = receipt::Journal::open(&launcher.root.join("fleet-hub-role-v1"))?;
         if let Some(record) = receipt.read()? {
             receipt::check_scope(&record, &source, &local, &phone.identity)?;
         }
@@ -438,6 +516,7 @@ impl MobileFleetHubOwner {
             surrender,
             network,
             stop.clone(),
+            address.clone(),
         );
         let (completed_tx, completed) = watch::channel(None);
         let run = Arc::new(Run {
@@ -448,6 +527,7 @@ impl MobileFleetHubOwner {
             custody,
             pin: current.keys.pin,
             trust,
+            address,
             stop,
             completed,
             mount: Mutex::new(None),
@@ -458,10 +538,13 @@ impl MobileFleetHubOwner {
         });
         let worker = run.clone();
         runtime.spawn(async move {
-            let phase = supervise(worker.clone(), bound, runtime_store, phone, network_owner).await;
+            let phase = supervise(worker.clone(), prepared, launcher, network_owner).await;
             worker.trust.revoke();
             if let Ok(mut mounted) = worker.mount.lock() {
                 mounted.take();
+            }
+            if let Some(address) = &worker.address {
+                address.close();
             }
             if phase == MobileFleetHubPhase::TeardownUnconfirmed {
                 // Reusing this process slot would let an unverified former
@@ -532,6 +615,37 @@ impl MobileFleetHubOwner {
         let run = self.run.clone();
         self.operation(async move {
             run.recover().await?;
+            run.status()
+        })
+        .await
+    }
+
+    /// Create the next address of this Hub and offer it to every peer. The
+    /// paired identity and the current address stay in use.
+    pub async fn prepare_address_change(&self) -> Result<MobileFleetHubStatus> {
+        let run = self.run.clone();
+        self.operation(async move {
+            run.prepare_address_change()?;
+            run.status()
+        })
+        .await
+    }
+
+    /// Switch to the exact reviewed address, once every peer reached it.
+    pub async fn commit_address_change(&self, id: String) -> Result<MobileFleetHubStatus> {
+        let run = self.run.clone();
+        self.operation(async move {
+            run.commit_address_change(&id).await?;
+            run.status()
+        })
+        .await
+    }
+
+    /// Discard the exact reviewed address. It is never used again.
+    pub async fn abort_address_change(&self, id: String) -> Result<MobileFleetHubStatus> {
+        let run = self.run.clone();
+        self.operation(async move {
+            run.abort_address_change(&id)?;
             run.status()
         })
         .await
@@ -708,6 +822,7 @@ impl Run {
                 .as_ref()
                 .and_then(|view| view.enrollment_recorded_revision),
             enrollment_receipt: enrollment.map(|record| record.request.id),
+            address: self.address.as_ref().and_then(|address| address.status()),
         })
     }
 
@@ -996,36 +1111,61 @@ impl Run {
     }
 }
 
-async fn supervise(
-    run: Arc<Run>,
-    bound: BoundAndroidFleetPublisher,
-    store: HubStore,
+/// Launch one publication on its own lease of the role's network. When
+/// `withdrawn` ends first, only this launch is retired.
+async fn launch_role(
+    run: &Run,
+    (bound, store): Prepared,
     phone: LocalNode,
-    network_owner: ProtectedOnionNetworkOwner,
-) -> MobileFleetHubPhase {
-    use MobileFleetHubPhase as Phase;
-    if run.stop.is_cancelled() {
-        return Phase::PublicationStopped;
-    }
+    withdrawn: impl Future<Output = ()>,
+) -> std::result::Result<Live, AndroidFleetPublisherError> {
+    let (lease, network) = run.trust.original_network().role_lease();
+    let generation = bound.locator_generation;
     let launch = bound.launch_owned(
         store,
         run.trust.clone(),
         run.source.previous.clone(),
         phone,
         run.source.identity.clone(),
+        network,
     );
-    tokio::pin!(launch);
-    let mounted = tokio::select! {
+    tokio::pin!(launch, withdrawn);
+    let (publisher, client) = tokio::select! {
         biased;
-        () = run.stop.cancelled() => {
-            network_owner.retire();
+        () = &mut withdrawn => {
+            lease.retire();
             // Drive the same launch through its cleanup. Dropping this
             // future would lose the join result for partially started Arti.
             launch.await
         }
         result = &mut launch => result,
-    };
-    let (publisher, client) = match mounted {
+    }?;
+    Ok(Live {
+        generation,
+        publisher,
+        client: Arc::new(client),
+        lease,
+    })
+}
+
+async fn supervise(
+    run: Arc<Run>,
+    prepared: Prepared,
+    launcher: Launcher,
+    network_owner: ProtectedOnionNetworkOwner,
+) -> MobileFleetHubPhase {
+    use MobileFleetHubPhase as Phase;
+    if run.stop.is_cancelled() {
+        return Phase::PublicationStopped;
+    }
+    let mounted = launch_role(
+        &run,
+        prepared,
+        launcher.phone.clone(),
+        run.stop.cancelled(),
+    )
+    .await;
+    let mut active = match mounted {
         Ok(mounted) => mounted,
         Err(AndroidFleetPublisherError::Onion(OnionError::TeardownUnconfirmed)) => {
             return Phase::TeardownUnconfirmed;
@@ -1034,27 +1174,60 @@ async fn supervise(
         Err(_) if !run.trust.network_current() => return Phase::NetworkChanged,
         Err(_) => return Phase::Failed,
     };
-    let client = Arc::new(client);
-    let registered = if let Ok(mut mount) = run.mount.lock() {
-        *mount = Some(Mounted {
-            client: client.clone(),
-            health: publisher.status(),
-        });
-        true
-    } else {
-        false
-    };
-    let phase = if registered {
-        observe_publication(&run, &publisher, &client).await
-    } else {
-        Phase::Failed
+    // A candidate before its change, or the replaced address while it drains.
+    let mut other: Option<Live> = None;
+    let mut phase = loop {
+        let registered = if let Ok(mut mount) = run.mount.lock() {
+            *mount = Some(Mounted {
+                client: active.client.clone(),
+                health: active.publisher.status(),
+            });
+            true
+        } else {
+            false
+        };
+        if !registered {
+            break Phase::Failed;
+        }
+        let turn = {
+            let observe = observe_publication(&run, &active.publisher, &active.client);
+            let drive = address::drive(&run, &active, &mut other, &launcher);
+            tokio::pin!(observe, drive);
+            tokio::select! {
+                biased;
+                phase = &mut observe => {
+                    // Ends a second launch or teardown, which must be joined.
+                    run.trust.revoke();
+                    match drive.await {
+                        address::Turn::End(end) => address::Turn::End(end),
+                        address::Turn::Switch | address::Turn::Stopped => {
+                            address::Turn::End(phase)
+                        }
+                    }
+                }
+                turn = &mut drive => turn,
+            }
+        };
+        match turn {
+            address::Turn::Switch => {
+                if let Some(next) = other.as_mut() {
+                    std::mem::swap(&mut active, next);
+                }
+            }
+            address::Turn::Stopped => break Phase::PublicationStopped,
+            address::Turn::End(phase) => break phase,
+        }
     };
     run.trust.revoke();
-    if publisher.stop_and_join().await.is_err() {
-        Phase::TeardownUnconfirmed
-    } else {
-        phase
+    let mut unconfirmed = active.stop().await.is_err();
+    if let Some(other) = other {
+        unconfirmed |= other.stop().await.is_err();
     }
+    network_owner.retire();
+    if unconfirmed {
+        phase = Phase::TeardownUnconfirmed;
+    }
+    phase
 }
 
 async fn observe_publication(

@@ -57,6 +57,7 @@ function readable(session: Session) {
 // effect before its answer was lost.
 const domainReads: Record<string, readonly string[]> = {
   defense: ["open", "preview"],
+  persona_editor: ["export", "history", "preview", "renew", "show"],
   work_list: ["detail", "page"],
 };
 

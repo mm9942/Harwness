@@ -662,7 +662,8 @@ impl Policy {
     /// checked by the caller. Without it a right confirmed on an Owner device is
     /// refused but kept, so a failed role lookup never forces a new confirmation.
     pub(crate) fn may_write(&self, r: &Recipient, owner: bool, id: &str) -> io::Result<bool> {
-        writable(&self.lock()?, r, owner, id).map_err(db_err)
+        let db = self.lock()?;
+        writable(&db, r, owner, id).map_err(db_err)
     }
     /// Valid until revoked. Only the local command can lift a local block.
     pub(crate) fn allow_writing(&self, consent: WriteConsent) -> Result<(), HostRefusal> {

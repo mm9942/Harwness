@@ -59,4 +59,19 @@ pub trait UserMembershipResolver: Send + Sync {
     fn binding_is_current(&self, _binding: &VerifiedUserMembership) -> Result<bool, HostError> {
         Ok(false)
     }
+
+    /// All current devices of the same user and tenant, `member` included.
+    /// The flag says whether the device holds the Owner role now.
+    ///
+    /// A missing row is proof that this exact binding is gone. Anything
+    /// unreadable or ambiguous must therefore be an error, never a shorter
+    /// list.
+    fn user_members(
+        &self,
+        _member: &VerifiedUserMembership,
+    ) -> Result<Vec<(VerifiedUserMembership, bool)>, HostError> {
+        Err(HostError::Denied(
+            "User membership roles unavailable".into(),
+        ))
+    }
 }

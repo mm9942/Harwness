@@ -1,6 +1,8 @@
 //! When and how the assistant may reach out. Less contact applies at once.
 //! More contact needs a preview of the host and a fresh code from the enrolled
 //! device. A change without an answer stays uncertain and is never repeated.
+//! A message that the assistant started can be explained, muted or answered
+//! with a wish for less contact.
 
 use std::{
     num::NonZeroU64,
@@ -8,9 +10,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use harw_types::ItemId;
 use harwness_sdk::{
     AssistantContactAction as Call, AssistantContactChange as Change, AssistantContactMode as Mode,
-    AssistantContactReply, AssistantContactResult as Outcome,
+    AssistantContactReply, AssistantContactResult as Outcome, AssistantContactSource as Source,
+    AssistantContactTarget as Target,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -54,28 +58,48 @@ enum Operation {
         review_until: String,
         handle: String,
     },
+    /// Both start at one message and read the rules first.
+    Why {
+        message: String,
+    },
+    Feedback {
+        message: String,
+        wish: Feedback,
+    },
+}
+
+/// Can only reduce contact, so it applies at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Feedback {
+    Mute,
+    LessOften,
 }
 
 /// The settings that a device can change here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Wish {
     Mode { mode: Mode },
     Research { enabled: bool },
     Interval { hours: u16 },
+    Unmute { topic: String },
 }
 
 impl Wish {
-    fn change(self) -> Change {
+    fn change(&self) -> Change {
         match self {
-            Self::Mode { mode } => Change::SetMode { mode },
-            Self::Research { enabled } => Change::SetResearch { enabled },
-            Self::Interval { hours } => Change::SetInterval { hours },
+            Self::Mode { mode } => Change::SetMode { mode: *mode },
+            Self::Research { enabled } => Change::SetResearch { enabled: *enabled },
+            Self::Interval { hours } => Change::SetInterval { hours: *hours },
+            Self::Unmute { topic } => Change::Unmute {
+                topic: topic.clone(),
+            },
         }
     }
 
     /// Shown on the enrolled device next to the checksum.
-    fn summary(self) -> String {
+    fn summary(&self) -> String {
         match self {
             Self::Mode { mode: Mode::Off } => "Kontakt nur auf Anfrage".into(),
             Self::Mode {
@@ -87,6 +111,7 @@ impl Wish {
             Self::Research { enabled: true } => "Recherche ohne Anfrage erlauben".into(),
             Self::Research { enabled: false } => "Recherche ohne Anfrage ausschalten".into(),
             Self::Interval { hours } => format!("Kontakt: Mindestabstand {hours} Stunden"),
+            Self::Unmute { .. } => "Kontakt: stummgeschaltetes Thema wieder erlauben".into(),
         }
     }
 }
@@ -108,9 +133,43 @@ struct Step {
     confirmed: Option<Confirmed>,
 }
 
+enum Plan {
+    Step(Step),
+    /// No wish asks only for the reason.
+    Message {
+        item: ItemId,
+        wish: Option<Feedback>,
+    },
+}
+
+/// Only a message that the assistant started.
+fn opening(id: String) -> Result<ItemId> {
+    ItemId::try_from_str(id)
+        .ok()
+        .filter(harw_protocol::uia::is_personal_interaction_item_id)
+        .ok_or(Failure::Invalid)
+}
+
 impl Operation {
-    fn step(self) -> Result<Step> {
-        Ok(match self {
+    fn plan(self) -> Result<Plan> {
+        Ok(Plan::Step(match self {
+            Self::Why { message } => {
+                return Ok(Plan::Message {
+                    item: opening(message)?,
+                    wish: None,
+                });
+            }
+            Self::Feedback { message, wish } => {
+                return Ok(Plan::Message {
+                    item: opening(message)?,
+                    wish: Some(wish),
+                });
+            }
+            // More contact always needs its preview.
+            Self::Reduce {
+                change: Wish::Unmute { .. },
+                ..
+            } => return Err(Failure::Invalid),
             Self::Inspect { sharing, after } => Step {
                 sharing: sharing.as_deref().map(revision).transpose()?,
                 call: Call::Inspect { after },
@@ -165,7 +224,7 @@ impl Operation {
                         review: review.clone(),
                         review_until: until,
                     },
-                    wish: Some(change),
+                    wish: Some(change.clone()),
                     confirmed: Some(Confirmed {
                         expected,
                         wish: change,
@@ -175,7 +234,7 @@ impl Operation {
                     }),
                 }
             }
-        })
+        }))
     }
 }
 
@@ -220,14 +279,18 @@ async fn visit(
     access: &BrowserAccess,
     operation: Value,
 ) -> Result<Value> {
-    let step = serde_json::from_value::<Operation>(operation)
+    let plan = serde_json::from_value::<Operation>(operation)
         .map_err(|_| Failure::Invalid)?
-        .step()?;
+        .plan()?;
     let grant = session
         .permissions
         .as_ref()
         .ok_or(Failure::Unsupported)?
         .grant_revision;
+    let step = match plan {
+        Plan::Step(step) => step,
+        Plan::Message { item, wish } => return about(session, home, grant, item, wish).await,
+    };
     if let Some(confirmed) = &step.confirmed {
         let sharing = step.sharing.ok_or(Failure::Invalid)?;
         if proof(session, grant, sharing, confirmed)? != confirmed.handle {
@@ -242,30 +305,9 @@ async fn visit(
             )
             .map_err(|()| Failure::Review)?;
     }
-    let writes = step.call.writes();
-    let continues = step.sharing.is_some();
-    let start = Instant::now();
-    let reply = session
-        .client
-        .contact_if_current(&session.selection, grant, step.sharing, step.call, || {
-            session.source.verify().is_ok()
-                && session.binding.current(home)
-                && session.expires > Instant::now()
-                && session
-                    .grant_until
-                    .is_some_and(|until| until > Instant::now())
-        })
-        .await;
-    let reply = match reply {
-        Ok(reply) => reply,
-        Err(error) => {
-            let reason = Failure::from(error);
-            // A withdrawn grant still ends the view here.
-            if matches!(reason, Failure::Denied | Failure::Unsupported) {
-                session.refresh_permissions().await?;
-            }
-            return failed(writes, continues, reason).map(|status| json!({"status":status}));
-        }
+    let (reply, start) = match exchange(session, home, grant, step.sharing, step.call).await? {
+        Ok(answer) => answer,
+        Err(status) => return Ok(json!({"status":status})),
     };
     match &reply.result {
         Outcome::View { view } => {
@@ -281,6 +323,9 @@ async fn visit(
                 "quiet":view.quiet, "paused_until":view.paused_until.map(|time| time.to_string()),
                 "topics":view.topics.len(),
                 "muted":view.topics.iter().filter(|topic| topic.muted).count(),
+                // The host withholds the names here.
+                "unmutable":view.topics.iter().filter(|topic| topic.can_unmute)
+                    .map(|topic| &topic.id).collect::<Vec<_>>(),
                 "next":view.next,
             }))
         }
@@ -307,14 +352,133 @@ async fn visit(
                 "handle":confirmed.handle,
             }))
         }
+        result => settled(result),
+    }
+}
+
+/// One request to the host. A status stands for an answer that is missing.
+async fn exchange(
+    session: &mut Session,
+    home: &Path,
+    grant: NonZeroU64,
+    sharing: Option<NonZeroU64>,
+    call: Call,
+) -> Result<std::result::Result<(AssistantContactReply, Instant), &'static str>> {
+    let writes = call.writes();
+    let start = Instant::now();
+    let reply = session
+        .client
+        .contact_if_current(&session.selection, grant, sharing, call, || {
+            session.source.verify().is_ok()
+                && session.binding.current(home)
+                && session.expires > Instant::now()
+                && session
+                    .grant_until
+                    .is_some_and(|until| until > Instant::now())
+        })
+        .await;
+    match reply {
+        Ok(reply) => Ok(Ok((reply, start))),
+        Err(error) => {
+            let reason = Failure::from(error);
+            // A withdrawn grant still ends the view here.
+            if matches!(reason, Failure::Denied | Failure::Unsupported) {
+                session.refresh_permissions().await?;
+            }
+            failed(writes, sharing.is_some(), reason).map(Err)
+        }
+    }
+}
+
+/// The answer to a change, and to anything the host refused.
+fn settled(result: &Outcome) -> Result<Value> {
+    match result {
         Outcome::Applied { withdrawn, .. } => {
             Ok(json!({"status":"applied", "withdrawn":withdrawn}))
         }
         Outcome::Unchanged => Ok(json!({"status":"unchanged"})),
         Outcome::Conflict => Ok(json!({"status":"conflict"})),
         Outcome::Protected => Ok(json!({"status":"protected"})),
-        // No operation here asks for the reason of a message.
-        Outcome::Reason { .. } => Err(Failure::Changed),
+        Outcome::View { .. } | Outcome::Review { .. } | Outcome::Reason { .. } => {
+            Err(Failure::Changed)
+        }
+    }
+}
+
+/// Read the rules, then send exactly one action for this message. Every
+/// answer names the message, because the page keeps one answer for all.
+async fn about(
+    session: &mut Session,
+    home: &Path,
+    grant: NonZeroU64,
+    item: ItemId,
+    wish: Option<Feedback>,
+) -> Result<Value> {
+    let named = |mut answer: Value| {
+        answer["message"] = json!(item);
+        answer
+    };
+    let inspect = Call::Inspect { after: None };
+    let rules = match exchange(session, home, grant, None, inspect).await? {
+        Ok((rules, _)) => rules,
+        Err(status) => return Ok(named(json!({"status":status}))),
+    };
+    let expected = rules.policy_revision;
+    let call = match wish {
+        None => Call::Why {
+            message: item.clone(),
+        },
+        Some(_) if !rules.writable => return Ok(named(json!({"status":"protected"}))),
+        Some(Feedback::Mute) => Call::Reduce {
+            expected,
+            change: Change::Mute {
+                target: Target::Message { item: item.clone() },
+            },
+        },
+        Some(Feedback::LessOften) => Call::Reduce {
+            expected,
+            change: Change::LessOften,
+        },
+    };
+    let sharing = Some(rules.sharing_revision);
+    let (reply, start) = match exchange(session, home, grant, sharing, call).await? {
+        Ok(answer) => answer,
+        Err(status) => return Ok(named(json!({"status":status}))),
+    };
+    let Outcome::Reason { reason } = &reply.result else {
+        return settled(&reply.result).map(named);
+    };
+    let left = lease(session, &reply, reply.expires_at, start)?;
+    Ok(named(json!({
+        "status":"reason", "valid_ms":left.as_millis(), "writable":reply.writable,
+        "sharing":reply.sharing_revision.to_string(),
+        "expected":reply.policy_revision.to_string(),
+        "contact":reason.contact, "rule":reason.rule, "source":source(&reason.source),
+        "topic":reason.topic.as_ref().map(|topic| json!({
+            "id":topic.id, "label":topic.label, "muted":topic.muted,
+            "can_unmute":topic.can_unmute,
+        })),
+        "sent_at":reason.sent_at.to_string(),
+    })))
+}
+
+/// A revision is text, because JavaScript would round it.
+fn source(source: &Source) -> Value {
+    match source {
+        Source::Unavailable => json!({"kind":"unavailable"}),
+        Source::Memory { label, revision } => {
+            json!({"kind":"memory", "label":label, "revision":revision.to_string()})
+        }
+        Source::Conversation { recorded_at } => {
+            json!({"kind":"conversation", "recorded_at":recorded_at.to_string()})
+        }
+        Source::Web {
+            name,
+            url,
+            observed_at,
+        } => {
+            json!({"kind":"web", "name":name, "url":url, "observed_at":observed_at.to_string()})
+        }
     }
 }
 
@@ -351,7 +515,7 @@ fn proof(
         grant,
         sharing,
         confirmed.expected,
-        confirmed.wish,
+        &confirmed.wish,
         &confirmed.review,
         confirmed.review_until,
     ))
@@ -395,14 +559,81 @@ fn failed(writes: bool, continues: bool, reason: Failure) -> Result<&'static str
 mod tests {
     use super::*;
 
-    fn parse(value: Value) -> Result<Step> {
+    fn planned(value: Value) -> Result<Plan> {
         serde_json::from_value::<Operation>(value)
             .map_err(|_| Failure::Invalid)?
-            .step()
+            .plan()
+    }
+
+    fn parse(value: Value) -> Result<Step> {
+        match planned(value)? {
+            Plan::Step(step) => Ok(step),
+            Plan::Message { .. } => Err(Failure::Changed),
+        }
     }
 
     #[test]
-    fn only_the_three_settings_and_exact_revisions_are_accepted() {
+    fn a_message_operation_names_only_a_message_of_the_assistant() {
+        let id = format!("uia-opening-v1-{}", "ab".repeat(32));
+        assert!(matches!(
+            planned(json!({"op":"why","message":id})),
+            Ok(Plan::Message { item, wish: None }) if item.as_str() == id
+        ));
+        for (name, wish) in [("mute", Feedback::Mute), ("less_often", Feedback::LessOften)] {
+            assert!(matches!(
+                planned(json!({"op":"feedback","message":id,"wish":name})),
+                Ok(Plan::Message { item, wish: Some(found) })
+                    if item.as_str() == id && found == wish
+            ));
+        }
+        for invalid in [
+            json!({"op":"why","message":"assistant-1"}),
+            json!({"op":"why","message":""}),
+            json!({"op":"why","message":id,"sharing":"3"}),
+            json!({"op":"feedback","message":id}),
+            json!({"op":"feedback","message":id,"wish":"unmute"}),
+            json!({"op":"feedback","message":"assistant-1","wish":"mute"}),
+        ] {
+            assert!(matches!(planned(invalid), Err(Failure::Invalid)));
+        }
+        for op in ["why", "feedback"] {
+            assert!(!(SLOT.needs_device)(&json!({"op":op})));
+        }
+    }
+
+    #[test]
+    fn an_unmute_is_only_previewed() {
+        let change = json!({"kind":"unmute","topic":"cd".repeat(32)});
+        let send = |op: &str| {
+            parse(json!({"op":op,"sharing":"3","expected":"4","change":change}))
+        };
+        assert!(matches!(
+            send("preview"),
+            Ok(Step {
+                call: Call::Preview { expected: 4, change: Change::Unmute { .. } },
+                wish: Some(Wish::Unmute { topic }),
+                ..
+            }) if topic == "cd".repeat(32)
+        ));
+        assert!(matches!(send("reduce"), Err(Failure::Invalid)));
+    }
+
+    #[test]
+    fn an_answer_keeps_every_digit_and_hides_an_unavailable_source() {
+        let memory = Source::Memory {
+            label: "Garden".into(),
+            revision: u64::MAX,
+        };
+        assert_eq!(source(&memory)["revision"], json!(u64::MAX.to_string()));
+        assert_eq!(source(&Source::Unavailable), json!({"kind":"unavailable"}));
+        assert!(matches!(
+            settled(&Outcome::Applied { revision: 5, withdrawn: None }),
+            Ok(answer) if answer["withdrawn"].is_null()
+        ));
+    }
+
+    #[test]
+    fn only_the_known_settings_and_exact_revisions_are_accepted() {
         assert!(matches!(
             parse(json!({"op":"inspect","sharing":null,"after":null})),
             Ok(Step { sharing: None, call: Call::Inspect { after: None }, .. })

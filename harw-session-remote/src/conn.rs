@@ -2510,10 +2510,13 @@ mod tests {
                 return Err("expected hello");
             };
             let hello: HelloParams = serde_json::from_value(req.params).map_err(|_| "params")?;
-            assert!(!hello.features.iter().any(|f| f == features::CLOUD_FILES_V1));
+            assert!(hello.features.is_empty());
             let ack = HelloAck {
                 wire_minor: SESSION_WIRE_MINOR,
-                features: vec![features::CLOUD_FILES_V1.to_owned()],
+                features: vec![
+                    features::CLOUD_FILES_V1.to_owned(),
+                    CLOUD_FILES_V2_FEATURE.to_owned(),
+                ],
                 host_epoch: 0,
                 granted: ClientCaps::NONE,
             };
@@ -2533,14 +2536,12 @@ mod tests {
         let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
         let mut options = ConnectOptions::new("files fixture");
         options.features.push(features::CLOUD_FILES_V1.into());
+        options.features.push(CLOUD_FILES_V2_FEATURE.into());
         let connection = start(ws, &options, Some(NodeId::try_from_str("source")?), false).await?;
-        assert!(
-            !connection
-                .hello
-                .features
-                .iter()
-                .any(|f| f == features::CLOUD_FILES_V1)
-        );
+        assert!(connection.hello.features.is_empty());
+        assert!(!connection.cloud_files_v2());
+        #[cfg(feature = "onion-files")]
+        assert!(connection.exact_hello_ack().is_none());
         let port = crate::RemotePort::new(connection);
         assert!(matches!(
             port.cloud_files(FilesCommand::ListExports).await,
@@ -2554,8 +2555,368 @@ mod tests {
             .await,
             Err(PortError::Denied(_))
         ));
+        assert!(matches!(
+            port.cloud_files_frame(SealedFileFrame::new(vec![1])?).await,
+            Err(PortError::Denied(_))
+        ));
         drop(port);
         tokio::time::timeout(std::time::Duration::from_secs(5), peer).await???;
+        Ok(())
+    }
+
+    /// A pinned Files connection that offered v1 and v2, and the raw server
+    /// side of it. The host granted `granted`.
+    async fn linked_files(
+        granted: &[&str],
+        limits: WsLimits,
+    ) -> Result<Linked, Box<dyn std::error::Error>> {
+        use harw_session_ws::codec::{encode_response, ok_response};
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut options = ConnectOptions::new("sealed files fixture");
+        options.limits = limits;
+        options.requested_caps = Some(ClientCaps::NONE);
+        options.features.push(features::CLOUD_FILES_V1.into());
+        settle_files_offer(&mut options, ClientChannel::Files);
+        let node = Some(NodeId::try_from_str("source")?);
+        let features = granted.iter().map(|name| (*name).to_owned()).collect();
+        let (connection, hello) = tokio::join!(start(ws, &options, node, true), async {
+            let message = server
+                .next()
+                .await
+                .ok_or("missing hello")?
+                .map_err(|_| "read hello")?;
+            let Inbound::Request(request) =
+                decode(message, &WsLimits::default()).map_err(|_| "decode hello")?
+            else {
+                return Err("expected hello");
+            };
+            let hello: HelloParams =
+                serde_json::from_value(request.params).map_err(|_| "hello params")?;
+            assert_eq!(
+                hello.features,
+                [features::CLOUD_FILES_V1, CLOUD_FILES_V2_FEATURE]
+            );
+            let ack = HelloAck {
+                wire_minor: SESSION_WIRE_MINOR,
+                features,
+                host_epoch: 0,
+                granted: ClientCaps::NONE,
+            };
+            let response = ok_response(
+                request.id,
+                serde_json::to_value(ack).map_err(|_| "encode hello ack")?,
+            );
+            server
+                .send(encode_response(&response).map_err(|_| "encode response")?)
+                .await
+                .map_err(|_| "write hello")?;
+            Ok::<_, &'static str>(())
+        });
+        hello?;
+        Ok((connection?, server))
+    }
+
+    const SEALED_FILES: [&str; 2] = [features::CLOUD_FILES_V1, CLOUD_FILES_V2_FEATURE];
+
+    fn sealed(
+        id: &str,
+        payload: Vec<u8>,
+    ) -> Result<harw_session_ws::Message, Box<dyn std::error::Error>> {
+        let frame = SealedFileFrame::new(payload)?;
+        Ok(harw_session_ws::file_chunk::encode_sealed(id, &frame)?)
+    }
+
+    /// The next application message the raw server side receives.
+    async fn received(
+        server: &mut WebSocketStream<tokio::io::DuplexStream>,
+    ) -> Result<harw_session_ws::Message, Box<dyn std::error::Error>> {
+        let message = tokio::time::timeout(std::time::Duration::from_secs(5), server.next())
+            .await?
+            .ok_or("client closed the connection")??;
+        Ok(message)
+    }
+
+    async fn received_sealed(
+        server: &mut WebSocketStream<tokio::io::DuplexStream>,
+    ) -> Result<(String, Vec<u8>), Box<dyn std::error::Error>> {
+        let harw_session_ws::Message::Binary(data) = received(server).await? else {
+            return Err("expected a sealed frame".into());
+        };
+        let (id, frame) = harw_session_ws::file_chunk::decode_sealed(&data)?;
+        Ok((id, frame.into_bytes()))
+    }
+
+    #[test]
+    fn sealed_files_are_offered_only_beside_v1_on_a_bare_files_visit() {
+        let offer = |channel, caps, names: &[&str]| {
+            let mut options = ConnectOptions::new("offer fixture");
+            options.requested_caps = caps;
+            options.features = names.iter().map(|name| (*name).to_owned()).collect();
+            settle_files_offer(&mut options, channel);
+            options
+        };
+        let v1 = [features::CLOUD_FILES_V1];
+        let none = Some(ClientCaps::NONE);
+        let mut options = offer(ClientChannel::Files, none, &v1);
+        assert_eq!(options.features, SEALED_FILES);
+        settle_files_offer(&mut options, ClientChannel::Files);
+        assert_eq!(options.features, SEALED_FILES);
+
+        let mixed = [features::CLOUD_FILES_V1, features::MANAGE];
+        for (channel, caps, names) in [
+            (ClientChannel::Files, none, &mixed[..]),
+            (ClientChannel::Files, none, &v1[..0]),
+            (ClientChannel::Files, none, &[CLOUD_FILES_V2_FEATURE][..]),
+            (ClientChannel::Files, None, &v1[..]),
+            (ClientChannel::Files, Some(ClientCaps::OBSERVE), &v1[..]),
+            (ClientChannel::Session, none, &SEALED_FILES[..]),
+            (ClientChannel::Dod, none, &SEALED_FILES[..]),
+            (ClientChannel::Assistant, none, &SEALED_FILES[..]),
+        ] {
+            let options = offer(channel, caps, names);
+            assert!(
+                !options
+                    .features
+                    .iter()
+                    .any(|name| name == CLOUD_FILES_V2_FEATURE)
+            );
+        }
+
+        options.features = vec![CLOUD_FILES_V2_FEATURE.to_owned()];
+        assert_eq!(node_renewal(&options, true), RenewalLimits::FILE_TRANSFERS);
+        assert_eq!(node_renewal(&options, false), RenewalLimits::DEFAULT);
+    }
+
+    #[tokio::test]
+    async fn sealed_frames_stay_local_with_a_host_that_only_knows_v1()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (connection, mut server) =
+            linked_files(&[features::CLOUD_FILES_V1], WsLimits::default()).await?;
+        connection.require_cloud_files()?;
+        assert!(!connection.cloud_files_v2());
+        assert!(matches!(
+            connection.file_frame(SealedFileFrame::new(vec![1])?).await,
+            Err(PortError::Denied(_))
+        ));
+        drop(connection);
+        let next = tokio::time::timeout(std::time::Duration::from_secs(5), server.next()).await?;
+        assert!(matches!(
+            next,
+            None | Some(Ok(harw_session_ws::Message::Close(_)) | Err(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eight_sealed_frames_are_open_and_answered_in_any_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (connection, mut server) = linked_files(&SEALED_FILES, WsLimits::default()).await?;
+        assert!(connection.cloud_files_v2());
+        let frames = (0..=8_u8)
+            .map(|n| SealedFileFrame::new(vec![n, 7]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let calls = futures_util::future::join_all(
+            frames
+                .iter()
+                .map(|frame| connection.file_frame(frame.clone())),
+        );
+        let (answers, host) = tokio::join!(calls, async {
+            let mut open = Vec::new();
+            for _ in 0..MAX_FILE_FRAMES_IN_FLIGHT {
+                open.push(received_sealed(&mut server).await?);
+            }
+            for (id, payload) in open.into_iter().rev() {
+                server.send(sealed(&id, payload)?).await?;
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        });
+        host?;
+        assert_eq!(answers.len(), MAX_FILE_FRAMES_IN_FLIGHT + 1);
+        for (frame, answer) in frames.iter().zip(&answers).take(MAX_FILE_FRAMES_IN_FLIGHT) {
+            assert_eq!(answer.as_ref(), Ok(frame));
+        }
+        assert!(matches!(answers.last(), Some(Err(PortError::Busy(_)))));
+        // The ninth frame never reached the host.
+        let quiet = std::time::Duration::from_secs(1);
+        assert!(tokio::time::timeout(quiet, server.next()).await.is_err());
+        connection.require_live()?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_sealed_frame_keeps_its_slot_only_once_it_was_sent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let shared = Shared::new(None);
+        let queue = |n: usize| -> Result<_, Box<dyn std::error::Error>> {
+            let id = format!("c{n}");
+            let message = sealed(&id, vec![1])?;
+            Ok(shared.queue_file_frame(id, message, None))
+        };
+        let sent_id =
+            |message: harw_session_ws::Message| -> Result<String, Box<dyn std::error::Error>> {
+                let harw_session_ws::Message::Binary(data) = message else {
+                    return Err("expected a sealed frame".into());
+                };
+                Ok(harw_session_ws::file_chunk::decode_sealed(&data)?.0)
+            };
+        let mut waiting = VecDeque::new();
+        for n in 1..=8 {
+            waiting.push_back(queue(n)??);
+        }
+        assert!(matches!(queue(9)?, Err(PortError::Busy(_))));
+
+        // c1 was never sent, so its slot is free and it stays unsent.
+        drop(waiting.pop_front());
+        waiting.push_back(queue(10)??);
+        assert!(!lock(&shared.state).pending.contains_key("c1"));
+        for n in [2, 3, 4, 5, 6, 7, 8] {
+            assert_eq!(sent_id(shared.next_file_frame().await)?, format!("c{n}"));
+        }
+        // An answer to a frame that still waits here cannot be genuine.
+        let harw_session_ws::Message::Binary(early) = sealed("c10", vec![1])? else {
+            return Err("expected a sealed frame".into());
+        };
+        assert!(matches!(
+            shared.on_file_frame(&early),
+            Err(PortError::Protocol(_))
+        ));
+        assert_eq!(sent_id(shared.next_file_frame().await)?, "c10");
+
+        // c2 was sent, so only its late answer frees the slot.
+        drop(waiting.pop_front());
+        assert!(matches!(queue(11)?, Err(PortError::Busy(_))));
+        let harw_session_ws::Message::Binary(late) = sealed("c2", vec![1])? else {
+            return Err("expected a sealed frame".into());
+        };
+        shared.on_file_frame(&late)?;
+        assert!(shared.on_file_frame(&late).is_err());
+
+        // The writer skips a frame whose caller left while it was queued.
+        drop(queue(12)??);
+        let quiet = std::time::Duration::from_secs(1);
+        assert!(
+            tokio::time::timeout(quiet, shared.next_file_frame())
+                .await
+                .is_err()
+        );
+        assert_eq!(lock(&shared.state).pending.len(), waiting.len());
+
+        // The end of the connection drops what is queued and fails the rest.
+        waiting.push_back(queue(13)??);
+        shared.finish(&PortError::Revoked);
+        assert!(lock(&shared.state).queued_files.is_empty());
+        for answer in waiting {
+            assert!(matches!(answer.await?, Err(PortError::Transport(_))));
+        }
+        assert!(matches!(queue(14)?, Err(PortError::Revoked)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_broken_connection_fails_every_open_sealed_frame_retryably()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use harw_session_ws::codec::{encode_response, ok_response};
+
+        for case in 0..3 {
+            let (connection, mut server) = linked_files(&SEALED_FILES, WsLimits::default()).await?;
+            let frame = SealedFileFrame::new(vec![1])?;
+            let calls = futures_util::future::join_all(
+                (0..2).map(|_| connection.file_frame(frame.clone())),
+            );
+            let (answers, host) = tokio::join!(calls, async {
+                let (first, _) = received_sealed(&mut server).await?;
+                received_sealed(&mut server).await?;
+                match case {
+                    0 => server.send(sealed("c999", vec![1])?).await?,
+                    1 => {
+                        let success = ok_response(first, Value::Null);
+                        server.send(encode_response(&success)?).await?;
+                    }
+                    _ => server.close(None).await?,
+                }
+                Ok::<_, Box<dyn std::error::Error>>(())
+            });
+            host?;
+            for answer in answers {
+                assert!(matches!(answer, Err(PortError::Transport(_))), "{case}");
+            }
+            assert!(connection.require_live().is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_sealed_frame_above_the_message_limit_is_not_sent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let limits = WsLimits {
+            max_message_bytes: 4096,
+            ..WsLimits::default()
+        };
+        let (connection, mut server) = linked_files(&SEALED_FILES, limits).await?;
+        let refused = connection
+            .file_frame(SealedFileFrame::new(vec![1; 4096])?)
+            .await;
+        assert!(matches!(refused, Err(PortError::Denied(_))));
+        assert!(lock(&connection.shared.state).pending.is_empty());
+
+        let small = SealedFileFrame::new(vec![2])?;
+        let (answer, host) = tokio::join!(connection.file_frame(small.clone()), async {
+            let (id, payload) = received_sealed(&mut server).await?;
+            server.send(sealed(&id, payload)?).await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        });
+        host?;
+        assert_eq!(answer, Ok(small));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waits_behind_at_most_the_sealed_part_being_written()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use harw_session_ws::codec::{encode_response, ok_response};
+
+        const PARTS: usize = 4;
+        let (connection, mut server) = linked_files(&SEALED_FILES, WsLimits::default()).await?;
+        let part = SealedFileFrame::new(vec![1; 256 * 1024])?;
+        let calls =
+            futures_util::future::join_all((0..PARTS).map(|_| connection.file_frame(part.clone())));
+        // The first part blocks on the unread socket before the request comes.
+        let request = async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            connection
+                .request("cloud.files", Value::Null, Effect::None)
+                .await
+        };
+        let (parts, reply, host) = tokio::join!(calls, request, async {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let mut parts = 0;
+            let mut parts_before_request = None;
+            while parts < PARTS || parts_before_request.is_none() {
+                match received(&mut server).await? {
+                    harw_session_ws::Message::Binary(data) => {
+                        parts += 1;
+                        let (id, _) = harw_session_ws::file_chunk::decode_sealed(&data)?;
+                        server.send(sealed(&id, vec![2])?).await?;
+                    }
+                    message => {
+                        let Inbound::Request(request) = decode(message, &WsLimits::default())?
+                        else {
+                            return Err("expected a request".into());
+                        };
+                        parts_before_request = Some(parts);
+                        let response = ok_response(request.id, Value::Null);
+                        server.send(encode_response(&response)?).await?;
+                    }
+                }
+            }
+            Ok::<_, Box<dyn std::error::Error>>(parts_before_request)
+        });
+        assert_eq!(host?, Some(1));
+        assert!(reply.is_ok());
+        assert!(parts.iter().all(Result::is_ok));
         Ok(())
     }
 

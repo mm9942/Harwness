@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="fleet_rotation_title">Hub address</string>
+    <string name="fleet_rotation_explain_key">To change the address of this hub without pairing its workers again, every worker and the previous hub need the address key entered once. Copy it with the enrollment details.</string>
+    <string name="fleet_rotation_set_up_key">Set up address key</string>
+    <string name="fleet_rotation_key_ready">Address key is set up on this device</string>
+    <string name="fleet_rotation_error_key">The address key could not be set up</string>
+    <string name="fleet_rotation_generation">Address generation %1$s</string>
+    <string name="fleet_rotation_phase_current">No address change in progress</string>
+    <string name="fleet_rotation_phase_preparing">The new address is being checked by the workers</string>
+    <string name="fleet_rotation_phase_ready">The new address is ready to use</string>
+    <string name="fleet_rotation_phase_committed">The change is saved. The new address is taking over</string>
+    <string name="fleet_rotation_phase_draining">The new address is in use. The old one is being closed</string>
+    <string name="fleet_rotation_peers">%1$s of %2$s peers ready</string>
+    <string name="fleet_rotation_peers_unknown">Ready peers: not known yet</string>
+    <string name="fleet_rotation_expires">Switch possible until %1$s</string>
+    <string name="fleet_rotation_drain">The old address closes at the latest: %1$s</string>
+    <string name="fleet_rotation_candidate">New address generation %1$s</string>
+    <string name="fleet_rotation_change_id">Change ID: %1$s</string>
+    <string name="fleet_rotation_prepare">Prepare new address</string>
+    <string name="fleet_rotation_commit">Switch</string>
+    <string name="fleet_rotation_abort">Discard</string>
+    <string name="fleet_rotation_prepare_details">This hub creates a second address and offers it to every worker, the previous hub and other hubs. The current address stays in use.</string>
+    <string name="fleet_rotation_commit_details">This hub switches to the new address. The old address closes after about 10 minutes and cannot be used again.</string>
+    <string name="fleet_rotation_abort_details">The new address is closed and never used again. The current address stays in use.</string>
+</resources>

@@ -43,7 +43,8 @@ pub(crate) enum SettingsRequest {
 }
 
 impl SettingsRequest {
-    fn parse(argument: &str) -> Option<Self> {
+    /// `None` for a line that is none of these.
+    pub(super) fn parse(argument: &str) -> Option<Self> {
         let words: Vec<&str> = argument.split_whitespace().collect();
         match words.as_slice() {
             [] | ["show"] => Some(Self::Show(None)),
@@ -66,6 +67,8 @@ pub(crate) enum ControlNote {
     ModelDenied,
     CatalogUnavailable,
     Models(Vec<String>),
+    /// The line is none of the forms of `/settings`.
+    SettingsUsage,
     SettingsDenied,
     SettingsUnavailable,
     /// Another change still waits for its confirmation.
@@ -111,6 +114,10 @@ impl ControlNote {
                     &[("models", &models.join(", "))],
                 );
             }
+            Self::SettingsUsage => (
+                "dialogs.control_settings_usage",
+                "Use /settings, /settings show <key>, /settings set <key> <value> or /settings reset <key>.",
+            ),
             Self::SettingsDenied => (
                 "dialogs.control_settings_denied",
                 "This connection may read settings but not change them. Nothing was sent.",
@@ -421,26 +428,6 @@ impl OverlayView for Rc<Panel> {
 impl View {
     pub(super) fn control_note(&self, app: &mut ChatApp, note: &ControlNote) {
         Self::notice(app, &note.text(app.language));
-    }
-
-    /// The action for `/settings`, or a usage note.
-    pub(super) fn settings_command(
-        &self,
-        app: &mut ChatApp,
-        reference: AttachmentRef,
-        argument: &str,
-        line: &str,
-    ) -> Option<Action> {
-        let Some(request) = SettingsRequest::parse(argument) else {
-            let usage = tr_for(
-                app.language,
-                "dialogs.control_settings_usage",
-                "Use /settings, /settings show <key>, /settings set <key> <value> or /settings reset <key>.",
-            );
-            Self::notice(app, usage);
-            return None;
-        };
-        Some(Action::Settings(reference, request, line.to_owned()))
     }
 
     pub(super) fn settings_rows(&self, app: &mut ChatApp, entries: &[ConfigEntry]) {
@@ -809,7 +796,13 @@ mod tests {
             for letter in text.chars() {
                 view.handle_input(&mut app, key(KeyCode::Char(letter)), at, &bus, &driver);
             }
-            view.handle_input(&mut app, TuiEvent::Paste("pasted".into()), at, &bus, &driver);
+            view.handle_input(
+                &mut app,
+                TuiEvent::Paste("pasted".into()),
+                at,
+                &bus,
+                &driver,
+            );
             view.handle_input(&mut app, key(code), at, &bus, &driver);
             assert_eq!(view.stepup_visible(), open, "{text}");
             assert_eq!(app.session_ui.overlay.is_some(), open, "{text}");
@@ -884,10 +877,7 @@ mod tests {
             scope: "profile".to_owned(),
             apply: "next_session".to_owned(),
         };
-        view.apply(
-            &mut app,
-            DriverEvent::Settings(target.session, vec![entry]),
-        );
+        view.apply(&mut app, DriverEvent::Settings(target.session, vec![entry]));
         assert_eq!(
             system(&app),
             [

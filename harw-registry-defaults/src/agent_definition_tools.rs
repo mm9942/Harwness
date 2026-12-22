@@ -4080,7 +4080,8 @@ child_orchestrators = ["*"]
     /// Eine Decke, die genau die Rechte von `toml` hält — damit eine Prüfung
     /// nur an dem scheitert, was der Test danach wegnimmt.
     fn ceiling_holding(toml: &str) -> TestResult<DefinitionAuthorCeiling> {
-        Ok(claimed_rights_of(&lowered(toml)?))
+        let ir = lowered(toml)?;
+        Ok(claimed_rights_of(&ir))
     }
 
     fn call(tool: &str, arguments: serde_json::Value) -> ToolCall {

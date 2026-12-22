@@ -1599,6 +1599,9 @@ pub struct RuntimeAssemblyBuilder {
     /// R18 D-B: der Gateway-Port eines mit dem Gateway verbundenen Laufs
     /// ([`Self::gateway_port`]); `None` heißt „nicht verbunden".
     gateway_port: Option<Arc<dyn harw_protocol::GatewayPort>>,
+    /// Identität, der das Projektgedächtnis eines Jobs gehört
+    /// ([`Self::memory_principal`]); `None` heißt „aus dem Einstieg ableiten".
+    memory_principal: Option<harw_home::UiaPrincipal>,
 }
 
 impl std::fmt::Debug for RuntimeAssemblyBuilder {
@@ -1632,6 +1635,8 @@ impl std::fmt::Debug for RuntimeAssemblyBuilder {
                     .map(|remote| remote.tool_names().len()),
             )
             .field("gateway_port", &self.gateway_port.is_some())
+            // Die Identität bestimmt den Teil und gehört nicht in Logs.
+            .field("memory_principal", &self.memory_principal.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -2002,6 +2007,22 @@ impl RuntimeAssemblyBuilder {
         self
     }
 
+    /// Löst das Projektgedächtnis eines Jobs für `principal` auf statt für das
+    /// Profil selbst.
+    ///
+    /// # Beschreibung
+    /// Ein Job im Speicher eines isolierten Projekts arbeitet im Teil der
+    /// Assistentin, deren Unterhaltung ihn eingereiht hat. Der Aufrufer leitet
+    /// `principal` allein aus diesem Job-Speicher ab, nie aus einer Job-Eingabe.
+    /// Rechte folgen daraus keine. [`Self::build`] nimmt den Wert nur für
+    /// [`EntryKind::JobPrompt`] und [`EntryKind::JobPlanNode`] im aktiven Profil
+    /// an und lehnt ihn sonst ab, bevor es etwas schreibt.
+    #[must_use]
+    pub fn memory_principal(mut self, principal: harw_home::UiaPrincipal) -> Self {
+        self.memory_principal = Some(principal);
+        self
+    }
+
     /// Montiert den Lauf.
     ///
     /// # Rückgabe
@@ -2015,6 +2036,10 @@ impl RuntimeAssemblyBuilder {
     /// - [`RuntimeError::Store`], wenn [`Self::stores`] fehlt.
     /// - [`RuntimeError::Config`] / [`RuntimeError::Trust`] aus
     ///   [`load_config`].
+    /// - [`RuntimeError::Config`], wenn [`Self::memory_principal`] für einen
+    ///   anderen Einstieg als einen Job, für eine isolierte oder eingebettet
+    ///   verbundene Montage oder mit einer Identität außerhalb des aktiven
+    ///   Profils gesetzt ist; dann ist noch nichts geschrieben.
     /// - [`RuntimeError::Discovery`], wenn die Projekterkennung scheitert.
     /// - [`RuntimeError::Sandbox`] aus [`crate::sandbox::root_sandbox`], oder wenn
     ///   [`RuntimeNarrowing::workspace_root`] relativ ist, nicht existiert oder
@@ -2062,6 +2087,7 @@ impl RuntimeAssemblyBuilder {
             mixed_workspace,
             mixed_remote_tools,
             gateway_port,
+            memory_principal: job_principal,
         } = self;
         let personal_compose = personal_selection.is_some();
         if personal_compose
@@ -2138,6 +2164,16 @@ impl RuntimeAssemblyBuilder {
             )
         );
         let isolated_context = personal_compose || network_worker;
+        if job_principal.as_ref().is_some_and(|principal| {
+            !matches!(spec.entry, EntryKind::JobPrompt | EntryKind::JobPlanNode)
+                || isolated_context
+                || embedded_transport.is_some()
+                || principal.profile() != Some(active_profile_name(&spec.home).as_str())
+        }) {
+            return Err(RuntimeError::Config {
+                detail: "a memory principal requires a local job of the active profile".to_owned(),
+            });
+        }
         #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
         let root_session_id = if network_worker {
             let session = spec
@@ -2639,15 +2675,16 @@ impl RuntimeAssemblyBuilder {
         } else {
             crate::dream_run::transcript_root_for_profile(&part_base, &config)
         };
-        let memory_principal = match uia_ir
-            .as_ref()
-            .filter(|_| matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot))
-        {
-            Some(uia) => harw_home::UiaPrincipal::local_definition(
-                profile_name.as_str(),
-                uia.id().to_string(),
-            ),
-            None => harw_home::UiaPrincipal::profile_root(profile_name.as_str()),
+        let memory_principal = match (job_principal, uia_ir.as_ref()) {
+            // Oben geprüft: nur ein Job des aktiven Profils bringt sie mit.
+            (Some(principal), _) => Ok(principal),
+            (None, Some(uia)) if matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot) => {
+                harw_home::UiaPrincipal::local_definition(
+                    profile_name.as_str(),
+                    uia.id().to_string(),
+                )
+            }
+            (None, _) => harw_home::UiaPrincipal::profile_root(profile_name.as_str()),
         }
         .map_err(|error| RuntimeError::Config {
             detail: error.to_string(),
@@ -8923,6 +8960,7 @@ impl RuntimeAssembly {
             mixed_workspace: None,
             mixed_remote_tools: Vec::new(),
             gateway_port: None,
+            memory_principal: None,
         }
     }
 
@@ -15434,6 +15472,65 @@ mod tests {
             open_assembly_home(&request, "default", EntryKind::CompiledAgent, false, false)?;
         assert!(context.memory.project().is_none());
         assert!(plain.join(".harw/memories").is_dir());
+        Ok(())
+    }
+
+    fn chat_principal(profile: &str) -> TestResult<harw_home::UiaPrincipal> {
+        harw_home::UiaPrincipal::local_definition(profile, "harwness.agent.garden-uia@1")
+            .map_err(ctx("chat principal"))
+    }
+
+    #[test]
+    fn a_job_works_in_the_part_of_the_given_principal() -> TestResult {
+        let world = World::new()?;
+        let folder = world.folder("garden")?;
+        world.isolate(&folder, Reads::default())?;
+        let request = harw_home::MemoryRequest {
+            principal: chat_principal("default")?,
+            ..world.request(&folder, harw_home::SessionBinding::New)?
+        };
+        let chat = crate::project_memory::resolve_home_context(&request, "default")?;
+        let request = world.request(&folder, harw_home::SessionBinding::New)?;
+        let profile = crate::project_memory::resolve_home_context(&request, "default")?;
+        assert_ne!(part_name(&chat)?, part_name(&profile)?);
+
+        for entry in [EntryKind::JobPrompt, EntryKind::JobPlanNode] {
+            let assembly = builder_at(entry, &world.home, &folder)
+                .memory_principal(chat_principal("default")?)
+                .build()?;
+            assert_eq!(part_name(&assembly.home_context)?, part_name(&chat)?);
+            // Ohne Angabe bleibt es der Teil des Profils.
+            let assembly = builder_at(entry, &world.home, &folder).build()?;
+            assert_eq!(part_name(&assembly.home_context)?, part_name(&profile)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_memory_principal_is_only_taken_for_a_job_of_the_active_profile() -> TestResult {
+        let world = World::new()?;
+        let folder = world.folder("garden")?;
+        world.isolate(&folder, Reads::default())?;
+        let before = (files(&world.home)?, files(&folder)?);
+        let hosted = harw_home::UiaPrincipal::hosted("instance-a").map_err(ctx("hosted"))?;
+        for (entry, principal) in [
+            (EntryKind::Tui, chat_principal("default")?),
+            (EntryKind::OneShot, chat_principal("default")?),
+            (EntryKind::JobPrompt, chat_principal("other")?),
+            (EntryKind::JobPlanNode, chat_principal("other")?),
+            (EntryKind::JobPrompt, hosted),
+        ] {
+            let Err(error) = builder_at(entry, &world.home, &folder)
+                .memory_principal(principal)
+                .build()
+            else {
+                return Err(TestError::Missing("refusal of the memory principal"));
+            };
+            assert!(matches!(error, RuntimeError::Config { .. }), "{error}");
+            let text = error.to_string();
+            assert!(!text.contains("garden") && !text.contains("other"), "{text}");
+        }
+        assert_eq!((files(&world.home)?, files(&folder)?), before);
         Ok(())
     }
 

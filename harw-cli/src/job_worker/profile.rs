@@ -8,8 +8,12 @@ use std::{
 
 use harw_job_runtime::{
     LaneStatus, StoredJob,
-    lanes::profile::{ProfileAdmission, refresh_profile},
+    lanes::{
+        LANE_MEMORY, LANE_WORK_DRIVER,
+        profile::{ProfileAdmission, read_limits_checked, refresh_profile},
+    },
 };
+use harw_ops::memory_job::{JobMemory, JobMemoryError};
 use harw_session_store::SessionStoreError;
 
 use super::*;
@@ -17,10 +21,13 @@ use super::*;
 impl JobWorkerOptions {
     /// Detached jobs do not inherit lane policy from their workspace,
     /// project configuration or model. Use the same profile layers as serve.
+    /// The ledger of an isolated project below the profile gets the same
+    /// options, including the operator's limits from the profile ledger.
     pub(crate) fn for_profile(home: &Path, jobs: &JobStore) -> Result<Self, String> {
         let profile = harw_home::profile_dir(home, &harw_home::active_profile_name(home))
             .map_err(|_| "Invalid active job profile.")?;
-        if jobs.root() != profile.join("jobs") {
+        let own = jobs.root() == profile.join("jobs");
+        if !own && !is_ledger_of_a_part(&profile, jobs.root()) {
             return Err("The job belongs to another profile.".into());
         }
         // config_layers() also includes the current trusted repository.
@@ -30,7 +37,20 @@ impl JobWorkerOptions {
         config
             .validate()
             .map_err(|_| "Profile job configuration is invalid.")?;
-        Ok(Self::from_config(&config))
+        let mut options = Self::from_config(&config);
+        if !own {
+            // Admission reads overrides beside the ledger, and `/lanes`
+            // writes them only to the profile.
+            let limits = read_limits_checked(&profile.join("jobs"))
+                .map_err(|_| "Profile job lane limits are invalid.")?;
+            if let Some(limit) = limits.get(LANE_WORK_DRIVER) {
+                options.max_work_driver_runs = *limit;
+            }
+            if let Some(limit) = limits.get(LANE_MEMORY) {
+                options.max_memory_runs = *limit;
+            }
+        }
+        Ok(options)
     }
 
     pub(crate) fn for_serve(
@@ -56,6 +76,20 @@ impl JobWorkerOptions {
     fn limits(self) -> [usize; 2] {
         [self.lane_limit(), self.memory_limit()]
     }
+}
+
+// Whether `root` is exactly `<profile>/project-parts/<part>/jobs`. Whether the
+// part may be used is decided by `ledger_memory`.
+fn is_ledger_of_a_part(profile: &Path, root: &Path) -> bool {
+    let parts = project_parts_dir(profile);
+    root.parent().is_some_and(|part| {
+        root == part.join("jobs")
+            && part.parent() == Some(parts.as_path())
+            && part
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| harw_session_store::PartId::parse(name).is_ok())
+    })
 }
 
 fn scope_in_root(row: &StoredJob, cwd: &Path) -> bool {
@@ -104,10 +138,32 @@ fn approved_cycle(jobs: &JobStore, row: &StoredJob, cwd: Option<&Path>) -> bool 
     input.workspace_root.as_deref() == Some(cwd.as_path())
 }
 
-pub(super) fn may_serve(jobs: &JobStore, root: Option<&JobRuntimeRoot>, row: &StoredJob) -> bool {
+// The memory of a cycle checks the owner of the part again and does not know
+// every assistant. A claim would only fail the job, so it stays `Ready`.
+fn cycle_finds_its_part(jobs: &JobStore, root: Option<&JobRuntimeRoot>, stored: &StoredJob) -> bool {
+    !is_part_ledger(jobs)
+        || root.is_some_and(|root| {
+            !matches!(
+                JobMemory::open(jobs, &root.home, &root.cwd, stored),
+                Err(JobMemoryError::WrongLedger)
+            )
+        })
+}
+
+/// Whether this worker may claim the row. Work with released sources follows
+/// the rule of the work it contains; a malformed envelope is never claimed.
+pub(super) fn may_serve(
+    jobs: &JobStore,
+    root: Option<&JobRuntimeRoot>,
+    stored: &StoredJob,
+) -> bool {
     let cwd = root.map(|root| root.cwd.as_path());
+    let Ok((effective, _)) = effective_job(stored) else {
+        return false;
+    };
+    let row = effective.as_ref();
     if intent_cycle_job::is_intent_cycle_kind(&row.job.kind) {
-        return approved_cycle(jobs, row, cwd);
+        return approved_cycle(jobs, row, cwd) && cycle_finds_its_part(jobs, root, stored);
     }
     if !work_driver_job::is_work_driver_kind(&row.job.kind) {
         return true;
@@ -159,6 +215,9 @@ pub(crate) fn personal_admission(
     row: &StoredJob,
     mut current: impl FnMut() -> Result<(), String>,
 ) -> Result<ProfileAdmission, String> {
+    if is_part_ledger(jobs) {
+        return Err("Personal UIA jobs do not run in an isolated project.".into());
+    }
     let defaults = JobWorkerOptions::for_profile(home, jobs)?;
     if !harw_plan_bridge::cycle_job::needs_personal_launcher(row) {
         return Err("The exact Personal UIA job is required.".into());

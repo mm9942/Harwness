@@ -691,7 +691,7 @@ fn with_snapshot<T>(
     same_directory()?;
     let store = TranscriptStore::new(&path);
     let session = &record.canonical_session;
-    let result = match store.snapshot_reader(session, 16 * 1024 * 1024) {
+    let result = match store.snapshot_reader(session, 64 * 1024 * 1024) {
         Ok(mut snapshot) => {
             let result = inspect(Some(&mut snapshot))?;
             if !store.confirm_snapshot_durable(session, &snapshot)? {

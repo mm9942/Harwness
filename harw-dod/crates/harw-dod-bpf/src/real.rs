@@ -805,13 +805,12 @@ fn system_errno(error: &(dyn std::error::Error + 'static)) -> Option<i32> {
 /// `aya` declares its plain I/O variants as transparent: their `source()`
 /// already skips the wrapped error, so walking the chain alone would lose
 /// the number.
-fn link_io_error(link: &(dyn std::error::Error + 'static)) -> Option<&std::io::Error> {
+fn link_io_error<'a>(link: &'a (dyn std::error::Error + 'static)) -> Option<&'a std::io::Error> {
     if let Some(error) = link.downcast_ref::<std::io::Error>() {
         return Some(error);
     }
-    if let Some(
-        ProgramError::IOError(error) | ProgramError::MapError(MapError::IoError(error)),
-    ) = link.downcast_ref::<ProgramError>()
+    if let Some(ProgramError::IOError(error) | ProgramError::MapError(MapError::IoError(error))) =
+        link.downcast_ref::<ProgramError>()
     {
         return Some(error);
     }

@@ -375,8 +375,7 @@ mod tests {
         assert_eq!(counts.running, u16::MAX);
     }
 
-    #[test]
-    fn a_waiting_input_does_not_hide_the_stage_of_the_turn_before_it() {
+    fn queued() -> super::super::SlotState {
         let created_at = jiff::Timestamp::UNIX_EPOCH;
         let record = crate::record::HostedSessionRecord {
             session_id: SessionId::from_str("session"),
@@ -395,9 +394,15 @@ mod tests {
             generation: 1,
             owner_agent: None,
             tool_agents: Vec::new(),
+            agent: None,
         };
         let limits = crate::arbiter::ArbiterLimits::default();
-        let mut state = super::super::SlotState::new(record, limits, 0, false);
+        super::super::SlotState::new(record, limits, 0, false)
+    }
+
+    #[test]
+    fn a_waiting_input_does_not_hide_the_stage_of_the_turn_before_it() {
+        let mut state = queued();
         let stage = |state: &super::super::SlotState| {
             state.endpoint_stage(Instant::now()).value().copied()
         };
@@ -412,6 +417,32 @@ mod tests {
             .ring
             .push(SessionFrame::Turn(TurnEvent::TurnAborted { turn_id }));
         assert_eq!(stage(&state), Some(DiagnosticStage::Queued));
+    }
+
+    #[test]
+    fn a_model_request_is_noted_only_during_a_turn() -> Result<(), crate::HostError> {
+        use crate::driver::EventSink as _;
+        let slot = std::sync::Arc::new(super::super::Slot {
+            id: SessionId::from_str("session"),
+            state: std::sync::Mutex::new(queued()),
+        });
+        let sink = super::super::SlotSink {
+            host: std::sync::Weak::new(),
+            slot: std::sync::Arc::clone(&slot),
+            rewrite_receipt: None,
+        };
+        sink.provider_requested(None);
+        assert_eq!(slot.lock()?.ring.milestones().0, 0);
+        slot.lock()?.ring.begin_turn(harw_types::TurnId::new());
+        let next = slot.lock()?.ring.next_index();
+        sink.provider_requested(None);
+        let state = slot.lock()?;
+        assert_eq!(
+            state.ring.provider_stage(Instant::now()).value().copied(),
+            Some(DiagnosticStage::ProviderRequestStarted)
+        );
+        assert_eq!(state.ring.next_index(), next);
+        Ok(())
     }
 
     #[test]

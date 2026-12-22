@@ -906,6 +906,83 @@ impl UserMembershipResolver for Registry {
     ) -> std::result::Result<bool, HostError> {
         Ok(self.current_binding_guard(binding)?.is_some())
     }
+
+    /// Missing here ends a standing grant for good, so a device is left out
+    /// only on proof. Any doubt about a listed device refuses the whole list.
+    fn user_members(
+        &self,
+        member: &VerifiedUserMembership,
+    ) -> std::result::Result<Vec<(VerifiedUserMembership, bool)>, HostError> {
+        self.require_pinned_path().map_err(|_| member_storage())?;
+        let _reader = self.read_lock()?.ok_or_else(member_storage)?;
+        let read = || -> std::result::Result<_, HostError> {
+            let scan = DeviceRegistry::new(&self.path)
+                .scan_bounded(MAX_POLICY_BYTES)
+                .map_err(|_| member_storage())?;
+            if !scan.rejected.is_empty() {
+                return Err(member_storage());
+            }
+            let peers = crate::session_serve_remote::read_peer_pins(
+                &self.path.join(crate::session_listener::PEERS_FILE),
+            )
+            .map_err(|_| member_storage())?;
+            Ok((
+                scan,
+                crate::session_listener::peer_key_fingerprints(&peers),
+            ))
+        };
+        let policy = read()?;
+        let (scan, pins) = &policy;
+        let state = self.load().map_err(|_| member_storage())?;
+        let mut rows = Vec::new();
+        for row in state.bindings.iter().filter(|row| {
+            row.revoked_revision.is_none()
+                && row.user == member.user_id
+                && row.device.tenant == member.tenant
+        }) {
+            let bound = &row.device;
+            // Also devices whose role has ended: their row is not gone.
+            let related: Vec<_> = scan
+                .known()
+                .filter(|record| record.device == bound.device || record.node_id == bound.node)
+                .collect();
+            let Some(record) = related.iter().copied().find(|record| {
+                !record.revoked
+                    && record.device == bound.device
+                    && record.node_id == bound.node
+                    && record.tenant == bound.tenant
+            }) else {
+                continue;
+            };
+            if related.len() != 1 {
+                return Err(member_storage());
+            }
+            if pins.get(bound.node.as_str()) != Some(&bound.fingerprint) {
+                continue;
+            }
+            let owner = record.tier == PermissionTier::Owner && !scan.expired.contains(record);
+            rows.push((
+                VerifiedUserMembership {
+                    user_id: row.user.clone(),
+                    tenant: bound.tenant.clone(),
+                    device: bound.device.clone(),
+                    node: bound.node.clone(),
+                    key_fingerprint: bound.fingerprint,
+                    issued_revision: row.issued_revision,
+                },
+                owner,
+            ));
+        }
+        // An enrollment or pin change during the read proves nothing.
+        if read()? != policy {
+            return Err(member_storage());
+        }
+        self.require_pinned_path().map_err(|_| member_storage())?;
+        if !rows.iter().any(|(row, _)| row == member) {
+            return Err(HostError::Revoked);
+        }
+        Ok(rows)
+    }
 }
 
 impl AssistantMembershipGate for Registry {
@@ -1336,6 +1413,144 @@ mod tests {
             Err(HostError::Revoked)
         ));
         assert_eq!(effects, 1);
+        Ok(())
+    }
+
+    /// A second pinned device of the same user, with the Operator role.
+    fn second_device(
+        directory: &Path,
+        registry: &Registry,
+        member: &VerifiedUserMembership,
+    ) -> TestResult<(DeviceBinding, VerifiedUserMembership)> {
+        let key = [8; harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN];
+        let binding = DeviceBinding {
+            device: DeviceId::try_from_str("slate").map_err(ctx("second device"))?,
+            node: NodeId::try_from_str("tablet").map_err(ctx("second node"))?,
+            tenant: member.tenant.clone(),
+            fingerprint: *blake3::hash(&key).as_bytes(),
+        };
+        DeviceRegistry::new(directory)
+            .enroll(&DeviceRecord {
+                node_id: binding.node.clone(),
+                device: binding.device.clone(),
+                tenant: binding.tenant.clone(),
+                tier: PermissionTier::Operator,
+                revoked: false,
+                label: "second device".into(),
+                approve_optin: false,
+            })
+            .map_err(ctx("enroll second device"))?;
+        let pins = directory.join(crate::session_listener::PEERS_FILE);
+        let mut text = std::fs::read_to_string(&pins).map_err(ctx("read pins"))?;
+        text.push_str(&format!("tablet | {}\n", hex(&key)));
+        std::fs::write(&pins, text).map_err(ctx("pin second device"))?;
+        let (user_id, issued_revision) = registry
+            .issue(binding.clone(), Some(member.user_id.clone()))
+            .map_err(ctx("issue second membership"))?;
+        let second = VerifiedUserMembership {
+            user_id,
+            tenant: binding.tenant.clone(),
+            device: binding.device.clone(),
+            node: binding.node.clone(),
+            key_fingerprint: binding.fingerprint,
+            issued_revision,
+        };
+        Ok((binding, second))
+    }
+
+    #[test]
+    fn user_members_state_the_current_owner_role_of_every_device() -> TestResult {
+        let (directory, registry, rival, _, member) = issued_membership()?;
+        let list = || {
+            registry
+                .user_members(&member)
+                .map_err(ctx("devices of the user"))
+        };
+        assert!(list()? == [(member.clone(), false)]);
+        let devices = DeviceRegistry::new(directory.path());
+        devices
+            .set_tier(&member.device, PermissionTier::Owner)
+            .map_err(ctx("owner role"))?;
+        assert!(list()? == [(member.clone(), true)]);
+
+        let (binding, second) = second_device(directory.path(), &registry, &member)?;
+        assert!(list()? == [(member.clone(), true), (second.clone(), false)]);
+        // An ended role is no revocation: the device stays listed.
+        devices
+            .set_role_end(&second.device, Some(1))
+            .map_err(ctx("end the role"))?;
+        assert!(list()? == [(member.clone(), true), (second.clone(), false)]);
+
+        rival
+            .revoke(&binding, &second.user_id)
+            .map_err(ctx("revoke second membership"))?;
+        assert!(list()? == [(member.clone(), true)]);
+        assert!(matches!(
+            registry.user_members(&second),
+            Err(HostError::Revoked)
+        ));
+        let stale = VerifiedUserMembership {
+            issued_revision: member.issued_revision + 7,
+            ..member.clone()
+        };
+        assert!(matches!(
+            registry.user_members(&stale),
+            Err(HostError::Revoked)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_or_ambiguous_policy_is_never_a_shorter_device_list() -> TestResult {
+        let (directory, registry, rival, _, member) = issued_membership()?;
+        let (_, second) = second_device(directory.path(), &registry, &member)?;
+        let both = [(member.clone(), false), (second.clone(), false)];
+        let unknown = || {
+            matches!(
+                registry.user_members(&member),
+                Err(HostError::Storage(_) | HostError::Busy(_))
+            )
+        };
+        let devices = DeviceRegistry::new(directory.path());
+        let original = std::fs::read_to_string(devices.path()).map_err(ctx("read devices"))?;
+
+        std::fs::write(devices.path(), format!("{original}damaged line\n"))
+            .map_err(ctx("damage devices"))?;
+        assert!(unknown());
+
+        // The second device twice, once under another node.
+        let duplicate = DeviceRecord {
+            node_id: NodeId::try_from_str("clone").map_err(ctx("other node"))?,
+            device: second.device.clone(),
+            tenant: second.tenant.clone(),
+            tier: PermissionTier::Operator,
+            revoked: false,
+            label: "duplicate".into(),
+            approve_optin: false,
+        };
+        std::fs::write(
+            devices.path(),
+            format!("{original}{}\n", duplicate.render()),
+        )
+        .map_err(ctx("duplicate device"))?;
+        assert!(unknown());
+        std::fs::write(devices.path(), &original).map_err(ctx("restore devices"))?;
+
+        let pins = directory.path().join(crate::session_listener::PEERS_FILE);
+        let keys = std::fs::read_to_string(&pins).map_err(ctx("read pins"))?;
+        std::fs::remove_file(&pins).map_err(ctx("remove pins"))?;
+        assert!(unknown());
+        std::fs::write(&pins, keys).map_err(ctx("restore pins"))?;
+
+        let writer = rival.lock().map_err(ctx("hold the writer lock"))?;
+        assert!(unknown());
+        drop(writer);
+        assert!(
+            registry
+                .user_members(&member)
+                .map_err(ctx("devices of the user"))?
+                == both
+        );
         Ok(())
     }
 

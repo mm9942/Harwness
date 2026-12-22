@@ -133,6 +133,8 @@ harw uia chat --host ALIAS --instance UIA forget --confirm
 
 `watch` benötigt eine private Statusreferenz des Owners und die Aktivitätsfreigabe. Die zuletzt erfolgreich geöffnete Referenz bleibt für `activity` ausgewählt. Ein mit F10 geprüfter Leseauftrag erfordert ein gesondertes Delegationsrecht sowie eine konkrete Vorabgenehmigung. Bei unklarer Aufnahme zuerst F8 verwenden. Die Aufnahme bestätigt noch keine Ausführung oder fachliche Abnahme.
 
+Ein Gespräch kann bis zu 64 MiB umfassen. Ältere Teile eines langen Gesprächs erreichen das Modell als Zusammenfassung. Sie liegt verschlüsselt auf dem Koordinator neben dem Gespräch. Der vollständige Verlauf bleibt lesbar.
+
 `tasks` zeigt, woran die Assistenz arbeitet, was wartet und was beendet ist. `--work` öffnet einen Eintrag mit dem Wert aus der Liste. Meldet der Host eine Lücke, ist die Liste ausdrücklich unvollständig. `activity --follow` liest die laufende Arbeit alle 30 Sekunden, höchstens eine Stunde lang, und gibt nur Änderungen aus. Beide Befehle lesen nur und brauchen keine Statusreferenz. Sie erfordern auf einem Owner-Gerät die Rechte `ObserveActivity`, `Discover`, `ReadConversation` und `SendMessage`.
 
 `results list` und `results show` zeigen geprüfte Ergebnisse. `results decide` speichert nach einer Vorschau die Entscheidung `accepted`, `rejected` oder `clarification-requested`. Eine Entscheidung startet, veröffentlicht und genehmigt nichts. Die Ausgabe nennt jeweils den vollständigen nächsten Befehl.

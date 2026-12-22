@@ -2,38 +2,63 @@ import { useEffect, useMemo, useState, type JSX } from "react";
 
 import { isToken } from "@/lib/assistant";
 import { CodeForm } from "../CodeForm";
-import type { Slot, SlotProps } from "./slot";
+import type { MessageProps, Slot, SlotProps } from "./slot";
 
 // When and how the assistant may reach out. Less contact applies at once. More
 // contact is previewed and then confirmed with a code of the enrolled device.
-// Time zones are foreign text and only ever rendered as text.
+// Time zones, topics and sources are foreign text and only ever rendered as
+// text. All messages share one answer with the section, so an answer about a
+// message names it.
 
 const modes = ["off", "follow_ups", "personal"] as const;
 type Mode = (typeof modes)[number];
 type Change =
   | { kind: "mode"; mode: Mode }
   | { kind: "research"; enabled: boolean }
-  | { kind: "interval"; hours: number };
+  | { kind: "interval"; hours: number }
+  | { kind: "unmute"; topic: string };
 type Quiet = { time_zone: string; from_minute: number; until_minute: number };
 type Rules = {
   status: "rules"; valid_ms: number; writable: boolean; sharing: string; expected: string;
   mode: Mode; research: boolean; interval_hours: number;
   daily_limit: number | null; weekly_limit: number | null;
-  quiet: Quiet | null; paused_until: string | null; topics: number; muted: number; next: string | null;
+  quiet: Quiet | null; paused_until: string | null; topics: number; muted: number;
+  unmutable: string[]; next: string | null;
 };
+type Topic = { id: string; label: string | null; muted: boolean; can_unmute: boolean };
+type Source =
+  | { kind: "unavailable" }
+  | { kind: "memory"; label: string; revision: string }
+  | { kind: "conversation"; recorded_at: string }
+  | { kind: "web"; name: string; url: string; observed_at: string };
 type Review = {
   status: "review"; valid_ms: number; sharing: string; expected: string; change: Change;
   review: string; review_until: string; handle: string;
 };
+type Reason = {
+  status: "reason"; message: string; valid_ms: number; writable: boolean; sharing: string; expected: string;
+  contact: keyof typeof kindNames; rule: keyof typeof ruleNames;
+  source: Source; topic: Topic | null; sent_at: string;
+};
 type Answer =
   | Rules
   | Review
-  | { status: "applied"; withdrawn: number | null }
-  | { status: "unchanged" | "conflict" | "protected" | "uncertain" | "unavailable" };
+  | Reason
+  | { status: "applied"; withdrawn: number | null; message?: string }
+  | { status: keyof typeof outcomes; message?: string };
 
 const intervals = [24, 48, 72, 168, 720];
 const modeNames: Record<Mode, string> = {
   off: "Nur auf Anfrage", follow_ups: "Freigegebene Nachfragen", personal: "Eigene Initiative",
+};
+const kindNames = {
+  topic_question: "Frage zu einem Thema", follow_up: "Anschlussfrage",
+  connection: "Verbindung zwischen Themen", research_finding: "Rechercheergebnis",
+  suggestion: "Vorschlag", reflection_summary: "Zusammenfassung seiner Reflexion",
+};
+const ruleNames = {
+  single_approval: "Deine Freigabe für dieses Thema", follow_ups: modeNames.follow_ups,
+  personal: modeNames.personal, research_initiative: "Recherche ohne Anfrage",
 };
 const outcomes = {
   unchanged: "Das gilt bereits.",
@@ -90,6 +115,10 @@ function mode(value: unknown): Mode {
   check(found !== undefined);
   return found;
 }
+function known<T extends object>(names: T, value: unknown): keyof T {
+  check(typeof value === "string" && Object.hasOwn(names, value));
+  return value as keyof T;
+}
 // An unknown value arrives as null and stays unknown.
 function maybe<T>(value: unknown, read: (item: unknown) => T): T | null {
   return value === null ? null : read(value);
@@ -101,8 +130,35 @@ function readChange(value: unknown): Change {
     case "mode": return { kind: "mode", mode: mode(change.mode) };
     case "research": return { kind: "research", enabled: flag(change.enabled) };
     case "interval": return { kind: "interval", hours: hours(change.hours) };
+    case "unmute": return { kind: "unmute", topic: token(change.topic) };
     default: throw Error();
   }
+}
+
+function readTopic(value: unknown): Topic {
+  const topic = fields(value);
+  const muted = flag(topic.muted);
+  const can_unmute = flag(topic.can_unmute);
+  check(muted || !can_unmute);
+  return { id: token(topic.id), label: maybe(topic.label, filled), muted, can_unmute };
+}
+
+function readSource(value: unknown): Source {
+  const source = fields(value);
+  switch (source.kind) {
+    case "unavailable": return { kind: "unavailable" };
+    case "memory": return { kind: "memory", label: filled(source.label), revision: digits(source.revision) };
+    case "conversation": return { kind: "conversation", recorded_at: date(source.recorded_at) };
+    case "web": return {
+      kind: "web", name: filled(source.name), url: filled(source.url), observed_at: date(source.observed_at),
+    };
+    default: throw Error();
+  }
+}
+
+/** Only an answer about a message names one. */
+function about(answer: Fields): { message?: string } {
+  return answer.message === undefined ? {} : { message: filled(answer.message) };
 }
 
 function readQuiet(value: unknown): Quiet {
@@ -123,9 +179,22 @@ export function readContact(data: unknown): Answer | undefined {
       case "protected":
       case "uncertain":
       case "unavailable":
-        return { status: answer.status };
+        return { status: answer.status, ...about(answer) };
       case "applied":
-        return { status: "applied", withdrawn: maybe(answer.withdrawn, value => count(value, 65_535)) };
+        return {
+          status: "applied", withdrawn: maybe(answer.withdrawn, value => count(value, 65_535)), ...about(answer),
+        };
+      case "reason": {
+        const source = readSource(answer.source);
+        const topic = maybe(answer.topic, readTopic);
+        check(source.kind !== "unavailable" || topic === null);
+        return {
+          status: "reason", message: filled(answer.message), valid_ms: count(answer.valid_ms, 90_000),
+          writable: flag(answer.writable), sharing: digits(answer.sharing), expected: digits(answer.expected),
+          contact: known(kindNames, answer.contact), rule: known(ruleNames, answer.rule),
+          source, topic, sent_at: date(answer.sent_at),
+        };
+      }
       case "review":
         return {
           status: "review", valid_ms: count(answer.valid_ms, 90_000),
@@ -135,6 +204,9 @@ export function readContact(data: unknown): Answer | undefined {
         };
       case "rules": {
         const topics = count(answer.topics, 32);
+        const muted = count(answer.muted, topics);
+        const unmutable: unknown = answer.unmutable;
+        check(Array.isArray(unmutable) && unmutable.length <= muted);
         return {
           status: "rules", valid_ms: count(answer.valid_ms, 90_000), writable: flag(answer.writable),
           sharing: digits(answer.sharing), expected: digits(answer.expected),
@@ -142,7 +214,7 @@ export function readContact(data: unknown): Answer | undefined {
           daily_limit: maybe(answer.daily_limit, value => count(value, 255)),
           weekly_limit: maybe(answer.weekly_limit, value => count(value, 255)),
           quiet: maybe(answer.quiet, readQuiet), paused_until: maybe(answer.paused_until, date),
-          topics, muted: count(answer.muted, topics), next: maybe(answer.next, filled),
+          topics, muted, unmutable: unmutable.map(token), next: maybe(answer.next, filled),
         };
       }
       default: return undefined;
@@ -157,6 +229,7 @@ function raises(rules: Rules, change: Change): boolean {
     case "mode": return modes.indexOf(change.mode) > modes.indexOf(rules.mode);
     case "research": return change.enabled && !rules.research;
     case "interval": return change.hours < rules.interval_hours;
+    case "unmute": return true;
   }
 }
 
@@ -172,11 +245,19 @@ function effect(change: Change): string {
       ? "Der Assistent darf eigene Recherche ohne Anfrage teilen. Er erhält dadurch keinen neuen Zugriff."
       : "Der Assistent teilt eigene Recherche nur auf Anfrage.";
     case "interval": return `Der Assistent darf sich nach ${change.hours} Stunden wieder melden.`;
+    case "unmute": return "Der Assistent darf dieses Thema wieder ansprechen. "
+      + "Zurückgezogene Nachrichten kommen nicht wieder.";
   }
 }
 
 function clock(minute: number): string {
   return `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`;
+}
+
+function Time({ at }: { at: string }) {
+  return <time dateTime={at}>
+    {new Date(at).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" })}
+  </time>;
 }
 
 function Facts({ rules }: { rules: Rules }) {
@@ -190,11 +271,7 @@ function Facts({ rules }: { rules: Rules }) {
     <div><dt>Ruhezeiten</dt><dd>{quiet === null
       ? "Keine ständigen Ruhezeiten. Lege sie auf dem Server fest."
       : <>{clock(quiet.from_minute)}–{clock(quiet.until_minute)} · <bdi>{quiet.time_zone}</bdi></>}</dd></div>
-    {paused_until !== null && <div><dt>Pausiert bis</dt><dd>
-      <time dateTime={paused_until}>
-        {new Date(paused_until).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" })}
-      </time>
-    </dd></div>}
+    {paused_until !== null && <div><dt>Pausiert bis</dt><dd><Time at={paused_until} /></dd></div>}
     <div><dt>Themen</dt><dd>{rules.topics === 0
       ? "Keine. Themen erlaubst du auf dem Server."
       : `${rules.topics}, davon stummgeschaltet: ${rules.muted}`}</dd></div>
@@ -213,19 +290,93 @@ function choices(rules: Rules): { label: string; change: Change }[] {
       .map(value => ({
         label: `Mindestens ${value} Stunden warten`, change: { kind: "interval", hours: value } as const,
       })),
+    // The host withholds the names here.
+    ...rules.unmutable.map((topic, index) => ({
+      label: `Stummes Thema ${index + 1} wieder erlauben`, change: { kind: "unmute", topic } as const,
+    })),
   ];
+}
+
+/** Whether exactly this answer has ended. */
+function useExpired(data: unknown, valid_ms: number | undefined): boolean {
+  const [expired, setExpired] = useState<unknown>();
+  useEffect(() => {
+    if (valid_ms === undefined) return;
+    const timer = window.setTimeout(() => setExpired(data), valid_ms);
+    return () => window.clearTimeout(timer);
+  }, [data, valid_ms]);
+  return data !== undefined && data === expired;
+}
+
+function Outcome({ answer }: { answer: Exclude<Answer, Rules | Review | Reason> }) {
+  return <p role="status">{answer.status !== "applied" ? outcomes[answer.status]
+    : <>Die Kontaktregeln wurden geändert.
+      {answer.withdrawn !== null && ` Zurückgezogene wartende Nachrichten: ${answer.withdrawn}.`}</>}</p>;
+}
+
+function SourceText({ source }: { source: Source }) {
+  switch (source.kind) {
+    case "unavailable": return <>nicht mehr verfügbar</>;
+    case "memory": return <>Erinnerung <bdi>{source.label}</bdi>, Revision {source.revision}</>;
+    case "conversation": return <>Gespräch vom <Time at={source.recorded_at} /></>;
+    case "web": return <><bdi>{source.name}</bdi> · <bdi>{source.url}</bdi>, gelesen <Time at={source.observed_at} /></>;
+  }
+}
+
+function Opening({ session, state, busy, run, message }: MessageProps): JSX.Element {
+  const data = state.domains?.contact;
+  const found = useMemo(() => readContact(data), [data]);
+  const answer = found && "message" in found && found.message === message.id ? found : undefined;
+  const reason = answer?.status === "reason" ? answer : undefined;
+  const expired = useExpired(data, reason?.valid_ms);
+  const wait = busy || session.pending;
+  const send = (operation: Record<string, unknown>) => {
+    void run({ action: "domain", domain: "contact", operation });
+  };
+  const topic = reason?.topic ?? null;
+  return <div role="group" aria-label="Nachricht des Assistenten">
+    <div className="assistant-bar">
+      <button disabled={wait} onClick={() => send({ op: "why", message: message.id })}>Warum das?</button>
+      <button disabled={wait} onClick={() => send({ op: "feedback", message: message.id, wish: "mute" })}>
+        Thema stummschalten
+      </button>
+      <button disabled={wait} onClick={() => send({ op: "feedback", message: message.id, wish: "less_often" })}>
+        Seltener melden
+      </button>
+    </div>
+    {answer && answer.status !== "reason" && <Outcome answer={answer} />}
+    {reason && expired && <p role="status">Die Ansicht ist nicht mehr aktuell.</p>}
+    {reason && !expired && <>
+      <dl className="assistant-facts">
+        <div><dt>Anlass</dt><dd>{kindNames[reason.contact]}</dd></div>
+        <div><dt>Thema</dt><dd>{topic === null || topic.label === null
+          ? "nicht mehr verfügbar"
+          : <><bdi>{topic.label}</bdi>{topic.muted && " · stummgeschaltet"}</>}</dd></div>
+        <div><dt>Quelle</dt><dd><SourceText source={reason.source} /></dd></div>
+        <div><dt>Erlaubt durch</dt><dd>{ruleNames[reason.rule]}</dd></div>
+        <div><dt>Gesendet</dt><dd><Time at={reason.sent_at} /></dd></div>
+      </dl>
+      {topic?.can_unmute && reason.writable && <div className="assistant-bar">
+        <button disabled={wait} onClick={() => send({
+          op: "preview", sharing: reason.sharing, expected: reason.expected,
+          change: { kind: "unmute", topic: topic.id },
+        })}>Thema wieder erlauben</button>
+        <small>Prüfe und bestätige die Änderung danach unter „Kontaktregeln“.</small>
+      </div>}
+    </>}
+  </div>;
+}
+
+function ContactMessage(props: MessageProps): JSX.Element | null {
+  return props.message.opening ? <Opening {...props} /> : null;
 }
 
 function Contact({ session, state, busy, run }: SlotProps): JSX.Element {
   const data = state.domains?.contact;
   const answer = useMemo(() => readContact(data), [data]);
-  // Belongs to exactly one answer and ends with it.
-  const [expired, setExpired] = useState<unknown>();
-  useEffect(() => {
-    if (answer?.status !== "rules" && answer?.status !== "review") return;
-    const timer = window.setTimeout(() => setExpired(data), answer.valid_ms);
-    return () => window.clearTimeout(timer);
-  }, [answer, data]);
+  const expired = useExpired(
+    data, answer?.status === "rules" || answer?.status === "review" ? answer.valid_ms : undefined,
+  );
   const wait = busy || session.pending;
   const send = (operation: Record<string, unknown>, code?: string) => {
     void run({ action: "domain", domain: "contact", operation }, code);
@@ -237,16 +388,15 @@ function Contact({ session, state, busy, run }: SlotProps): JSX.Element {
 
   if (data === undefined) return load("Kontaktregeln anzeigen");
   if (!answer) return <><p role="status">Die Antwort konnte nicht gelesen werden.</p>{load("Neu laden")}</>;
-  if (answer.status === "applied") return <>
-    <p role="status">Die Kontaktregeln wurden geändert.
-      {answer.withdrawn !== null && ` Zurückgezogene wartende Nachrichten: ${answer.withdrawn}.`}</p>
-    {load("Neu laden")}
-  </>;
+  // An answer about a message is shown at that message only.
+  if (answer.status === "reason" || ("message" in answer && answer.message !== undefined)) {
+    return load("Kontaktregeln anzeigen");
+  }
   if (answer.status !== "rules" && answer.status !== "review") return <>
-    <p role="status">{outcomes[answer.status]}</p>
+    <Outcome answer={answer} />
     {load("Neu laden")}
   </>;
-  if (data === expired) return <>
+  if (expired) return <>
     <p role="status">Die Ansicht ist nicht mehr aktuell.</p>
     {load("Neu laden")}
   </>;
@@ -281,4 +431,6 @@ function Contact({ session, state, busy, run }: SlotProps): JSX.Element {
   </>;
 }
 
-export const contact: Slot = { section: { label: "Kontaktregeln", View: Contact } };
+export const contact: Slot = {
+  message: ContactMessage, section: { label: "Kontaktregeln", View: Contact },
+};

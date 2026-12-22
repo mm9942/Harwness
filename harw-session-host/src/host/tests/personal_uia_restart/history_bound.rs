@@ -8,7 +8,7 @@ use jiff::Timestamp;
 
 use super::*;
 
-const LIMIT: usize = 16 * 1024 * 1024;
+const LIMIT: usize = 64 * 1024 * 1024;
 // Avoid occupying three of the four shared history readers with full-size
 // fixtures while unrelated tests are issuing their own short reads.
 static LARGE_SNAPSHOTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

@@ -1,16 +1,20 @@
 //! When and how the assistant may reach out. Less contact applies at once.
 //! More contact needs a preview of the host and one deliberate confirmation.
+//! A message that the assistant started can be explained, muted or answered
+//! with a wish for less contact.
 
 use std::{num::NonZeroU64, time::Instant};
 
 use harw_tui::hosted::personal::slots::{
     Domain,
-    contact::{Action, title},
+    contact::{Action, MessageWish, title},
 };
+use harw_types::ItemId;
 use harwness_sdk::{
-    AssistantContactAction, AssistantContactChange as Preference, AssistantContactMode as Mode,
-    AssistantContactReply, AssistantContactRequest, AssistantContactResult as Outcome,
-    AssistantContactView,
+    AssistantContactAction, AssistantContactChange as Preference, AssistantContactKind as Kind,
+    AssistantContactMode as Mode, AssistantContactReason, AssistantContactReply,
+    AssistantContactRequest, AssistantContactResult as Outcome, AssistantContactRule as Rule,
+    AssistantContactSource as Source, AssistantContactTarget, AssistantContactView,
 };
 use jiff::Timestamp;
 use serde_json::json;
@@ -27,9 +31,51 @@ const INTERVALS: [u16; 5] = [24, 48, 72, 168, 720];
 pub(super) const SLOT: Slot<Action> = Slot {
     available: |chat| chat.enrolled_owner_candidate(),
     menu: true,
+    message,
     run,
     ..Slot::HIDDEN
 };
+
+/// Only a message that the assistant started.
+fn opening(id: &str) -> Option<ItemId> {
+    ItemId::try_from_str(id)
+        .ok()
+        .filter(harw_protocol::uia::is_personal_interaction_item_id)
+}
+
+fn message(chat: &Chat, id: &str) -> Vec<OptionRow> {
+    let Some(item) = opening(id) else {
+        return Vec::new();
+    };
+    let row = |label: &str, wish, confirmation: Option<&str>| OptionRow {
+        label: label.to_owned(),
+        command: Command::Domain(Domain::Contact(Action::Message(wish))),
+        confirmation: confirmation.map(str::to_owned),
+    };
+    vec![
+        row(
+            chat.label("uia_contact.message_why", "Why this?"),
+            MessageWish::Why { item: item.clone() },
+            None,
+        ),
+        row(
+            chat.label("uia_contact.message_mute", "Mute this topic"),
+            MessageWish::Mute { item },
+            Some(chat.label(
+                "uia_contact.confirm_mute",
+                "The assistant no longer brings up this topic. Waiting messages about it are withdrawn.",
+            )),
+        ),
+        row(
+            chat.label("uia_contact.message_less_often", "Less often"),
+            MessageWish::LessOften,
+            Some(chat.label(
+                "uia_contact.confirm_less_often",
+                "The minimum time between two messages doubles, up to 720 hours.",
+            )),
+        ),
+    ]
+}
 
 fn run<'a>(chat: &'a mut Chat, action: Action) -> Handled<'a> {
     Box::pin(chat.contact_rules(action))
@@ -65,6 +111,22 @@ pub(in super::super) struct Arguments {
     #[arg(long, requires = "review", conflicts_with = "after",
         value_parser = clap::value_parser!(u16).range(24..=720))]
     interval_hours: Option<u16>,
+    /// Ein stummgeschaltetes Thema nach Vorschau wieder erlauben.
+    #[arg(long, value_name = "TOPIC", requires = "review",
+        conflicts_with_all = ["mode", "research", "interval_hours", "after"])]
+    unmute: Option<String>,
+    /// Zeigt, warum der Assistent diese Nachricht von sich aus geschickt hat.
+    #[arg(long, value_name = "MESSAGE", conflicts_with_all = ["mode", "research", "interval_hours",
+        "unmute", "after", "review", "mute_message", "less_often"])]
+    why: Option<String>,
+    /// Schaltet sofort das Thema dieser Nachricht des Assistenten stumm.
+    #[arg(long, value_name = "MESSAGE", conflicts_with_all = ["mode", "research", "interval_hours",
+        "unmute", "after", "review", "less_often"])]
+    mute_message: Option<String>,
+    /// Verdoppelt sofort den Mindestabstand, höchstens auf 720 Stunden.
+    #[arg(long, conflicts_with_all = ["mode", "research", "interval_hours", "unmute", "after",
+        "review"])]
+    less_often: bool,
     /// Weitere Themen hinter dieser Stelle.
     #[arg(long, requires = "review")]
     after: Option<String>,
@@ -75,25 +137,35 @@ pub(in super::super) struct Arguments {
 
 impl Arguments {
     pub(in super::super) fn action(self) -> Result<Action, String> {
-        let change = match (self.mode, self.research, self.interval_hours) {
-            (Some(mode), None, None) => Some(Preference::SetMode {
+        let item = |id: String| opening(&id).ok_or(CHANGED);
+        let wish = match (self.why, self.mute_message, self.less_often) {
+            (Some(id), None, false) => Some(MessageWish::Why { item: item(id)? }),
+            (None, Some(id), false) => Some(MessageWish::Mute { item: item(id)? }),
+            (None, None, true) => Some(MessageWish::LessOften),
+            (None, None, false) => None,
+            _ => return Err(CHANGED.into()),
+        };
+        let change = match (self.mode, self.research, self.interval_hours, self.unmute) {
+            (Some(mode), None, None, None) => Some(Preference::SetMode {
                 mode: match mode {
                     ModeInput::Off => Mode::Off,
                     ModeInput::FollowUps => Mode::FollowUps,
                     ModeInput::Personal => Mode::Personal,
                 },
             }),
-            (None, Some(value), None) => Some(Preference::SetResearch {
+            (None, Some(value), None, None) => Some(Preference::SetResearch {
                 enabled: matches!(value, Switch::On),
             }),
-            (None, None, Some(hours)) => Some(Preference::SetInterval { hours }),
-            (None, None, None) => None,
+            (None, None, Some(hours), None) => Some(Preference::SetInterval { hours }),
+            (None, None, None, Some(topic)) => Some(Preference::Unmute { topic }),
+            (None, None, None, None) => None,
             _ => return Err(CHANGED.into()),
         };
-        match (change, self.after, self.review) {
-            (Some(change), None, Some(review)) => Ok(Action::Change { change, review }),
-            (None, Some(after), Some(review)) => Ok(Action::Page { after, review }),
-            (None, None, None) => Ok(Action::Open),
+        match (wish, change, self.after, self.review) {
+            (Some(wish), None, None, None) => Ok(Action::Message(wish)),
+            (None, Some(change), None, Some(review)) => Ok(Action::Change { change, review }),
+            (None, None, Some(after), Some(review)) => Ok(Action::Page { after, review }),
+            (None, None, None, None) => Ok(Action::Open),
             _ => Err(CHANGED.into()),
         }
     }
@@ -107,8 +179,8 @@ fn mode_code(mode: Mode) -> &'static str {
     }
 }
 
-/// The arguments that repeat this change. Changes of a single topic or
-/// message are not offered here.
+/// The arguments that repeat this change after its preview. The two others
+/// start at a message and are never previewed.
 fn change_code(change: &Preference) -> Option<String> {
     match change {
         Preference::SetMode { mode } => Some(format!("contact-mode {}", mode_code(*mode))),
@@ -116,7 +188,8 @@ fn change_code(change: &Preference) -> Option<String> {
             Some(format!("research {}", if *enabled { "on" } else { "off" }))
         }
         Preference::SetInterval { hours } => Some(format!("interval-hours {hours}")),
-        Preference::LessOften | Preference::Mute { .. } | Preference::Unmute { .. } => None,
+        Preference::Unmute { topic } => Some(format!("unmute {topic}")),
+        Preference::LessOften | Preference::Mute { .. } => None,
     }
 }
 
@@ -262,8 +335,8 @@ fn raises(change: &Preference, mode: Mode, research: bool, hours: u16) -> bool {
         Preference::SetMode { mode: next } => rank(*next) > rank(mode),
         Preference::SetResearch { enabled } => *enabled && !research,
         Preference::SetInterval { hours: next } => *next < hours,
-        // The host refuses these for now.
-        Preference::LessOften | Preference::Mute { .. } | Preference::Unmute { .. } => true,
+        Preference::Unmute { .. } => true,
+        Preference::LessOften | Preference::Mute { .. } => false,
     }
 }
 
@@ -280,8 +353,6 @@ fn offer(report: &mut Report, label: String, action: Action, confirmation: Optio
 }
 
 impl Chat {
-    /// Failure after dispatch never schedules a retry. A lost change is
-    /// reported as unconfirmed.
     async fn contact_rules(&mut self, action: Action) -> Result<Report, String> {
         let selected = self.require(Capability::ReadConversation)?;
         if !self.enrolled_owner_candidate() {
@@ -295,6 +366,7 @@ impl Chat {
             .grant_revision;
         let seen = |review: &str| Review::parse(review, self.store.binding(), &selection, grant);
         let (action, sharing_revision) = match action {
+            Action::Message(wish) => return self.contact_message(wish, grant, &selection).await,
             Action::Open => (AssistantContactAction::Inspect { after: None }, None),
             Action::Page { after, review } => (
                 AssistantContactAction::Inspect { after: Some(after) },
@@ -306,23 +378,84 @@ impl Chat {
                 (seen.action(change)?, Some(sharing))
             }
         };
-        let request = AssistantContactRequest {
-            instance: selected.instance.clone(),
-            definition: selected.definition.clone(),
-            config_revision: selected.config_revision,
-            grant_revision: grant,
-            sharing_revision,
-            action,
+        let reply = self
+            .contact_exchange(grant, sharing_revision, &action)
+            .await?;
+        self.contact_rules_report(&action, &reply, &selection, None)
+            .map_err(|_| self.contact_failure(&action).to_owned())
+    }
+
+    /// Read the rules, then send exactly one action for the message. A lost
+    /// answer to the read changes nothing, so only the second one can be
+    /// unconfirmed.
+    async fn contact_message(
+        &mut self,
+        wish: MessageWish,
+        grant: NonZeroU64,
+        selection: &str,
+    ) -> Result<Report, String> {
+        let inspect = AssistantContactAction::Inspect { after: None };
+        let mut rules = self.contact_exchange(grant, None, &inspect).await?;
+        let Outcome::View { view } = &rules.result else {
+            return Err(UNAVAILABLE.into());
         };
-        request.validate().map_err(|_| CHANGED)?;
-        let failure = if request.action.writes() {
+        let seen = Seen::View {
+            mode: view.mode,
+            research: view.research_initiative,
+            hours: view.interval_hours,
+        };
+        let expected = rules.policy_revision;
+        let reduce = |change| AssistantContactAction::Reduce { expected, change };
+        let action = match wish {
+            MessageWish::Why { item } => AssistantContactAction::Why { message: item },
+            MessageWish::Mute { item } => reduce(Preference::Mute {
+                target: AssistantContactTarget::Message { item },
+            }),
+            MessageWish::LessOften => reduce(Preference::LessOften),
+        };
+        if action.writes() && !rules.writable {
+            rules.result = Outcome::Protected;
+            return self.contact_rules_report(&action, &rules, selection, None);
+        }
+        let reply = self
+            .contact_exchange(grant, Some(rules.sharing_revision), &action)
+            .await?;
+        // The values belong to the policy that was read.
+        let seen = (reply.policy_revision == expected).then_some(seen);
+        self.contact_rules_report(&action, &reply, selection, seen)
+            .map_err(|_| self.contact_failure(&action).to_owned())
+    }
+
+    fn contact_failure(&self, action: &AssistantContactAction) -> &'static str {
+        if action.writes() {
             self.label(
                 "uia_contact.unconfirmed",
                 "Not confirmed. Open the contact rules again and check them.",
             )
         } else {
             UNAVAILABLE
+        }
+    }
+
+    /// Failure after dispatch never schedules a retry. A lost change is
+    /// reported as unconfirmed.
+    async fn contact_exchange(
+        &mut self,
+        grant: NonZeroU64,
+        sharing_revision: Option<NonZeroU64>,
+        action: &AssistantContactAction,
+    ) -> Result<AssistantContactReply, String> {
+        let selected = self.require(Capability::ReadConversation)?;
+        let request = AssistantContactRequest {
+            instance: selected.instance.clone(),
+            definition: selected.definition.clone(),
+            config_revision: selected.config_revision,
+            grant_revision: grant,
+            sharing_revision,
+            action: action.clone(),
         };
+        request.validate().map_err(|_| CHANGED)?;
+        let failure = self.contact_failure(action);
         self.verify().await?;
         let start = Instant::now();
         let deadline = self.valid_until.ok_or(CHANGED)?;
@@ -330,7 +463,7 @@ impl Chat {
             &self.selection,
             grant,
             sharing_revision,
-            request.action.clone(),
+            action.clone(),
             || self.store.check().is_ok() && Instant::now() < deadline,
         );
         let reply = tokio::time::timeout_at(deadline.into(), call)
@@ -344,15 +477,17 @@ impl Chat {
         let until =
             projection_deadline(start, reply.checked_at, reply.expires_at).map_err(|_| failure)?;
         self.valid_until = Some(deadline.min(until));
-        self.contact_rules_report(&request.action, &reply, &selection)
-            .map_err(|_| failure.to_owned())
+        Ok(reply)
     }
 
+    /// `seen` are the values read before a reason, so that the topic can be
+    /// allowed again from there.
     fn contact_rules_report(
         &self,
         action: &AssistantContactAction,
         reply: &AssistantContactReply,
         selection: &str,
+        seen: Option<Seen>,
     ) -> Result<Report, String> {
         let mut report = self.report(
             title(self.language),
@@ -451,13 +586,117 @@ impl Chat {
                     "Not allowed for this device, or a step is missing. Set quiet hours and release this device on the server first.",
                 )
                 .into(),
-            // No action here asks for the reason of a message.
-            Outcome::Reason { .. } => return Err(CHANGED.into()),
+            Outcome::Reason { reason } => {
+                report.json["data"]["reason"] = json!(reason);
+                report.view.rows.extend(self.contact_reason(reason));
+                let topic = reason.topic.as_ref().filter(|topic| topic.can_unmute);
+                if let (Some(topic), Some(seen)) = (topic, seen) {
+                    let review = token(seen)?;
+                    report.json["data"]["review"] = json!(review);
+                    report
+                        .cli_notes
+                        .push(format!("contact --unmute {} --review {review}", topic.id));
+                    offer(
+                        &mut report,
+                        self.label("uia_contact.unmute_topic", "Allow this topic again")
+                            .into(),
+                        Action::Change {
+                            change: Preference::Unmute {
+                                topic: topic.id.clone(),
+                            },
+                            review,
+                        },
+                        None,
+                    );
+                }
+                self.contact_back(&mut report);
+                return Ok(report);
+            }
         };
         report.json["data"]["result"] = json!(reply.result);
         report.view.rows.push(text);
         self.contact_back(&mut report);
         Ok(report)
+    }
+
+    /// A withdrawn source names neither itself nor the topic.
+    fn contact_reason(&self, reason: &AssistantContactReason) -> Vec<String> {
+        let kind = match reason.contact {
+            Kind::TopicQuestion => {
+                self.label("uia_contact.kind_topic_question", "Question about a topic")
+            }
+            Kind::FollowUp => self.label("uia_contact.kind_follow_up", "Follow-up question"),
+            Kind::Connection => {
+                self.label("uia_contact.kind_connection", "Connection between topics")
+            }
+            Kind::ResearchFinding => {
+                self.label("uia_contact.kind_research_finding", "Research finding")
+            }
+            Kind::Suggestion => self.label("uia_contact.kind_suggestion", "Suggestion"),
+            Kind::ReflectionSummary => self.label(
+                "uia_contact.kind_reflection_summary",
+                "Summary of its reflection",
+            ),
+        };
+        let rule = match reason.rule {
+            Rule::SingleApproval => self.label(
+                "uia_contact.rule_single_approval",
+                "Your approval of this topic",
+            ),
+            Rule::FollowUps => self.contact_mode(Mode::FollowUps),
+            Rule::Personal => self.contact_mode(Mode::Personal),
+            Rule::ResearchInitiative => {
+                self.label("uia_contact.research", "Research without a request")
+            }
+        };
+        let topic = reason.topic.as_ref().and_then(|topic| topic.label.as_ref());
+        let topic = match topic {
+            Some(name) => {
+                self.translated("uia_contact.topic", "Topic: {topic}", &[("topic", name)])
+            }
+            None => self
+                .label("uia_contact.topic_unavailable", "Topic: no longer available")
+                .into(),
+        };
+        let source = match &reason.source {
+            Source::Unavailable => self
+                .label("uia_contact.source_unavailable", "Source: no longer available")
+                .into(),
+            Source::Memory { label, revision } => self.translated(
+                "uia_contact.source_memory",
+                "Source: memory “{name}”, revision {revision}",
+                &[("name", label), ("revision", &revision.to_string())],
+            ),
+            Source::Conversation { recorded_at } => self.translated(
+                "uia_contact.source_conversation",
+                "Source: conversation of {time}",
+                &[("time", &recorded_at.to_string())],
+            ),
+            Source::Web {
+                name,
+                url,
+                observed_at,
+            } => self.translated(
+                "uia_contact.source_web",
+                "Source: {name}, {url}, read {time}",
+                &[
+                    ("name", name),
+                    ("url", url),
+                    ("time", &observed_at.to_string()),
+                ],
+            ),
+        };
+        vec![
+            format!("{}: {kind}", self.label("uia_contact.kind", "Occasion")),
+            topic,
+            source,
+            format!("{}: {rule}", self.label("uia_contact.rule", "Allowed by")),
+            self.translated(
+                "uia_contact.sent_at",
+                "Sent: {time}",
+                &[("time", &reason.sent_at.to_string())],
+            ),
+        ]
     }
 
     fn contact_back(&self, report: &mut Report) {
@@ -491,6 +730,10 @@ impl Chat {
                     &[("hours", &hours.to_string())],
                 ));
             }
+            Preference::Unmute { .. } => self.label(
+                "uia_contact.confirm_unmute",
+                "The assistant may bring up this topic again. Withdrawn messages do not come back. Quiet hours and limits still apply.",
+            ),
             _ => return None,
         };
         Some(text.to_owned())
@@ -636,7 +879,8 @@ impl Chat {
         );
     }
 
-    /// Every other value of the three settings that a device can change.
+    /// Every other value of the three settings that a device can change, and
+    /// each muted topic that can come back. The host withholds its name here.
     fn contact_choices(&self, view: &AssistantContactView) -> Vec<(String, Preference)> {
         let mut choices = Vec::new();
         for mode in [Mode::Off, Mode::FollowUps, Mode::Personal] {
@@ -669,6 +913,16 @@ impl Chat {
                 );
                 choices.push((label, Preference::SetInterval { hours }));
             }
+        }
+        let muted = view.topics.iter().filter(|topic| topic.can_unmute);
+        for (number, topic) in (1_u32..).zip(muted) {
+            let label = self.translated(
+                "uia_contact.unmute_numbered",
+                "Allow muted topic {number} again",
+                &[("number", &number.to_string())],
+            );
+            let topic = topic.id.clone();
+            choices.push((label, Preference::Unmute { topic }));
         }
         choices
     }
@@ -720,7 +974,18 @@ mod tests {
             },
             ..view()
         };
-        for review in [view(), preview] {
+        let unmute = Review {
+            seen: Seen::Preview {
+                change: change_code(&Preference::Unmute {
+                    topic: "cd".repeat(32),
+                })
+                .ok_or("code")?,
+                review: "ab".repeat(32),
+                until: Timestamp::UNIX_EPOCH,
+            },
+            ..view()
+        };
+        for review in [view(), preview, unmute] {
             let token = review.token("binding", "selection", first)?;
             assert!(!token.contains(char::is_whitespace));
             assert!(Review::parse(&token, "binding", "selection", first)? == review);
@@ -761,12 +1026,21 @@ mod tests {
             PERSONAL,
             Preference::SetInterval { hours: 24 },
             Preference::SetResearch { enabled: true },
+            Preference::Unmute {
+                topic: "cd".repeat(32),
+            },
         ] {
             assert!(matches!(
                 view().action(change)?,
                 AssistantContactAction::Preview { expected: 4, .. }
             ));
         }
+        let mode = Mode::Personal;
+        assert!(!raises(&Preference::LessOften, mode, true, 24));
+        let target = AssistantContactTarget::Topic {
+            id: "cd".repeat(32),
+        };
+        assert!(!raises(&Preference::Mute { target }, mode, true, 24));
         let previewed = Review {
             seen: Seen::Preview {
                 change: change_code(&PERSONAL).ok_or("code")?,
@@ -804,6 +1078,41 @@ mod tests {
             &["--review", "token"],
             &["--interval-hours", "23", "--review", "token"],
             &["--contact-mode", "off", "--research", "off", "--review", "token"],
+        ] {
+            assert!(action(wrong).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_message_is_named_alone_and_an_unmute_with_its_review() -> Result<(), String> {
+        let id = format!("uia-opening-v1-{}", "ab".repeat(32));
+        assert!(matches!(
+            action(&["--why", &id])?,
+            Action::Message(MessageWish::Why { item }) if item.as_str() == id
+        ));
+        assert!(matches!(
+            action(&["--mute-message", &id])?,
+            Action::Message(MessageWish::Mute { item }) if item.as_str() == id
+        ));
+        assert!(matches!(
+            action(&["--less-often"])?,
+            Action::Message(MessageWish::LessOften)
+        ));
+        assert!(matches!(
+            action(&["--unmute", "topic", "--review", "token"])?,
+            Action::Change { change: Preference::Unmute { topic }, review }
+                if topic == "topic" && review == "token"
+        ));
+        for wrong in [
+            &["--unmute", "topic"][..],
+            &["--unmute", "topic", "--contact-mode", "off", "--review", "token"],
+            &["--why", "assistant-1"],
+            &["--why", &id, "--review", "token"],
+            &["--why", &id, "--less-often"],
+            &["--mute-message", &id, "--why", &id],
+            &["--less-often", "--review", "token"],
+            &["--less-often", "--interval-hours", "48"],
         ] {
             assert!(action(wrong).is_err());
         }

@@ -26,7 +26,7 @@ use harw_session_remote::rollover::{
 };
 use harw_types::NodeId;
 
-use super::local_identity::{self, GENESIS, IdentityStep, ROLE};
+use super::local_identity::{self, GENESIS, ROLE};
 use crate::{
     MobileFleetHubCandidate, MobileFleetHubCustody, MobileFleetHubKeyPin,
     MobileFleetLocalIdentityError as IdentityError,
@@ -37,7 +37,6 @@ const DIRECTORY: &str = "address";
 const KEY: &str = "key-v1.pk8";
 const KEY_RESERVATION: &str = "key-reservation-v1.json";
 const PINS: &str = "pins";
-const PINS_RESERVATION: &str = "pins-reservation-v1.json";
 const FLOOR_DIRECTORY: &str = "address-floor";
 const FLOOR: &str = "floor-v1";
 const GENESIS_RETIRED: &str = "genesis-retired-v1";
@@ -122,11 +121,11 @@ fn stored_key(
             .map(Some)
             .map_err(|_| IdentityError::Invalid),
         (None, None) if prepare => {
-            local_identity::write_new(&directory, KEY_RESERVATION, pin)?;
             let key = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING)
                 .map_err(|_| IdentityError::Unavailable)?;
             // AWS-LC's PKCS#8 document zeroizes its own allocation on drop.
             let document = key.to_pkcs8v1().map_err(|_| IdentityError::Unavailable)?;
+            local_identity::write_new(&directory, KEY_RESERVATION, pin)?;
             local_identity::write_new_bytes(&directory, KEY, document.as_ref())?;
             Ok(Some(key))
         }
@@ -245,31 +244,21 @@ impl Address {
                 .map_err(storage)?,
             write: Mutex::new(()),
         };
-        let reserved: Option<String> =
-            local_identity::read(&directory, PINS_RESERVATION).map_err(storage)?;
-        let reservation = hex::encode(scope.commitment()?);
-        if reserved.as_ref().is_some_and(|saved| *saved != reservation) {
-            return Err(RolloverError::Scope);
-        }
-        let journal = entry_type_at(directory.as_fd(), Path::new(PINS))
-            .map_err(|_| RolloverError::Storage)?
-            .is_some();
-        // The journal was started at most once. A lost journal or floor is
-        // never replaced by a fresh one at the paired address.
-        let mode = match local_identity::identity_step(
-            reserved.is_some(),
-            floor.current(&scope)?.is_some(),
-            journal,
-        ) {
-            IdentityStep::Current => PinMount::ReconcileExisting,
-            IdentityStep::Provision => {
-                local_identity::write_new(&directory, PINS_RESERVATION, &reservation)
-                    .map_err(storage)?;
+        let exists = |parent: &File, name: &str| {
+            entry_type_at(parent.as_fd(), Path::new(name))
+                .map(|found| found.is_some())
+                .map_err(|_| RolloverError::Storage)
+        };
+        let retained = floor.current(&scope)?.is_some();
+        let mode = match (retained, exists(&directory, PINS)?) {
+            (true, true) => PinMount::ReconcileExisting,
+            // The first later identity is created before anything is offered.
+            // Without one, the paired address is still the whole chain.
+            (false, false) if !exists(&role, &service_name(second()?))? => {
                 PinMount::ProvisionIfAbsent
             }
-            IdentityStep::Finish | IdentityStep::Unavailable => {
-                return Err(RolloverError::Storage);
-            }
+            // A lost journal or floor is never replaced by a fresh one.
+            _ => return Err(RolloverError::Storage),
         };
         let controller = HubAddressController::mount(
             &no_backup.join(ROLE).join(DIRECTORY).join(PINS),
@@ -285,10 +274,8 @@ impl Address {
             controller,
             retired: Mutex::new(BTreeSet::new()),
         };
-        // Time zero shows the last replaced address whatever the clock says.
-        if let Some((prior, _, _)) = address.controller.draining(0)? {
-            address.is_retired(prior)?;
-        }
+        // Learn an earlier marker before anything is served.
+        address.replaced()?;
         Ok(Some(address))
     }
 
@@ -326,12 +313,30 @@ impl Address {
         })
     }
 
+    /// The address replaced by the last change with the end of its drain, until
+    /// it is marked as retired. The clock does not hide it.
+    pub(super) fn replaced(&self) -> Result<Option<(LocatorGeneration, OnionLocator, u64)>> {
+        let Some(prior) = self.controller.draining(0)? else {
+            return Ok(None);
+        };
+        Ok((!self.is_retired(prior.0)?).then_some(prior))
+    }
+
     /// Create the next Onion identity and sign one offer for it. A retry after
     /// an interruption continues with the same identity and the same offer.
     pub(super) fn prepare(&self) -> Result<()> {
         let snapshot = self.controller.snapshot()?;
-        if snapshot.pending().is_some() {
-            return Ok(());
+        if let Some(pending) = snapshot.pending() {
+            // An expired offer is closed by the user, never replaced here.
+            return if now_ms().is_some_and(|now| pending.offer.is_live(now)) {
+                Ok(())
+            } else {
+                Err(RolloverError::Expired)
+            };
+        }
+        // At most two addresses of this service run at the same time.
+        if self.replaced()?.is_some() {
+            return Err(RolloverError::Conflict);
         }
         let generation = snapshot
             .high_water()
@@ -429,6 +434,12 @@ impl Address {
                 .and_then(|now| self.controller.draining(now).ok().flatten())
                 .is_some_and(|(prior, address, _)| matches(&(prior, address)))
     }
+}
+
+fn second() -> Result<LocatorGeneration> {
+    LocatorGeneration::FIRST
+        .next()
+        .map_err(|_| RolloverError::Capacity)
 }
 
 fn service_name(generation: LocatorGeneration) -> String {

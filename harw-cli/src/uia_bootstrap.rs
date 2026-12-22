@@ -24,9 +24,17 @@
 //! erneut auf, auch wenn bereits eine UIA aktiv ist, und aktiviert die neu
 //! angelegte UIA anschließend. Dort gibt es keine Einrichtungshilfe.
 //!
+//! `harw agent uia-export` ([`run_uia_export`]) und `harw agent uia-import`
+//! ([`run_uia_import`]) geben Name und Persona einer UIA als
+//! [`PersonaDocument`] weiter. Beide laufen ohne Terminal. Ein Import schreibt
+//! erst nach der Bestätigung der Prüfsumme aus der Vorschau und legt eine neue
+//! UIA an, ohne sie zu aktivieren.
+//!
 //! ## Key types exported
 //! - [`ensure_active_uia`] — Bootstrap-Einstiegspunkt vor der Runtime-Montage.
 //! - [`run_new_uia_command`] — Dispatch-Ziel von `harw uia new`.
+//! - [`run_uia_export`], [`run_uia_import`] — Dispatch-Ziele von
+//!   `harw agent uia-export` und `harw agent uia-import`.
 //!
 //! ## Concurrency
 //! Einzelthreadig und rein synchron: liest blockierend von `stdin`/`stderr`
@@ -66,28 +74,42 @@
 mod setup_help;
 
 use std::{
-    io::{self, IsTerminal as _, Write as _},
+    io::{self, IsTerminal as _, Read as _, Write as _},
     path::{Path, PathBuf},
 };
 
 use harw_agent_dsl::persona::{
-    EvolutionMode, LeapDay, PersonaAge, PersonaDate, PersonaDefinition, PersonaError,
-    PersonaEvolution, PersonaLearning, PersonaSections,
+    EvolutionMode, LeapDay, PersonaAge, PersonaDate, PersonaDefinition, PersonaDocument,
+    PersonaDocumentError, PersonaError, PersonaEvolution, PersonaLearning, PersonaSections,
 };
+use harw_agent_dsl::raw::RawAgentDefinition;
 use harw_agent_dsl::roles::AgentRoleId;
-use harw_config::{ConfigWriter, ResolvedConfig};
+use harw_config::{ConfigWriter, ResolvedConfig, UiLanguage};
 use harw_home::{active_profile_name, profile_dir};
 use harw_registry_defaults::ConfigAgents;
 use harw_registry_defaults::setup_help::UiaProposal;
 use harw_runtime::personal_persona::PersonalPersonaProjection;
+use harw_tui::i18n::{tr_args_for, tr_for};
 use jiff::{Timestamp, tz::TimeZone};
+use serde_json::json;
 use toml_edit::value;
 
+use crate::cli::{GlobalArgs, UiaExportArgs, UiaImportArgs};
+use crate::output::{OutputFormat, Printer};
 use setup_help::HelpOutcome;
 
 /// Neutraler Vorgabetext für `Personality.md`, falls die Persönlichkeitsfrage
 /// im Einrichtungsdialog leer beantwortet wird.
 const DEFAULT_PERSONALITY_TEXT: &str = "Sei klar, respektvoll und transparent. Erkläre Unsicherheit und Risiken offen; behaupte keine ausgeführte Aktion ohne überprüfbare Evidenz. Frage nur nach, wenn die Antwort die Entscheidung wesentlich verändert.";
+
+/// `USER.md` ohne eigene Angaben.
+const USER_MD_TEMPLATE: &str = "# Nutzerkontext\n\n<!-- Trage hier freiwillig bereitgestellte Präferenzen, Arbeitsweisen und relevante Kontextinformationen ein. Keine Geheimnisse eintragen. -->\n";
+
+/// Überschrift von `identity.md`, siehe [`render_identity`].
+const IDENTITY_HEADING: &str = "# UIA-Identität\n\n";
+
+/// Größte `definition.toml` oder `identity.md`, die ein Export liest.
+const MAX_EXPORT_SOURCE_BYTES: u64 = 64 * 1024;
 
 /// Stellt vor einer interaktiven TUI-Montage eine aktive UIA sicher.
 ///
@@ -398,10 +420,8 @@ fn run_uia_setup_dialog(
     let id = format!("harwness.agent.{slug}@1");
 
     let identity_md = render_identity(&name, &identity_input);
-    let personality_md = format!("# Persönlichkeit und Antwortverhalten\n\n{personality}\n");
-    let mut user_md = String::from(
-        "# Nutzerkontext\n\n<!-- Trage hier freiwillig bereitgestellte Präferenzen, Arbeitsweisen und relevante Kontextinformationen ein. Keine Geheimnisse eintragen. -->\n",
-    );
+    let personality_md = render_personality(&personality);
+    let mut user_md = String::from(USER_MD_TEMPLATE);
     if !user_name.is_empty() {
         user_md.push_str(&format!("\n- Name: {user_name}\n"));
     }
@@ -691,10 +711,14 @@ fn persona_reason(error: &PersonaError) -> &'static str {
 
 fn render_identity(name: &str, description: &str) -> String {
     if description.is_empty() {
-        format!("# UIA-Identität\n\nIch bin {name} und unterstütze dich in Harwness.\n")
+        format!("{IDENTITY_HEADING}Ich bin {name} und unterstütze dich in Harwness.\n")
     } else {
-        format!("# UIA-Identität\n\n{description}\n")
+        format!("{IDENTITY_HEADING}{description}\n")
     }
+}
+
+fn render_personality(personality: &str) -> String {
+    format!("# Persönlichkeit und Antwortverhalten\n\n{personality}\n")
 }
 
 /// Inhalt der `definition.toml`. Die Persona folgt als letzte Tabelle; ohne sie
@@ -991,10 +1015,588 @@ fn persist_active_uia(home: &Path, id: &str) -> Result<(), String> {
     writer.save().map_err(|error| error.to_string())
 }
 
+/// Führt `harw agent uia-export` aus: schreibt Name und Persona einer
+/// vorhandenen UIA als [`PersonaDocument`] auf die Standardausgabe oder in eine
+/// neue Datei. Liest nur; was nicht zur Datei gehört, wird benannt.
+///
+/// # Errors
+/// Die UIA fehlt, ist nicht eindeutig, nicht lesbar oder keine UIA, ihre Werte
+/// passen nicht in das Format, oder die Ausgabedatei lässt sich nicht neu
+/// anlegen. Die Meldungen enthalten keine Persona-Werte.
+pub(crate) fn run_uia_export(g: &GlobalArgs, args: &UiaExportArgs) -> Result<(), String> {
+    let home = crate::home::resolve_home(g.home.clone())?;
+    let language = message_language(&home);
+    let (toml, not_exported) = export_definition(&home, &args.target, language)?;
+    let digest = text_digest(&toml);
+    if let Some(path) = &args.output {
+        write_new_file(path, &toml).map_err(|_| {
+            tr_for(
+                language,
+                "personal.persona_export_failed",
+                "The export file could not be created. An existing file is never replaced.",
+            )
+        })?;
+    }
+    let output = args.output.as_ref().map(|path| path.display().to_string());
+    let mut notes = export_notes(language, &not_exported);
+    notes.push(tr_args_for(
+        language,
+        "personal.definition_digest",
+        "Checksum: {digest}",
+        &[("digest", &digest)],
+    ));
+    let text = match &output {
+        Some(path) => {
+            let written = tr_args_for(
+                language,
+                "personal.persona_export_written",
+                "Persona exported to {path}",
+                &[("path", path)],
+            );
+            notes.insert(0, written);
+            notes.join("\n")
+        }
+        None => {
+            // Das TOML bleibt sauber, deshalb gehen die Hinweise nach stderr.
+            if matches!(g.output(), OutputFormat::Text) {
+                for note in &notes {
+                    eprintln!("{note}");
+                }
+            }
+            toml.clone()
+        }
+    };
+    let json = json!({
+        "toml": toml,
+        "digest": digest,
+        "output": output,
+        "not_exported": not_exported,
+    });
+    Printer::new(g.output()).value(&text, json)
+}
+
+/// Führt `harw agent uia-import` aus. Ohne `--confirm` zeigt der Befehl nur
+/// eine Vorschau und schreibt nichts. Mit der Prüfsumme aus der Vorschau legt
+/// er eine neue UIA an. Sie wird weder aktiviert noch gebaut und bekommt keine
+/// Rechte aus der Datei.
+///
+/// # Errors
+/// Die Datei ist nicht lesbar, zu groß oder kein unterstütztes Dokument, es
+/// fehlt ein brauchbarer Name, die Werte sind hier nicht nutzbar, die
+/// Prüfsumme passt nicht, oder das Schreiben scheitert. Die Meldungen enthalten
+/// keine Persona-Werte.
+pub(crate) fn run_uia_import(g: &GlobalArgs, args: &UiaImportArgs) -> Result<(), String> {
+    let home = crate::home::resolve_home(g.home.clone())?;
+    let language = message_language(&home);
+    let text = read_import_file(&args.file, language)?;
+    let digest = text_digest(&text);
+    if args
+        .confirm
+        .as_ref()
+        .is_some_and(|confirmed| *confirmed != digest)
+    {
+        return Err(tr_for(
+            language,
+            "personal.definition_import_changed",
+            "The file does not match the confirmed checksum. Nothing was written. Show the preview again.",
+        )
+        .to_owned());
+    }
+    let import = plan_import(&text, args.name.as_deref(), language)?;
+    let agents_dir = profile_directory(&home)?.join("agents");
+    let slug = unique_agent_slug(&agents_dir, &slugify(&import.name));
+    let id = format!("harwness.agent.{slug}@1");
+    let persona_toml = check_import(&id, &import).map_err(|_| unusable_import(language))?;
+
+    if args.confirm.is_some() {
+        create_imported_uia(&agents_dir, &slug, &id, &import).map_err(|_| {
+            tr_for(
+                language,
+                "personal.definition_import_failed",
+                "The assistant could not be saved.",
+            )
+        })?;
+        let text = tr_args_for(
+            language,
+            "personal.definition_import_created",
+            "Assistant “{name}” was created with the ID {id}. It is not active.",
+            &[("name", &import.name), ("id", &id)],
+        );
+        let json = json!({ "id": id, "name": import.name, "active": false });
+        return Printer::new(g.output()).value(&text, json);
+    }
+
+    let mut lines = vec![
+        tr_for(
+            language,
+            "personal.definition_import_preview",
+            "Preview of a new assistant. Nothing was written yet.",
+        )
+        .to_owned(),
+        tr_args_for(
+            language,
+            "personal.definition_import_name",
+            "Name: {name}",
+            &[("name", &import.name)],
+        ),
+        String::new(),
+        "identity.md:".to_owned(),
+        import.identity_md.trim_end().to_owned(),
+        String::new(),
+    ];
+    if let Some(persona_toml) = &persona_toml {
+        lines.push("definition.toml:".to_owned());
+        lines.push(persona_toml.trim_end().to_owned());
+        lines.push(String::new());
+    }
+    if !import.not_imported.is_empty() {
+        lines.push(tr_args_for(
+            language,
+            "personal.definition_not_imported",
+            "Not taken over: {fields}",
+            &[("fields", &import.not_imported.join(", "))],
+        ));
+    }
+    lines.push(
+        tr_for(
+            language,
+            "personal.definition_import_note",
+            "The assistant will be new and not active. It gets no additional rights, and learning is off.",
+        )
+        .to_owned(),
+    );
+    lines.push(tr_args_for(
+        language,
+        "personal.definition_digest",
+        "Checksum: {digest}",
+        &[("digest", &digest)],
+    ));
+    if let Some(command) = confirm_command(g, args, &digest) {
+        lines.push(tr_args_for(
+            language,
+            "personal.definition_import_confirm",
+            "Create it with: {command}",
+            &[("command", &command)],
+        ));
+    }
+    let json = json!({
+        "name": import.name,
+        "persona": import.persona,
+        "not_imported": import.not_imported,
+        "digest": digest,
+        "confirmed": false,
+    });
+    Printer::new(g.output()).value(&lines.join("\n"), json)
+}
+
+// INTERNAL: Eine unlesbare Spracheinstellung darf diese Befehle nicht aufhalten.
+fn message_language(home: &Path) -> UiLanguage {
+    crate::onboarding::setup_language(home).unwrap_or(UiLanguage::English)
+}
+
+/// Prüfsumme über genau diesen Dateitext.
+fn text_digest(text: &str) -> String {
+    blake3::hash(text.as_bytes()).to_hex().to_string()
+}
+
+/// Dateitext und nicht exportierte Teile der UIA mit diesem Ordnernamen oder
+/// dieser ID.
+fn export_definition(
+    home: &Path,
+    target: &str,
+    language: UiLanguage,
+) -> Result<(String, Vec<&'static str>), String> {
+    let (dir, raw) = find_uia(home, target, language)?;
+    let identity_path = dir.join("identity.md");
+    let identity = read_regular_file(&identity_path);
+    let (document, mut not_exported) = definition_document(&raw, identity.as_deref());
+    if identity.is_none() && identity_path.exists() {
+        not_exported.push("identity.md");
+    }
+    for file in ["Personality.md", "USER.md"] {
+        if dir.join(file).exists() {
+            not_exported.push(file);
+        }
+    }
+    let toml = document.to_toml().map_err(|_| {
+        tr_for(
+            language,
+            "personal.definition_export_invalid",
+            "This definition cannot be written as a persona file.",
+        )
+    })?;
+    Ok((toml, not_exported))
+}
+
+/// Sucht unter `agents/` des Profils und des Homes nach genau einer UIA. Ein
+/// zweiter Treffer ist ein Fehler, geraten wird nie.
+fn find_uia(
+    home: &Path,
+    target: &str,
+    language: UiLanguage,
+) -> Result<(PathBuf, RawAgentDefinition), String> {
+    let unreadable = || {
+        tr_for(
+            language,
+            "personal.definition_unreadable",
+            "The assistant definition cannot be read.",
+        )
+        .to_owned()
+    };
+    let mut found = None;
+    for root in [profile_directory(home)?, home.to_path_buf()] {
+        let entries = match std::fs::read_dir(root.join("agents")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(unreadable()),
+        };
+        for entry in entries {
+            let dir = entry.map_err(|_| unreadable())?.path();
+            let path = dir.join("definition.toml");
+            let named = dir.file_name().is_some_and(|name| name == target);
+            let definition = read_regular_file(&path)
+                .and_then(|source| harw_agent_dsl::parse::parse_toml(&source).ok());
+            match definition {
+                Some(raw) if named || raw.id.to_string() == target => {
+                    if found.replace((dir, raw)).is_some() {
+                        return Err(tr_for(
+                            language,
+                            "personal.definition_ambiguous",
+                            "Several definitions match this name or ID.",
+                        )
+                        .to_owned());
+                    }
+                }
+                None if named && path.exists() => return Err(unreadable()),
+                _ => {}
+            }
+        }
+    }
+    let (dir, raw) = found.ok_or_else(|| {
+        tr_for(
+            language,
+            "personal.definition_missing",
+            "No assistant definition with this name or ID was found.",
+        )
+    })?;
+    if raw.role != AgentRoleId::UserInterface {
+        return Err(tr_for(
+            language,
+            "personal.definition_not_assistant",
+            "This definition is not a user interface agent.",
+        )
+        .to_owned());
+    }
+    Ok((dir, raw))
+}
+
+// INTERNAL: Text einer begrenzten regulären Datei, sonst `None`. Einem Link
+// wird nicht gefolgt.
+fn read_regular_file(path: &Path) -> Option<String> {
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_EXPORT_SOURCE_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= MAX_EXPORT_SOURCE_BYTES).then_some(text)
+}
+
+/// Beschreibende Werte einer Definition und die Teile, die nicht mitgehen.
+/// `identity.md` zählt nur ohne typisierte Selbstbeschreibung und nur in der
+/// Form des Einrichtungsdialogs.
+fn definition_document(
+    raw: &RawAgentDefinition,
+    identity_md: Option<&str>,
+) -> (PersonaDocument, Vec<&'static str>) {
+    let mut persona = raw
+        .persona
+        .clone()
+        .map(PersonaDefinition::into_sections)
+        .unwrap_or_default();
+    let mut not_exported = take_persona_policy(&mut persona);
+    let mut document = PersonaDocument {
+        name: raw.name.clone(),
+        persona,
+        ..Default::default()
+    };
+    let default_identity = render_identity(raw.name.as_deref().unwrap_or_default(), "");
+    if let Some(text) = identity_md.filter(|text| *text != default_identity) {
+        let description = text
+            .strip_prefix(IDENTITY_HEADING)
+            .and_then(|text| text.strip_suffix('\n'))
+            .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
+        let typed = document
+            .persona
+            .identity
+            .as_ref()
+            .and_then(|identity| identity.self_description.clone());
+        let mut candidate = document.clone();
+        candidate
+            .persona
+            .identity
+            .get_or_insert_default()
+            .self_description
+            .clone_from(&description);
+        if typed.is_none() && description.is_some() && candidate.to_toml().is_ok() {
+            document = candidate;
+        } else if typed.is_none() || typed != description {
+            not_exported.push("identity.md");
+        }
+    }
+    if raw.extends.is_some() || !raw.mixins.is_empty() || raw.patch.contains_key("persona") {
+        not_exported.push("inherited");
+    }
+    (document, not_exported)
+}
+
+/// Nimmt die Lernregeln heraus und nennt die, die etwas erlauben. Sie gehören
+/// zu einer Definition und reisen nie mit. `reflection` ist nur zusammen mit
+/// `evolution` gültig.
+fn take_persona_policy(persona: &mut PersonaSections) -> Vec<&'static str> {
+    let learning = persona.learning.take().unwrap_or_default();
+    let evolution = persona.evolution.take().unwrap_or_default();
+    let reflection = std::mem::take(&mut persona.reflection);
+    let permitted = [
+        learning.enabled,
+        learning.learn_preferences,
+        learning.develop_interests,
+        learning.propose_personality_updates,
+    ]
+    .contains(&Some(true));
+    let mut taken = Vec::new();
+    if permitted || evolution.mode != EvolutionMode::Off {
+        taken.push("learning");
+    }
+    if !reflection.is_empty() {
+        taken.push("reflection");
+    }
+    taken
+}
+
+fn export_notes(language: UiLanguage, not_exported: &[&str]) -> Vec<String> {
+    let mut notes = Vec::new();
+    let fields: Vec<&str> = not_exported
+        .iter()
+        .copied()
+        .filter(|field| *field != "inherited")
+        .collect();
+    if !fields.is_empty() {
+        notes.push(tr_args_for(
+            language,
+            "personal.definition_not_exported",
+            "Not part of the file: {fields}",
+            &[("fields", &fields.join(", "))],
+        ));
+    }
+    if fields.len() != not_exported.len() {
+        notes.push(
+            tr_for(
+                language,
+                "personal.definition_inherited",
+                "This definition inherits values that the file does not contain.",
+            )
+            .to_owned(),
+        );
+    }
+    notes
+}
+
+// INTERNAL: Neue private Datei. Eine vorhandene Datei, auch ein Link, bleibt.
+fn write_new_file(path: &Path, text: &str) -> io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
+fn read_import_file(path: &Path, language: UiLanguage) -> Result<String, String> {
+    let unreadable = || {
+        tr_for(
+            language,
+            "personal.persona_import_unreadable",
+            "The import file could not be read as UTF-8 text.",
+        )
+        .to_owned()
+    };
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(PersonaDocument::MAX_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|_| unreadable())?;
+    if bytes.len() > PersonaDocument::MAX_BYTES {
+        return Err(oversized_import(language));
+    }
+    String::from_utf8(bytes).map_err(|_| unreadable())
+}
+
+fn oversized_import(language: UiLanguage) -> String {
+    tr_for(
+        language,
+        "personal.persona_import_too_large",
+        "The import files are larger than 28 KiB in total.",
+    )
+    .to_owned()
+}
+
+fn unusable_import(language: UiLanguage) -> String {
+    tr_for(
+        language,
+        "personal.definition_import_invalid",
+        "The persona contains values that cannot be used here. Nothing was written.",
+    )
+    .to_owned()
+}
+
+/// Eine geprüfte Persona-Datei als Inhalt einer neuen UIA.
+struct UiaImport {
+    name: String,
+    /// `None`, wenn die Datei keine beschreibenden Werte enthält.
+    persona: Option<PersonaDefinition>,
+    identity_md: String,
+    not_imported: Vec<&'static str>,
+}
+
+/// Liest den Dateitext als Daten. Lernen ist danach immer aus; was kein Feld
+/// einer Definition ist, wird benannt.
+fn plan_import(text: &str, name: Option<&str>, language: UiLanguage) -> Result<UiaImport, String> {
+    let document = PersonaDocument::parse(text).map_err(|error| match error {
+        PersonaDocumentError::TooLarge => oversized_import(language),
+        PersonaDocumentError::Unsupported => tr_for(
+            language,
+            "personal.persona_import_unsupported",
+            "The import has no supported Persona field, or it uses an unknown key or version.",
+        )
+        .to_owned(),
+        PersonaDocumentError::Invalid(_) => unusable_import(language),
+    })?;
+    let name = name
+        .map(str::to_owned)
+        .or(document.name)
+        .filter(|name| harw_protocol::uia::is_safe_display_name(name))
+        .ok_or_else(|| {
+            tr_for(
+                language,
+                "personal.definition_name_needed",
+                "There is no usable name. Give one with --name, up to 80 characters.",
+            )
+        })?;
+    let mut sections = document.persona;
+    let mut not_imported = take_persona_policy(&mut sections);
+    if document.working_style.is_some() {
+        not_imported.push("working_style");
+    }
+    if document.anniversary.is_some() {
+        not_imported.push("anniversary");
+    }
+    let description = sections
+        .identity
+        .as_ref()
+        .and_then(|identity| identity.self_description.as_deref())
+        .unwrap_or_default();
+    let identity_md = render_identity(&name, description);
+    let persona = if sections == PersonaSections::default() {
+        None
+    } else {
+        let (learning, evolution) = persona_learning(false);
+        sections.learning = Some(learning);
+        sections.evolution = Some(evolution);
+        Some(PersonaDefinition::try_from(sections).map_err(|_| unusable_import(language))?)
+    };
+    Ok(UiaImport {
+        name,
+        persona,
+        identity_md,
+        not_imported,
+    })
+}
+
+// INTERNAL: Prüft die Definition wie beim Laden, auch das Alter mit seiner
+// Zeitzone, und liefert die `[persona]`-Tabelle für die Vorschau.
+fn check_import(id: &str, import: &UiaImport) -> Result<Option<String>, String> {
+    let source = render_uia_definition(id, &import.name, import.persona.as_ref())?;
+    if let Some(projection) = compile_uia_definition(&source)? {
+        projection
+            .local_section(Timestamp::now())
+            .map_err(|error| format!("UIA-Persona: {error}"))?;
+    }
+    import.persona.as_ref().map(render_persona_toml).transpose()
+}
+
+// INTERNAL: Schreibt nur in ein selbst angelegtes Verzeichnis und räumt es nach
+// einem Fehler wieder ab. Persönlichkeit und USER.md sind die Vorgaben des
+// Dialogs. Aktiviert und baut nichts.
+fn create_imported_uia(
+    agents_dir: &Path,
+    slug: &str,
+    id: &str,
+    import: &UiaImport,
+) -> Result<(), String> {
+    let dir = agents_dir.join(slug);
+    std::fs::create_dir_all(agents_dir)
+        .and_then(|()| std::fs::create_dir(&dir))
+        .map_err(|error| error.to_string())?;
+    let written = write_uia_files(
+        &dir,
+        id,
+        &import.name,
+        &import.identity_md,
+        &render_personality(DEFAULT_PERSONALITY_TEXT),
+        USER_MD_TEMPLATE,
+        import.persona.as_ref(),
+    );
+    if written.is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    written
+}
+
+/// Der Aufruf, der genau diese Vorschau bestätigt; `None`, wenn ein Pfad kein
+/// UTF-8 ist oder Steuerzeichen enthält und sich nicht genau zeigen lässt.
+fn confirm_command(g: &GlobalArgs, args: &UiaImportArgs, digest: &str) -> Option<String> {
+    let mut words = vec!["harw".to_owned()];
+    if let Some(home) = &g.home {
+        words.push(format!("--home={}", shell_word(home.to_str()?)));
+    }
+    if let Some(profile) = &g.profile {
+        words.push(format!("--profile={}", shell_word(profile)));
+    }
+    words.push(format!("agent uia-import --confirm={digest}"));
+    if let Some(name) = &args.name {
+        words.push(format!("--name={}", shell_word(name)));
+    }
+    words.push(format!("-- {}", shell_word(args.file.to_str()?)));
+    let command = words.join(" ");
+    (!command.contains(char::is_control)).then_some(command)
+}
+
+// INTERNAL: Ein Wort für die Shell; gewöhnliche Pfade bleiben ohne Zeichen.
+fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_./@".contains(&byte));
+    if plain {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{TestResult, ctx};
+    use crate::cli::{AgentAction, Cli, Command};
+    use crate::test_support::{TestError, TestResult, ctx, some_or};
+    use clap::Parser as _;
 
     #[test]
     fn generated_definition_is_a_valid_uia_document() -> TestResult {
@@ -1362,6 +1964,248 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(!dir.path().join("agents").exists());
+        Ok(())
+    }
+
+    // --- uia-export / uia-import ---
+
+    const EXPORTED: &str = r#"version = 1
+name = "Ada"
+working_style = "careful"
+
+[persona.identity]
+gender = "weiblich"
+self_description = "Ich bin Ada."
+
+[persona.learning]
+enabled = true
+
+[persona.evolution]
+mode = "proposals"
+"#;
+
+    fn global(home: &Path) -> GlobalArgs {
+        GlobalArgs {
+            home: Some(home.to_path_buf()),
+            ..GlobalArgs::default()
+        }
+    }
+
+    fn import_args(home: &Path, text: &str, confirm: Option<String>) -> TestResult<UiaImportArgs> {
+        let file = home.join("ada.persona.toml");
+        std::fs::write(&file, text).map_err(ctx("write import file"))?;
+        Ok(UiaImportArgs {
+            file,
+            name: None,
+            confirm,
+        })
+    }
+
+    fn agents_of(home: &Path) -> TestResult<PathBuf> {
+        Ok(profile_directory(home)
+            .map_err(TestError::Unexpected)?
+            .join("agents"))
+    }
+
+    #[test]
+    fn test_definition_document_drops_policies_and_reports_them() -> TestResult {
+        let persona = full_persona(true).map_err(ctx("persona fields"))?;
+        let source = render_uia_definition("harwness.agent.ada@1", "Ada", Some(&persona))
+            .map_err(ctx("render definition"))?;
+        let raw = harw_agent_dsl::parse::parse_toml(&source).map_err(ctx("definition parses"))?;
+
+        let identity = render_identity("Ada", "Ich bin Ada.\nUnd sammle Steine.");
+        let (document, not_exported) = definition_document(&raw, Some(&identity));
+        assert_eq!(not_exported, ["learning"]);
+        let sections = &document.persona;
+        assert!(sections.learning.is_none() && sections.evolution.is_none());
+        assert_eq!(
+            sections
+                .identity
+                .as_ref()
+                .and_then(|identity| identity.self_description.as_deref()),
+            Some("Ich bin Ada. Und sammle Steine.")
+        );
+        let toml = document.to_toml().map_err(ctx("document"))?;
+        assert!(toml.contains("weiblich") && !toml.contains("proposals"));
+
+        // The default sentence states nothing, a foreign text is reported.
+        let default = render_identity("Ada", "");
+        assert_eq!(definition_document(&raw, Some(&default)).1, ["learning"]);
+        assert_eq!(
+            definition_document(&raw, Some("Ich bin Ada.")).1,
+            ["learning", "identity.md"]
+        );
+
+        // The rules the dialog writes for "off" are no omission.
+        let quiet = full_persona(false).map_err(ctx("persona fields"))?;
+        let source = render_uia_definition("harwness.agent.ada@1", "Ada", Some(&quiet))
+            .map_err(ctx("render definition"))?;
+        let raw = harw_agent_dsl::parse::parse_toml(&source).map_err(ctx("definition parses"))?;
+        assert!(definition_document(&raw, None).1.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_import_preview_and_a_wrong_digest_write_nothing() -> TestResult {
+        let home = tempfile::tempdir().map_err(ctx("create temp dir"))?;
+        let args = import_args(home.path(), EXPORTED, None)?;
+        run_uia_import(&global(home.path()), &args).map_err(TestError::Unexpected)?;
+        let args = import_args(home.path(), EXPORTED, Some("0".repeat(64)))?;
+        assert!(run_uia_import(&global(home.path()), &args).is_err());
+        assert!(!agents_of(home.path())?.exists());
+
+        // The digest belongs to the exact text.
+        let changed = format!("{EXPORTED}\n");
+        let args = import_args(home.path(), &changed, Some(text_digest(EXPORTED)))?;
+        assert!(run_uia_import(&global(home.path()), &args).is_err());
+        assert!(!agents_of(home.path())?.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_confirmed_import_creates_an_inactive_uia_without_learning() -> TestResult {
+        let home = tempfile::tempdir().map_err(ctx("create temp dir"))?;
+        let agents = agents_of(home.path())?;
+        std::fs::create_dir_all(agents.join("ada")).map_err(ctx("existing agent"))?;
+        let config = active_profile_config(home.path()).map_err(TestError::Unexpected)?;
+        std::fs::write(&config, "# own\n").map_err(ctx("seed config"))?;
+
+        let args = import_args(home.path(), EXPORTED, Some(text_digest(EXPORTED)))?;
+        run_uia_import(&global(home.path()), &args).map_err(TestError::Unexpected)?;
+        assert_eq!(
+            std::fs::read_to_string(&config).map_err(ctx("read config"))?,
+            "# own\n"
+        );
+
+        let dir = agents.join("ada-2");
+        let source = std::fs::read_to_string(dir.join("definition.toml"))
+            .map_err(ctx("read definition.toml"))?;
+        let raw = harw_agent_dsl::parse::parse_toml(&source).map_err(ctx("definition parses"))?;
+        assert_eq!(raw.id.to_string(), "harwness.agent.ada-2@1");
+        assert_eq!(raw.name.as_deref(), Some("Ada"));
+        let persona = some_or(raw.persona, "imported persona")?.into_sections();
+        assert_eq!(
+            (persona.learning, persona.evolution),
+            (
+                Some(persona_learning(false).0),
+                Some(persona_learning(false).1)
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("identity.md")).map_err(ctx("read identity.md"))?,
+            render_identity("Ada", "Ich bin Ada.")
+        );
+
+        // The new definition exports again under its exact ID.
+        let (toml, not_exported) =
+            export_definition(home.path(), "harwness.agent.ada-2@1", UiLanguage::English)
+                .map_err(TestError::Unexpected)?;
+        assert!(toml.contains("Ich bin Ada.") && !toml.contains("[persona.learning]"));
+        assert_eq!(not_exported, ["Personality.md", "USER.md"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_import_refuses_foreign_input_and_an_unusable_name() -> TestResult {
+        let language = UiLanguage::English;
+        for text in [
+            "name = \"Ada\"\n[tools]\nadmitted = []\n",
+            "name = \"Ada\"\npath = \"x\"\n",
+            "name = \"Ada\"\nversion = 2\n",
+            "[persona]\n",
+        ] {
+            assert!(plan_import(text, None, language).is_err(), "{text}");
+        }
+        let import =
+            plan_import("[persona]\n", Some("Ada"), language).map_err(TestError::Unexpected)?;
+        assert!(import.persona.is_none());
+        let import = plan_import(EXPORTED, None, language).map_err(TestError::Unexpected)?;
+        assert_eq!(import.not_imported, ["learning", "working_style"]);
+        assert!(plan_import(EXPORTED, Some("Ada\u{202e}"), language).is_err());
+
+        let home = tempfile::tempdir().map_err(ctx("create temp dir"))?;
+        let zone = "name = \"Ada\"\n[persona.identity.age]\nmode = \"birth-date\"\nbirth_date = \"2000-01-01\"\ntimezone = \"NoSuch/Place\"\n";
+        let args = import_args(home.path(), zone, Some(text_digest(zone)))?;
+        assert!(run_uia_import(&global(home.path()), &args).is_err());
+        assert!(!agents_of(home.path())?.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_export_needs_one_uia_and_keeps_an_existing_file() -> TestResult {
+        let home = tempfile::tempdir().map_err(ctx("create temp dir"))?;
+        let write = |dir: &Path| {
+            write_uia_files(
+                dir,
+                "harwness.agent.ada@1",
+                "Ada",
+                &render_identity("Ada", ""),
+                "personality\n",
+                USER_MD_TEMPLATE,
+                None,
+            )
+            .map_err(TestError::Unexpected)
+        };
+        write(&agents_of(home.path())?.join("ada"))?;
+        let output = home.path().join("out.toml");
+        let args = UiaExportArgs {
+            target: "ada".to_owned(),
+            output: Some(output.clone()),
+        };
+        run_uia_export(&global(home.path()), &args).map_err(TestError::Unexpected)?;
+        let written = std::fs::read_to_string(&output).map_err(ctx("read export"))?;
+        let document = PersonaDocument::parse(&written).map_err(ctx("exported document"))?;
+        assert_eq!(document.name.as_deref(), Some("Ada"));
+
+        std::fs::write(&output, "own\n").map_err(ctx("own file"))?;
+        assert!(run_uia_export(&global(home.path()), &args).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&output).map_err(ctx("read own file"))?,
+            "own\n"
+        );
+
+        let export = |target| export_definition(home.path(), target, UiLanguage::English);
+        assert!(export("missing").is_err());
+        // The same ID in the home makes the choice ambiguous.
+        write(&home.path().join("agents").join("copy"))?;
+        assert!(export("harwness.agent.ada@1").is_err());
+        assert!(export("copy").is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn test_uia_transfer_commands_parse_and_the_shown_one_confirms() -> TestResult {
+        let cli = Cli::try_parse_from(["harw", "agent", "uia-export", "ada", "-o", "ada.toml"])
+            .map_err(ctx("uia-export"))?;
+        assert!(matches!(
+            cli.command,
+            Some(Command::Agent {
+                action: AgentAction::UiaExport(UiaExportArgs { target, output: Some(_) })
+            }) if target == "ada"
+        ));
+
+        let args = UiaImportArgs {
+            file: "ada.toml".into(),
+            name: Some("Ada".to_owned()),
+            confirm: None,
+        };
+        let shown = some_or(
+            confirm_command(&global(Path::new("/tmp/home")), &args, "abc"),
+            "confirmation command",
+        )?;
+        let cli = Cli::try_parse_from(shown.split(' ')).map_err(ctx("shown command"))?;
+        assert_eq!(cli.global.home.as_deref(), Some(Path::new("/tmp/home")));
+        let Some(Command::Agent {
+            action: AgentAction::UiaImport(parsed),
+        }) = cli.command
+        else {
+            return Err(TestError::Unexpected("uia-import".to_owned()));
+        };
+        assert_eq!(parsed.file, args.file);
+        assert_eq!(parsed.name, args.name);
+        assert_eq!(parsed.confirm.as_deref(), Some("abc"));
+        assert_eq!(shell_word("it's here"), "'it'\\''s here'");
         Ok(())
     }
 

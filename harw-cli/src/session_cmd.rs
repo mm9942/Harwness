@@ -4,14 +4,14 @@
 //! Nutzt dieselbe Sitzungssuche wie `harw -r` ([`crate::resume`]), damit
 //! Liste, Detailansicht und Fortsetzen dieselben Sitzungen und denselben
 //! Projektfilter sehen. In einem Projekt mit eigenem Gedächtnis sind das genau
-//! dessen Sitzungen, überall sonst nie. `list --device` liest dagegen nur die
+//! dessen Sitzungen, überall sonst nie. `list --host` liest dagegen nur die
 //! Sitzungen, die ein entfernter Host diesem Gerät freigibt.
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use harw_protocol::session_wire::SessionSummary;
-use harw_protocol::{ClientCaps, HostedState, SessionPort};
+use harw_protocol::{ClientCaps, HostedState, PortError, SessionPort};
 use harw_runtime::EntryKind;
 use harw_session_remote::ConnectOptions;
 use harw_types::{IngressSurface, SessionId};
@@ -31,11 +31,31 @@ const MISSING: &str = "–";
 /// Höchstlänge eines aus der ersten Nachricht abgeleiteten Titels.
 const MAX_TITLE_CHARS: usize = 60;
 
+/// Exit-Codes der Liste eines entfernten Hosts (`0` gelistet, `2` sonstiger
+/// Fehler).
+const EMPTY_EXIT: i32 = 3;
+const UNAUTHORIZED_EXIT: i32 = 4;
+const UNREACHABLE_EXIT: i32 = 5;
+
+/// Höchstdauer der Prüfung, welche Sitzungen eine Diagnosefreigabe abdeckt.
+const COVERAGE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Warum die Liste eines entfernten Hosts nicht vorliegt.
+#[derive(Debug, PartialEq, Eq)]
+enum RemoteFailure {
+    Unauthorized(String),
+    Unreachable(String),
+    Other(String),
+}
+
 /// Führt `harw session …` aus.
 ///
 /// # Returns
 /// `Ok(Some(id))` bei `resume`: der Aufrufer startet danach den Chat mit
 /// dieser Sitzung. `Ok(None)` bei `list`/`show` (Ausgabe bereits erfolgt).
+/// `list --host` beendet den Prozess selbst, wenn der Host keine Sitzung
+/// freigibt ([`EMPTY_EXIT`]), den Zugang verweigert ([`UNAUTHORIZED_EXIT`])
+/// oder nicht erreichbar ist ([`UNREACHABLE_EXIT`]).
 ///
 /// # Errors
 /// Ein deutscher Fehlertext, wenn das Home-/Sitzungsverzeichnis nicht
@@ -44,12 +64,19 @@ const MAX_TITLE_CHARS: usize = 60;
 /// gehört, oder die Ausgabe fehlschlägt.
 pub fn run(g: &GlobalArgs, a: SessionAction) -> Result<Option<String>, String> {
     if let SessionAction::List {
-        device: Some(alias),
-        ..
+        host: Some(alias), ..
     } = &a
     {
-        list_remote(g, alias)?;
-        return Ok(None);
+        // `list_remote` ist zurück, seine Runtime also schon beendet.
+        let (code, text) = match list_remote(g, alias) {
+            Ok(false) => return Ok(None),
+            Ok(true) => std::process::exit(EMPTY_EXIT),
+            Err(RemoteFailure::Unauthorized(text)) => (UNAUTHORIZED_EXIT, text),
+            Err(RemoteFailure::Unreachable(text)) => (UNREACHABLE_EXIT, text),
+            Err(RemoteFailure::Other(text)) => return Err(text),
+        };
+        eprintln!("harw: {text}");
+        std::process::exit(code);
     }
     let home = crate::home::resolve_home(g.home.clone())?;
     let sessions_root = crate::runtime_entry::profile_sessions_root(&home)?;
@@ -226,14 +253,23 @@ fn rows(scope: &Scope, all: bool) -> Result<Vec<Vec<String>>, String> {
 /// Listet die Sitzungen, die der ausgewählte Host diesem Gerät freigibt.
 ///
 /// Fordert nur Leserechte an, hängt sich an keine Sitzung an und legt keine an.
+/// Zeigt weder Titel noch Modell, denn ein Titel kann Chattext oder
+/// Dateinamen enthalten.
+///
+/// # Returns
+/// `true`, wenn der Host diesem Gerät keine Sitzung freigibt.
 ///
 /// # Errors
 /// Ein deutscher Fehlertext, wenn der Alias keinen Knoten mit geprüfter
-/// Identität bezeichnet oder Verbindung, Leserecht oder Abfrage fehlen.
-fn list_remote(g: &GlobalArgs, alias: &str) -> Result<(), String> {
-    let target = crate::attach_cmd::resolve_alias(alias).map_err(|error| plain(&error))?;
+/// Identität bezeichnet oder Verbindung, Leserecht, Abfrage oder Ausgabe
+/// fehlschlagen.
+fn list_remote(g: &GlobalArgs, alias: &str) -> Result<bool, RemoteFailure> {
+    let target = crate::attach_cmd::resolve_alias(alias)
+        .map_err(|error| RemoteFailure::Other(plain(&error)))?;
     if !matches!(target, Target::Node { .. }) {
-        return Err("`--device` erwartet den Alias eines entfernten Hosts, keinen Socket.".into());
+        return Err(RemoteFailure::Other(
+            "`--host` erwartet den Alias eines entfernten Hosts, keinen Socket.".into(),
+        ));
     }
     let mut options = ConnectOptions::new("harw session list");
     options.requested_caps = Some(ClientCaps::OBSERVE);
@@ -241,66 +277,139 @@ fn list_remote(g: &GlobalArgs, alias: &str) -> Result<(), String> {
         .worker_threads(2)
         .enable_all()
         .build()
-        .map_err(|error| format!("Runtime konnte nicht gestartet werden: {error}"))?;
-    let sessions = runtime.block_on(async {
+        .map_err(|error| {
+            RemoteFailure::Other(format!("Runtime konnte nicht gestartet werden: {error}"))
+        })?;
+    let (sessions, covered) = runtime.block_on(async {
         let port = target
             .connect(g.home.clone(), options)
             .await
-            .map_err(|error| plain(&error))?;
+            .map_err(|error| connect_failure(&error))?;
         if !port.connection().hello_ack().granted.observe {
-            return Err("Der Host gibt diesem Gerät keine Sitzungen frei.".to_owned());
+            return Err(RemoteFailure::Unauthorized(
+                "Der Host gibt diesem Gerät keine Sitzungen frei.".to_owned(),
+            ));
         }
-        port.list().await.map_err(|error| {
-            format!(
-                "Sitzungen des Hosts konnten nicht gelesen werden: {}",
-                plain(&error.to_string())
-            )
-        })
+        let sessions = port.list().await.map_err(|error| list_failure(&error))?;
+        // Gibt die Verbindung und ihren Tor-Zustand vor der Prüfung frei.
+        drop(port);
+        let ids: Vec<_> = sessions
+            .iter()
+            .map(|session| session.session_id.clone())
+            .collect();
+        let covered = if ids.is_empty() {
+            Vec::new()
+        } else {
+            tokio::time::timeout(COVERAGE_TIMEOUT, coverage(g.home.clone(), alias, &ids))
+                .await
+                .unwrap_or_else(|_| vec![None; ids.len()])
+        };
+        Ok::<_, RemoteFailure>((sessions, covered))
     })?;
+    let empty = sessions.is_empty();
+    let printer = Printer::new(g.output());
     if g.json {
-        return Printer::new(g.output()).value("", remote_json(&sessions));
-    }
-    if sessions.is_empty() {
+        printer
+            .value("", remote_json(&sessions, &covered))
+            .map_err(RemoteFailure::Other)?;
+    } else if empty {
         println!("Der Host gibt diesem Gerät derzeit keine Sitzungen frei.");
-        return Ok(());
+    } else {
+        let rows: Vec<_> = sessions
+            .iter()
+            .enumerate()
+            .map(|(index, session)| remote_row(session, covered.get(index).copied().flatten()))
+            .collect();
+        printer
+            .table(&["id", "status", "zuletzt aktiv", "diagnose"], &rows)
+            .map_err(RemoteFailure::Other)?;
     }
-    let rows: Vec<_> = sessions.iter().map(remote_row).collect();
-    Printer::new(g.output()).table(
-        &["id", "titel", "status", "verbunden", "zuletzt aktiv"],
-        &rows,
-    )
+    Ok(empty)
+}
+
+/// Ordnet den Fehlertext eines Verbindungsaufbaus ein. Er endet mit dem
+/// stabilen Namen der `ConnectFailureKind`. Ein Host, der den Knoten-Handshake
+/// dieses Geräts abweist, meldet ebenfalls `Unavailable`.
+fn connect_failure(error: &str) -> RemoteFailure {
+    let text = plain(error);
+    match error.rsplit(": ").next() {
+        Some("Unavailable" | "Timeout") => RemoteFailure::Unreachable(format!(
+            "Der Host ist nicht erreichbar oder lehnt dieses Gerät ab: {text}"
+        )),
+        Some("AuthorityDenied" | "AuthorityRevoked") => RemoteFailure::Unauthorized(format!(
+            "Der Host verweigert diesem Gerät den Zugang: {text}"
+        )),
+        _ => RemoteFailure::Other(text),
+    }
+}
+
+/// Ordnet eine gescheiterte Abfrage der Sitzungsliste ein.
+fn list_failure(error: &PortError) -> RemoteFailure {
+    let text = format!(
+        "Sitzungen des Hosts konnten nicht gelesen werden: {}",
+        plain(&error.to_string())
+    );
+    match error {
+        PortError::Transport(_) => RemoteFailure::Unreachable(format!(
+            "Der Host ist nicht erreichbar oder lehnt dieses Gerät ab. {text}"
+        )),
+        PortError::Denied(_) | PortError::Revoked => RemoteFailure::Unauthorized(text),
+        _ => RemoteFailure::Other(text),
+    }
+}
+
+/// Ob eine aktuelle Diagnosefreigabe die Sitzungen abdeckt; `None`, wenn
+/// unbekannt. Scheitert nie.
+async fn coverage(
+    home_override: Option<PathBuf>,
+    alias: &str,
+    sessions: &[SessionId],
+) -> Vec<Option<bool>> {
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    {
+        match crate::home::resolve_home(home_override) {
+            Ok(home) => crate::diagnose::session_coverage(&home, alias, sessions).await,
+            Err(_) => vec![None; sessions.len()],
+        }
+    }
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    {
+        let _ = (home_override, alias);
+        vec![None; sessions.len()]
+    }
 }
 
 /// Maschinenlesbare Form mit unveränderten IDs, z. B. für `harw diagnose session`.
-fn remote_json(sessions: &[SessionSummary]) -> serde_json::Value {
+/// `diagnosis` fehlt, wenn die Abdeckung unbekannt ist.
+fn remote_json(sessions: &[SessionSummary], covered: &[Option<bool>]) -> serde_json::Value {
     sessions
         .iter()
-        .map(|session| {
-            serde_json::json!({
+        .enumerate()
+        .map(|(index, session)| {
+            let mut entry = serde_json::json!({
                 "id": session.session_id.as_str(),
-                "title": session.title,
                 "state": session.state,
-                "attached": session.attached,
                 "updated_at": session.updated_at.to_string(),
-                "model": session.model,
-            })
+            });
+            if let Some(covered) = covered.get(index).copied().flatten() {
+                entry["diagnosis"] = covered.into();
+            }
+            entry
         })
         .collect()
 }
 
-fn remote_row(session: &SessionSummary) -> Vec<String> {
-    let title = session
-        .title
-        .as_deref()
-        .map(plain)
-        .filter(|title| !title.trim().is_empty())
-        .map_or_else(|| MISSING.to_owned(), |title| truncate(&title));
+fn remote_row(session: &SessionSummary, covered: Option<bool>) -> Vec<String> {
+    let diagnosis = match covered {
+        Some(true) => "ja",
+        Some(false) => "nein",
+        None => MISSING,
+    };
     vec![
         plain(session.session_id.as_str()),
-        title,
         state_label(&session.state),
-        session.attached.to_string(),
         format_time(SystemTime::from(session.updated_at)),
+        diagnosis.to_owned(),
     ]
 }
 
@@ -495,28 +604,28 @@ mod tests {
 
     #[test]
     fn remote_list_selects_one_host_and_excludes_local_scope() -> TestResult {
-        let argv = ["harw", "sessions", "list", "--device", "server", "--json"];
-        let cli = Cli::try_parse_from(argv)?;
-        assert!(cli.global.json);
-        assert!(matches!(
-            cli.command,
-            Some(Command::Session {
-                action: SessionAction::List { all: false, device: Some(alias) }
-            }) if alias == "server"
-        ));
+        for flag in ["--host", "--device"] {
+            let cli = Cli::try_parse_from(["harw", "sessions", "list", flag, "server", "--json"])?;
+            assert!(cli.global.json);
+            assert!(matches!(
+                cli.command,
+                Some(Command::Session {
+                    action: SessionAction::List { all: false, host: Some(alias) }
+                }) if alias == "server"
+            ));
+        }
         let local = Cli::try_parse_from(["harw", "session", "list"])?;
         assert!(matches!(
             local.command,
             Some(Command::Session {
                 action: SessionAction::List {
                     all: false,
-                    device: None
+                    host: None
                 }
             })
         ));
         assert!(
-            Cli::try_parse_from(["harw", "session", "list", "--all", "--device", "server"])
-                .is_err()
+            Cli::try_parse_from(["harw", "session", "list", "--all", "--host", "server"]).is_err()
         );
         Ok(())
     }
@@ -532,16 +641,67 @@ mod tests {
             updated_at: "2026-12-01T10:00:00Z".parse()?,
             model: None,
         };
-        let row = remote_row(&session);
-        assert_eq!(row[0], "0192-exact-id");
-        assert_eq!(row[1], "Bau\u{fffd}[2J\u{fffd}plan");
-        assert_eq!(row[2], "eingereiht (2)");
-        let json = remote_json(std::slice::from_ref(&session));
-        assert_eq!(json[0]["id"], "0192-exact-id");
-        assert_eq!(json[0]["state"]["state"], "queued");
-        assert!(json[0]["model"].is_null());
-        assert_eq!(remote_json(&[]), serde_json::json!([]));
+        let time = format_time(SystemTime::from(session.updated_at));
+        for (covered, mark) in [(None, MISSING), (Some(true), "ja"), (Some(false), "nein")] {
+            assert_eq!(
+                remote_row(&session, covered),
+                ["0192-exact-id", "eingereiht (2)", time.as_str(), mark]
+            );
+            let json = remote_json(std::slice::from_ref(&session), &[covered]);
+            assert_eq!(json[0]["id"], "0192-exact-id");
+            assert_eq!(json[0]["state"]["state"], "queued");
+            assert_eq!(
+                json[0].get("diagnosis").and_then(serde_json::Value::as_bool),
+                covered
+            );
+            for hidden in ["title", "attached", "model"] {
+                assert!(json[0].get(hidden).is_none(), "{hidden}");
+            }
+            assert!(!json.to_string().contains("plan"));
+        }
+        assert_eq!(remote_json(&[], &[]), serde_json::json!([]));
         Ok(())
+    }
+
+    #[test]
+    fn remote_failures_keep_unreachable_and_unauthorized_apart() {
+        for kind in ["Unavailable", "Timeout"] {
+            assert!(matches!(
+                connect_failure(&format!("Host-Alias `server`: Dial: {kind}")),
+                RemoteFailure::Unreachable(text) if text.contains("lehnt dieses Gerät ab")
+            ));
+        }
+        for kind in ["AuthorityDenied", "AuthorityRevoked"] {
+            assert!(matches!(
+                connect_failure(&format!("Host-Alias `server`: SessionHello: {kind}")),
+                RemoteFailure::Unauthorized(_)
+            ));
+        }
+        for error in [
+            "Host-Alias `server`: Trust: PinMismatch",
+            "Host-Alias `server`: Trust: UnknownPeer",
+            "Host-Alias `server`: keine Adresse",
+        ] {
+            assert_eq!(
+                connect_failure(error),
+                RemoteFailure::Other(error.to_owned())
+            );
+        }
+
+        assert!(matches!(
+            list_failure(&PortError::Transport("closed".into())),
+            RemoteFailure::Unreachable(_)
+        ));
+        for error in [PortError::Denied("no".into()), PortError::Revoked] {
+            assert!(matches!(
+                list_failure(&error),
+                RemoteFailure::Unauthorized(_)
+            ));
+        }
+        assert!(matches!(
+            list_failure(&PortError::NotFound),
+            RemoteFailure::Other(_)
+        ));
     }
 
     fn scope(world: &World, folder: &Path) -> Result<Scope, Box<dyn std::error::Error>> {

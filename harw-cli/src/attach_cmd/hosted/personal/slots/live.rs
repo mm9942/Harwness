@@ -29,9 +29,12 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
-use super::super::submit::{Ending, Live, Purpose};
+use super::super::{
+    CHANGED,
+    submit::{Ending, Live, Purpose},
+};
 use super::{Capability, Chat, Command, Handled, Report, Slot, UNAVAILABLE};
-use crate::{attach_cmd::hosted::personal::CHANGED, output::Printer};
+use crate::output::Printer;
 
 pub(super) const SLOT: Slot<Action> = Slot {
     available: |chat| chat.require(Capability::ReadConversation).is_ok(),
@@ -63,16 +66,17 @@ enum Fault {
 }
 
 fn fault(error: &SdkError) -> Fault {
-    use {RemoteCallErrorKind as Call, RemoteConnectErrorKind as Connect};
+    use RemoteCallErrorKind as Reply;
+    use RemoteConnectErrorKind as Connect;
     match error {
-        SdkError::RemoteCall(Call::Transport | Call::Busy)
+        SdkError::RemoteCall(Reply::Transport | Reply::Busy)
         | SdkError::Rollover(RolloverFailure::Probe) => Fault::Lost,
         SdkError::RemoteCall(
-            Call::AuthorityDenied
-            | Call::AuthorityRevoked
-            | Call::AssistantCoordinatorChanged
-            | Call::AssistantNameChanged
-            | Call::NotFound,
+            Reply::AuthorityDenied
+            | Reply::AuthorityRevoked
+            | Reply::AssistantCoordinatorChanged
+            | Reply::AssistantNameChanged
+            | Reply::NotFound,
         ) => Fault::Revoked,
         SdkError::RemoteConnect(error) | SdkError::Rollover(RolloverFailure::Connect(error)) => {
             match error.kind() {
@@ -139,7 +143,7 @@ impl<'a> Progress<'a> {
     fn new(live: &'a mut Live, known: Vec<String>, purpose: Purpose<'a>) -> Self {
         let (own, sending) = match purpose {
             Purpose::Send { own } => (own, true),
-            Purpose::Watch | Purpose::History => (None, false),
+            Purpose::Watch | Purpose::History { .. } => (None, false),
         };
         Self {
             live,
@@ -340,7 +344,6 @@ async fn visit(
         let waits = progress.live.control && progress.waits();
         tokio::select! {
             read = &mut poll => {
-                progress.connected = true;
                 let news = match read {
                     Ok(AssistantLiveProgress::Frames { events, cursor }) => {
                         progress.live.cursor = Some(cursor);
@@ -350,11 +353,9 @@ async fn visit(
                         progress.restart();
                         true
                     }
-                    Err(error) => {
-                        progress.connected = false;
-                        return Left::Fault(fault(&error));
-                    }
+                    Err(error) => return Left::Fault(fault(&error)),
                 };
+                progress.connected = true;
                 if news && until_history {
                     return Left::History;
                 }
@@ -365,14 +366,14 @@ async fn visit(
                 progress.settle(answer);
             }
             Some(action) = controls.recv(), if idle => {
-                call = progress.ask(action).map(|(asked, request)| -> Call<'_> {
-                    Box::pin(async move {
+                if let Some((asked, request)) = progress.ask(action) {
+                    call = Some(Box::pin(async move {
                         match asked {
                             Asked::Stop(_) => Answer::Stop(turn.stop(&request).await),
                             Asked::Withdraw => Answer::Withdraw(turn.withdraw(&request).await),
                         }
-                    })
-                });
+                    }));
+                }
             }
             _ = queue.tick(), if idle && waits => {
                 call = Some(Box::pin(async move { Answer::Queue(turn.queue().await) }));
@@ -418,18 +419,16 @@ impl Chat {
         if live.offered == Some(false) || !self.offers(&SLOT) {
             return Ending::Unsupported;
         }
-        let until_history = matches!(purpose, Purpose::History);
-        let known = self.history.as_ref().map_or_else(Vec::new, |page| {
-            let ids = page.latest().iter().map(|row| row.id.as_str().to_owned());
-            ids.collect()
-        });
+        let until_history = matches!(purpose, Purpose::History { .. });
+        let known = match (&self.history, purpose) {
+            (_, Purpose::History { last }) => last.map(str::to_owned).into_iter().collect(),
+            (Some(page), _) => {
+                let rows = page.latest().iter();
+                rows.map(|row| row.id.as_str().to_owned()).collect()
+            }
+            (None, _) => Vec::new(),
+        };
         let mut progress = Progress::new(live, known, purpose);
-        // Without a page on display the start of the stream is no news.
-        if self.history.is_none()
-            && let Purpose::History = purpose
-        {
-            progress.known.extend(progress.live.printed.clone());
-        }
         let mut pause = FIRST_PAUSE;
         loop {
             updates.send_replace(progress.update());
@@ -518,7 +517,9 @@ impl Chat {
                     biased;
                     command = commands.recv() => match control(command) {
                         // A second one beside a running one is not queued.
-                        Ok(action) => drop(sender.try_send(action)),
+                        Ok(action) => {
+                            let _ = sender.try_send(action);
+                        }
                         Err(command) => break Ok(command),
                     },
                     () = updates.closed() => break Err(None),
@@ -601,7 +602,8 @@ impl Chat {
         &mut self,
         printer: &Printer,
     ) -> Result<(), String> {
-        let mut printed = false;
+        let mut printed: Option<String> = None;
+        let mut first = true;
         loop {
             let mut report = self.read_newest().await?;
             self.verify().await?;
@@ -612,15 +614,11 @@ impl Chat {
                 .as_array()
                 .cloned()
                 .ok_or(CHANGED)?;
-            let newest = messages.last().and_then(|message| message["id"].as_str());
-            let last = self.live.printed.take();
-            self.live.printed = newest.map(str::to_owned).or_else(|| last.clone());
-            if !printed {
+            if std::mem::take(&mut first) {
                 report.view.rows.append(&mut report.cli_notes);
                 printer.value(&report.view.text(), report.json)?;
-                printed = true;
             } else {
-                let start = unprinted(&messages, last.as_deref());
+                let start = unprinted(&messages, printed.as_deref());
                 let fresh = &messages[start.unwrap_or(0)..];
                 if !fresh.is_empty() {
                     let assistant = self.selected()?.display_name.clone();
@@ -643,6 +641,9 @@ impl Chat {
                     printer.value(&view.text(), report.json)?;
                 }
             }
+            if let Some(id) = messages.last().and_then(|message| message["id"].as_str()) {
+                printed = Some(id.to_owned());
+            }
             // The next read needs both connections of this device.
             self.history = None;
             let until = self.valid_until;
@@ -651,7 +652,10 @@ impl Chat {
             let (updates, _) = watch::channel(LiveUpdate::default());
             let (_, mut controls) = mpsc::channel(1);
             let ending = {
-                let read = self.read_live(&mut live, &updates, Purpose::History, &mut controls);
+                let purpose = Purpose::History {
+                    last: printed.as_deref(),
+                };
+                let read = self.read_live(&mut live, &updates, purpose, &mut controls);
                 let expired = async {
                     match until {
                         Some(until) => tokio::time::sleep_until(until.into()).await,
@@ -713,7 +717,7 @@ mod tests {
         }
     }
 
-    fn sending<'a>(live: &'a mut Live) -> Progress<'a> {
+    fn sending(live: &mut Live) -> Progress<'_> {
         live.control = true;
         let mut progress = Progress::new(live, Vec::new(), Purpose::Send { own: Some("own") });
         progress.connected = true;

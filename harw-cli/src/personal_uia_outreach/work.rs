@@ -245,7 +245,11 @@ impl Approver {
                 let cycle: CycleRecord = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
                 Ok(Some(Self::Cycle(cycle.binding)))
             }
-            WorkTarget::Schedule { .. } | WorkTarget::Run { .. } => Ok(None),
+            WorkTarget::Schedule { .. }
+            | WorkTarget::Run { .. }
+            | WorkTarget::Contribution { .. } => Ok(None),
+            #[cfg(feature = "onion-internal-probe")]
+            WorkTarget::Peer { .. } => Ok(None),
         }
     }
 

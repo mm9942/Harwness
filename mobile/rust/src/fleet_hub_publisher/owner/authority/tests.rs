@@ -85,6 +85,7 @@ fn fleet_live_proof_never_authorizes_non_probe_work_before_external_grant_and_pr
             SurrenderVerifier::new(NonZeroU32::MIN, vec![2; 2592]).unwrap(),
             network.clone(),
             CancellationToken::new(),
+            None,
         )
     };
     let trust = make_trust();
@@ -181,6 +182,13 @@ fn fleet_live_proof_never_authorizes_non_probe_work_before_external_grant_and_pr
         assert!(session.install(Instant::now(), view.clone()).is_err());
         assert!(!session.owner_is_current(&owner));
     }
+
+    // Without an address key only the paired address serves, and no probe of
+    // another address is answered.
+    let paired: OnionLocator = candidate.endpoint.onion.parse().unwrap();
+    let other: OnionLocator = previous.endpoint.onion.parse().unwrap();
+    assert!(trust.serves_address(&candidate.endpoint, LocatorGeneration::FIRST, &paired));
+    assert!(!trust.serves_address(&candidate.endpoint, LocatorGeneration::FIRST, &other));
 
     physical_owner.retire();
     assert!(!trust.role_is_current());

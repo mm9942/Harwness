@@ -179,6 +179,20 @@ mod client_onion {
                 .is_some_and(|registry| registry.binding_is_current(binding).unwrap_or(false))
         }
 
+        /// All current devices of this user, each with whether it holds the
+        /// Owner role now. `None` means unknown, never that a device is gone.
+        #[doc(hidden)]
+        pub fn endpoint_user_members(&self) -> Option<Vec<(VerifiedUserMembership, bool)>> {
+            let member = self.endpoint_member()?;
+            let rows = self
+                .host
+                .user_memberships
+                .get()?
+                .user_members(&member)
+                .ok()?;
+            rows.iter().any(|(row, _)| *row == member).then_some(rows)
+        }
+
         #[doc(hidden)]
         pub fn with_endpoint_members(
             &self,

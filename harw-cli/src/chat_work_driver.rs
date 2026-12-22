@@ -7,12 +7,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use harw_core::ModelProvider;
+use harw_home::ProjectMemoryState;
 use harw_job_runtime::detached::spawn_local_work_driver;
 use harw_job_runtime::{JobState, StoredJob};
 use harw_job_store::{RecordLock, RecordStore, StoreError};
+use harw_ops::memory_job::effective_job;
 use harw_ops::work_driver::{
     DEFAULT_WORK_DRIVER_WALL, WORK_DRIVER_STATE_SCHEMA_VERSION, WorkDriverState,
-    admitted_launch_matches, read_state_sidecar,
+    admitted_launch_matches, has_admitted_launch, read_state_sidecar,
 };
 use harw_runtime::EntryKind;
 use harw_session_store::job_store::{
@@ -26,6 +28,9 @@ use harw_types::{ApprovalActor, ContentDigest, IngressSurface, WorkId};
 use crate::job_worker::{
     JobRuntimeRoot, JobWorkerContext, JobWorkerOptions, WorkDriverModelRoute,
     run_admitted_work_driver,
+};
+use crate::runtime_jobs::{
+    LedgerMemory, PART_UNAVAILABLE, is_part_ledger, ledger_memory, withhold_part,
 };
 
 const STARTUP_PROBE: Duration = Duration::from_millis(150);
@@ -41,19 +46,26 @@ pub(crate) fn launcher(home: &Path, profile: String, cwd: &Path) -> harw_tui::Wo
     if let Err(error) = std::thread::Builder::new()
         .name("harw-workdriver-recovery".to_owned())
         .spawn(move || {
-            let result =
-                profile_ledger(&recover_home, &recover_profile, &recover_cwd).and_then(|jobs| {
-                    recover_ready(&jobs, &recover_cwd, |id| {
-                        launch(
-                            &jobs,
-                            &recover_home,
-                            &recover_profile,
-                            &recover_cwd,
-                            id,
-                            false,
-                        )
-                    })
-                });
+            let result = work_ledger(
+                &recover_home,
+                &recover_profile,
+                &recover_cwd,
+                false,
+                false,
+            )
+            .and_then(|jobs| {
+                recover_ready(&jobs, &recover_cwd, |id| {
+                    launch(
+                        &jobs,
+                        &recover_home,
+                        &recover_profile,
+                        &recover_cwd,
+                        id,
+                        false,
+                    )
+                })
+                .map_err(|error| withhold_part(&jobs, error))
+            });
             if let Err(error) = result {
                 tracing::warn!(%error, "could not recover local WorkDriver launches");
             }
@@ -75,12 +87,60 @@ pub(crate) fn personal_launcher(
     scoped_launcher(home, profile, cwd, true)
 }
 
-/// The ledger of the profile. The driver works on no other one, so it refuses a
-/// workspace whose project has its own memory before it opens anything.
-fn profile_ledger(home: &Path, profile: &str, cwd: &Path) -> Result<JobStore, String> {
-    crate::runtime_entry::refuse_isolated(home, cwd, "Der lokale Work-Driver")?;
-    let root = harw_home::profile_dir(home, profile).map_err(|error| error.to_string())?;
-    Ok(JobStore::new(&root))
+/// The ledger the chat in `cwd` admits its jobs to: the profile's, or the one
+/// in the chat's own part of an isolated project. `personal` work runs in no
+/// isolated project. With `create` the part is prepared before anything else
+/// is written to it; otherwise this creates no ledger and no part.
+fn work_ledger(
+    home: &Path,
+    profile: &str,
+    cwd: &Path,
+    personal: bool,
+    create: bool,
+) -> Result<JobStore, String> {
+    let project = crate::runtime_entry::profile_memory_context(home, cwd)?;
+    if project.memory.state() != ProjectMemoryState::Isolated {
+        let root = harw_home::profile_dir(home, profile).map_err(|error| error.to_string())?;
+        return Ok(JobStore::new(&root));
+    }
+    if personal {
+        crate::runtime_entry::refuse_isolated(home, cwd, "Der lokale Work-Driver")?;
+        return Err(PART_UNAVAILABLE.to_owned());
+    }
+    part_ledger(home, profile, cwd, create).ok_or_else(|| PART_UNAVAILABLE.to_owned())
+}
+
+// Resolves the part like the chat does (`chat::ChatInputs`). The part belongs
+// to the assistant, so another one in the configuration means another ledger.
+fn part_ledger(home: &Path, profile: &str, cwd: &Path, create: bool) -> Option<JobStore> {
+    if harw_home::active_profile_name(home) != profile {
+        return None;
+    }
+    let mut spec = crate::runtime_entry::runtime_spec(
+        EntryKind::Tui,
+        home,
+        cwd,
+        crate::runtime_entry::local_principal(IngressSurface::Tui),
+    );
+    let (config, agents, _) = harw_runtime::load_config_with_agents(&spec).ok()?;
+    spec.active_agent
+        .clone_from(&config.harness.active_agent_definition);
+    let sessions = crate::runtime_entry::profile_sessions_root(home).ok()?;
+    let memory =
+        crate::runtime_entry::LocalMemory::resolve(&spec, &config, &agents, &sessions).ok()?;
+    if !memory.is_isolated() {
+        return None;
+    }
+    let context = memory.context();
+    if create {
+        harw_runtime::prepare_project_home(context).ok()?;
+    }
+    let jobs = JobStore::new(&harw_runtime::job_store_root(context)?);
+    matches!(
+        ledger_memory(home, cwd, &jobs),
+        Ok(LedgerMemory::Part(_))
+    )
+    .then_some(jobs)
 }
 
 /// The private goal store of work from one chat message. A goal store holds one
@@ -104,13 +164,15 @@ fn scoped_launcher(
     let cwd = cwd.to_path_buf();
     Arc::new(move |work_id, phase| {
         validate_proposal_id(work_id.as_str())?;
-        let jobs = profile_ledger(&home, &profile, &cwd)?;
+        let create = phase == WorkDriverLaunchPhase::Prepare;
+        let jobs = work_ledger(&home, &profile, &cwd, personal, create)?;
         match phase {
             WorkDriverLaunchPhase::Prepare => prepare(&jobs, &cwd, work_id, personal),
             WorkDriverLaunchPhase::Launch => {
                 launch(&jobs, &home, &profile, &cwd, work_id, personal)
             }
         }
+        .map_err(|error| withhold_part(&jobs, error))
     })
 }
 
@@ -184,7 +246,7 @@ pub(crate) fn recover_personal_ready(
     cwd: &Path,
     eligible: impl Fn(&WorkId, &[u8]) -> bool,
 ) -> Result<(), String> {
-    let jobs = profile_ledger(home, profile, cwd)?;
+    let jobs = work_ledger(home, profile, cwd, true, false)?;
     // This path starts workers without the capped launcher.
     if let Err(error) = crate::lifecycle::cap_home_logs(home) {
         tracing::warn!(error = ?error.kind(), "work_driver.log_cap_failed");
@@ -238,6 +300,7 @@ fn recover_ready_matching(
         if (route.is_none() || personal_ready(jobs, &record))
             && let Err(error) = start(id)
         {
+            let error = withhold_part(jobs, error);
             tracing::warn!(%id, %error, "could not recover a local WorkDriver launch");
         }
     }
@@ -272,6 +335,7 @@ fn recover_ready_matching(
             && !remaining_wall(&recovered).is_zero()
             && let Err(error) = start(id)
         {
+            let error = withhold_part(jobs, error);
             tracing::warn!(%id, %error, "could not retry an interrupted WorkDriver");
         }
     }
@@ -381,7 +445,17 @@ pub(crate) fn run_detached(home: Option<PathBuf>, raw_work_id: &str) -> Result<(
         .and_then(std::fs::canonicalize)
         .map_err(|error| error.to_string())?;
     let profile = harw_home::active_profile_name(&home);
-    let jobs = Arc::new(profile_ledger(&home, &profile, &cwd)?);
+    let jobs = Arc::new(work_ledger(&home, &profile, &cwd, false, false)?);
+    run_detached_in(home, cwd, Arc::clone(&jobs), work_id)
+        .map_err(|error| withhold_part(&jobs, error))
+}
+
+fn run_detached_in(
+    home: PathBuf,
+    cwd: PathBuf,
+    jobs: Arc<JobStore>,
+    work_id: WorkId,
+) -> Result<(), String> {
     let metadata = launch_store(&jobs)?;
     // The local owner lock suppresses duplicate subprocesses for this ID.
     // The actual job claim remains fenced even against another worker that
@@ -392,6 +466,9 @@ pub(crate) fn run_detached(home: Option<PathBuf>, raw_work_id: &str) -> Result<(
         Err(error) => return Err(error.to_string()),
     };
     let personal_route = require_launch_binding(&metadata, &cwd, &work_id)?;
+    if personal_route.is_some() && is_part_ledger(&jobs) {
+        return Err("Personal WorkDriver jobs do not run in an isolated project.".to_owned());
+    }
     drive_detached(
         &jobs,
         &cwd,
@@ -576,6 +653,11 @@ fn run_admitted_claim(
     launch: DetachedLaunch,
     personal_route: Option<&[u8]>,
 ) -> Result<(), String> {
+    // The ledger alone decides whether the job works in a part.
+    let part = match ledger_memory(&home, &cwd, &jobs)? {
+        LedgerMemory::Part(part) => Some(part),
+        LedgerMemory::Profile => None,
+    };
     let options = JobWorkerOptions::for_profile(&home, &jobs)?;
     harw_job_runtime::lanes::profile::read_limits_checked(jobs.root())
         .map_err(|error| error.to_string())?;
@@ -600,7 +682,12 @@ fn run_admitted_claim(
     if project.root != cwd {
         return Err("the configured project root changed since the WorkDriver approval".to_owned());
     }
-    let plans = crate::build_plan_worker_services(&plan_config, &project, &cwd)?;
+    let plans = match &part {
+        Some(part) => {
+            crate::build_plan_home_services(&plan_config, &part.context.project_home, &cwd)?
+        }
+        None => crate::build_plan_worker_services(&plan_config, &project, &cwd)?,
+    };
     let provider: Arc<dyn ModelProvider> = match personal_route {
         None => {
             let resolver = crate::runtime_entry::configured_secret_resolver(&home, &config)?;
@@ -625,8 +712,14 @@ fn run_admitted_claim(
         #[cfg(not(all(target_os = "linux", feature = "onion")))]
         Some(_) => return Err("This build cannot verify the WorkDriver personal origin.".into()),
     };
-    let transcript_root = jobs.root().join("transcripts");
-    std::fs::create_dir_all(&transcript_root).map_err(|error| error.to_string())?;
+    let transcript_root = if part.is_some() {
+        // The transcript store finds the part through the session's binding.
+        crate::runtime_entry::profile_sessions_root(&home)?
+    } else {
+        let root = jobs.root().join("transcripts");
+        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        root
+    };
     let verify_runner = crate::verify_sandbox::build(&home, &cwd);
     let context = Arc::new(JobWorkerContext {
         transcript_root,
@@ -695,11 +788,42 @@ pub(crate) fn try_worker_owner(jobs: &JobStore) -> Result<Option<RecordLock>, St
 pub(crate) fn serve_can_claim(jobs: &JobStore, cwd: Option<&Path>, work_id: &WorkId) -> bool {
     let canonical = cwd.and_then(|path| std::fs::canonicalize(path).ok());
     match jobs.work_driver_ready_for_serve(work_id, canonical.as_deref()) {
-        Ok(eligible) => eligible,
+        Ok(true) => true,
+        Ok(false) => wrapped_run_ready_for_serve(jobs, canonical.as_deref(), work_id),
         Err(error) => {
+            let error = withhold_part(jobs, error);
             tracing::debug!(%work_id, %error, "could not validate the WorkDriver workspace binding");
             false
         }
+    }
+}
+
+// The store knows only the plain kind. A run with released sources follows the
+// same rules on the run it contains: ordinary, and either prepared for exactly
+// this workspace or never prepared at all.
+fn wrapped_run_ready_for_serve(jobs: &JobStore, cwd: Option<&Path>, work_id: &WorkId) -> bool {
+    let Ok(row) = jobs.get(work_id) else {
+        return false;
+    };
+    let Ok((run, Some(_))) = effective_job(&row) else {
+        return false;
+    };
+    if run.job.state != JobState::Ready
+        || !harw_ops::work_driver::is_work_driver_job(&run)
+        || !jobs.is_ordinary_profile_job(&run).unwrap_or(false)
+    {
+        return false;
+    }
+    match jobs.work_driver_launch_digest(work_id) {
+        Ok(Some(_)) => {
+            has_admitted_launch(&run)
+                && cwd.is_some_and(|cwd| {
+                    jobs.prepared_local_work_driver(work_id, cwd)
+                        .unwrap_or(false)
+                })
+        }
+        Ok(None) => !has_admitted_launch(&run),
+        Err(_) => false,
     }
 }
 

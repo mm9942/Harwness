@@ -272,7 +272,7 @@ async fn history_parts_fence_send_rewrites_oversize_and_catalog_changes() -> Tes
     // Keep an intact, newline-terminated prefix. Only the length check should
     // prevent reading it when the whole file exceeds the snapshot bound.
     let mut oversized = std::fs::OpenOptions::new().append(true).open(&path)?;
-    oversized.set_len(16 * 1024 * 1024)?;
+    oversized.set_len(64 * 1024 * 1024)?;
     oversized.write_all(b"\n")?;
     drop(oversized);
     assert!(matches!(

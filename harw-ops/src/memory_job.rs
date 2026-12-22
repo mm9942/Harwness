@@ -2624,7 +2624,8 @@ mod tests {
     /// Ein Zyklus der Sitzung `session`, die den freigegebenen Anteil gelesen hat.
     fn wrapped_cycle(released: &Released, session: &str) -> TestResult<StoredJob> {
         released.read(&released.source.record, session)?;
-        let (reader, sources) = released_sources_of(&released.context()?, session)
+        let context = released.context()?;
+        let (reader, sources) = released_sources_of(&context, session)
             .map_err(ctx("released sources"))?
             .ok_or(TestError::Missing("released sources"))?;
         wrap_released_source(cycle()?, reader, sources).map_err(ctx("wrap"))
@@ -2663,8 +2664,9 @@ mod tests {
         assert_eq!(released_sources_of(&home, "session-2"), Ok(None));
 
         released.deselect(&released.source.record.id)?;
+        let context = released.context()?;
         assert_eq!(
-            released_sources_of(&released.context()?, "session-1"),
+            released_sources_of(&context, "session-1"),
             Err(JobMemoryError::ReleaseEnded)
         );
         Ok(())

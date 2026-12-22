@@ -1361,11 +1361,9 @@ impl View {
                     ("/continue", None) => Action::Resume(reference),
                     ("/commands", None) => Action::Commands(reference),
                     ("/settings", arg) => {
-                        let argument = arg.as_deref().unwrap_or_default();
-                        match self.settings_command(app, reference, argument, line) {
-                            Some(action) => action,
-                            None => return false,
-                        }
+                        let request =
+                            stepup::SettingsRequest::parse(arg.as_deref().unwrap_or_default());
+                        Action::Settings(reference, request, line.to_owned())
                     }
                     _ if command.starts_with('/') => Action::Command(reference, line.to_owned()),
                     _ => {

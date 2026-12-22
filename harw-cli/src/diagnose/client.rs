@@ -399,6 +399,58 @@ pub(super) fn inspect(detail: Option<&Detail>, session: SessionId) -> Op {
     }
 }
 
+/// Whether a current diagnostic grant of this device covers each session, in
+/// the order given. `None` means unknown.
+pub(crate) async fn session_coverage(
+    home: &Path,
+    alias: &str,
+    sessions: &[SessionId],
+) -> Vec<Option<bool>> {
+    if sessions.is_empty() {
+        return Vec::new();
+    }
+    let unknown = || vec![None; sessions.len()];
+    let Ok(client) = Client::connect(home, alias).await else {
+        return unknown();
+    };
+    let Ok(directory) = client.directory().await else {
+        return unknown();
+    };
+    let mut marks = vec![Some(false); sessions.len()];
+    // The directory does not name sessions, so each one is asked for. The
+    // content of an answer is discarded.
+    for (_, endpoint) in directory
+        .iter()
+        .filter(|(_, endpoint)| endpoint.kind == EndpointKind::Server)
+    {
+        let mut matched = false;
+        for (mark, session) in marks.iter_mut().zip(sessions) {
+            let operation = Op::Inspect {
+                session: session.clone(),
+            };
+            match client.query(endpoint, operation).await {
+                // One server grant covers exactly one session.
+                Ok(Reply::Inspection { .. }) => {
+                    *mark = Some(true);
+                    matched = true;
+                    break;
+                }
+                // Refused: an uncovered session is rejected before the rate limit.
+                Err(error) if error == CHANGED => {}
+                _ if *mark != Some(true) => *mark = None,
+                _ => {}
+            }
+        }
+        // The session of this grant could not be identified.
+        if !matched {
+            for mark in marks.iter_mut().filter(|mark| **mark != Some(true)) {
+                *mark = None;
+            }
+        }
+    }
+    marks
+}
+
 pub(super) struct Client {
     source: Arc<PinnedSource>,
     binding: String,

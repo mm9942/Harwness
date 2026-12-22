@@ -664,6 +664,13 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   const [closed, setClosed] = useState<unknown>();
   const [agreed, setAgreed] = useState<unknown>();
   const [sent, setSent] = useState<unknown>();
+  // Only the first result of a sent confirmation tells what became of it. Later
+  // background reads change the notice.
+  const [result, setResult] = useState<{ data: unknown; refused: boolean }>();
+  if (sent !== undefined && sent === data && !busy && result?.data !== data) {
+    setResult({ data, refused: state.notice === "review" });
+  }
+  const refused = result?.data === data && result?.refused === true;
   const [settled, setSettled] = useState<unknown>();
   if (answer?.status === "applied" && settled !== data) {
     setSettled(data);
@@ -700,10 +707,13 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   </>;
 
   /** Without a confirmed answer only the user can send the same change again. */
-  function unconfirmed() {
+  function unconfirmed(notSent: boolean) {
     const confirm = reviewed?.review.confirm;
     return <>
-      <p role="alert">{outcomes.uncertain}</p>
+      <p role="alert">{!notSent ? outcomes.uncertain
+        : "Der Code wurde nicht angenommen. Bei diesem Versuch wurde nichts gesendet."
+          + (answer?.status === "renewed"
+            ? " Hast du die Änderung vorher schon gesendet, prüfe zuerst den Verlauf." : "")}</p>
       {confirm && inTime && <p>Du kannst genau dieselbe Änderung mit einem neuen Code noch einmal bestätigen.
         Der Server speichert sie nur einmal.</p>}
       <div className="assistant-bar">
@@ -713,7 +723,8 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
       </div>
     </>;
   }
-  if (sent === data) return busy ? <p role="status">Die Änderung wird gespeichert …</p> : unconfirmed();
+  if (sent === data) return busy && result?.data !== data
+    ? <p role="status">Die Änderung wird gespeichert …</p> : unconfirmed(refused);
 
   function editor(row: Row, revision: string) {
     const kind = Object.hasOwn(kinds, row.field) ? kinds[row.field] : undefined;
@@ -896,7 +907,7 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
           {" "}Es wurde nichts gespeichert.</p>
         {behind()}
       </>;
-      case "uncertain": return unconfirmed();
+      case "uncertain": return unconfirmed(false);
       default: return <>
         <p role="status">{outcomes[shown.status]}</p>
         {behind()}

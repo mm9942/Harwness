@@ -140,7 +140,8 @@ pub(super) fn write_legacy_status(root: &Path, status: &[LaneStatus]) -> io::Res
 fn lane_for(job: &StoredJob) -> Option<&'static str> {
     match &job.job.kind {
         JobKind::Custom(name) => match name.as_str() {
-            "work_driver" | "intent_cycle" => Some(LANE_WORK_DRIVER),
+            // `harw_ops::memory_job` wraps only these two kinds in the last one.
+            "work_driver" | "intent_cycle" | "released_source_work" => Some(LANE_WORK_DRIVER),
             "memory_maintenance" | "retention_sweep" | "learning_extract" => Some(LANE_MEMORY),
             _ => None,
         },
@@ -596,6 +597,59 @@ pub fn read_status_checked(root: &Path) -> io::Result<Vec<LaneStatus>> {
     {
         Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| malformed()),
         None => Ok(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+    use crate::{Budget, Job, JobScope, RetryPolicy};
+    use harw_types::{ApprovalActor, TenantId, WorkspaceId};
+
+    fn job(kind: &str) -> StoredJob {
+        let now = Timestamp::now();
+        StoredJob {
+            job: Job::new(
+                WorkId::from_str("kind"),
+                JobKind::Custom(kind.to_owned()),
+                Budget::unbounded(),
+                RetryPolicy {
+                    max_attempts: 1,
+                    base_delay: jiff::SignedDuration::from_secs(1),
+                    factor: 1.0,
+                    max_delay: jiff::SignedDuration::from_secs(1),
+                    jitter: 0.0,
+                },
+                now,
+            ),
+            scope: JobScope::new(
+                TenantId::from_str("tenant"),
+                WorkspaceId::from_str("workspace"),
+                ApprovalActor::Operator { id: "local".into() },
+            ),
+            input: serde_json::Value::Null,
+            submitted_at: now,
+            not_before: now,
+            lease: None,
+            lease_epoch: 0,
+            completion: None,
+            cancellation: None,
+            revision: 0,
+            trace: None,
+        }
+    }
+
+    #[test]
+    fn work_with_released_sources_counts_as_a_driver_run() {
+        for (kind, lane) in [
+            ("work_driver", Some(LANE_WORK_DRIVER)),
+            ("intent_cycle", Some(LANE_WORK_DRIVER)),
+            ("released_source_work", Some(LANE_WORK_DRIVER)),
+            ("retention_sweep", Some(LANE_MEMORY)),
+            ("released_source_worker", None),
+        ] {
+            assert_eq!(lane_for(&job(kind)), lane, "{kind}");
+        }
     }
 }
 

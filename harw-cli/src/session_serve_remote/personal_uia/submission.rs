@@ -26,7 +26,7 @@ use tokio::sync::Mutex;
 use super::live::{self, TurnEnd};
 use crate::{personal_uia_memory::RecallDirectory, personal_uia_recall::ProcessorRoutePolicy};
 
-const HISTORY_BYTES: NonZeroU64 = NonZeroU64::new(16 * 1024 * 1024).unwrap();
+const HISTORY_BYTES: NonZeroU64 = NonZeroU64::new(64 * 1024 * 1024).unwrap();
 
 // Capture the fixture's optional observer only while mounting this server.
 // WebSocket upgrades run in new tasks and cannot inherit an outer HTTP scope.

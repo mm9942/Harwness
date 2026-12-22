@@ -70,6 +70,11 @@ pub(crate) enum WorkTarget {
     Cycle { trigger: WorkId, job: WorkId },
     Schedule { id: WorkId },
     Run { work: WorkId },
+    /// One contribution between two assistants of the owner.
+    Contribution { id: WorkId },
+    /// One request between assistants on two gateways.
+    #[cfg(feature = "onion-internal-probe")]
+    Peer { work: WorkId },
 }
 
 impl WorkTarget {
@@ -80,6 +85,9 @@ impl WorkTarget {
             Self::Cycle { job, .. } => ("cycle", job),
             Self::Schedule { id } => ("schedule", id),
             Self::Run { work } => ("run", work),
+            Self::Contribution { id } => ("contribution", id),
+            #[cfg(feature = "onion-internal-probe")]
+            Self::Peer { work } => ("peer", work),
         };
         let digest = digest(&("harw.personal-uia.work/v1", instance, source, id))?;
         Ok(format!("w-{digest}"))
@@ -94,6 +102,21 @@ pub(crate) struct WorkItem {
 }
 
 impl WorkItem {
+    /// A row from another record than the jobs and schedules read here. Its
+    /// handle is set from the target.
+    pub(crate) fn recorded(
+        instance: &AssistantInstanceKey,
+        target: WorkTarget,
+        mut row: AssistantWorkRow,
+    ) -> Result<Self, HostError> {
+        row.work = target.handle(instance)?;
+        Ok(Self {
+            target,
+            row,
+            cycle: None,
+        })
+    }
+
     /// The row with the evidence of a verified cycle. Counting it needs the
     /// checkpoint, so this happens only for rows which are returned.
     pub(crate) fn shown(&self, jobs: &JobStore) -> AssistantWorkRow {
@@ -136,7 +159,7 @@ fn invalid_cursor() -> HostError {
     HostError::Protocol("invalid work cursor".into())
 }
 
-fn add_gap(gaps: &mut Vec<Gap>, gap: Gap) {
+pub(crate) fn add_gap(gaps: &mut Vec<Gap>, gap: Gap) {
     if !gaps.contains(&gap) {
         gaps.push(gap);
     }
@@ -889,7 +912,10 @@ pub(crate) fn presence(
     let unread = gaps.iter().any(|gap| {
         matches!(
             gap,
-            Gap::ScanLimit | Gap::SchedulesUnreadable | Gap::JobsUnreadable
+            Gap::ScanLimit
+                | Gap::SchedulesUnreadable
+                | Gap::JobsUnreadable
+                | Gap::PeersUnreadable
         )
     });
     if unread || new_work_paused.is_none() {
@@ -903,8 +929,10 @@ pub(crate) fn presence(
         row.state == State::Blocked
             && matches!(row.waiting, Some(Waiting::Question | Waiting::Approval))
     };
+    // Work between assistants that cannot go on does not stop this one.
     let stuck = |row: &AssistantWorkRow| {
-        row.state == State::OutcomeUnknown || (row.state == State::Blocked && !asks(row))
+        !matches!(row.kind, Kind::Contribution | Kind::PeerWork)
+            && (row.state == State::OutcomeUnknown || (row.state == State::Blocked && !asks(row)))
     };
     if let Some(row) = first(rows().filter(|row| stuck(row)), |row| Some(row.updated_at)) {
         return derived(Presence::Blocked, Reason::Work, Some(row.updated_at), row);
@@ -922,12 +950,22 @@ pub(crate) fn presence(
             row,
         );
     }
-    for (kind, state) in [
-        (Kind::Cycle, Presence::Reasoning),
-        (Kind::Job, Presence::Delegated),
-        (Kind::Wake, Presence::Observing),
+    let activity = |row: &AssistantWorkRow| match row.kind {
+        Kind::Cycle => Some(Presence::Reasoning),
+        Kind::Contribution | Kind::PeerWork if row.cause == Some(Cause::Peer) => {
+            Some(Presence::Reasoning)
+        }
+        Kind::Job | Kind::Contribution | Kind::PeerWork => Some(Presence::Delegated),
+        Kind::Wake => Some(Presence::Observing),
+        Kind::Goal | Kind::Request => None,
+    };
+    for state in [
+        Presence::Reasoning,
+        Presence::Delegated,
+        Presence::Observing,
     ] {
-        let running = rows().filter(|row| row.kind == kind && row.state == State::Running);
+        let running =
+            rows().filter(|row| row.state == State::Running && activity(row) == Some(state));
         if let Some(row) = first(running, |row| row.started_at) {
             return derived(state, Reason::Work, row.started_at, row);
         }

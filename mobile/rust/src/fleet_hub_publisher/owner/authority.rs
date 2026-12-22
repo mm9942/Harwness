@@ -11,18 +11,19 @@ use std::{
 };
 
 use harw_cloud_gateway::fleet::{
-    FleetTrust, Member, PeerBinding, Role, SurrenderVerifier,
+    FleetError, FleetTrust, Member, PeerBinding, Role, SurrenderVerifier,
     wire::{CandidateAuthorityView, CandidateGrant},
 };
 use harw_node_transport::{
     NodeIdentity, NodeVerifier, OwnerProcessChannelBinding, PinnedPeers, TranscriptWrappedVerifier,
     node_key_fingerprint,
 };
-use harw_onion::ProtectedOnionNetwork;
+use harw_onion::{OnionLocator, ProtectedOnionNetwork, rotation::LocatorGeneration};
+use harw_protocol::onion_rollover::{CandidateChallenge, CandidateResponse};
 use harw_types::NodeId;
 use tokio_util::sync::CancellationToken;
 
-use super::{Error, Result, Source};
+use super::{Error, Result, Source, address::Change};
 
 pub(super) const AUTHORITY_BUDGET: Duration = Duration::from_secs(5);
 
@@ -48,6 +49,7 @@ pub(in crate::fleet_hub_publisher) struct Trust {
     local_surrender: SurrenderVerifier,
     network: ProtectedOnionNetwork,
     stop: CancellationToken,
+    address: Option<Arc<Change>>,
     prepared: AtomicBool,
     lease: Mutex<Option<Lease>>,
 }
@@ -59,6 +61,7 @@ impl Trust {
         local_surrender: SurrenderVerifier,
         network: ProtectedOnionNetwork,
         stop: CancellationToken,
+        address: Option<Arc<Change>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             source,
@@ -66,6 +69,7 @@ impl Trust {
             local_surrender,
             network,
             stop,
+            address,
             prepared: AtomicBool::new(false),
             lease: Mutex::new(None),
         })
@@ -339,6 +343,44 @@ impl FleetTrust for Trust {
                 .get(&(Role::Worker, binding.clone()))?
                 .worker_epoch
         })
+    }
+
+    /// Without an address key only the paired address serves. A candidate
+    /// serves nothing until the change to it is durable.
+    fn serves_address(
+        &self,
+        local: &PeerBinding,
+        generation: LocatorGeneration,
+        locator: &OnionLocator,
+    ) -> bool {
+        local == &self.local
+            && match &self.address {
+                Some(change) => change
+                    .book()
+                    .is_ok_and(|book| book.serves(generation, locator)),
+                None => locator.to_string() == local.onion,
+            }
+    }
+
+    fn address_probe(
+        &self,
+        peer: &PeerBinding,
+        challenge: CandidateChallenge,
+        generation: LocatorGeneration,
+        locator: &OnionLocator,
+    ) -> std::result::Result<CandidateResponse, FleetError> {
+        if !self.role_is_current()
+            || ![Role::Worker, Role::HubCandidate]
+                .into_iter()
+                .any(|role| self.service_identity(peer, role).is_some())
+        {
+            return Err(FleetError::Denied);
+        }
+        let change = self.address.as_ref().ok_or(FleetError::Denied)?;
+        let book = change.book().map_err(|_| FleetError::Unavailable)?;
+        book.controller
+            .answer_probe(challenge, generation, locator)
+            .map_err(|_| FleetError::Denied)
     }
 
     fn surrender_verifier(&self, binding: &PeerBinding) -> Option<SurrenderVerifier> {

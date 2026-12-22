@@ -44,6 +44,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod operator_ops;
 #[cfg(unix)]
 pub mod personal_uia;
 #[cfg(unix)]
@@ -806,7 +807,9 @@ impl LocalHost {
     }
 
     /// Open a desktop in-process client using the same read-only catalogue
-    /// and durable notices as the embedded client. The caller must keep
+    /// and durable notices as the embedded client. It also serves the model
+    /// list and the allow-listed settings; a change needs control and approve
+    /// plus a confirmation. The caller must keep
     /// exclusive custody of the state directory until host shutdown.
     ///
     /// The owner can rename and fork the sessions of this state directory.
@@ -854,6 +857,8 @@ impl LocalHost {
         if let Some(surface) = surface {
             factory = factory.with_tool_surface(surface);
         }
+        // Only `open_client` shares sessions without projects.
+        let desktop = matches!(profile, ProfileFolders::SessionsOnly);
         let index = match profile {
             ProfileFolders::None => None,
             // Every session runs in the workspace, so the factory keeps its
@@ -915,7 +920,12 @@ impl LocalHost {
         }
         .map_err(|error| LocalHostError::Host(error.to_string()))?;
         if let Some(ops) = read_ops {
-            host.install_ops(Arc::new(ops))
+            let ops: Arc<dyn harw_session_host::OpsPort> = if desktop {
+                Arc::new(operator_ops::OperatorOps::new(ops))
+            } else {
+                Arc::new(ops)
+            };
+            host.install_ops(ops)
                 .map_err(|error| LocalHostError::Host(error.to_string()))?;
         }
         let library_layers = vec![config.home.clone()];

@@ -273,8 +273,9 @@ pub use secrets::{KeystoreError, KeystoreSecretResolver, PlatformKeystore};
 pub use session_title::{SessionTitleApiChoice, SessionTitleLocalChoice, SessionTitleTurn};
 pub use types::*;
 pub use uia::{
-    LocalAssistantSetup, UiaEditError, UiaModelChoice, UiaPersonaProblem, UiaPersonaSetup,
-    UiaProfile, UiaRoomPersonaInfo, UiaSavedSetup, UiaSetup, UiaStore,
+    LocalAssistantSetup, UiaEditError, UiaExport, UiaField, UiaFieldChange, UiaFieldValue,
+    UiaImportPreview, UiaModelChoice, UiaPersonaProblem, UiaPersonaSetup, UiaProfile,
+    UiaRoomPersonaInfo, UiaSavedSetup, UiaSetup, UiaStore, UiaTransferError,
 };
 
 uniffi::setup_scaffolding!();

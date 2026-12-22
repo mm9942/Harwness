@@ -40,6 +40,9 @@ Configuration
 
 Agents and knowledge
   agent uia-new | list [QUERY] | skills [ARGS…] | plugins [ARGS…]
+  agent uia-export NAME|ID [-o FILE]            Save a UIA definition; the file says what it leaves out
+  agent uia-import FILE [--name NAME] [--confirm DIGEST]
+                                                Preview first; the imported UIA is not active
   uia list [--device DEVICE]                    Installed UIAs and optional device setup
   uia discover --host ALIAS                     Personal UIAs visible to this device (Linux with Onion)
   uia provision-personal | configure-personal-model | grant-personal
@@ -271,7 +274,7 @@ release.
 | --- | --- |
 | `once DUE EXPIRES` | Reminders only. |
 | `every:SECONDS FIRST xRUNS EXPIRES` | Page checks only, at least 300 seconds apart, 2 to 64 runs. |
-| `daily HH:MM END EXPIRES` | Every day at this local time. `END` is `xRUNS` with 2 to 366 runs or a last date `YYYY-MM-DD`. |
+| `daily HH:MM END EXPIRES` | Every day at this local time. `END` is `xRUNS` with 2 to 366 runs (at most 64 for a page check) or a last date `YYYY-MM-DD`. |
 | `mon,fri HH:MM END EXPIRES` | On these weekdays, listed from `mon` to `sun`. |
 | `monthly:15 HH:MM END EXPIRES` | On this day of the month. |
 
@@ -482,6 +485,10 @@ The budget covers personal cycles, WorkDriver jobs and [scheduled research and
 setup checks](setup/personal-uia-lifecycle.md#limit-background-work-with-a-shared-budget).
 Team contributions are not covered yet. Work larger than a limit does not start.
 
+`status` shows today's use, `held` reservations and `waiting` jobs.
+`uncertain: true` marks a reservation whose process is gone. It stays charged
+until the job record settles it. Damaged budget state blocks new background work.
+
 ### Share a plan between personal assistants
 
 `harw uia team --device D plan show|propose|approve|link` works on one shared
@@ -492,10 +499,6 @@ team plan. A proposal is stored data and starts nothing.
 - `link` attaches a finished contribution to its step as evidence and raises
   the plan revision. It never completes a step. Afterwards the team goal and
   the grants must name the new revision.
-
-`status` shows today's use, `held` reservations and `waiting` jobs.
-`uncertain: true` marks a reservation whose process is gone. It stays charged
-until the job record settles it. Damaged budget state blocks new background work.
 
 ## Provider (`harw provider`)
 
